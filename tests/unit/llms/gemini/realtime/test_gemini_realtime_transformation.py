@@ -11,7 +11,7 @@ from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTransc
 from litellm.llms.gemini.realtime.transformation import GEMINI_LIVE_DOCUMENTED_VOICES, GeminiRealtimeConfig
 from litellm.types.llms.gemini import BidiGenerateContentServerMessage
 from litellm.types.llms.openai import OpenAIRealtimeEvents
-from litellm.types.realtime import RealtimeResponseTransformInput
+from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 
 
 def test_gemini_realtime_transformation_session_created():
@@ -2013,7 +2013,11 @@ def _events_per_frame(
         MagicMock(litellm_trace_id="trace_interruption"),
         realtime_response_transform_input=current_state,
     )
-    next_state: Final[RealtimeResponseTransformInput] = {
+    return (_response_events(result), *_events_per_frame(config, frames[1:], _state_after(result)))
+
+
+def _state_after(result: RealtimeResponseTypedDict) -> RealtimeResponseTransformInput:
+    return {
         "session_configuration_request": result["session_configuration_request"],
         "current_output_item_id": result["current_output_item_id"],
         "current_response_id": result["current_response_id"],
@@ -2022,9 +2026,11 @@ def _events_per_frame(
         "current_item_chunks": result["current_item_chunks"],
         "current_delta_type": result["current_delta_type"],
     }
+
+
+def _response_events(result: RealtimeResponseTypedDict) -> list[OpenAIRealtimeEvents]:
     response: Final = result["response"]
-    frame_events: Final = response if isinstance(response, list) else [response]
-    return (frame_events, *_events_per_frame(config, frames[1:], next_state))
+    return response if isinstance(response, list) else [response]
 
 
 def test_gemini_interruption_closes_item_incomplete_and_reports_one_cancelled_response_done() -> None:
@@ -3763,6 +3769,38 @@ def test_live_translate_session_close_bills_every_usage_frame_once() -> None:
     assert (input_tokens, input_audio_tokens, output_audio_tokens) == (200, 200, 200)
     assert (flushed["response"]["status"], flushed["response"]["status_details"]) == ("completed", None)
     assert config.unbilled_response_on_session_close(_LIVE_TRANSLATE_MODEL) is None
+
+
+def test_a_cancelled_live_translation_goes_on_with_the_next_translated_audio() -> None:
+    config: Final = GeminiRealtimeConfig()
+    logging_obj: Final = MagicMock(litellm_trace_id="trace_translation_cancel")
+    opened: Final = config.transform_realtime_response(
+        json.dumps(_AUDIO_MODEL_TURN),
+        _LIVE_TRANSLATE_MODEL,
+        logging_obj,
+        realtime_response_transform_input=_initial_audio_state(),
+    )
+    cancelled: Final = config.cancel_response_locally(_state_after(opened))
+    assert cancelled is not None
+
+    resumed: Final = config.transform_realtime_response(
+        json.dumps(_AUDIO_MODEL_TURN),
+        _LIVE_TRANSLATE_MODEL,
+        logging_obj,
+        realtime_response_transform_input=_state_after(cancelled),
+    )
+
+    cancelled_done: Final = _response_events(cancelled)[-1]
+    assert (cancelled_done["type"], cancelled_done["response"]["status"]) == ("response.done", "cancelled")
+    resumed_events: Final = _response_events(resumed)
+    assert [event["type"] for event in resumed_events if event["type"] != "response.output_audio.delta"] == [
+        "response.created",
+        "response.output_item.added",
+        "conversation.item.added",
+        "response.content_part.added",
+    ], resumed_events
+    assert resumed_events[0]["response"]["id"] != _response_events(opened)[0]["response"]["id"]
+    assert any(event["type"] == "response.output_audio.delta" for event in resumed_events), resumed_events
 
 
 def test_text_conversation_item_on_a_live_translate_model_is_refused() -> None:

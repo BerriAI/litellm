@@ -2065,6 +2065,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         """
         Keep this state less - leave the state management (e.g. tracking current_output_item_id, current_response_id, current_conversation_id, current_delta_chunks) to the caller.
         """
+        self._discarding_cancelled_turn = self._discarding_cancelled_turn and not self._is_translation_live_model(model)
         try:
             json_message: Final = json.loads(
                 self._without_cancelled_turn_output(message) if self._discarding_cancelled_turn else message
