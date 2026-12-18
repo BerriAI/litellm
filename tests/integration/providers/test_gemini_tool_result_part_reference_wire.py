@@ -26,7 +26,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with
 
-_BACKEND: Final = "gemini-2.5-flash"
+_BACKEND: Final = "gemini-2.5-flash-lite"
 _ARGON: Final = "gemini-4-argon"
 _API_KEY: Final = "synthetic-gemini-key"
 _PROJECT: Final = "scripted-project"

@@ -232,7 +232,7 @@ GEMINI_3_8_FLASH_THINKING_SHOWN_RESPONSE: Final[Mapping[str, JsonValue]] = {
     "responseId": "0C3RavXPIJWX9MoPtorosAs",
 }
 
-GEMINI_2_5_FLASH_THOUGHTS_OFF_RESPONSE: Final[Mapping[str, JsonValue]] = {
+GEMINI_2_5_FLASH_LITE_THOUGHTS_OFF_RESPONSE: Final[Mapping[str, JsonValue]] = {
     "candidates": [
         {
             "content": {
@@ -270,7 +270,7 @@ GEMINI_2_5_FLASH_THOUGHTS_OFF_RESPONSE: Final[Mapping[str, JsonValue]] = {
         ],
         "serviceTier": "standard",
     },
-    "modelVersion": "gemini-2.5-flash",
+    "modelVersion": "gemini-2.5-flash-lite",
     "responseId": "0y3Rar76LO_K-8YPh6Kd0Ak",
 }
 
@@ -510,7 +510,7 @@ GEMINI_3_8_FLASH_THOUGHTS_OFF_STREAM_FRAMES: Final = (
     ),
 )
 
-GEMINI_2_5_FLASH_REQUEST: Final = with_thinking_config(
+GEMINI_2_5_FLASH_LITE_REQUEST: Final = with_thinking_config(
     {
         **GEMINI_3_8_FLASH_TEST_CASE.expected_provider_request,
         "contents": [
@@ -631,13 +631,13 @@ GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE: Final = replace(
     ),
 )
 
-GEMINI_2_5_FLASH_THOUGHTS_OFF_TEST_CASE: Final = replace(
+GEMINI_2_5_FLASH_LITE_THOUGHTS_OFF_TEST_CASE: Final = replace(
     GEMINI_3_8_FLASH_TEST_CASE,
     scenario="thoughts_off",
-    litellm_request={**GEMINI_3_8_FLASH_TEST_CASE.litellm_request, "model": "gemini/gemini-2.5-flash"},
-    expected_provider_endpoint="/models/gemini-2.5-flash:generateContent",
-    expected_provider_request=GEMINI_2_5_FLASH_REQUEST,
-    mock_provider_response=GEMINI_2_5_FLASH_THOUGHTS_OFF_RESPONSE,
+    litellm_request={**GEMINI_3_8_FLASH_TEST_CASE.litellm_request, "model": "gemini/gemini-2.5-flash-lite"},
+    expected_provider_endpoint="/models/gemini-2.5-flash-lite:generateContent",
+    expected_provider_request=GEMINI_2_5_FLASH_LITE_REQUEST,
+    mock_provider_response=GEMINI_2_5_FLASH_LITE_THOUGHTS_OFF_RESPONSE,
     expected_litellm_response={
         **gemini_chat_response(
             content="I will read the `shop/validation.py` file to understand the quantity validation logic.",
@@ -659,7 +659,7 @@ GEMINI_2_5_FLASH_THOUGHTS_OFF_TEST_CASE: Final = replace(
                 "prompt_tokens_details": {"text_tokens": 334},
             },
         ),
-        "model": "gemini/gemini-2.5-flash",
+        "model": "gemini/gemini-2.5-flash-lite",
     },
 )
 
@@ -902,12 +902,12 @@ def with_summary(case: TranslationTestCase, scenario: str, summary: JsonValue) -
     "case",
     (
         GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE,
-        GEMINI_2_5_FLASH_THOUGHTS_OFF_TEST_CASE,
+        GEMINI_2_5_FLASH_LITE_THOUGHTS_OFF_TEST_CASE,
         VERTEX_GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE,
     ),
     ids=(
         GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE.id,
-        GEMINI_2_5_FLASH_THOUGHTS_OFF_TEST_CASE.id,
+        GEMINI_2_5_FLASH_LITE_THOUGHTS_OFF_TEST_CASE.id,
         VERTEX_GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE.id,
     ),
 )
