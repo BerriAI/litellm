@@ -13,7 +13,7 @@ script stops after step 6 below and leaves the matrix at
 published matrix with `check_regressions.py`, opens the
 `compat-matrix/<litellm-version>-<claude-code-version>-<UTC-date>` PR on
 `BerriAI/litellm-docs`, and turns on squash auto-merge unless a cell
-flipped green→red. A flip is rerun once before it is believed, then left
+flipped green to red. A flip is rerun once before it is believed, then left
 for a human with a Slack message. Steps 7 and 8 below are the script's
 own publish path, used only when it runs with a `GITHUB_TOKEN` and
 without `SKIP_PUBLISH=1`.

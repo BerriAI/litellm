@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Daily Claude Code compatibility-matrix populator.
 #
-# Run daily by a scheduled Devin session with SKIP_PUBLISH=1, which stops
-# after step 6 and leaves publishing to the session (see README.md). The
-# flow is:
+# README.md says how it is scheduled. The flow is:
 #
 #   1. Resolve the latest LiteLLM final release tag from the GitHub
 #      Releases API.
