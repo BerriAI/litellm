@@ -610,6 +610,13 @@ def _without_inherited_fields(info: ModelInfoBase, entry: Mapping[str, object]) 
     )
 
 
+def _rates_by_origin(entry: Mapping[str, object]) -> tuple[frozenset[str], frozenset[str]]:
+    """The rate fields a registration set on ``entry``, then the ones a catalog row of the same name lent it."""
+    registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
+    rates: Final = frozenset(field for field, value in entry.items() if value is not None and _is_rate_field(field))
+    return (rates & registered, rates - registered) if registered else (rates, frozenset())
+
+
 def foreign_deployment_model_info(
     router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
 ) -> ModelInfo | None:
@@ -618,10 +625,17 @@ def foreign_deployment_model_info(
     if custom_pricing is not True or router_model_id is None:
         return None
     entry: Final = raw_cost_map_entry(router_model_id)
-    if entry is None or not cost_map_entry_prices_anything(entry):
+    if entry is None:
+        return None
+    own_rates, inherited_rates = _rates_by_origin(entry)
+    if not own_rates:
         return None
     names_request_provider: Final = cost_map_entry_foreign_provider(entry, request_provider) is None
-    if names_request_provider and cached_cost_map_key(router_model_id, request_provider) == router_model_id:
+    if (
+        names_request_provider
+        and cached_cost_map_key(router_model_id, request_provider) == router_model_id
+        and not inherited_rates
+    ):
         return None
     info: Final = registered_row_model_info(router_model_id, request_provider)
     if isinstance(info, ModelInfoLookupMiss):

@@ -3274,8 +3274,8 @@ def test_provider_pricing_rules_apply_to_a_deployment_whose_id_is_its_model_name
     assert cost == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("model", (_MODEL_USED_AS_ID, "claude-used-as-id"))
-def test_vertex_deployment_priced_per_character_bills_its_characters_when_its_id_is_its_model_name(model: str) -> None:
+def test_vertex_deployment_priced_per_character_bills_its_characters_when_its_id_is_its_model_name() -> None:
+    model: Final = _MODEL_USED_AS_ID
     litellm.register_model({f"vertex_ai/{model}": dict(_VERTEX_CATALOG_ROW)}, persist_across_reloads=False)
     litellm.register_model(
         {model: {"mode": "chat", "input_cost_per_character": 1e-2, "output_cost_per_character": 2e-2}},
@@ -3727,6 +3727,99 @@ def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_depl
     assert billed > 0.05
     assert billed == pytest.approx(
         _token_reporting_transcription_cost_on_a_deployment_with_id("an-id-of-its-own", seconds, service_tier)
+    )
+
+
+_CLAUDE_USED_AS_ID: Final = "claude-used-as-id"
+
+
+def _cost_on_a_deployment_of_a_catalog_model(
+    deployment_id: str,
+    call_provider: str,
+    model: str,
+    prices: Mapping[str, object],
+    response: ModelResponse | TranscriptionResponse,
+) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-deployment",
+                "litellm_params": {"model": f"{call_provider}/{model}", "api_key": "<API_KEY>", **prices},
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    return completion_cost(
+        completion_response=response,
+        model=model,
+        custom_llm_provider=call_provider,
+        call_type="atranscription" if isinstance(response, TranscriptionResponse) else "completion",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("call_provider", "model", "catalog_rows", "prices", "response"),
+    (
+        pytest.param(
+            "vertex_ai",
+            _MODEL_USED_AS_ID,
+            {
+                _MODEL_USED_AS_ID: {
+                    **_VERTEX_CATALOG_ROW,
+                    "input_cost_per_token_above_200k_tokens": 9e-6,
+                    "output_cost_per_token_above_200k_tokens": 11e-6,
+                }
+            },
+            {"input_cost_per_token": 2e-3, "output_cost_per_token": 3e-3},
+            lambda: ModelResponse(usage=Usage(prompt_tokens=250_000, completion_tokens=200, total_tokens=250_200)),
+            id="catalog-row-with-a-tier-the-deployment-does-not-price",
+        ),
+        pytest.param(
+            "openai",
+            _MODEL_USED_AS_ID,
+            {
+                _MODEL_USED_AS_ID: {
+                    "mode": "audio_transcription",
+                    "litellm_provider": "openai",
+                    "output_cost_per_second": 1e-4,
+                }
+            },
+            {"input_cost_per_second": 0.05},
+            lambda: _transcription_lasting(3.0),
+            id="catalog-row-priced-per-output-second",
+        ),
+        pytest.param(
+            "vertex_ai",
+            _CLAUDE_USED_AS_ID,
+            {
+                _CLAUDE_USED_AS_ID: {**_CATALOG_ROW, "litellm_provider": "anthropic"},
+                f"vertex_ai/{_CLAUDE_USED_AS_ID}": {**_CATALOG_ROW, "litellm_provider": "vertex_ai-anthropic_models"},
+            },
+            {"input_cost_per_character": 1e-4, "output_cost_per_character": 2e-4},
+            lambda: ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+            id="another-providers-catalog-row-and-prices-the-call-does-not-use",
+        ),
+    ),
+)
+def test_a_deployment_bills_the_same_when_its_id_is_a_catalog_row_of_its_model(
+    monkeypatch: pytest.MonkeyPatch,
+    call_provider: str,
+    model: str,
+    catalog_rows: Mapping[str, Mapping[str, object]],
+    prices: Mapping[str, object],
+    response: Callable[[], ModelResponse | TranscriptionResponse],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    for key, row in catalog_rows.items():
+        monkeypatch.setitem(litellm.model_cost, key, dict(row))
+
+    billed: Final = _cost_on_a_deployment_of_a_catalog_model(model, call_provider, model, prices, response())
+
+    assert billed > 0
+    assert billed == pytest.approx(
+        _cost_on_a_deployment_of_a_catalog_model("an-id-of-its-own", call_provider, model, prices, response())
     )
 
 
