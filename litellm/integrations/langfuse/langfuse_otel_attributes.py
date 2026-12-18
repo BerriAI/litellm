@@ -5,6 +5,7 @@ Relevant Issue: https://github.com/BerriAI/litellm/issues/13764
 """
 
 import json
+import os
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Protocol
@@ -27,6 +28,25 @@ if TYPE_CHECKING:
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
+
+_TRUNCATION_MARKER: Final = "...<truncated>"
+
+
+def truncate_langfuse_attribute(value: str) -> str:
+    raw_limit = os.environ.get("LANGFUSE_OTEL_MAX_ATTRIBUTE_CHARS") or os.environ.get(
+        "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT"
+    )
+    if raw_limit is None:
+        return value
+    try:
+        limit = int(raw_limit)
+    except ValueError:
+        return value
+    if limit <= 0 or len(value) <= limit:
+        return value
+    if limit <= len(_TRUNCATION_MARKER):
+        return value[:limit]
+    return value[: limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
 
 
 def serialize_langfuse_datetime(value: datetime) -> str:
@@ -87,7 +107,9 @@ class LangfuseLLMObsOTELAttributes(BaseLLMObsOTELAttributes):
             prompt["tools"] = tools
 
         input: Final = prompt
-        safe_set_attribute(span, "langfuse.observation.input", json.dumps(input, default=jsonable_or_str))
+        safe_set_attribute(
+            span, "langfuse.observation.input", truncate_langfuse_attribute(json.dumps(input, default=jsonable_or_str))
+        )
 
     @staticmethod
     @override
@@ -95,5 +117,5 @@ class LangfuseLLMObsOTELAttributes(BaseLLMObsOTELAttributes):
         safe_set_attribute(
             span,
             "langfuse.observation.output",
-            get_output_content_by_type(response_obj),
+            truncate_langfuse_attribute(get_output_content_by_type(response_obj)),
         )
