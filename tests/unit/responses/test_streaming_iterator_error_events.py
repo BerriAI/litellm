@@ -23,13 +23,14 @@ import asyncio
 import json
 from datetime import datetime
 from importlib import import_module
-from collections.abc import Callable, Mapping
-from typing import Final, cast
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Final, TypeVar, cast
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -37,9 +38,12 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
+from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
+from litellm.proxy.common_utils.responses_stream_errors import responses_failure_error
 from litellm.responses.streaming_iterator import (
     _ERROR_CODE_HTTP_STATUS,
     BaseResponsesAPIStreamingIterator,
@@ -47,6 +51,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    map_stream_error_to_exception,
 )
 from litellm.utils import ProviderConfigManager
 from litellm.types.utils import StandardLoggingPayload
@@ -143,7 +148,7 @@ async def test_streamed_flex_outage_raises_rate_limit_like_the_non_streamed_path
             input="hi",
             service_tier="flex",
             stream=True,
-            api_key="sk-test",
+            api_key="<API_KEY>",
             client=async_client,
         )
         with pytest.raises(MidStreamFallbackError) as raised:
@@ -376,6 +381,24 @@ def test_error_event_raises_the_same_typed_exception_as_the_non_streaming_path(
     typed_exception = raised.original_exception if isinstance(raised, MidStreamFallbackError) else raised
     assert type(typed_exception) is expected_exception
     assert "provider message" in str(typed_exception)
+
+
+@pytest.mark.parametrize(
+    "error_code,expected_exception",
+    (
+        ("invalid_api_key", litellm.AuthenticationError),
+        ("authentication_error", litellm.AuthenticationError),
+        ("permission_error", litellm.PermissionDeniedError),
+        ("not_found_error", litellm.NotFoundError),
+    ),
+)
+def test_a_refusal_error_event_raises_the_typed_exception_an_sdk_caller_catches(
+    error_code: str, expected_exception: type[Exception]
+) -> None:
+    iterator: Final = _make_iterator()
+    with pytest.raises(expected_exception) as exc_info:
+        iterator._maybe_raise_for_error_event(_make_error_chunk("invalid_request_error", error_code, "refused"))
+    assert type(exc_info.value) is expected_exception
 
 
 def test_maybe_raise_for_error_event_maps_insufficient_quota_to_429():
@@ -1230,3 +1253,412 @@ async def test_untyped_mid_stream_error_chunk_raises_the_upstream_error(provider
     assert "The server had an error while processing your request" in str(exc_info.value.original_exception)
     assert exc_info.value.status_code >= 500
     assert exc_info.value.generated_content == "partial "
+
+
+_MANTLE_TEXT_DELTA: Final = {
+    "type": "response.output_text.delta",
+    "item_id": "msg_1",
+    "output_index": 0,
+    "content_index": 0,
+    "delta": "Searching ",
+    "sequence_number": 1,
+}
+_MANTLE_ACCESS_DENIED_ERROR_EVENT: Final = {
+    "type": "error",
+    "sequence_number": 2,
+    "error": {
+        "code": "access_denied",
+        "message": "Access denied.",
+        "param": None,
+        "type": "permission_denied_error",
+    },
+}
+_MANTLE_FAILED_RESPONSE: Final = {
+    "id": "resp_mantle",
+    "object": "response",
+    "created_at": 1790000000,
+    "status": "failed",
+    "model": "openai.gpt-6.2-sol",
+    "output": [],
+}
+_MANTLE_ACCESS_DENIED_FAILED_EVENT: Final = {
+    "type": "response.failed",
+    "sequence_number": 3,
+    "response": {**_MANTLE_FAILED_RESPONSE, "error": {"code": "access_denied", "message": "Access denied."}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "denial",
+    (
+        _MANTLE_ACCESS_DENIED_ERROR_EVENT,
+        {
+            **_MANTLE_ACCESS_DENIED_ERROR_EVENT,
+            "error": {"message": "Access denied.", "type": "permission_denied_error"},
+        },
+        _MANTLE_ACCESS_DENIED_FAILED_EVENT,
+    ),
+    ids=("error", "error type only", "response.failed"),
+)
+async def test_mantle_mid_stream_access_denied_carries_the_403_the_non_streamed_call_raises(
+    denial: Mapping[str, object],
+) -> None:
+    iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, denial))
+    stream: Final = aiter(iterator)
+    assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await anext(stream)
+    assert type(exc_info.value) is litellm.PermissionDeniedError
+    assert exc_info.value.status_code == 403
+    assert "Access denied." in str(exc_info.value)
+
+
+_Drained = TypeVar("_Drained")
+
+
+def _router_stream_sse(model: str, failure: Mapping[str, object] | None, output_first: bool = False) -> str:
+    pending: Final = {
+        "id": f"resp_{model}",
+        "object": "response",
+        "created_at": 1790000000,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+    }
+    completed: Final = {
+        **pending,
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_ok",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "from fallback", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
+    }
+    partial_output: Final = (
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_partial",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "partial",
+            "sequence_number": 1,
+        },
+    )
+    tail: Final = (
+        (*(partial_output if output_first else ()), failure)
+        if failure is not None
+        else (
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_ok",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "from fallback",
+                "sequence_number": 1,
+            },
+            {"type": "response.completed", "sequence_number": 2, "response": completed},
+        )
+    )
+    events: Final = ({"type": "response.created", "sequence_number": 0, "response": pending}, *tail)
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+async def _drain_responses(router: litellm.Router) -> tuple[object, ...]:
+    stream: Final = await router.aresponses(model="a", input="hi", stream=True)
+    return tuple([getattr(event, "type", None) async for event in stream])
+
+
+async def _drain_messages(router: litellm.Router) -> bytes:
+    stream: Final = await router.aanthropic_messages(
+        model="a", messages=[{"role": "user", "content": "hi"}], max_tokens=16, stream=True
+    )
+    assert isinstance(stream, AsyncIterator)
+    return b"".join([chunk async for chunk in stream if isinstance(chunk, bytes)])
+
+
+async def _stream_through_router(
+    failure: Mapping[str, object],
+    fallbacks: list[dict[str, list[str]]],
+    deployments: tuple[tuple[str, str], ...] = (("a", "deny-model"), ("b", "ok-model")),
+    num_retries: int = 0,
+    output_first: bool = False,
+) -> tuple[tuple[object, ...], tuple[str, ...]]:
+    return await _through_router(_drain_responses, "openai/", failure, fallbacks, deployments, num_retries, output_first)
+
+
+async def _through_router(
+    drain: Callable[[litellm.Router], Awaitable[_Drained]],
+    route: str,
+    failure: Mapping[str, object],
+    fallbacks: list[dict[str, list[str]]],
+    deployments: tuple[tuple[str, str], ...] = (("a", "deny-model"), ("b", "ok-model")),
+    num_retries: int = 0,
+    output_first: bool = False,
+) -> tuple[_Drained, tuple[str, ...]]:
+    requested: Final[list[str]] = []  # mutable-ok: the mock transport records each upstream call
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        refused: Final = not requested
+        requested.append(model)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_router_stream_sse(model, failure if refused else None, output_first),
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"{route}{model}",
+                    "api_base": "https://upstream.test/v1",
+                    "api_key": "<API_KEY>",
+                },
+            }
+            for name, model in deployments
+        ],
+        fallbacks=fallbacks,
+        num_retries=num_retries,
+    )
+    try:
+        with respx.mock(assert_all_called=False) as upstream_mock:
+            _ = upstream_mock.post("https://upstream.test/v1/responses").mock(side_effect=upstream)
+            drained: Final = await drain(router)
+    finally:
+        router.retire()
+    return drained, tuple(requested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        {"type": "error", "sequence_number": 1, "code": "permission_error", "message": "denied", "param": None},
+        {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1},
+        {"type": "error", "sequence_number": 1, "code": "authentication_error", "message": "bad key", "param": None},
+        {"type": "error", "sequence_number": 1, "code": "not_found_error", "message": "no model", "param": None},
+        {"type": "error", "sequence_number": 1, "code": "request_timeout", "message": "too slow", "param": None},
+    ),
+    ids=("permission_error", "mantle access_denied", "authentication_error", "not_found_error", "request_timeout"),
+)
+async def test_a_stream_refused_before_output_is_served_by_the_configured_fallback(
+    failure: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    event_types, requested = await _stream_through_router(failure, [{"a": ["b"]}])
+
+    assert requested == ("deny-model", "ok-model")
+    assert event_types[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        {"type": "error", "sequence_number": 1, "code": "permission_error", "message": "denied", "param": None},
+        {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1},
+        {"type": "error", "sequence_number": 1, "code": "authentication_error", "message": "bad key", "param": None},
+    ),
+    ids=("permission_error", "mantle access_denied", "authentication_error"),
+)
+async def test_a_stream_refused_before_output_is_retried_in_a_group_with_another_deployment(
+    failure: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    event_types, requested = await _stream_through_router(
+        failure, [], deployments=(("a", "east-model"), ("a", "west-model")), num_retries=1
+    )
+
+    assert sorted(requested) == ["east-model", "west-model"]
+    assert event_types[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_stream_refused_before_output_without_a_fallback_reaches_the_client_as_a_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        _ = await _stream_through_router({**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}, [])
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_stream_refused_after_output_reaches_the_client_as_a_403_instead_of_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        _ = await _stream_through_router(
+            {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 2}, [{"a": ["b"]}], output_first=True
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ("authentication_error", "not_found_error", "request_timeout"))
+async def test_a_stream_failing_after_output_with_a_status_the_fallback_continues_is_finished_by_the_fallback(
+    code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    event_types, requested = await _stream_through_router(
+        {"type": "error", "sequence_number": 2, "code": code, "message": "refused", "param": None},
+        [{"a": ["b"]}],
+        output_first=True,
+    )
+
+    assert requested == ("deny-model", "ok-model")
+    assert event_types[-1] == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    (
+        ("invalid_api_key", litellm.AuthenticationError),
+        ("401", litellm.AuthenticationError),
+        ("404", litellm.NotFoundError),
+        ("408", litellm.Timeout),
+    ),
+)
+async def test_a_stream_failing_after_output_with_a_code_that_already_had_its_status_ends_without_the_fallback(
+    code: str, expected: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(expected):
+        _ = await _stream_through_router(
+            {"type": "error", "sequence_number": 2, "code": code, "message": "refused", "param": None},
+            [{"a": ["b"]}],
+            output_first=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_bridged_to_responses_and_refused_before_content_is_served_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    body, requested = await _through_router(
+        _drain_messages, "openai/responses/", {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}, [{"a": ["b"]}]
+    )
+
+    assert requested == ("deny-model", "ok-model")
+    assert b"from fallback" in body
+    assert b"event: error" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_bridged_to_responses_and_refused_without_a_fallback_ends_on_a_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    body, requested = await _through_router(
+        _drain_messages, "openai/responses/", {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}, []
+    )
+
+    assert requested == ("deny-model",)
+    last_frame: Final = body.strip().split(b"\n\n")[-1]
+    assert last_frame.startswith(b"event: error")
+    assert json.loads(last_frame.split(b"data: ", 1)[1])["error"]["type"] == "permission_error"
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_refused_with_a_retry_left_but_no_other_deployment_reads_as_the_refusal_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    refusal: Final = {**_MANTLE_ACCESS_DENIED_ERROR_EVENT, "sequence_number": 1}
+    one_deployment: Final = (("a", "deny-model"),)
+
+    body, _ = await _through_router(_drain_messages, "openai/responses/", refusal, [], one_deployment)
+    forwarded_error: Final = json.loads(body.strip().split(b"\n\n")[-1].split(b"data: ", 1)[1])["error"]
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        _ = await _through_router(_drain_messages, "openai/responses/", refusal, [], one_deployment, num_retries=1)
+
+    assert forwarded_error["type"] == "permission_error"
+    assert str(exc_info.value) == forwarded_error["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_conflict_before_output_still_reaches_the_client_without_a_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(litellm.APIError) as exc_info:
+        _ = await _stream_through_router(
+            {"type": "error", "sequence_number": 1, "code": "409", "message": "conflict", "param": None},
+            [{"a": ["b"]}],
+        )
+
+    assert exc_info.value.status_code == 409
+
+
+@pytest.mark.parametrize("status_code", (400, 401, 403, 404, 408, 429, 500, 503))
+def test_reading_back_the_proxys_own_failure_error_keeps_its_http_status(status_code: int) -> None:
+    upstream_failure: Final = mapped_stream_exception(
+        BaseLLMException(status_code=status_code, message=f"upstream returned {status_code}"), "gpt-5", "openai", None
+    )
+    read_back: Final = map_stream_error_to_exception(responses_failure_error(upstream_failure), "gpt-5", "openai")
+    read_status: Final = getattr(read_back, "status_code", None)
+    assert isinstance(read_status, int)
+    assert (read_status == status_code) if status_code < 500 else (read_status >= 500), read_back
+
+
+_REQUEST_TIMEOUT_ERROR: Final = {"code": "request_timeout", "message": "The upstream call took too long."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timeout_event",
+    (
+        {"type": "error", "sequence_number": 2, "error": _REQUEST_TIMEOUT_ERROR},
+        {
+            "type": "response.failed",
+            "sequence_number": 2,
+            "response": {**_MANTLE_FAILED_RESPONSE, "error": _REQUEST_TIMEOUT_ERROR},
+        },
+    ),
+    ids=("error", "response.failed"),
+)
+async def test_mid_stream_request_timeout_after_output_is_left_to_a_fallback_with_its_408(
+    timeout_event: Mapping[str, object],
+) -> None:
+    iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, timeout_event))
+    stream: Final = aiter(iterator)
+    assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
+
+    with pytest.raises(MidStreamFallbackError) as exc_info:
+        await anext(stream)
+    assert exc_info.value.status_code == 408
+    assert type(exc_info.value.original_exception) is litellm.Timeout
