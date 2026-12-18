@@ -100,11 +100,7 @@ function shouldShowOssTelemetryPrompt(
   return Boolean(uiConfig?.oss_telemetry_consent_prompt) && !selectedWorkerId;
 }
 
-function buildLoginPayload(
-  values: LoginFormValues,
-  selectedWorker: boolean,
-  ossTelemetryOptIn: boolean | undefined,
-) {
+function buildLoginPayload(values: LoginFormValues, selectedWorker: boolean, ossTelemetryOptIn: boolean | undefined) {
   return {
     username: values.username,
     password: values.password,
@@ -259,25 +255,24 @@ function LoginPageContent() {
     );
 
     loginMutation.mutate(loginPayload, {
-        onSuccess: (data) => {
-          // Update the worker context with the selected worker
-          if (selectedWorker) {
-            selectWorker(selectedWorker.worker_id);
-            // Stay on the CP's UI — proxyBaseUrl already points at the worker
-            navigateToUiPage("/ui/?login=success");
-          } else {
-            // Normal (non-control-plane) login — follow the server's redirect
-            navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? data.redirect_url);
-          }
-        },
-        onError: () => {
-          // Reset proxyBaseUrl on login failure
-          if (selectedWorker) {
-            switchToWorkerUrl(null);
-          }
-        },
+      onSuccess: (data) => {
+        // Update the worker context with the selected worker
+        if (selectedWorker) {
+          selectWorker(selectedWorker.worker_id);
+          // Stay on the CP's UI — proxyBaseUrl already points at the worker
+          navigateToUiPage("/ui/?login=success");
+        } else {
+          // Normal (non-control-plane) login — follow the server's redirect
+          navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? data.redirect_url);
+        }
       },
-    );
+      onError: () => {
+        // Reset proxyBaseUrl on login failure
+        if (selectedWorker) {
+          switchToWorkerUrl(null);
+        }
+      },
+    });
   };
 
   const error = loginMutation.error instanceof Error ? loginMutation.error.message : null;

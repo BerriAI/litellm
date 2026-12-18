@@ -451,9 +451,10 @@ class OssTelemetryRuntime:
         if resolved_db is not None:
             await TelemetryStore(resolved_db, retention_days=30).save_oss_telemetry_consent(enabled)
         if enabled:
-            if oss_telemetry_enabled(resolved_env, is_enterprise=self._is_enterprise(), db_consent=True):
-                if not self._enabled:
-                    await self._activate(resolved_db, env=resolved_env)
+            if not self._enabled and oss_telemetry_enabled(
+                resolved_env, is_enterprise=self._is_enterprise(), db_consent=True
+            ):
+                await self._activate(resolved_db, env=resolved_env)
         elif self._enabled:
             await self.stop(flush_timeout=0)
         return self.active

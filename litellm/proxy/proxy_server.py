@@ -20178,7 +20178,7 @@ async def _maybe_record_login_oss_telemetry_consent(
             opt_in,
             database=db,  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- OSS telemetry consent must fail silently
         verbose_proxy_logger.debug("oss_telemetry: failed to record login consent: %s", exc)
 
 
