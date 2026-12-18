@@ -7636,18 +7636,19 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
-        is_mapped: Final = model in litellm.model_cost
-        if is_mapped and "max_output_tokens" in litellm.model_cost[model]:
-            return litellm.model_cost[model]["max_output_tokens"]
+        entry: Final = litellm.model_cost.get(model)
+        if entry is not None and ("max_output_tokens" in entry or entry.get("litellm_provider") == "coreweave"):
+            return entry.get("max_output_tokens")
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
-        if model in litellm.model_cost:
-            return litellm.model_cost[model].get("max_output_tokens")
-        if not is_mapped:
+        if model in litellm.model_cost:  # check if extracted model is in model_list
+            if "max_output_tokens" in litellm.model_cost[model]:
+                return litellm.model_cost[model]["max_output_tokens"]
+        else:
             raise Exception()
         return None
     except Exception:
