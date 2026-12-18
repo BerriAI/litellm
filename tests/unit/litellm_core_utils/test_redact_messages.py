@@ -2864,6 +2864,72 @@ async def test_turning_off_message_logging_gives_every_callback_only_the_redacte
     assert logged.delivered == ({"text": REDACTED_BY_LITELLM},)
 
 
+class _StandardLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+
+def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> litellm.ResponsesAPIResponse:
+    return litellm.ResponsesAPIResponse.model_validate(
+        {
+            **mock_responses_api_response(SECRET).model_dump(),
+            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": ["get_weather"]},
+        }
+    )
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    served: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    served._hidden_params = {**served._hidden_params, "session": MappingProxyType({"id": "rt"})}
+    return served
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(
+    ("call_type", "build_served"),
+    [
+        pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
+        pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+    ],
+)
+async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
+    call_type: str,
+    build_served: Callable[[], litellm.ResponsesAPIResponse | ModelResponse],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    served: Final = build_served()
+    logged: Final = _StandardLoggingRecorder()
+    with pytest.raises(TypeError):
+        copy.deepcopy(served)
+
+    await _deliver_success(call_type, served, [logged], sync=sync)
+
+    (standard_logging_object,) = logged.logged
+    assert isinstance(standard_logging_object, dict)
+    assert served.usage is not None
+    assert standard_logging_object["total_tokens"] == served.usage.total_tokens
+    assert SECRET not in str(standard_logging_object["response"])
+    assert SECRET in served.model_dump_json()
+
+
 class _ErrorLogRecorder(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.ERROR)

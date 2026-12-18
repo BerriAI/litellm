@@ -245,11 +245,61 @@ def _without_answer_content(
             return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
+_COPY_REFUSALS: Final = (TypeError, copy.Error)
+_OBJECT_DICT: Final = TypeAdapter(dict[object, object])
+_Copied = TypeVar("_Copied")
+
+
+def _logged_copy(value: _Copied) -> _Copied:
+    """Shares only the leaves deepcopy refuses (a lazy pydantic iterator, a mappingproxy), so such a response still
+    reaches the spend writer and redaction never edits the served one."""
+    try:
+        return copy.deepcopy(value)
+    except _COPY_REFUSALS:
+        return copy.deepcopy(value, {id(leaf): leaf for leaf in _uncopyable_leaves(value)})
+
+
+def _children(node: object) -> tuple[object, ...]:
+    if isinstance(node, BaseModel):
+        return (
+            *vars(node).values(),
+            *(node.__pydantic_extra__ or {}).values(),
+            *(node.__pydantic_private__ or {}).values(),
+        )
+    if isinstance(node, dict):
+        return tuple(_OBJECT_DICT.validate_python(node).values())
+    if isinstance(node, (list, tuple)):
+        return _RESPONSE_ITEMS.validate_python(node)
+    return ()
+
+
+def _is_copyable(leaf: object) -> bool:
+    try:
+        copy.deepcopy(leaf)
+    except _COPY_REFUSALS:
+        return False
+    return True
+
+
+def _uncopyable_leaves(value: object) -> Iterator[object]:
+    seen: Final[set[int]] = set()  # mutable-ok: cycle guard, recursive_detector bans recursion here
+    pending: Final[deque[object]] = deque([value])  # mutable-ok: walk queue
+    while pending:
+        node = pending.popleft()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if children := _children(node):
+            pending.extend(children)
+        elif not _is_copyable(node):
+            yield node
+
+
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
     redacted_response: Final = (
         streaming_response
         if isinstance(streaming_response, litellm.ResponsesAPIResponse)
-        else copy.deepcopy(streaming_response)
+        else _logged_copy(streaming_response)
     )
     return _redact_streaming_response(redacted_response)
 
@@ -1042,7 +1092,7 @@ def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[
 def _redact_standard_logging_object(
     payload: Mapping[str, object], *, redact_shared_fields: bool = True
 ) -> dict[str, object]:
-    standard_logging_object: Final = copy.deepcopy(without_classifier_audit(payload))
+    standard_logging_object: Final = _logged_copy(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
@@ -1265,7 +1315,7 @@ def perform_redaction(
         if not _is_redactable_response(result):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = copy.deepcopy(result)
+        _result: Final = _logged_copy(result)
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):
             if hasattr(_result, "choices") and _result.choices is not None:
                 for choice in _result.choices:
