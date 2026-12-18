@@ -787,7 +787,7 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
     core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
     frames = await collect_bytes(await open_stream(core))
-    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert frames == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "b"]
 
 
@@ -802,6 +802,41 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     frames = await collect_bytes(await open_stream(core))
     assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"context_window_fallbacks": [{"a": ["a"]}]}, id="a chain naming only the group itself"),
+        pytest.param({"context_window_fallbacks": [{"a": []}], "fallbacks": [{"a": ["b"]}]}, id="an empty chain"),
+        pytest.param({"context_window_fallbacks": [{"a": ["b"]}], "max_fallbacks": 0}, id="max_fallbacks of zero"),
+    ],
+)
+async def test_a_bridged_context_window_error_frame_is_forwarded_when_its_chain_has_no_target_to_run(
+    settings: dict[str, object], make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
+    )
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, num_retries=0, **settings)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
+    assert host.deployments_called() == ["a"]
+
+
+async def test_a_raised_error_before_content_keeps_its_message_start_when_only_a_context_window_chain_is_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=litellm.InternalServerError("boom", "openai", "a")))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    seen: list[object] = []
+    stream: Final = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError):
+        await drain_into(stream, seen)
+    assert seen == [MESSAGE_START]
+    assert host.deployments_called() == ["a"]
 
 
 async def test_a_bridged_context_window_error_frame_is_forwarded_when_only_a_content_policy_chain_is_set(

@@ -3584,6 +3584,14 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
     true
 )]
 #[case::a_content_policy_list_only(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), false, false)]
+#[case::a_context_window_list_naming_only_the_group_itself(json!({"context_window_fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::an_empty_context_window_list_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"primary": []}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    false
+)]
+#[case::regular_fallbacks_naming_only_the_group_itself(json!({"fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::max_fallbacks_of_zero(json!({"context_window_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}), false, false)]
 #[case::weighted_failover_only(json!({"enable_weighted_failover": true}), false, false)]
 #[case::no_fallbacks(json!({}), false, false)]
 #[case::fallbacks_disabled(json!({"fallbacks": [{"primary": ["backup"]}]}), true, false)]

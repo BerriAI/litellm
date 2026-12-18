@@ -732,6 +732,33 @@ fn regular_fallback_available(
     origin.has_unattempted(request, regular_targets(snapshot, request, lists, lookup))
 }
 
+/// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
+/// and a target other than the group that just failed is left.
+fn chain_is_runnable(
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    origin: &StreamOrigin,
+    chain: Option<Vec<String>>,
+) -> bool {
+    let max_fallbacks = request
+        .max_fallbacks
+        .unwrap_or(snapshot.settings.max_fallbacks);
+    if origin.depth >= max_fallbacks {
+        return false;
+    }
+    let failed = origin
+        .target
+        .routed
+        .as_deref()
+        .unwrap_or(&origin.target.group);
+    let others: Vec<String> = chain
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|target| target != failed)
+        .collect();
+    !others.is_empty() && origin.has_unattempted(request, Some(others))
+}
+
 /// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a
 /// context window error, and without a match it runs the order levels and the regular fallbacks.
 fn context_window_takeover_available(
@@ -747,13 +774,22 @@ fn context_window_takeover_available(
     let matched = lists
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys));
-    match matched {
-        Some(chain) => origin.has_unattempted(request, names(Some(chain))),
+    let chain = match matched {
+        Some(chain) => names(Some(chain)),
         None => {
-            has_higher_order_level(snapshot, request, origin)
-                || regular_fallback_available(snapshot, request, origin, &lists, &lookup)
+            if has_higher_order_level(snapshot, request, origin) {
+                return origin.depth
+                    < request
+                        .max_fallbacks
+                        .unwrap_or(snapshot.settings.max_fallbacks);
+            }
+            match lists.fallbacks {
+                Some(list) if list.is_client_side(lists.keys) => names(Some(list.as_chain())),
+                _ => regular_targets(snapshot, request, &lists, &lookup),
+            }
         }
-    }
+    };
+    chain_is_runnable(snapshot, request, origin, chain)
 }
 
 fn context_window_fallback_available(

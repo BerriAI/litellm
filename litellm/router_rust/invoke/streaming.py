@@ -1643,15 +1643,18 @@ class FallbackAwareAnthropicMessagesStream:
 
 
 def _anthropic_stream_can_be_taken_over(policy: Mapping[str, object]) -> bool:
-    return any(policy.get(flag) is True for flag in ("can_retry", "can_fall_back", "context_window_fallback"))
+    return any(policy.get(flag) is True for flag in ("can_retry", "can_fall_back", "context_window_takeover"))
 
 
 def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], request: Mapping[str, object]) -> bool:
+    holds_for_a_context_window_error_only: Final = (
+        policy.get("can_retry") is not True and policy.get("context_window_takeover") is True
+    )
     return (
-        policy.get("can_retry") is True
+        (policy.get("can_retry") is True or holds_for_a_context_window_error_only)
         and policy.get("can_fall_back") is not True
         and policy.get("refusal_fallback") is not True
-        and policy.get("context_window_fallback") is not True
+        and (holds_for_a_context_window_error_only or policy.get("context_window_fallback") is not True)
         and request.get("thread") is None
     )
 
