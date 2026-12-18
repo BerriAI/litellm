@@ -113,6 +113,7 @@ from ..common_utils import (
     build_json_schema,
     build_vertex_schema,
     enums_fit,
+    gemini_row_flag,
     has_const,
     supports_response_json_schema,
     with_pins_that_fit,
@@ -595,21 +596,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         return cls._is_gemini_3_or_newer(model)
 
     @staticmethod
-    def _forward_gemini_function_call_id(model: str) -> bool:
+    def _forward_gemini_function_call_id(model: str, custom_llm_provider: str | None = None) -> bool:
         """
         Whether to include `id` on function_call / function_response parts.
 
         Gemini 3+ accepts (and returns) `id` for strict tool-call matching, on Vertex AI and
         Google AI Studio alike. Older Gemini models reject the field with HTTP 400.
         """
-        return VertexGeminiConfig._is_gemini_3_or_newer(model)
+        return gemini_row_flag(model, "gemini_supports_function_call_id", custom_llm_provider=custom_llm_provider)
 
     @classmethod
     def forward_gemini_function_call_id(
         cls,
         model: str,
+        custom_llm_provider: str | None = None,
     ) -> bool:
-        return cls._forward_gemini_function_call_id(model)
+        return cls._forward_gemini_function_call_id(model, custom_llm_provider)
 
     def _supports_search_tools_with_functions(self, model: str) -> bool:
         rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
@@ -632,8 +634,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         return not keeps_the_old_drop and self._supports_search_tools_with_functions(model)
 
     def _supports_penalty_parameters(self, model: str) -> bool:
-        # Gemini 3 models do not support penalty parameters
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if not gemini_row_flag(model, "gemini_supports_penalty_parameters", custom_llm_provider=self._route):
             return False
         unsupported_models: Final = ["gemini-2.5-pro-preview-06-05"]
         if model in unsupported_models:
@@ -670,7 +671,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if self._supports_penalty_parameters(model):
             supported_params.extend(["frequency_penalty", "presence_penalty"])
 
-        if supports_reasoning(model) or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model) or gemini_row_flag(
+            model, "gemini_uses_thinking_level", custom_llm_provider=self._route
+        ):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
 
@@ -1214,7 +1217,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         # Automatically use responseJsonSchema for Gemini 2.0+ models
         # responseJsonSchema uses standard JSON Schema format and supports additionalProperties
         # For older models (Gemini 1.5), fall back to responseSchema (OpenAPI format)
-        use_json_schema: Final = supports_response_json_schema(model)
+        use_json_schema: Final = supports_response_json_schema(model, self._route)
 
         if not use_json_schema:
             # For responseSchema, remove 'additionalProperties' (not supported)
@@ -1278,9 +1281,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 return None
 
     @staticmethod
-    def _map_reasoning_effort(effort: str, model: str, reasoning_effort: object) -> GeminiThinkingConfig:
+    def _map_reasoning_effort(
+        effort: str, model: str, reasoning_effort: object, custom_llm_provider: str | None = None
+    ) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
 
@@ -1441,6 +1446,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _map_thinking_param(
         thinking_param: AnthropicThinkingParam,
         model: str | None = None,
+        custom_llm_provider: str | None = None,
     ) -> GeminiThinkingConfig:
         thinking_enabled: Final = thinking_param.get("type") == "enabled"
         thinking_budget: Final = thinking_param.get("budget_tokens")
@@ -1450,7 +1456,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         params: Final[GeminiThinkingConfig] = {}
 
         # For Gemini 3+ models, use thinkingLevel instead of thinkingBudget
-        if model and VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if model and gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             if thinking_enabled:
                 if thinking_budget == 0:
                     params["includeThoughts"] = False
@@ -1744,7 +1750,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         param_description="thinking_budget",
                     )
                     optional_params["thinkingConfig"] = VertexGeminiConfig._map_reasoning_effort(
-                        effort=effort_value, model=model, reasoning_effort=value
+                        effort=effort_value,
+                        model=model,
+                        reasoning_effort=value,
+                        custom_llm_provider=self._route,
                     )
             elif param == "thinking":
                 # Validate no conflict with thinking_level
@@ -1756,6 +1765,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["thinkingConfig"] = VertexGeminiConfig._map_thinking_param(
                     cast(AnthropicThinkingParam, value),
                     model=model,
+                    custom_llm_provider=self._route,
                 )
             elif param == "modalities" and isinstance(value, list):
                 response_modalities = self.map_response_modalities(value)

@@ -13,7 +13,7 @@ from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject
 from litellm.types.llms.vertex_ai import ContentType, PartType
 from litellm.utils import supports_reasoning
 
-from ...vertex_ai.common_utils import gemini_fetches_url_itself
+from ...vertex_ai.common_utils import gemini_fetches_url_itself, gemini_row_flag
 from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
 
@@ -108,7 +108,9 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
             "include_server_side_tool_invocations",
             "service_tier",
         ]
-        if supports_reasoning(model, custom_llm_provider="gemini") or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model, custom_llm_provider="gemini") or gemini_row_flag(
+            model, "gemini_uses_thinking_level", custom_llm_provider="gemini"
+        ):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
         if self.is_model_gemini_audio_model(model):

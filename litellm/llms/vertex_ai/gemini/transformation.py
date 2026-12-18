@@ -1128,7 +1128,9 @@ def gemini_convert_messages_with_history(
 
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(
+        model or "", custom_llm_provider
+    )
     signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
 
     try:
