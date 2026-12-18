@@ -55,6 +55,7 @@ Documentation = "https://docs.litellm.ai"
 # sub-packages and the opentelemetry trio move in lockstep, and grpcio is
 # supply-chain-pinned to a vetted, aged release.
 [project.optional-dependencies]
+credential-exchange = ["opensandbox==1.3.1"]
 switchyard = ["nemo-switchyard==0.4.0a1"]
 proxy = [
     "audioop-lts>=0.2.2,<1; python_version >= '3.13'",
@@ -272,6 +273,7 @@ admin-mcp = [
     "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/fcd6f9cb64d84a2ed6d3ff2d37741b2806f039fa.tar.gz#sha256=4b79452473363ed7b88442a0e9f2d202f4860e0dd14fda36e237357c4e395aed ; python_version >= '3.12'",
 ]
 proxy-dev = [
+    "opensandbox==1.3.1",
     "sqlalchemy==2.0.49",
     "pynacl==1.6.2",
     "alembic==1.18.4",

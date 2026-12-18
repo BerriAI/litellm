@@ -244,11 +244,27 @@ model LiteLLM_CredentialsTable {
   credential_name String @unique
   display_name String?
   credential_values Json
-  credential_info Json? 
+  credential_info Json?
+  // Older model registries read credential_values on every row. Keep scoped ciphertext out of that projection.
+  credential_b64 String?
+  sandbox_grants Json @default("{}")
+  user LiteLLM_UserTable? @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  team LiteLLM_TeamTable? @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  organization LiteLLM_OrganizationTable? @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
+  user_id String?
+  team_id String?
+  organization_id String?
+  expires_at DateTime? @client.Timestamptz(3)
   created_at    DateTime               @default(now()) @map("created_at")
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+
+  @@index([user_id])
+  @@index([team_id])
+  @@index([organization_id])
+  @@index([expires_at])
+  @@index([sandbox_grants], type: Gin)
 }
 
 // Models on proxy
@@ -365,6 +381,7 @@ model LiteLLM_OrganizationTable {
     users LiteLLM_UserTable[]
     keys LiteLLM_VerificationToken[]
     members LiteLLM_OrganizationMembership[] @relation("OrganizationToMembership")
+    scoped_credentials LiteLLM_CredentialsTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
 }
 
@@ -382,6 +399,7 @@ model LiteLLM_ModelTable {
 
 // Assign prod keys to groups, not individuals 
 model LiteLLM_TeamTable {
+    scoped_credentials LiteLLM_CredentialsTable[]
 		team_id    String @id @default(uuid())
     team_alias  String? 
     organization_id String?
@@ -501,6 +519,7 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    scoped_credentials LiteLLM_CredentialsTable[]
     lens_self_opted_out Boolean @default(false) @ignore
     lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?

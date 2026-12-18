@@ -86,6 +86,13 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spe
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
+_SCOPED_CREDENTIAL_ROUTES: Final = (
+    ("GET", "/scoped-credentials"),
+    ("POST", "/scoped-credentials"),
+    ("PATCH", "/scoped-credentials/{credential_id}"),
+    ("DELETE", "/scoped-credentials/{credential_id}"),
+    ("PUT", "/scoped-credentials/sandboxes/{sandbox_id}"),
+)
 _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
     "skill_hub_catalog_routes": (
         ("GET", "/skill-hub/skills"),
@@ -94,6 +101,7 @@ _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = 
     ),
     "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
     "hosted_connector_routes": (("GET", "/v1/mcp/connectors"), ("POST", "/v1/mcp/connectors")),
+    "scoped_credential_routes": _SCOPED_CREDENTIAL_ROUTES,
 }
 """Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
 skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
@@ -448,6 +456,8 @@ class RouteChecks:
             pass
         elif route == "/lens" or route.startswith("/lens/"):
             pass  # Lens authorizes the delegated role, including its POST-based read endpoints.
+        elif RouteChecks._is_method_scoped_route(route, request, _SCOPED_CREDENTIAL_ROUTES):
+            pass  # Open to every role, like MCP user credentials. Each handler reaches only what the caller may use.
         elif _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
             RouteChecks._check_proxy_admin_viewer_access(
                 route=route,

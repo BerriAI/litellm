@@ -38,10 +38,12 @@ class _SecretColumn:
 _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
     "LiteLLM_MCPServerTable", "server_id", "additional_auth", in_lock_order=True
 )
+_SCOPED_CREDENTIAL: Final = _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_b64", is_json=False)
 _CONFIG_COLUMN: Final = _SecretColumn("LiteLLM_Config", "param_name", "param_value")
 _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
     _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
+    _SCOPED_CREDENTIAL,
     _CONFIG_COLUMN,
     _SecretColumn("LiteLLM_GuardrailsTable", "guardrail_id", "litellm_params", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_SSOConfig", "id", "sso_settings"),
@@ -146,6 +148,12 @@ async def reencrypt_stored_values(
                 return None
             migrated += count or 0
     return migrated
+
+
+async def reencrypt_scoped_credentials(database: SupportsRawQueries, *, from_key: str, to_key: str) -> None:
+    reencrypted: Final = _reencrypting(from_key, to_key)
+    for row in await _rows_of(database, _SCOPED_CREDENTIAL):
+        await _reencrypt_row(database, _SCOPED_CREDENTIAL, row, reencrypted, None)
 
 
 async def _has_auth_profile_column(database: SupportsRawQueries) -> bool:

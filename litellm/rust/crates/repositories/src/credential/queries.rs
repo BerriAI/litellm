@@ -1,5 +1,4 @@
-//! Reads every `LiteLLM_CredentialsTable` row, the named credentials models refer to by
-//! `litellm_credential_name`.
+//! Global credentials referenced by models via `litellm_credential_name`.
 
 use sqlx::PgExecutor;
 
@@ -16,7 +15,7 @@ pub struct Credential {
     pub credential_info: Option<RawJson>,
 }
 
-/// Every row, in no particular order.
+/// Global credentials, in no particular order.
 pub(super) async fn find_credentials(
     executor: impl PgExecutor<'_>,
 ) -> Result<Vec<Credential>, Error> {
@@ -55,13 +54,33 @@ mod tests {
         )]
         let result = sqlx::query(
             r#"
+            WITH owner_user AS (
+                INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('bob') ON CONFLICT DO NOTHING
+            ), owner_team AS (
+                INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES ('red') ON CONFLICT DO NOTHING
+            ), owner_budget AS (
+                INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by)
+                VALUES ('north', 'admin', 'admin') ON CONFLICT DO NOTHING
+            ), owner_organization AS (
+                INSERT INTO "LiteLLM_OrganizationTable" (
+                    organization_id, organization_alias, budget_id, created_by, updated_by
+                )
+                VALUES ('north', 'North', 'north', 'admin', 'admin') ON CONFLICT DO NOTHING
+            )
             INSERT INTO "LiteLLM_CredentialsTable" (
-                credential_id, credential_name, credential_values, credential_info, created_by, updated_by
+                credential_id, credential_name, credential_values, credential_info, user_id, team_id,
+                organization_id, credential_b64, created_by, updated_by
             )
             VALUES ('credential-1', 'openai-shared', '{"api_key": "encrypted-key"}',
-                    '{"custom_llm_provider": "openai"}', 'admin', 'admin'),
+                    '{"custom_llm_provider": "openai"}', NULL, NULL, NULL, NULL, 'admin', 'admin'),
                    ('credential-2', 'azure-shared', '{"api_key": "encrypted-azure", "api_base": "encrypted-base"}',
-                    NULL, 'admin', 'admin')
+                    NULL, NULL, NULL, NULL, NULL, 'admin', 'admin'),
+                   ('credential-3', 'scoped/credential-3', '{}',
+                    '{"kind": "exchange", "target": "orders"}', 'bob', NULL, NULL, 'encrypted-user', 'bob', 'bob'),
+                   ('credential-4', 'scoped/credential-4', '{}',
+                    '{"kind": "exchange", "target": "orders"}', NULL, 'red', NULL, 'encrypted-team', 'alice', 'alice'),
+                   ('credential-5', 'scoped/credential-5', '{}', '{"kind": "exchange", "target": "orders"}',
+                    NULL, NULL, 'north', 'encrypted-organization', 'alice', 'alice')
             "#,
         )
         .execute(&mut **tx)
@@ -72,7 +91,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
-    async fn reads_every_credential_row(
+    async fn reads_only_global_credentials(
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;

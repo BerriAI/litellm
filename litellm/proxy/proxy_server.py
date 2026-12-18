@@ -746,6 +746,8 @@ from litellm.proxy.config_resolvers.settings_rules import (
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
+from litellm.proxy.credential_endpoints.exchange import router as scoped_credential_router
+from litellm.proxy.credential_endpoints.scoped import CREDENTIAL_EXPIRY_JOB
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
     rust_connections,
@@ -3036,6 +3038,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,
         ("PUT", "/skill-hub/submissions/{submission_id}/upload"): 11,
         ("POST", "/antigravity/code-assist/v1internal:{method}"): 16,
+        ("POST", "/resolve"): 1,
     }
 )
 
@@ -5758,23 +5761,21 @@ def _wants_cleanup_jobs(settings: Mapping[str, object]) -> bool:
     return _wants_retention_job(settings) or _wants_size_check_job(settings)
 
 
-_SPEND_LOG_CLEANUP_POLLS: Final = (
-    (_SPEND_LOG_CLEANUP_JOB_ID, _wants_retention_job, SPEND_LOG_RETENTION_JOB),
-    (_SPEND_LOG_SIZE_CHECK_JOB_ID, _wants_size_check_job, SPEND_LOG_SIZE_CHECK_JOB),
-)
-
-
-def _register_spend_log_cleanup_jobs(
+def _register_cleanup_jobs(
     job_scheduler: JobScheduler, db: PrismaClient | None, settings: Mapping[str, object]
 ) -> None:
-    """Poll LiteLLM_ScheduledJobRun for each cleanup job the settings ask for. Every pod polls, one claims each run."""
-    for job_id, wanted, job in _SPEND_LOG_CLEANUP_POLLS:
+    polls: Final = (
+        (_SPEND_LOG_CLEANUP_JOB_ID, _wants_retention_job(settings), SPEND_LOG_RETENTION_JOB),
+        (_SPEND_LOG_SIZE_CHECK_JOB_ID, _wants_size_check_job(settings), SPEND_LOG_SIZE_CHECK_JOB),
+        (CREDENTIAL_EXPIRY_JOB.name, db is not None, CREDENTIAL_EXPIRY_JOB),
+    )
+    for job_id, wanted, job in polls:
         register_poll(
             job_scheduler,
             db,
             job_id,
             job,
-            wanted=wanted(settings),
+            wanted=wanted,
             poll_seconds=SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
@@ -8443,7 +8444,7 @@ class ProxyConfig:
         """Add or remove the cleanup polls when the settings that ask for them change."""
         if scheduler is None:
             return
-        _register_spend_log_cleanup_jobs(scheduler, prisma_client, general_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
+        _register_cleanup_jobs(scheduler, prisma_client, general_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
 
     async def _update_general_settings(self, db_general_settings: Mapping[str, SettingsJsonValue] | str | None) -> None:
         global general_settings
@@ -12058,7 +12059,7 @@ class ProxyStartupEvent:
 
         ### SPEND LOG CLEANUP ###
         cleanup_settings: Final = current_general_settings()
-        _register_spend_log_cleanup_jobs(scheduler, prisma_client, cleanup_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
+        _register_cleanup_jobs(scheduler, prisma_client, cleanup_settings)  # pyright: ignore[reportUnknownArgumentType, reportArgumentType]  # apscheduler is untyped
         if _wants_cleanup_jobs(cleanup_settings):
             proxy_config.record_cleanup_schedule_attempt(cleanup_settings)
         ### CHECK BATCH COST ###
@@ -23300,6 +23301,7 @@ include_router(app, search_router, RouteCategory.INFERENCE)
 include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
 include_router(app, image_router, RouteCategory.INFERENCE)
 include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
+include_router(app, scoped_credential_router, RouteCategory.USER_CREDENTIALS)
 include_router(app, credential_router, RouteCategory.MANAGEMENT)
 include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
 include_router(app, batches_router, RouteCategory.INFERENCE)

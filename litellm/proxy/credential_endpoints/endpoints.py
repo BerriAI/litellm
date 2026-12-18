@@ -1089,7 +1089,7 @@ async def update_credential(
             credential_object_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
                 "dict[str, object]", jsonify_object(merged_credential.model_dump(exclude_none=True))
             )
-            await credentials_repository.update_by_name(
+            updated: Final = await credentials_repository.update_by_name(
                 credential_name,
                 data={
                     **credential_object_jsonified,
@@ -1097,6 +1097,8 @@ async def update_credential(
                     "updated_by": user_api_key_dict.user_id,
                 },
             )
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Credential not found")
             # Sync in-memory credential_list (skip if not in memory - e.g., proxy restarted)
             _sync_in_memory_credential(normalized_patch, credential_name)
 

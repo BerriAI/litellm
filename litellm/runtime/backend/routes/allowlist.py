@@ -60,6 +60,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/cost/",
     "/credentials",
     "/credential",
+    "/scoped-credentials",
     "/provider/budgets",
     # Tools / agents (registry & policy admin)
     "/artifact/",
@@ -162,6 +163,7 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/docs/oauth2-redirect",
         "/fallback/login",
         "/metrics",
+        "/resolve",  # OpenSandbox Exchange uses the backend credential store.
         "/mcp",  # bare spelling of the aggregate MCP endpoint; /mcp/ prefix covers the rest
     }
 )
