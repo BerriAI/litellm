@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.main
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
@@ -420,3 +420,45 @@ def test_mistral_chat_sends_a_list_with_a_non_text_part_the_way_the_mistral_api_
     assert vertex_config.transform_messages(
         messages=copy.deepcopy(messages), model="mistral-medium-3"
     ) == mistral_config.transform_messages(messages=copy.deepcopy(messages), model="mistral-medium-3")
+
+
+DOCUMENT_LINK_REQUEST: Final = MappingProxyType(
+    {
+        "model": "vertex_ai/mistral-small-2503",
+        "vertex_location": "us-central1",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "file", "file": {"file_id": "https://docs.example/paper.pdf"}},
+                    {"type": "text", "text": "What is the title?"},
+                ],
+            }
+        ],
+    }
+)
+
+
+async def _send_document_link(acompletion: bool, transport: httpx.MockTransport) -> None:
+    if acompletion:
+        await litellm.acompletion(
+            **DOCUMENT_LINK_REQUEST, client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport))
+        )
+        return
+    litellm.completion(**DOCUMENT_LINK_REQUEST, client=HTTPHandler(client=httpx.Client(transport=transport)))
+
+
+@pytest.mark.parametrize("acompletion", [True, False], ids=["async", "sync"])
+async def test_mistral_chat_rejects_a_document_link_without_calling_vertex(acompletion: bool, local_model_cost_map):
+    sent: Final[list[httpx.Request]] = []
+
+    with (
+        patch.object(
+            litellm.main.vertex_partner_models_chat_completion, "_ensure_access_token", return_value=("token", "proj")
+        ),
+        pytest.raises(litellm.BadRequestError, match="does not accept document links") as rejected,
+    ):
+        await _send_document_link(acompletion, _transport(sent))
+
+    assert rejected.value.status_code == 400
+    assert sent == []
