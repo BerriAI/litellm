@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -766,3 +766,92 @@ def test_transform_response_carries_upstream_usage():
     )
     assert result["usage"]["input_tokens"] == 14
     assert result["usage"]["output_tokens"] == 3
+
+
+def test_github_copilot_config_does_not_support_safeguards() -> None:
+    """Copilot's /v1/messages endpoint rejects ``safeguards`` with 400, so
+    ``supports_safeguards()`` must return False and both ``safeguards`` and
+    the ``dangerous-tool-use-2026-09-03`` beta must be stripped when the proxy
+    classifies or ``drop_params`` is set."""
+    config: Final = GithubCopilotAnthropicMessagesConfig()
+    assert config.supports_safeguards() is False
+
+    safeguards: Final = [{"type": "dangerous_tool_use", "classifier_context": {}}]
+    config.authenticator = MagicMock()
+    config.authenticator.get_api_key.return_value = "gh.test-key"
+    config.authenticator.get_api_base.return_value = None
+
+    with patch(
+        "litellm.llms.anthropic.messages.safeguards.proxy_general_settings",
+        return_value={"safeguards_classifier_model": "classifier"},
+    ):
+        transformed: Final = config.transform_anthropic_messages_request(
+            model="github_copilot/claude-sonnet-4.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            anthropic_messages_optional_request_params={"max_tokens": 128, "safeguards": safeguards},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        headers, _ = config.validate_anthropic_messages_environment(
+            headers={"anthropic-beta": "dangerous-tool-use-2026-09-03,context-1m-2025-08-07"},
+            model="github_copilot/claude-sonnet-4.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            optional_params={"safeguards": safeguards},
+            litellm_params={},
+        )
+
+    assert "safeguards" not in transformed
+    assert headers.get("anthropic-beta") == "context-1m-2025-08-07"
+
+    with patch("litellm.llms.anthropic.messages.safeguards.proxy_general_settings", return_value={}):
+        dropped_body: Final = config.transform_anthropic_messages_request(
+            model="github_copilot/claude-sonnet-4.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            anthropic_messages_optional_request_params={"max_tokens": 128, "safeguards": safeguards},
+            litellm_params=GenericLiteLLMParams(drop_params=True),
+            headers={},
+        )
+        dropped_headers, _ = config.validate_anthropic_messages_environment(
+            headers={"anthropic-beta": "dangerous-tool-use-2026-09-03"},
+            model="github_copilot/claude-sonnet-4.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            optional_params={"safeguards": safeguards},
+            litellm_params={"drop_params": True},
+        )
+
+    assert "safeguards" not in dropped_body
+    assert "anthropic-beta" not in dropped_headers
+
+
+@pytest.mark.asyncio
+async def test_github_copilot_claude_proxy_classifies_safeguards() -> None:
+    """Even though ``github_copilot/claude-*`` contains ``claude``,
+    ``_proxy_classifies`` and ``proxy_classifies_tool_uses`` must return True
+    when ``safeguards_classifier_model`` is configured because Copilot does not
+    support server-side safeguards."""
+    from litellm.llms.anthropic.messages.native.handler import (
+        _proxy_classifies,
+        proxy_classifies_tool_uses,
+    )
+
+    safeguards: Final = [{"type": "dangerous_tool_use", "classifier_context": {}}]
+    with patch(
+        "litellm.llms.anthropic.messages.safeguards.proxy_general_settings",
+        return_value={"safeguards_classifier_model": "classifier"},
+    ):
+        assert (
+            await _proxy_classifies(
+                "github_copilot/claude-sonnet-4.5",
+                safeguards,
+                GithubCopilotAnthropicMessagesConfig(),
+            )
+            is True
+        )
+        assert (
+            await proxy_classifies_tool_uses(
+                "github_copilot/claude-sonnet-4.5",
+                "github_copilot",
+                {"safeguards": safeguards},
+            )
+            is True
+        )
