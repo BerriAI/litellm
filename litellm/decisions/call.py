@@ -361,8 +361,8 @@ def _provider_request_fields() -> tuple[str, ...]:
     )
 
 
-def _sent_provider_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType({name: kwargs[name] for name in _provider_request_fields() if kwargs.get(name) is not None})
+def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
 
 
 def _ir_request(
@@ -585,9 +585,6 @@ def _unsupported_params(
         ir_request.prompt_cache_options is not None and not provider_config.supports_prompt_cache
     )
     refuses_json_input: Final = has_json_input(ir_request.input) and not provider_config.supports_json_input
-    refused_provider_fields: Final = tuple(
-        name for name in ir_request.provider_fields if name not in provider_config.provider_request_fields
-    )
     return (
         *(("safety_identifier",) if refuses_safety_identifier else ()),
         *(() if refused_image_param is None else (refused_image_param,)),
@@ -599,7 +596,6 @@ def _unsupported_params(
         *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
         *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
         *(("input_json",) if refuses_json_input else ()),
-        *refused_provider_fields,
     )
 
 
@@ -656,13 +652,6 @@ def _without_unsupported_params(
         assets=ir_request.assets if provider_config.supports_assets(headers) else MappingProxyType({}),
         questions=(
             ir_request.questions if support.box_questions else tuple(filter(_is_not_box_question, ir_request.questions))
-        ),
-        provider_fields=MappingProxyType(
-            {
-                name: value
-                for name, value in ir_request.provider_fields.items()
-                if name in provider_config.provider_request_fields
-            }
         ),
     )
 
@@ -791,7 +780,9 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request, _sent_provider_fields(kwargs))])
+        logging_obj.update_messages(
+            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
+        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -875,7 +866,10 @@ def prepare_call(
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
             _ir_request(
-                request, request_safety_identifier, _caller_drops_params(kwargs), _sent_provider_fields(kwargs)
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _sent_provider_fields(kwargs, provider_config.provider_request_fields),
             ),
             provider_config,
         ),

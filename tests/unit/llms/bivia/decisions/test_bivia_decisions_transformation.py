@@ -539,22 +539,15 @@ def test_bivia_request_options_are_logged_with_the_request(route: str) -> None:
     assert dict(call.ir_request.provider_fields) == _BIVIA_REQUEST_OPTIONS
 
 
+@pytest.mark.parametrize("drop_params", (False, True))
 @pytest.mark.parametrize("route", ("systemone", "decisions"))
-def test_bivia_request_options_sent_to_another_provider_answer_400(route: str) -> None:
-    with pytest.raises(litellm.UnsupportedParamsError) as error:
-        _prepare(route, *_JEV, dict(_BIVIA_REQUEST_OPTIONS))
-
-    assert all(name in str(error.value) for name in _BIVIA_REQUEST_OPTIONS)
-
-
-@pytest.mark.parametrize("route", ("systemone", "decisions"))
-def test_drop_params_drops_bivia_request_options_for_another_provider_and_still_logs_them(route: str) -> None:
+def test_another_provider_ignores_bivia_request_options_and_still_logs_them(route: str, drop_params: bool) -> None:
     logging_obj: Final = _logging_obj(route)
 
     call: Final = _prepare(
         route,
         *_JEV,
-        {"litellm_logging_obj": logging_obj, "drop_params": True, **_BIVIA_REQUEST_OPTIONS},
+        {"litellm_logging_obj": logging_obj, "drop_params": drop_params, **_BIVIA_REQUEST_OPTIONS},
     )
 
     assert not call.ir_request.provider_fields
