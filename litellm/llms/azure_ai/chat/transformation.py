@@ -100,7 +100,6 @@ NON_OPENAI_SPEC_MESSAGE_FIELDS: Final = (
 )
 
 LIST_ONLY_CONTENT_PART_TYPES: Final = frozenset({"image_url", "input_audio"})
-TOOL_MESSAGE_PART_TYPES_TO_HOIST: Final = frozenset({"file"})
 
 
 def _is_list_only_content_part(part: object) -> bool:
@@ -669,7 +668,7 @@ class AzureAIStudioConfig(OpenAIConfig):
                last text part. Under drop_params each breakpoint goes out as `{"mode": "explicit"}`, the only
                shape Foundry takes, and a malformed one is dropped.
             3. If message contains an image, audio, or PDF file part, send as is (user-intended)
-            4. Moves file parts out of tool messages into a following user message, since Foundry
+            4. Moves PDF file parts out of tool messages into a following user message, since Foundry
                tool messages only take text, refusal, image_url and input_audio parts.
 
         Operates on a deep copy so the caller's messages keep their thinking blocks
@@ -681,9 +680,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             else reads_breakpoints
         )
         copied_messages: Final = copy.deepcopy(
-            hoist_images_from_tool_messages(
-                drop_tool_reference_parts_from_tool_messages(messages), TOOL_MESSAGE_PART_TYPES_TO_HOIST
-            )
+            hoist_images_from_tool_messages(drop_tool_reference_parts_from_tool_messages(messages), is_pdf_file_part)
         )
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]

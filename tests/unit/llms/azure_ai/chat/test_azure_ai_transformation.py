@@ -2504,6 +2504,28 @@ def test_azure_ai_moves_a_tool_result_pdf_into_a_user_turn_and_keeps_its_image_i
     ]
 
 
+def test_azure_ai_moves_no_user_turn_for_a_tool_result_text_file():
+    text_file_part: Final = {
+        "type": "file",
+        "file": {"filename": "notes.txt", "file_data": "data:text/plain;base64,UEVMSUNBTi00Mg=="},
+    }
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="Llama-3.3-70B-Instruct",
+        messages=[
+            {"role": "user", "content": "What does notes.txt say?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [text_file_part]},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["user", "assistant", "tool"]
+
+
 def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
     messages: Final = [
         {"role": "user", "content": "load the WebFetch tool"},

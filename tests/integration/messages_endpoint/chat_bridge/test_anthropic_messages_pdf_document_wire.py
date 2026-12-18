@@ -134,6 +134,29 @@ def _tool_result_pdf_turns(tool_use_id: str, data: str) -> list[JsonValue]:
     ]
 
 
+def _tool_result_text_document_turns(tool_use_id: str, data: str) -> list[JsonValue]:
+    return [
+        {"role": "user", "content": "What codeword does notes.txt carry?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_use_id, "name": "read_file", "input": {"path": "notes.txt"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        document({"type": "base64", "media_type": "text/plain", "data": data}),
+                    ],
+                }
+            ],
+        },
+    ]
+
+
 def _turns(body: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
     return _PARTS.validate_python(body["messages"])
 
@@ -178,6 +201,26 @@ def test_anthropic_sdk_tool_result_pdf_reaches_the_provider_as_a_file_part_after
             {"type": "file", "file": {"filename": "document.pdf", "file_data": f"data:application/pdf;base64,{data}"}},
         )
     ]
+
+
+def test_anthropic_sdk_tool_result_text_document_reaches_azure_ai_inside_the_tool_turn(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    backend: Final = f"gpt-text-{marker[:8]}"
+    identity: Final = f"chatcmpl-{marker}"
+    data: Final = encoded(f"PELICAN-42 {marker}".encode())
+    with wire_server(lambda _: _chat_completion(identity, backend)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"azure_ai/{backend}", api_base=wire.url, api_key=_API_KEY)
+        client: Final = anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0)
+        message: Final = client.messages.create(
+            model=model,
+            max_tokens=64,
+            tools=[_READ_FILE],
+            messages=_tool_result_text_document_turns(f"toolu_{marker}", data),
+        )
+        assert message.id == identity
+        body: Final = _only_body(wire)
+    assert [turn["role"] for turn in _turns(body)] == ["user", "assistant", "tool"]
+    assert data in json.dumps(_turns(body)[2]["content"])
 
 
 def test_tool_result_pdf_to_a_deployment_declaring_no_pdf_input_fails_before_the_provider(gateway: Gateway) -> None:

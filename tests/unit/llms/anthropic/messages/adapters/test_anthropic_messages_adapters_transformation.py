@@ -45,6 +45,7 @@ from litellm.llms.anthropic.messages.adapters.transformation import (
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
+from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
@@ -5325,6 +5326,30 @@ def test_tool_result_pdf_document_reaches_openai_compatible_providers_as_file_pa
             ],
         },
     ]
+
+
+def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
+    text_b64: Final = base64.b64encode(b"PELICAN-42 lives in notes.txt").decode()
+    translated: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            _anthropic_tool_use_turn("toolu_01"),
+            _anthropic_tool_result_turn(
+                {
+                    "toolu_01": [
+                        {"type": "text", "text": "Read notes.txt"},
+                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                    ]
+                }
+            ),
+        ]
+    )
+
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="gpt-5.4-mini", messages=translated, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["assistant", "tool"]
+    assert text_b64 in json.dumps(request["messages"][1]["content"])
 
 
 def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():
