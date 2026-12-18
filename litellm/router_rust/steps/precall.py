@@ -650,7 +650,10 @@ class PreCallFacts:
             for id, count in counts.items()
         }
 
-    def _has_original_detail_image(self) -> bool:
+    def _has_original_detail_image(self, models: Mapping[str, str | None]) -> bool:
+        policies: Final = {None if model is None else original_detail_image_policy(model) for model in models.values()}
+        if len(policies) < 2:
+            return False
         try:
             return contains_original_detail_image(self._messages, self._input, _extras(self._request).get("system"))
         except (ValueError, RecursionError):
@@ -658,7 +661,7 @@ class PreCallFacts:
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models, self._has_original_detail_image())
+        keys: Final = _token_count_keys(models, self._has_original_detail_image(models))
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
@@ -668,7 +671,7 @@ class PreCallFacts:
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models, self._has_original_detail_image())
+        keys: Final = _token_count_keys(models, self._has_original_detail_image(models))
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)

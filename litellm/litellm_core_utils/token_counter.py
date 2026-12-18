@@ -379,7 +379,7 @@ def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
 
 def calculate_img_tokens(
     data: str,
-    mode: Literal["low", "high", "auto", "original"] = "auto",
+    mode: Literal["low", "high", "auto"] = "auto",
     base_tokens: int = 85,  # openai default - https://openai.com/pricing
     use_default_image_token_count: bool = False,
 ):
@@ -388,8 +388,7 @@ def calculate_img_tokens(
 
     Args:
         data (str): The URL or base64 encoded string of the image.
-        mode (Literal["low", "high", "auto", "original"]): Auto uses high-detail tiles for readable inline images,
-            and original counts their full-resolution patches.
+        mode (Literal["low", "high", "auto"]): Auto uses high-detail tiles for readable inline images;
             URLs and unreadable images keep the base estimate without network I/O.
         base_tokens (int): The base number of tokens for an image.
         use_default_image_token_count (bool): When True, will NOT make a GET request to the image URL and instead return the default image dimensions.
@@ -402,13 +401,11 @@ def calculate_img_tokens(
         return DEFAULT_IMAGE_TOKEN_COUNT
     if mode == "low":
         return base_tokens
-    if mode not in ("auto", "high", "original"):
+    if mode not in ("auto", "high"):
         return None
-    dimensions: Final = get_image_dimensions(data=data) if mode == "high" else _auto_image_dimensions(data)
+    dimensions: Final = _auto_image_dimensions(data) if mode == "auto" else get_image_dimensions(data=data)
     if dimensions is None:
         return base_tokens
-    if mode == "original":
-        return _original_detail_image_tokens(*dimensions)
     width, height = dimensions
     resized_width, resized_height = resize_image_high_res(width=width, height=height)
     tiles_needed_high_res = calculate_tiles_needed(resized_width=resized_width, resized_height=resized_height)
@@ -422,8 +419,6 @@ _JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _VOYAGE_PIXELS_PER_TOKEN: Final = 560
 _VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
-_ORIGINAL_DETAIL_MAX_DIMENSION: Final = 65_535
-_ORIGINAL_DETAIL_PATCH_MULTIPLIER: Final = 1.2
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
 )
@@ -563,11 +558,6 @@ def _image_patch_count(width: int, height: int, max_dimension: int, budget: int 
     resized_width: Final = max(1, math.floor(fitted_width * aligned_shrink))
     resized_height: Final = max(1, math.floor(fitted_height * aligned_shrink))
     return math.ceil(resized_width / 32) * math.ceil(resized_height / 32)
-
-
-def _original_detail_image_tokens(width: int, height: int) -> int:
-    patches: Final = min(_image_patch_count(width, height, _ORIGINAL_DETAIL_MAX_DIMENSION, None), _MAX_IMAGE_PATCHES)
-    return math.ceil(patches * _ORIGINAL_DETAIL_PATCH_MULTIPLIER)
 
 
 def _image_policy_model_name(model: str) -> str | None:
@@ -1893,7 +1883,7 @@ def _count_image_tokens(
     Args:
         image_url: The image URL data - can be a string URL or dict with 'url' and 'detail'
         use_default_image_token_count: Whether to use default image token counts
-        media_models: Models whose image policy sizes a detail "original" image
+        media_models: Models whose image policy sizes a detail "original" image; other models read it as "auto"
 
     Returns:
         int: Number of tokens for the image
@@ -1914,7 +1904,7 @@ def _count_image_tokens(
                 return model_tokens
         return calculate_img_tokens(
             data=url,
-            mode=detail,
+            mode="auto" if detail == "original" else detail,
             use_default_image_token_count=use_default_image_token_count,
         )
     elif isinstance(image_url, str):
@@ -2617,7 +2607,7 @@ def contains_original_detail_image(*values: object) -> bool:
         seen.add(identity)
         if mapping is None:
             pending.extend(cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
-        elif mapping.get("detail") == "original":
+        elif mapping.get("detail") == "original" and ("url" in mapping or "image_url" in mapping):
             return True
         else:
             pending.extend(mapping.values())
