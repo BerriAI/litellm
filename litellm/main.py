@@ -1743,6 +1743,7 @@ def _replayed_stream(
 
 
 _DispatchedAnswer: TypeAlias = ModelResponse | TextCompletionResponse | CustomStreamWrapper
+_BridgedAnswer: TypeAlias = Awaitable[_DispatchedAnswer] | _DispatchedAnswer
 
 
 def _replayed_answer(
@@ -5778,6 +5779,46 @@ def _bridge_params_with_chat_names_for_converse_fields(
     }
 
 
+def _bedrock_bridge_rejected_service_tier(error: BaseException, tier: str) -> bool:
+    cause: Final = error.__context__
+    return isinstance(cause, BedrockError) and is_bedrock_service_tier_rejection(cause, tier)
+
+
+def _bridged_without_a_rejected_bedrock_service_tier(
+    bridge: Callable[[Mapping[str, object]], _BridgedAnswer],
+    bridge_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    logging: LiteLLMLoggingObj,
+    *,
+    model: str,
+    drops_rejected_tier: bool,
+) -> _BridgedAnswer:
+    tier: Final = bridge_params.get("service_tier")
+    if not isinstance(tier, str) or not drops_rejected_tier:
+        return bridge(bridge_params)
+
+    def retry() -> _BridgedAnswer:
+        verbose_logger.warning("Bedrock rejected service_tier=%r for %s. Retrying without it.", tier, model)
+        logging.record_dropped_service_tier()
+        return bridge(without(bridge_params, "service_tier", "serviceTier"))
+
+    async def awaited(initial: Awaitable[_DispatchedAnswer]) -> _DispatchedAnswer:
+        try:
+            return await initial
+        except litellm.BadRequestError as error:
+            if not _bedrock_bridge_rejected_service_tier(error, tier):
+                raise
+        retried: Final = retry()
+        return await retried if isinstance(retried, Awaitable) else retried
+
+    try:
+        initial: Final = bridge(bridge_params)
+    except litellm.BadRequestError as error:
+        if not _bedrock_bridge_rejected_service_tier(error, tier):
+            raise
+        return retry()
+    return awaited(initial) if isinstance(initial, Awaitable) else initial
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
@@ -7052,27 +7093,38 @@ def completion(
             reasoning_drop_warnings.log_unless_effort_sent(
                 responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
             )
-            bridged: Final = cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
-                "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
-                responses_api_bridge.completion(
-                    model=model,
-                    messages=messages,
-                    headers=headers,
-                    model_response=model_response,
-                    api_key=api_key,
-                    api_base=api_base,
-                    acompletion=acompletion,
-                    logging_obj=logging,
-                    optional_params=bridge_optional_params,
-                    litellm_params=litellm_params,
-                    timeout=timeout,
-                    client=client,  # pass AsyncOpenAI, OpenAI client
-                    custom_llm_provider=custom_llm_provider,
-                    encoding=_get_encoding(),
-                    stream=dispatch_stream,
-                    cache=kwargs.get("cache"),
-                    _headroom_request_context=kwargs.get("_headroom_request_context"),
-                ),
+
+            def bridge(bridge_params: Mapping[str, object]) -> _BridgedAnswer:
+                return cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
+                    "_BridgedAnswer",
+                    responses_api_bridge.completion(
+                        model=model,
+                        messages=messages,
+                        headers=headers,
+                        model_response=model_response,
+                        api_key=api_key,
+                        api_base=api_base,
+                        acompletion=acompletion,
+                        logging_obj=logging,
+                        optional_params=dict(bridge_params),
+                        litellm_params=litellm_params,
+                        timeout=timeout,
+                        client=client,  # pass AsyncOpenAI, OpenAI client
+                        custom_llm_provider=custom_llm_provider,
+                        encoding=_get_encoding(),
+                        stream=dispatch_stream,
+                        cache=kwargs.get("cache"),
+                        _headroom_request_context=kwargs.get("_headroom_request_context"),
+                    ),
+                )
+
+            bridged: Final = _bridged_without_a_rejected_bedrock_service_tier(
+                bridge,
+                bridge_optional_params,
+                logging,
+                model=model,
+                drops_rejected_tier=custom_llm_provider == "bedrock"
+                and drops_unsupported_params(litellm_params.get("drop_params")),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
