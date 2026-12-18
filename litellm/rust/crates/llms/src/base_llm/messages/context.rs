@@ -37,7 +37,6 @@ impl SupportedEffortTiers {
         }
     }
 
-    /// Python's `nearest_declared_reasoning_effort`.
     pub fn nearest(self, requested: &'static str, rounding: EffortRounding) -> &'static str {
         let declared = || {
             EFFORT_STRENGTH_ORDER
@@ -67,7 +66,9 @@ impl SupportedEffortTiers {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, strum::VariantArray,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum EffortRounding {
     #[default]

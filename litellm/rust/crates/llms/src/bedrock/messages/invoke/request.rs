@@ -340,10 +340,12 @@ fn declared_effort_from_thinking_budget(
         capabilities.bedrock.deployment_effort,
         effort_from_thinking_budget(budget, budgets),
     ) {
-        (Some(deployment), effort) => match deployment.levels.nearest(effort, deployment.rounding) {
-            "minimal" => "low",
-            level => level,
-        },
+        (Some(deployment), effort) => {
+            match deployment.levels.nearest(effort, deployment.rounding) {
+                "minimal" => "low",
+                level => level,
+            }
+        }
         (None, "xhigh") if tiers.any() && !tiers.xhigh && tiers.max => "max",
         (None, "xhigh") if tiers.any() && !tiers.xhigh => "high",
         (None, effort) => effort,
