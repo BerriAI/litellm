@@ -2743,7 +2743,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     fail_startup_on_invalid_guardrail: bool = Field(
         False,
-        description="Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its API key is missing or its mode is not supported, instead of logging the error and serving traffic without that guardrail.",
+        description="Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. Guardrails that read their API key only on the first request still load without one, and guardrails stored in the database are not checked.",
     )
 
     request_tag_mappings: Sequence[RequestTagMapping] | None = Field(

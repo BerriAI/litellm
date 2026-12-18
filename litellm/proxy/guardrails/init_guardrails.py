@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final, cast
 
 import litellm
@@ -22,6 +23,34 @@ class GuardrailInitializationError(Exception):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class _GuardrailInitFailure:
+    guardrail_name: object
+    error: Exception
+
+
+def _initialize_config_guardrail(
+    guardrail: Mapping[str, object],
+    config_file_path: str | None,
+    llm_router: Router | None,
+    fail_on_invalid_guardrail: bool,
+) -> Guardrail | _GuardrailInitFailure | None:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    try:
+        return IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
+            guardrail=cast(Guardrail, guardrail),
+            config_file_path=config_file_path,
+            llm_router=llm_router,
+            source="config",
+            reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
+        )
+    except Exception as init_error:
+        if not fail_on_invalid_guardrail and not isinstance(init_error, (ValueError, TypeError)):
+            raise
+        return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
+
+
 def init_guardrails_v2(
     all_guardrails: Sequence[Mapping[str, object]],
     config_file_path: str | None = None,
@@ -29,39 +58,33 @@ def init_guardrails_v2(
     *,
     fail_on_invalid_guardrail: bool = False,
 ):
-    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
-
-    guardrail_list: Final[list[Guardrail]] = []
-
-    for guardrail in all_guardrails:
-        try:
-            initialized_guardrail = IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
-                guardrail=cast(Guardrail, guardrail),
-                config_file_path=config_file_path,
-                llm_router=llm_router,
-                source="config",
-                reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
+    outcomes: Final = tuple(
+        _initialize_config_guardrail(guardrail, config_file_path, llm_router, fail_on_invalid_guardrail)
+        for guardrail in all_guardrails
+    )
+    failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, _GuardrailInitFailure))
+    if fail_on_invalid_guardrail and failures:
+        first, *others = failures
+        raise GuardrailInitializationError(
+            f"Guardrail '{first.guardrail_name}' failed to initialize and "
+            "general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: "
+            f"{first.error}"
+            + "".join(
+                f". Guardrail '{other.guardrail_name}' also failed to initialize: {other.error}" for other in others
             )
-        except (ValueError, TypeError) as init_error:
-            if fail_on_invalid_guardrail:
-                raise GuardrailInitializationError(
-                    f"Guardrail '{guardrail.get('guardrail_name')}' failed to initialize and "
-                    "general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: "
-                    f"{init_error}"
-                ) from init_error
-            verbose_proxy_logger.error(
-                "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",
-                guardrail.get("guardrail_name"),
-                init_error,
-            )
-            continue
-        if initialized_guardrail:
-            guardrail_list.append(initialized_guardrail)
+        ) from first.error
+    for failure in failures:
+        verbose_proxy_logger.error(
+            "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",
+            failure.guardrail_name,
+            failure.error,
+        )
 
-    # verbose_proxy_logger.debug(f"\nGuardrail List:{guardrail_list}\n")
-
-    # Populate router's guardrail_list for load balancing support
-    _populate_router_guardrail_list(guardrail_list=guardrail_list)
+    _populate_router_guardrail_list(
+        guardrail_list=[
+            outcome for outcome in outcomes if outcome is not None and not isinstance(outcome, _GuardrailInitFailure)
+        ]
+    )
 
 
 def _populate_router_guardrail_list(guardrail_list: list[Guardrail]) -> None:

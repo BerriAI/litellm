@@ -621,6 +621,37 @@ def _presidio_guardrail_with(settings: Mapping[str, object]) -> Mapping[str, obj
     }
 
 
+def test_init_guardrails_v2_names_every_guardrail_that_fails_when_failing_on_invalid_guardrails() -> None:
+    broken: Final = tuple(
+        {"guardrail_name": name, "litellm_params": {"guardrail": "not-a-guardrail", "mode": "pre_call"}}
+        for name in ("first-bad", "second-bad")
+    )
+
+    with pytest.raises(GuardrailInitializationError) as refused:
+        init_guardrails_v2(all_guardrails=broken, fail_on_invalid_guardrail=True)
+
+    assert "'first-bad'" in str(refused.value), str(refused.value)
+    assert "'second-bad'" in str(refused.value), str(refused.value)
+
+
+def test_init_guardrails_v2_names_a_guardrail_whose_setup_raises_any_error_only_when_failing_on_invalid_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APORIO_API_KEY", raising=False)
+    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+    aporia: Final = {
+        "guardrail_name": "aporia-check",
+        "litellm_params": {"guardrail": SupportedGuardrailIntegrations.APORIA.value, "mode": "pre_call"},
+    }
+
+    with pytest.raises(GuardrailInitializationError, match="'aporia-check'") as refused:
+        init_guardrails_v2(all_guardrails=[aporia], fail_on_invalid_guardrail=True)
+    assert isinstance(refused.value.__cause__, KeyError), f"got {refused.value.__cause__!r}"
+
+    with pytest.raises(KeyError):
+        init_guardrails_v2(all_guardrails=[aporia])
+
+
 @pytest.mark.parametrize(("settings", "setting_name"), _SETTINGS_IGNORED_AT_CONFIG_LOAD)
 def test_init_guardrails_v2_refuses_a_setting_it_would_ignore_when_failing_on_invalid_guardrails(
     settings: Mapping[str, object], setting_name: str
