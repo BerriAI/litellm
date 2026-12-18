@@ -327,12 +327,16 @@ def _glob_matches_name(pattern: str, name: str) -> bool:
     always safe, since a later occurrence only leaves less room for the rest, so
     the match never needs to backtrack the way a `.*` regex does.
     """
-    if _GLOB_WILDCARD not in pattern:
+    first_wildcard: Final = pattern.find(_GLOB_WILDCARD)
+    if first_wildcard < 0:
         return pattern == name
-    head, *middle, tail = pattern.split(_GLOB_WILDCARD)
+    last_wildcard: Final = pattern.rfind(_GLOB_WILDCARD)
+    head: Final = pattern[:first_wildcard]
+    tail: Final = pattern[last_wildcard + 1 :]
     middle_end: Final = len(name) - len(tail)
     if middle_end < len(head) or not name.startswith(head) or not name.endswith(tail):
         return False
+    middle: Final = pattern[first_wildcard + 1 : last_wildcard].split(_GLOB_WILDCARD)
     return functools.reduce(_after_piece(name=name, end=middle_end), middle, len(head)) >= 0
 
 
@@ -588,10 +592,31 @@ def _ways_to_resolve(glob: str, requests: _BedrockRequests) -> tuple[_NameAndSeg
     ``/`` segment where that can tell them apart."""
     if _glob_matches(glob, requests.candidates):
         return (((), ()),)
+    if not _ends_fit(glob=glob, requests=requests):
+        return ()
     by_name: Final = ((glob,), ())
     if requests.prefixed and "/" not in glob and not glob.startswith(_GLOB_WILDCARD):
         return (by_name, ((), (glob,)))
     return (by_name,)
+
+
+def _ends_fit(glob: str, requests: _BedrockRequests) -> bool:
+    """A quick bound before the exact check: every name ends in the profile id and its suffix and starts like the
+    route, and the last segment is the profile id and its suffix, so `glob`'s text before its first ``*`` and after
+    its last has to agree with those ends."""
+    head, _, rest = glob.partition(_GLOB_WILDCARD)
+    tail: Final = rest.rpartition(_GLOB_WILDCARD)[2]
+    profile_id: Final = requests.profile_id
+    head_fits: Final = _share_a_start(profile_id, head) or (
+        requests.prefixed and _share_a_start(requests.route.partition(_GLOB_WILDCARD)[0], head)
+    )
+    if requests.suffix is None:
+        return head_fits and (profile_id.endswith(tail) or (requests.prefixed and tail.endswith(profile_id)))
+    return head_fits and (not tail or tail.endswith(requests.suffix.closing))
+
+
+def _share_a_start(text: str, other: str) -> bool:
+    return text.startswith(other) or other.startswith(text)
 
 
 def _bedrock_name_exists(requests: _BedrockRequests, on_name: Sequence[str], on_segment: Sequence[str]) -> bool:
@@ -658,7 +683,7 @@ def _glob_residuals(glob: str, text: str) -> tuple[str, ...]:
     rest: Final = (*middles[len(reached) - 1 :], pieces[-1])
     after_star: Final = text[reached[-1] :]
     after_next: Final = "".join(f"{_GLOB_WILDCARD}{piece}" for piece in rest[1:])
-    partial_lengths: Final = range(1, len(rest[0]) + (len(rest) == 1))
+    partial_lengths: Final = range(1, min(len(rest[0]) + (len(rest) == 1), len(after_star) + 1))
     return (
         f"{_GLOB_WILDCARD}{_GLOB_WILDCARD.join(rest)}",
         *(f"{rest[0][length:]}{after_next}" for length in partial_lengths if after_star.endswith(rest[0][:length])),
