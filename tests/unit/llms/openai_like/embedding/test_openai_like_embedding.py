@@ -397,7 +397,10 @@ async def test_lm_studio_embedding_posts_to_the_env_api_base(
         ("openai_like/jina-embeddings-v3", {"extra_body": {"input_type": "query"}}),
         (
             "openai_like/jina-embeddings-v3",
-            {"input_type": "query", "extra_body": {"model": "other-model", "input": ["other input"]}},
+            {
+                "input_type": "query",
+                "extra_body": {"model": "other-model", "input": ["other input"], "input_type": "document"},
+            },
         ),
     ],
 )
