@@ -11248,8 +11248,21 @@ def test_validate_environment_takes_the_alternate_key_names_openrouter_and_voyag
     assert with_alternate_key == {"keys_in_environment": True, "missing_keys": []}
 
 
-_KEYLESS_ENVIRONMENT: Final = ("OPENAI_API_KEY", "COHERE_API_KEY", "CO_API_KEY", "COHERE_API_BASE")
-_KEY_SETTINGS: Final = ("api_key", "api_base", "openai_key", "cohere_key")
+_OPENAI_WORKLOAD_IDENTITY_ENVIRONMENT: Final = (
+    "OPENAI_IDENTITY_PROVIDER_ID",
+    "OPENAI_SERVICE_ACCOUNT_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+)
+_KEYLESS_ENVIRONMENT: Final = (
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "COHERE_API_KEY",
+    "CO_API_KEY",
+    "COHERE_API_BASE",
+    *_OPENAI_WORKLOAD_IDENTITY_ENVIRONMENT,
+)
+_KEY_SETTINGS: Final = ("api_key", "api_base", "openai_key", "cohere_key", "headers")
 
 
 @pytest.fixture
@@ -11357,6 +11370,62 @@ def test_validate_environment_ignores_a_key_set_in_code_for_another_provider(
     monkeypatch: pytest.MonkeyPatch, model: str, setting: str, key_name: str
 ) -> None:
     monkeypatch.setattr(litellm, setting, "provider-test-key")
+
+    assert validate_environment(model=model) == {"keys_in_environment": False, "missing_keys": [key_name]}
+
+
+@pytest.fixture
+def openai_workload_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _OPENAI_WORKLOAD_IDENTITY_ENVIRONMENT:
+        monkeypatch.setenv(name, "workload-identity-test-value")
+
+
+@pytest.mark.usefixtures("no_provider_keys", "openai_workload_identity")
+@pytest.mark.parametrize("model", ["text-completion-openai/gpt-3.5-turbo-instruct", "openai/gpt-4o"])
+def test_validate_environment_needs_no_key_for_openai_workload_identity(model: str) -> None:
+    assert validate_environment(model=model) == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys", "openai_workload_identity")
+@pytest.mark.parametrize("model", ["text-completion-openai/gpt-3.5-turbo-instruct", "openai/gpt-4o"])
+def test_validate_environment_needs_a_key_when_workload_identity_is_not_sent_to_a_custom_api_base(model: str) -> None:
+    custom_base: Final = validate_environment(model=model, api_base="http://localhost:4000")
+
+    assert custom_base == {"keys_in_environment": False, "missing_keys": ["OPENAI_API_KEY"]}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize("model", ["text-completion-openai/gpt-3.5-turbo-instruct", "openai/gpt-4o"])
+def test_validate_environment_needs_a_key_for_incomplete_openai_workload_identity(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "workload-identity-test-value")
+
+    assert validate_environment(model=model) == {"keys_in_environment": False, "missing_keys": ["OPENAI_API_KEY"]}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+def test_validate_environment_needs_no_key_for_cohere_chat_with_an_authorization_header_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"authorization": "header-test-value"})
+
+    assert validate_environment(model="cohere_chat/command-r") == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize(
+    ("model", "key_name"),
+    [
+        ("text-completion-openai/gpt-3.5-turbo-instruct", "OPENAI_API_KEY"),
+        ("cohere_chat/command-r", "COHERE_API_KEY"),
+        ("cohere/rerank-english-v3.0", "COHERE_API_KEY"),
+    ],
+)
+def test_validate_environment_still_needs_a_key_with_a_header_setting_that_does_not_authenticate(
+    monkeypatch: pytest.MonkeyPatch, model: str, key_name: str
+) -> None:
+    monkeypatch.setattr(litellm, "headers", {"x-request-source": "header-test-value"})
 
     assert validate_environment(model=model) == {"keys_in_environment": False, "missing_keys": [key_name]}
 

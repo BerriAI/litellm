@@ -8973,8 +8973,19 @@ _KEY_SETTINGS: Final = {
 }
 
 
-def _has_custom_cohere_api_base(api_base: str | None) -> bool:
-    return bool(api_base or litellm.api_base or "COHERE_API_BASE" in os.environ)
+def _cohere_chat_authenticates_without_key(api_base: str | None) -> bool:
+    return bool(
+        api_base
+        or litellm.api_base
+        or "COHERE_API_BASE" in os.environ
+        or any(name.lower() == "authorization" for name in litellm.headers or ())
+    )
+
+
+def _openai_authenticates_with_workload_identity(api_key: str | None, api_base: str | None) -> bool:
+    from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
+
+    return resolve_openai_workload_identity_config(api_key=api_key, api_base=api_base) is not None
 
 
 def validate_environment(
@@ -9012,7 +9023,7 @@ def validate_environment(
 
     if custom_llm_provider:
         if custom_llm_provider in ("openai", "text-completion-openai"):
-            if "OPENAI_API_KEY" in os.environ:
+            if "OPENAI_API_KEY" in os.environ or _openai_authenticates_with_workload_identity(api_key, api_base):
                 keys_in_environment = True
             else:
                 missing_keys.append("OPENAI_API_KEY")
@@ -9027,7 +9038,9 @@ def validate_environment(
             else:
                 missing_keys.append("ANTHROPIC_API_KEY")
         elif custom_llm_provider in ("cohere", "cohere_chat"):
-            sent_without_key: Final = custom_llm_provider == "cohere_chat" and _has_custom_cohere_api_base(api_base)
+            sent_without_key: Final = custom_llm_provider == "cohere_chat" and _cohere_chat_authenticates_without_key(
+                api_base
+            )
             if "COHERE_API_KEY" in os.environ or sent_without_key:
                 keys_in_environment = True
             else:
