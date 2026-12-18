@@ -69,12 +69,13 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 if prompt_is_rebuilt_from_messages
                 else ()
             )
-            texts: Final = (
-                [message["content"] for message in guarded_messages] if prompt_is_rebuilt_from_messages else [prompt]
+            text: Final = (
+                "".join(message["content"] for message in guarded_messages)
+                if prompt_is_rebuilt_from_messages
+                else prompt
             )
-            text: Final = "".join(texts)
             guarded_request: Final = {**data, "messages": guarded_messages} if prompt_is_rebuilt_from_messages else data
-            inputs: Final = GenericGuardrailAPIInputs(texts=texts)
+            inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
             if isinstance(model, str) and model:
                 inputs["model"] = model
@@ -85,7 +86,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            guardrailed_prompt: Final = "".join(guardrailed_texts) if guardrailed_texts else text
+            guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
             mirrored_messages: Final = (
                 {"messages": [{"role": "user", "content": guardrailed_prompt}]}
                 if prompt_is_rebuilt_from_messages
@@ -97,7 +98,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 len(text),
                 len(guardrailed_prompt),
             )
-            return {**guarded_request, "prompt": guardrailed_prompt, **mirrored_messages}
+            return {**data, "prompt": guardrailed_prompt, **mirrored_messages}
 
         verbose_proxy_logger.debug(
             "OpenAI Image Generation: Unexpected prompt type: %s. Expected string.",
