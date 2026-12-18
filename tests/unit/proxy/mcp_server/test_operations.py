@@ -3316,6 +3316,24 @@ async def _gateway_tools(caller: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple(tool.name for tool in result.tools)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"mcp_auth_profiles": None}, {"mcp_auth_profiles": {}}])
+async def test_database_free_custom_auth_lists_plain_tools_with_an_inline_permission(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
+) -> None:
+    from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    permission: Final = LiteLLM_ObjectPermissionTable.model_validate(
+        {"object_permission_id": "link", "mcp_servers": ["plain"], **fields}
+    )
+    caller: Final = UserAPIKeyAuth(api_key="fixture", object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = True
+
+    assert await _gateway_tools(caller) == ("plain-tool_anonymous",)
+
+
 async def _gateway_prompts(caller: UserAPIKeyAuth) -> tuple[str, ...]:
     result: Final = await GatewayOperations().execute(ListPromptsRequest(), prepare_context(caller))
     return tuple(prompt.name for prompt in result.prompts)

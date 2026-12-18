@@ -101,18 +101,18 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
     try:
         admitted_subject: Final = is_mcp_admitted_user_subject(caller)
         key_id: Final = None if admitted_subject or caller.is_session_token else caller.object_permission_id
+        # A database-free handler supplies the permission itself, even on a fresh catalog read.
+        inline: Final = bool(key_id) and _is_database_free_custom_auth(caller)
         key: Final = (
-            await MCPRequestHandler.key_object_permission_hydrated(caller.take_catalog_key_permission())
+            await MCPRequestHandler.key_object_permission_hydrated(
+                caller if inline else caller.take_catalog_key_permission()
+            )
             if key_id
             else None
         )
         if _is_unreadable(key_id, key):
             return UnreadableGrants()
-        if (
-            key is not None
-            and "mcp_auth_profiles" not in key.model_fields_set
-            and _is_database_free_custom_auth(caller)
-        ):
+        if inline and key is not None and "mcp_auth_profiles" not in key.model_fields_set:
             return OmittedCustomAuthGrants()
         team: Final = (
             await _optional_permission_team(caller) if not admitted_subject and _inherits_one_team(caller) else None
