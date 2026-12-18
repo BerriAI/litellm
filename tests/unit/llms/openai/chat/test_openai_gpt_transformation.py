@@ -2086,6 +2086,18 @@ def test_hosted_vllm_keeps_sending_videos_as_video_url_on_a_vertex_ai_host(respx
     }
 
 
+def test_transform_request_does_not_take_a_schemeless_api_base_for_googles_endpoint() -> None:
+    transformed: Final = OpenAIGPTConfig().transform_request(
+        model="gemini-3.8-flash",
+        messages=[{"role": "user", "content": [_SUMMARIZE, _DOWNLOADED_PDF_PART]}],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "generativelanguage.googleapis.com/v1beta/openai"},
+        headers={},
+    )
+
+    assert transformed["messages"][0]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
 def test_completion_finds_googles_endpoint_through_openai_base_url(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
