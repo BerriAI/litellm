@@ -186,7 +186,7 @@ const SubscriptionCostCard: React.FC<SubscriptionCostCardProps> = ({
   const totals = fixedCostByCurrency(accounts);
 
   return (
-    <Card className="col-span-2">
+    <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-1">
           {t("usage.subscriptionCost.card.title")}

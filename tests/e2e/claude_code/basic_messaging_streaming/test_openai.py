@@ -25,6 +25,7 @@ green if all four pass.
 from __future__ import annotations
 
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
+
 from claude_code._basic_messaging import run_basic_messaging_cell
 from claude_code._gpt_cells import skip_unless_openai_gpt_cells_enabled
 
@@ -32,7 +33,7 @@ OPENAI_MODELS = [
     "gpt-6-2-sol-openai",
     "gpt-6-1-terra-openai",
     "gpt-6-luna-openai",
-    "gpt-6-2-astra-openai",
+    "gpt-6-3-astra-openai",
 ]
 
 

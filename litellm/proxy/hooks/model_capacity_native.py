@@ -402,7 +402,7 @@ class CapacityHost:
 
     @_host_call_sync
     def group(self, args: Mapping[str, object]) -> object:
-        group: Final = self._router().registry().group(str(args["model"]))
+        group: Final = self._router().registry().group(str(args["model"]), field="cached_info")
         if group is None:
             return None
         return {

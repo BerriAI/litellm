@@ -62,6 +62,7 @@ const baseProps = {
   userRole: "Admin",
   userID: "alice",
   isViewOnly: false,
+  premiumUser: true,
   onModelIdClick: vi.fn(),
   onTeamIdClick: vi.fn(),
   onDeleteClick: vi.fn(),
