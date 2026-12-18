@@ -989,6 +989,22 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+def _is_client_set_proxy_field(key: str, allow_client_mock_response: bool) -> bool:
+    if allow_client_mock_response and key in _CLIENT_MOCK_CONTROL_FIELDS:
+        return False
+    return key.startswith("user_api_key_") or key in _UNTRUSTED_ROOT_CONTROL_FIELDS
+
+
+def drop_client_set_proxy_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the request dict that later hooks and failure logging share
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
+    client_set_fields: Final = tuple(key for key in data if _is_client_set_proxy_field(key, allow_client_mock_response))
+    for key in client_set_fields:
+        data.pop(key)
+
+
 def _key_or_team_allows_client_message_redaction_opt_out(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
@@ -3659,13 +3675,8 @@ async def add_litellm_data_to_request(
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
-    _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
-    _proxy_owned_auth_keys: Final = tuple(key for key in _body if key.startswith("user_api_key_"))
-    for _internal_key in (*_UNTRUSTED_ROOT_CONTROL_FIELDS, *_proxy_owned_auth_keys):
-        if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
-            continue
-        data.pop(_internal_key, None)
+    drop_client_set_proxy_fields(_body, user_api_key_dict)
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {
         _metadata_field: _DECODED_JSON.validate_python(data.pop(_metadata_field))

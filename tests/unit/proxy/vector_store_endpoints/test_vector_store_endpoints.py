@@ -3725,6 +3725,35 @@ async def test_vector_store_create_with_target_model_names_creates_a_managed_sto
 
 
 @pytest.mark.asyncio
+async def test_managed_vector_store_create_attributes_the_request_to_the_authenticated_key_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    managed = _RecordingManagedVectorStores()
+    _install_managed_vector_stores(monkeypatch, managed)
+    body_identity = {"user_api_key_end_user_id": "body-end-user", "user_api_key_team_id": "body-team"}
+
+    await vector_store_create(
+        request=_vector_store_create_request(
+            {"name": "docs", "target_model_names": "embed-a", **body_identity, "litellm_metadata": body_identity}
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", team_id="real-team"),
+    )
+
+    (call,) = managed.calls
+    create_request = call["create_request"]
+    assert [key for key in create_request if key.startswith("user_api_key_")] == []
+    assert create_request["metadata"]["user_api_key_team_id"] == "real-team"
+    assert create_request["metadata"]["user_api_key_end_user_id"] is None
+    assert "body-team" not in json.dumps(create_request.get("litellm_metadata"), default=str)
+    assert "body-end-user" not in json.dumps(create_request.get("litellm_metadata"), default=str)
+
+
+@pytest.mark.asyncio
 async def test_vector_store_create_rejects_target_model_names_that_are_not_a_string_or_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

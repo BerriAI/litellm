@@ -649,7 +649,7 @@ async def test_batch_create_body_key_never_sets_the_cost_tracked_end_user(auth_e
 
     assert get_end_user_id_for_cost_tracking(updated) == auth_end_user
     assert updated["litellm_metadata"]["user_api_key_team_id"] == "real-team"
-    assert "user_api_key_end_user_id" not in updated["proxy_server_request"]["body"]
+    assert [key for key in updated["proxy_server_request"]["body"] if key.startswith("user_api_key_")] == []
 
 
 @pytest.mark.asyncio
