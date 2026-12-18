@@ -27,6 +27,7 @@ def auth_host() -> Callable[..., PythonAuthHost]:
             prisma_client=None,
             user_api_key_cache=cache,
             jwks_cache=DualCache(),
+            jwks_refresh_cache=DualCache(),
             proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
             llm_router=None,
             llm_model_list=None,

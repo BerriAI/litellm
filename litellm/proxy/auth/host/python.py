@@ -8,6 +8,7 @@ for and when it leaves Python."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +22,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_cache import log_redis_failure
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.budget import LiteLLM_BudgetTable
@@ -120,6 +122,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
+    from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.common_utils.state_cache import StateCache
     from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -129,6 +132,15 @@ JWKS_FETCH_ATTEMPTS: Final = 3
 JWKS_FETCH_RETRY_BACKOFF_SECONDS: Final = 0.25
 OIDC_DISCOVERY_PATH: Final = ".well-known/openid-configuration"
 _DECODED_JSON: Final = TypeAdapter(object)
+_REFRESH_STATE_KEY_PREFIXES: Final = ("litellm_jwks_refreshing_", "litellm_jwks_refused_")
+
+
+async def _shared_read(redis: RedisCache, key: str) -> object:
+    try:
+        return await redis.async_get_cache(key)
+    except Exception as e:  # noqa: BLE001  # a tripped breaker or client is a miss here, as on every DualCache read
+        log_redis_failure(verbose_proxy_logger, logging.ERROR, "JWT auth could not read the shared auth cache", e)
+        return None
 
 
 class AgentLookup(Protocol):
@@ -209,6 +221,7 @@ class PythonAuthHost:
     prisma_client: PrismaClient | None
     user_api_key_cache: UserApiKeyCache
     jwks_cache: StateCache
+    jwks_refresh_cache: StateCache
     proxy_logging_obj: ProxyLogging
     llm_router: Router | None
     llm_model_list: Sequence[object] | None
@@ -573,13 +586,21 @@ class PythonAuthHost:
             verbose_proxy_logger.error("Error fetching OIDC UserInfo: %s", e)
             raise Exception(f"Failed to fetch OIDC UserInfo: {e}")
 
-    @with_service_target(AUTH_OBJECTS_TARGET)
-    async def cached_document(self, key: str) -> object:
-        return _DECODED_JSON.validate_python(await self.jwks_cache.async_get_cache(key))
+    def _documents(self, key: str) -> StateCache:
+        return self.jwks_refresh_cache if key.startswith(_REFRESH_STATE_KEY_PREFIXES) else self.jwks_cache
 
     @with_service_target(AUTH_OBJECTS_TARGET)
-    async def cache_document(self, key: str, value: object, ttl_seconds: float) -> None:
-        await self.jwks_cache.async_set_cache(key=key, value=value, ttl=ttl_seconds)
+    async def cached_document(self, key: str, shared: bool) -> object:
+        documents: Final = self._documents(key)
+        redis: Final = documents.redis_cache if shared else None
+        newest: Final = None if redis is None else _DECODED_JSON.validate_python(await _shared_read(redis, key))
+        if newest is not None:
+            return newest
+        return _DECODED_JSON.validate_python(await documents.async_get_cache(key, local_only=redis is not None))
+
+    @with_service_target(AUTH_OBJECTS_TARGET)
+    async def cache_document(self, key: str, value: object, ttl_seconds: float, replace_ttl: bool) -> None:
+        await self._documents(key).async_set_cache(key=key, value=value, ttl=ttl_seconds, replace_ttl=replace_ttl)
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cached_key_mapping(self, claim_field: str, claim_value: str, issuer: str | None) -> object:
@@ -918,6 +939,7 @@ def proxy_host(
     )
     from litellm.proxy.proxy_server import (  # noqa: PLC0415  # runtime globals, rebound on every config load
         jwks_cache,
+        jwks_refresh_cache,
         jwt_http_handler,
         litellm_jwtauth,
         litellm_proxy_admin_name,
@@ -936,6 +958,7 @@ def proxy_host(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         jwks_cache=jwks_cache,
+        jwks_refresh_cache=jwks_refresh_cache,
         proxy_logging_obj=proxy_logging_obj,
         llm_router=llm_router,
         llm_model_list=llm_model_list,

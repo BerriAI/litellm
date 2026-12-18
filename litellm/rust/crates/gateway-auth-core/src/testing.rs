@@ -76,6 +76,13 @@ pub(crate) struct ScriptedHost {
     pub(crate) unavailable: HashMap<String, u16>,
     pub(crate) userinfo: Option<Value>,
     pub(crate) json_cache: Mutex<HashMap<String, Value>>,
+    /// Documents other processes wrote to the cache they share after this one cached its own copy,
+    /// which only a shared read sees.
+    pub(crate) shared_cache: HashMap<String, Value>,
+    /// What other requests change in the cache while a fetch is in flight.
+    pub(crate) cache_changes_during_fetch: Option<fn(&mut HashMap<String, Value>)>,
+    /// The fetch never answers, as when the request is dropped while it waits on the IdP.
+    pub(crate) fetch_hangs: bool,
     pub(crate) custom_validate_passes: bool,
     /// The host cannot run operator code, like one that does not embed Python.
     pub(crate) no_operator_hooks: bool,
@@ -137,13 +144,12 @@ impl ScriptedHost {
         Ok(self.json_cache.lock().unwrap().get(key).cloned())
     }
 
-    fn cache(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.record(format!("set {key} {}", ttl.as_secs_f64()));
+    fn cache(&self, write: &str, key: &str, value: &Value, ttl: Duration) {
+        self.record(format!("{write} {key} {}", ttl.as_secs_f64()));
         self.json_cache
             .lock()
             .unwrap()
             .insert(key.to_owned(), value.clone());
-        Ok(())
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -316,6 +322,12 @@ impl AuthHost for ScriptedHost {
 
     async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.record(format!("fetch {url}"));
+        if let Some(change) = self.cache_changes_during_fetch {
+            change(&mut self.json_cache.lock().unwrap());
+        }
+        if self.fetch_hangs {
+            std::future::pending::<()>().await;
+        }
         if let Some(status) = self.unavailable.get(url) {
             return Ok(JsonFetch::Unavailable(*status));
         }
@@ -329,8 +341,24 @@ impl AuthHost for ScriptedHost {
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
         self.get_cached(key)
     }
+    async fn shared_document(&self, key: &str) -> Result<Option<Value>, Error> {
+        self.record(format!("shared get {key}"));
+        Ok(self
+            .shared_cache
+            .get(key)
+            .cloned()
+            .or_else(|| self.json_cache.lock().unwrap().get(key).cloned()))
+    }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
-        self.cache(key, value, ttl)
+        self.cache("set", key, value, ttl);
+        Ok(())
+    }
+    async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
+        self.cache("replace", key, value, ttl);
+        Ok(())
+    }
+    fn cache_document_detached(&self, key: &str, value: &Value, ttl: Duration) {
+        self.cache("detached set", key, value, ttl);
     }
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         self.get_cached(&mapping_key(claim))
@@ -341,7 +369,8 @@ impl AuthHost for ScriptedHost {
         value: &Value,
         ttl: Duration,
     ) -> Result<(), Error> {
-        self.cache(&mapping_key(claim), value, ttl)
+        self.cache("set", &mapping_key(claim), value, ttl);
+        Ok(())
     }
     async fn forget_key_mapping(&self, claim: MappedClaim<'_>) -> Result<(), Error> {
         let key = mapping_key(claim);

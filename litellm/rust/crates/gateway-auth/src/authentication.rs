@@ -328,6 +328,9 @@ mod tests {
         async fn cached_document(&self, _: &str) -> Result<Option<Value>, auth_core::Error> {
             Ok(None)
         }
+        async fn shared_document(&self, _: &str) -> Result<Option<Value>, auth_core::Error> {
+            Ok(None)
+        }
         async fn cache_document(
             &self,
             _: &str,
@@ -336,6 +339,15 @@ mod tests {
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
+        async fn replace_document(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Duration,
+        ) -> Result<(), auth_core::Error> {
+            Ok(())
+        }
+        fn cache_document_detached(&self, _: &str, _: &Value, _: Duration) {}
         async fn cached_key_mapping(
             &self,
             _: MappedClaim<'_>,
