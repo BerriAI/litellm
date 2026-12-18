@@ -10,7 +10,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.http_parsing_utils import request_body_kind
+from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
@@ -18,7 +18,7 @@ router: Final = APIRouter()
 
 
 def _body_error(request: Request, error: Exception) -> Exception:
-    if request_body_kind(request.headers.get("content-type", "")) != "form":
+    if not is_form_content_type(request.headers.get("content-type", "")):
         return error
     return ProxyException(
         message="Send the request body as JSON with the header 'Content-Type: application/json'",
