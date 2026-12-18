@@ -42,7 +42,7 @@ class TestLangsmithLoggerInit:
 
     @patch.dict(os.environ, {}, clear=True)
     def test_langsmith_sampling_rate_parameter_respected_without_env(self):
-        logger = LangsmithLogger(
+        logger: Final = LangsmithLogger(
             langsmith_api_key="test-key",
             langsmith_project="test-project",
             langsmith_sampling_rate=0.25,
@@ -78,14 +78,14 @@ class TestLangsmithLoggerInit:
     def test_langsmith_sampling_rate_fractional_env_var_respected(self, monkeypatch, env_value, expected):
         monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", env_value)
 
-        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+        logger: Final = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
 
         assert logger.sampling_rate == expected
 
     @pytest.mark.asyncio
     async def test_langsmith_fractional_env_sampling_rate_skips_unsampled_requests(self, monkeypatch):
         monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", "0.25")
-        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+        logger: Final = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
 
         with patch("litellm.integrations.langsmith.random.random", side_effect=[0.9, 0.1]):
             for tag in ("unsampled", "sampled"):
@@ -114,7 +114,7 @@ class TestLangsmithLoggerInit:
     def test_langsmith_sampling_rate_out_of_range_env_var_traces_every_request(self, monkeypatch, env_value):
         monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", env_value)
 
-        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+        logger: Final = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
 
         assert logger.sampling_rate == 1.0
 
