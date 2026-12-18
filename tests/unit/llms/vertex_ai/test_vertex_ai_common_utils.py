@@ -4233,6 +4233,19 @@ def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
             id="a false property is dropped along with its required entry",
         ),
         pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["blocked", "name", "age"],
+            },
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["name", "age"],
+            },
+            id="a false property is dropped from an explicit property ordering",
+        ),
+        pytest.param(
             {"type": "object", "properties": {"tags": {"type": "array", "items": True}}},
             {"type": "object", "properties": {"tags": {"type": "array", "items": {}}}},
             id="true items accept any value like an empty schema",
@@ -4241,6 +4254,11 @@ def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
             {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, True, False]}}},
             {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, {}]}}},
             id="a true branch stays as an empty schema and a false branch is dropped",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"description": "where", "anyOf": [False]}}},
+            {"type": "object", "properties": {"source": {"description": "where"}}},
+            id="a union left with no branches is dropped",
         ),
         pytest.param(
             {

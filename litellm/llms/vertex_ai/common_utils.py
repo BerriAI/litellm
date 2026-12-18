@@ -1177,32 +1177,51 @@ def _any_value_as_empty_schema(subschema: JsonValue) -> JsonValue:
     return {} if subschema is True else subschema
 
 
+def _without_names(names: JsonValue, dropped: frozenset[str]) -> JsonValue:
+    if not isinstance(names, list):
+        return names
+    return [name for name in names if not (isinstance(name, str) and name in dropped)]
+
+
+def _boolean_free_properties(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    properties: Final = schema.get("properties")
+    if not isinstance(properties, dict):
+        return {}
+    forbidden: Final = frozenset(name for name, subschema in properties.items() if subschema is False)
+    kept: Final = {
+        name: _any_value_as_empty_schema(subschema)
+        for name, subschema in properties.items()
+        if _is_not_forbidden(subschema)
+    }
+    names: Final = {
+        keyword: _without_names(schema[keyword], forbidden)
+        for keyword in ("required", "propertyOrdering")
+        if forbidden and keyword in schema
+    }
+    return {**names, "properties": kept}
+
+
+def _boolean_free_branches(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {
+        keyword: [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
+        for keyword in ("anyOf", "oneOf")
+        if isinstance(branches := schema.get(keyword), list)
+    }
+
+
 def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
     if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
         return
-    properties: Final = schema.get("properties")
-    if isinstance(properties, dict):
-        forbidden: Final = {name for name, subschema in properties.items() if subschema is False}
-        required: Final = schema.get("required")
-        if forbidden and isinstance(required, list):
-            schema["required"] = [  # rebind-ok: the schema builders edit their own copy in place
-                name for name in required if not (isinstance(name, str) and name in forbidden)
-            ]
-        schema["properties"] = {  # rebind-ok: the schema builders edit their own copy in place
-            name: _any_value_as_empty_schema(subschema)
-            for name, subschema in properties.items()
-            if _is_not_forbidden(subschema)
-        }
-    if isinstance(schema.get("items"), bool):
-        schema["items"] = {}  # rebind-ok: the schema builders edit their own copy in place
-    for keyword in ("anyOf", "oneOf"):
-        branches = schema.get(keyword)
-        if isinstance(branches, list):
-            allowed = [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
-            if allowed:
-                schema[keyword] = allowed  # rebind-ok: the schema builders edit their own copy in place
-            else:
-                del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+    replaced: Final = {
+        **_boolean_free_properties(schema),
+        **({"items": {}} if isinstance(schema.get("items"), bool) else {}),
+        **_boolean_free_branches(schema),
+    }
+    for keyword, value in replaced.items():
+        if value == [] and keyword in ("anyOf", "oneOf"):
+            del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+        else:
+            schema[keyword] = value  # rebind-ok: the schema builders edit their own copy in place
     for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
         _replace_boolean_subschemas(subschema, depth + 1)
 
