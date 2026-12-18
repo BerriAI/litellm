@@ -12,7 +12,7 @@ from e2e_config import unique_marker
 
 pytestmark = pytest.mark.e2e
 
-MCP_SERVER: Final = Path(__file__).with_name("mcp_server.py")
+MCP_SERVER: Final = Path(__file__).parents[1] / "cli_harness" / "mcp_server.py"
 LONG_TOOL_NAME: Final = "read_the_current_secret_value_from_the_vault_that_this_codex_session_was_given"
 
 

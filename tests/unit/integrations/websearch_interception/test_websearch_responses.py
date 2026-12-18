@@ -7,6 +7,7 @@ builds a Responses-format follow-up request.
 """
 
 import datetime
+import json
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -614,3 +615,26 @@ async def test_responses_last_follow_up_keeps_the_allowed_tools_limit(
     assert _output_text(response) == [FINAL_ANSWER]
     assert offered_tool_names(last_request) == last_call_tools
     assert last_request["tool_choice"] == last_call_tool_choice
+
+
+@pytest.mark.asyncio
+async def test_streamed_responses_turn_echoes_the_allowed_tools_choice_the_provider_received(
+    monkeypatch: pytest.MonkeyPatch, openai_responses_model: respx.Route, perplexity_search: respx.Route
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    stream: Final = await litellm.aresponses(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[get_litellm_web_search_tool_responses(), _responses_function_tool("get_weather")],
+        tool_choice=_responses_allowed_tools("litellm_web_search", "get_weather"),
+        stream=True,
+        api_key="test-openai-key-streamed-allowed-tools-responses",
+    )
+    completed: Final = [event async for event in stream if event.type == "response.completed"]
+
+    last_request: Final = request_bodies(openai_responses_model)[-1]
+    assert [json.loads(event.model_dump_json())["response"]["tool_choice"] for event in completed] == [
+        last_request["tool_choice"]
+    ]

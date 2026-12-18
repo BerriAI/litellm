@@ -5,8 +5,10 @@ Litellm provider slug: `anthropic_text/<model_name>`
 """
 
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -20,12 +22,15 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import (
     BaseConfig,
     BaseLLMException,
+    ChatCallTarget,
     LiteLLMLoggingObj,
 )
+from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     ChatCompletionToolCallChunk,
@@ -270,6 +275,22 @@ class AnthropicTextConfig(BaseConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base: Final = (
+            target.api_base
+            or litellm.api_base
+            or get_secret_str("ANTHROPIC_API_BASE")
+            or get_secret_str("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/complete"
+        )
+        return replace(
+            target,
+            api_key=target.api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY"),
+            api_base=api_base
+            if get_secret_bool("LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX")
+            else ensure_api_route(api_base, "v1/complete"),
         )
 
 
