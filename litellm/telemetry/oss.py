@@ -55,27 +55,47 @@ def _is_ci_environment(env: Mapping[str, str]) -> bool:
     return any(bool((value := env.get(var) or "").strip()) and not _is_falsy(value) for var in _CI_ENV_VARS)
 
 
-def oss_telemetry_enabled(
+def oss_telemetry_hard_disabled(
     env: Mapping[str, str] | None = None,
     *,
     is_enterprise: bool = False,
 ) -> bool:
     environ: Final = os.environ if env is None else env
     if is_enterprise:
-        return False
+        return True
     if (environ.get("LITELLM_LICENSE") or "").strip():
-        return False
+        return True
     if _is_truthy(environ.get("LITELLM_AIRGAPPED")):
-        return False
+        return True
     if _is_truthy(environ.get("LITELLM_OFFLINE_MODE")):
-        return False
+        return True
     if _is_ci_environment(environ):
-        return False
+        return True
     if _is_truthy(environ.get("DO_NOT_TRACK")):
-        return False
+        return True
     if _is_truthy(environ.get("LITELLM_TELEMETRY_DISABLED")):
+        return True
+    return _is_falsy(environ.get("LITELLM_TELEMETRY"))
+
+
+def oss_telemetry_env_opt_in(env: Mapping[str, str] | None = None) -> bool:
+    environ: Final = os.environ if env is None else env
+    return _is_truthy(environ.get("LITELLM_TELEMETRY"))
+
+
+def oss_telemetry_enabled(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_enterprise: bool = False,
+    db_consent: bool | None = None,
+) -> bool:
+    if oss_telemetry_hard_disabled(env, is_enterprise=is_enterprise):
         return False
-    return not _is_falsy(environ.get("LITELLM_TELEMETRY"))
+    if oss_telemetry_env_opt_in(env):
+        return True
+    if db_consent is not None:
+        return db_consent
+    return False
 
 
 def oss_telemetry_endpoint(env: Mapping[str, str] | None = None) -> str:

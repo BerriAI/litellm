@@ -56,7 +56,7 @@ def cli_telemetry_enabled(env: Mapping[str, str] | None = None) -> bool:
         return False
     if _is_truthy(environ.get("LITELLM_TELEMETRY_DISABLED")):
         return False
-    return not _is_falsy(environ.get("LITELLM_TELEMETRY"))
+    return _is_truthy(environ.get("LITELLM_TELEMETRY"))
 
 
 def _endpoint(env: Mapping[str, str]) -> str:

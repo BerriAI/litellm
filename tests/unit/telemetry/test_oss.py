@@ -26,48 +26,56 @@ from litellm.telemetry.oss_schema import validate_oss_event
 
 
 @pytest.mark.parametrize(
-    ("env", "is_enterprise", "expected"),
+    ("env", "is_enterprise", "db_consent", "expected"),
     [
-        ({}, False, True),
-        ({}, True, False),
-        ({"LITELLM_LICENSE": "ent-license-token"}, False, False),
-        ({"LITELLM_AIRGAPPED": "true"}, False, False),
-        ({"LITELLM_OFFLINE_MODE": "true"}, False, False),
-        ({"CI": "true"}, False, False),
-        ({"GITHUB_ACTIONS": "true"}, False, False),
-        ({"JENKINS_URL": "https://ci.example.com"}, False, False),
-        ({"CI": "false"}, False, True),
-        ({"DO_NOT_TRACK": "1"}, False, False),
-        ({"DO_NOT_TRACK": "true"}, False, False),
-        ({"LITELLM_TELEMETRY": "false"}, False, False),
-        ({"LITELLM_TELEMETRY": "0"}, False, False),
-        ({"LITELLM_TELEMETRY_DISABLED": "true"}, False, False),
-        ({"LITELLM_TELEMETRY": "true", "DO_NOT_TRACK": "1"}, False, False),
+        ({}, False, None, False),
+        ({}, False, True, True),
+        ({}, False, False, False),
+        ({"LITELLM_TELEMETRY": "true"}, False, None, True),
+        ({"LITELLM_TELEMETRY": "true"}, False, False, True),
+        ({"LITELLM_TELEMETRY": "true"}, True, True, False),
+        ({}, True, True, False),
+        ({"LITELLM_LICENSE": "ent-license-token"}, False, True, False),
+        ({"LITELLM_AIRGAPPED": "true"}, False, True, False),
+        ({"LITELLM_OFFLINE_MODE": "true"}, False, True, False),
+        ({"CI": "true"}, False, True, False),
+        ({"GITHUB_ACTIONS": "true"}, False, True, False),
+        ({"JENKINS_URL": "https://ci.example.com"}, False, True, False),
+        ({"CI": "false"}, False, True, True),
+        ({"DO_NOT_TRACK": "1"}, False, True, False),
+        ({"DO_NOT_TRACK": "true"}, False, True, False),
+        ({"LITELLM_TELEMETRY": "false"}, False, True, False),
+        ({"LITELLM_TELEMETRY": "0"}, False, True, False),
+        ({"LITELLM_TELEMETRY_DISABLED": "true"}, False, True, False),
+        ({"LITELLM_TELEMETRY": "true", "DO_NOT_TRACK": "1"}, False, True, False),
     ],
 )
-def test_oss_telemetry_enabled_honors_enterprise_and_opt_out_env(
+def test_oss_telemetry_enabled_honors_opt_in_db_consent_and_hard_disables(
     env: dict[str, str],
     is_enterprise: bool,
+    db_consent: bool | None,
     expected: bool,
 ) -> None:
-    assert oss_telemetry_enabled(env, is_enterprise=is_enterprise) is expected
+    assert oss_telemetry_enabled(env, is_enterprise=is_enterprise, db_consent=db_consent) is expected
 
 
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
-        ({}, True),
-        ({"LITELLM_LICENSE": "ent-license-token"}, False),
-        ({"LITELLM_OFFLINE_MODE": "true"}, False),
-        ({"CI": "true"}, False),
-        ({"GITHUB_ACTIONS": "true"}, False),
-        ({"CI": "false"}, True),
-        ({"DO_NOT_TRACK": "1"}, False),
+        ({}, False),
+        ({"LITELLM_TELEMETRY": "true"}, True),
+        ({"LITELLM_TELEMETRY": "1"}, True),
+        ({"LITELLM_TELEMETRY": "true", "LITELLM_LICENSE": "ent-license-token"}, False),
+        ({"LITELLM_TELEMETRY": "true", "LITELLM_OFFLINE_MODE": "true"}, False),
+        ({"LITELLM_TELEMETRY": "true", "CI": "true"}, False),
+        ({"LITELLM_TELEMETRY": "true", "GITHUB_ACTIONS": "true"}, False),
+        ({"LITELLM_TELEMETRY": "true", "CI": "false"}, True),
+        ({"LITELLM_TELEMETRY": "true", "DO_NOT_TRACK": "1"}, False),
         ({"LITELLM_TELEMETRY": "false"}, False),
-        ({"LITELLM_TELEMETRY_DISABLED": "true"}, False),
+        ({"LITELLM_TELEMETRY": "true", "LITELLM_TELEMETRY_DISABLED": "true"}, False),
     ],
 )
-def test_cli_telemetry_enabled_honors_opt_out_and_license(env: dict[str, str], expected: bool) -> None:
+def test_cli_telemetry_enabled_is_opt_in_and_honors_hard_disables(env: dict[str, str], expected: bool) -> None:
     assert cli_telemetry_enabled(env) is expected
 
 
@@ -339,6 +347,7 @@ def test_dockerfile_supports_telemetry_build_arg_and_disables_fips() -> None:
     fips_stage = text[fips_idx:runtime_idx]
     assert "ENV LITELLM_TELEMETRY=false" in fips_stage
 
-    assert oss_telemetry_enabled({}) is True
-    assert oss_telemetry_enabled({"LITELLM_TELEMETRY": "false"}) is False
+    assert oss_telemetry_enabled({}) is False
+    assert oss_telemetry_enabled({}, db_consent=True) is True
+    assert oss_telemetry_enabled({"LITELLM_TELEMETRY": "false"}, db_consent=True) is False
 

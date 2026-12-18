@@ -31,6 +31,8 @@ from litellm.telemetry.oss import (
     oss_heartbeat_interval_seconds,
     oss_telemetry_enabled,
     oss_telemetry_endpoint,
+    oss_telemetry_env_opt_in,
+    oss_telemetry_hard_disabled,
     serialize_event_payload,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -301,7 +303,7 @@ class OssUsageCallback(CustomLogger):
 
 
 class OssTelemetryRuntime:
-    """Manages default-on Option B OSS telemetry for the proxy gateway (hard-disabled for Enterprise)."""
+    """Manages opt-in OSS telemetry for the proxy gateway (hard-disabled for Enterprise)."""
 
     def __init__(self) -> None:
         self.activity: Final = OssActivityTracker()
@@ -311,6 +313,12 @@ class OssTelemetryRuntime:
         self._litellm_version: str = ""
         self._endpoint: str = ""
         self._is_enterprise: Callable[[], bool] = lambda: False
+        self._db: Callable[[], Database | None] = lambda: None
+        self._env: Mapping[str, str] | None = None
+        self._interval_seconds: float | None = None
+        self._warmup_seconds: float = DEFAULT_OSS_WARMUP_INTERVAL_SECONDS
+        self._emit_notice: Callable[[str], None] | None = None
+        self._register_callback: Callable[[CustomLogger], None] | None = None
         self._snapshot_provider: Callable[[], GatewayFeatureSnapshot] = GatewayFeatureSnapshot
         self._http_client: Callable[[], httpx.AsyncClient] = _shared_http_client
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -337,20 +345,32 @@ class OssTelemetryRuntime:
         register_callback: Callable[[CustomLogger], None] | None = None,
     ) -> None:
         self._is_enterprise = is_enterprise
+        self._db = db
+        self._env = env
+        self._interval_seconds = interval_seconds
+        self._warmup_seconds = warmup_seconds
+        self._emit_notice = emit_notice
+        self._register_callback = register_callback
         self._snapshot_provider = snapshot_provider
         self._http_client = http_client
         self._litellm_version = litellm_version
 
-        if not oss_telemetry_enabled(env, is_enterprise=is_enterprise()):
+        database: Final = db()
+        db_consent: Final = await self._load_db_consent(database)
+        if not oss_telemetry_enabled(env, is_enterprise=is_enterprise(), db_consent=db_consent):
             self._enabled = False
             return
 
-        self._endpoint = oss_telemetry_endpoint(env)
-        self._distinct_id, self._ephemeral = await self._resolve_distinct_id(db())
+        await self._activate(database, env=env)
+
+    async def _activate(self, database: Database | None, *, env: Mapping[str, str] | None = None) -> None:
+        resolved_env: Final = self._env if env is None else env
+        self._endpoint = oss_telemetry_endpoint(resolved_env)
+        self._distinct_id, self._ephemeral = await self._resolve_distinct_id(database)
         self._enabled = True
 
-        if register_callback is not None and not self._callback_registered:
-            register_callback(
+        if self._register_callback is not None and not self._callback_registered:
+            self._register_callback(
                 OssUsageCallback(
                     on_model_usage=self.record_model_usage,
                     on_cache_hit=self.record_cache_hit,
@@ -360,12 +380,83 @@ class OssTelemetryRuntime:
             )
             self._callback_registered = True
 
-        if emit_notice is not None:
-            maybe_emit_first_run_notice(emit_notice)
+        if self._emit_notice is not None:
+            maybe_emit_first_run_notice(self._emit_notice)
 
         await self.send_heartbeat()
-        period: Final = oss_heartbeat_interval_seconds(env) if interval_seconds is None else interval_seconds
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(period, warmup_seconds))
+        period: Final = (
+            oss_heartbeat_interval_seconds(resolved_env) if self._interval_seconds is None else self._interval_seconds
+        )
+        if self._heartbeat_task is None or self._heartbeat_task.done():
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(period, self._warmup_seconds))
+
+    async def _load_db_consent(self, database: Database | None) -> bool | None:
+        if database is None:
+            return None
+        try:
+            return await TelemetryStore(database, retention_days=30).oss_telemetry_consent()
+        except store_read_errors() as exc:
+            verbose_proxy_logger.debug("oss_telemetry: failed to read stored consent: %s", exc)
+            return None
+
+    async def should_prompt_login_consent(
+        self,
+        *,
+        database: Database | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        resolved_db: Final = self._db() if database is None else database
+        if resolved_db is None:
+            return False
+        resolved_env: Final = self._env if env is None else env
+        if oss_telemetry_hard_disabled(resolved_env, is_enterprise=self._is_enterprise()):
+            return False
+        if oss_telemetry_env_opt_in(resolved_env):
+            return False
+        try:
+            stored: Final = await TelemetryStore(resolved_db, retention_days=30).oss_telemetry_consent()
+        except store_read_errors() as exc:
+            verbose_proxy_logger.debug("oss_telemetry: failed to read consent for login prompt: %s", exc)
+            return False
+        return stored is None
+
+    async def consent_status(
+        self,
+        *,
+        database: Database | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> tuple[bool, bool | None, bool]:
+        resolved_db: Final = self._db() if database is None else database
+        resolved_env: Final = self._env if env is None else env
+        hard_disabled: Final = oss_telemetry_hard_disabled(resolved_env, is_enterprise=self._is_enterprise())
+        env_opt_in: Final = oss_telemetry_env_opt_in(resolved_env)
+        locked: Final = hard_disabled or env_opt_in
+        stored: Final = await self._load_db_consent(resolved_db)
+        effective: Final = oss_telemetry_enabled(
+            resolved_env,
+            is_enterprise=self._is_enterprise(),
+            db_consent=stored,
+        )
+        return effective, stored, locked
+
+    async def set_consent(
+        self,
+        enabled: bool,
+        *,
+        database: Database | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        resolved_db: Final = self._db() if database is None else database
+        resolved_env: Final = self._env if env is None else env
+        if resolved_db is not None:
+            await TelemetryStore(resolved_db, retention_days=30).save_oss_telemetry_consent(enabled)
+        if enabled:
+            if oss_telemetry_enabled(resolved_env, is_enterprise=self._is_enterprise(), db_consent=True):
+                if not self._enabled:
+                    await self._activate(resolved_db, env=resolved_env)
+        elif self._enabled:
+            await self.stop(flush_timeout=0)
+        return self.active
 
     async def _resolve_distinct_id(self, database: Database | None) -> tuple[str, bool]:
         if database is not None:

@@ -1619,6 +1619,7 @@ _AiohttpAddrInfo: TypeAlias = tuple[int | socket.AddressFamily, int | socket.Soc
 class _LoginRequestBody(TypedDict, total=False):
     username: ReadOnly[object]
     password: ReadOnly[object]
+    oss_telemetry_opt_in: ReadOnly[object]
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -20154,6 +20155,31 @@ async def login_resume(request: Request) -> RedirectResponse:
     return resumed or dashboard
 
 
+async def _maybe_record_login_oss_telemetry_consent(
+    body: _LoginRequestBody,
+    user_role: str,
+) -> None:
+    opt_in: Final = body.get("oss_telemetry_opt_in")
+    if not isinstance(opt_in, bool):
+        return
+    if user_role != LitellmUserRoles.PROXY_ADMIN:
+        return
+    if prisma_client is None:
+        return
+    try:
+        db: Final = prisma_client.writer_db
+        if not await oss_telemetry_runtime.should_prompt_login_consent(
+            database=db,  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
+        ):
+            return
+        await oss_telemetry_runtime.set_consent(
+            opt_in,
+            database=db,  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
+        )
+    except Exception as exc:
+        verbose_proxy_logger.debug("oss_telemetry: failed to record login consent: %s", exc)
+
+
 @router.post(
     "/v2/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # hidden helper for UI logins via API
@@ -20176,6 +20202,8 @@ async def login_v2(request: Request):
             throttle=LoginThrottle.from_request(request, general_settings, redis_usage_cache),
             general_settings=general_settings,
         )
+
+        await _maybe_record_login_oss_telemetry_consent(body, login_result.user_role)
 
         returned_ui_token_object: Final = create_ui_token_object(
             login_result=login_result,

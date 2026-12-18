@@ -75,6 +75,33 @@ async def test_oss_runtime_never_sends_when_enterprise_is_enabled() -> None:
             db=lambda: None,
             snapshot_provider=GatewayFeatureSnapshot,
             http_client=lambda: client,
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
+            interval_seconds=3600.0,
+        )
+        runtime.record_request("/chat/completions", handled_by_rust=False)
+        await runtime.stop()
+    finally:
+        await client.aclose()
+
+    assert runtime.active is False
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_defaults_off_when_consent_is_unset() -> None:
+    captured: list[dict[str, object]] = []
+    client = _capturing_client(captured)
+    runtime = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: None,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
             env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
             interval_seconds=3600.0,
         )
@@ -85,6 +112,93 @@ async def test_oss_runtime_never_sends_when_enterprise_is_enabled() -> None:
 
     assert runtime.active is False
     assert captured == []
+
+
+class _FakeConfigDatabase:
+    def __init__(self) -> None:
+        self.rows: dict[str, object] = {}
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        param_name = str(args[0])
+        if "ON CONFLICT (param_name) DO NOTHING" in query:
+            self.rows.setdefault(param_name, args[1])
+            return 1
+        self.rows[param_name] = json.loads(str(args[1]))
+        return 1
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        param_name = str(args[0])
+        if param_name not in self.rows:
+            return []
+        if "AS value" in query:
+            return [{"value": str(self.rows[param_name])}]
+        return [{"param_value": self.rows[param_name]}]
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_login_consent_prompt_and_live_toggle() -> None:
+    captured: Final[list[dict[str, object]]] = []
+    client: Final = _capturing_client(captured)
+    db: Final = _FakeConfigDatabase()
+    runtime: Final = OssTelemetryRuntime()
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: db,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+        )
+        assert runtime.active is False
+        assert await runtime.should_prompt_login_consent() is True
+        assert await runtime.consent_status() == (False, None, False)
+
+        # Persisting opt-in starts runtime live and permanently suppresses login prompt
+        assert await runtime.set_consent(True) is True
+        assert runtime.active is True
+        assert await runtime.should_prompt_login_consent() is False
+        assert await runtime.consent_status() == (True, True, False)
+        assert len(captured) == 1
+        assert captured[0]["event"] == "deployment_heartbeat"
+
+        # Persisting opt-out stops runtime live and keeps login prompt suppressed
+        assert await runtime.set_consent(False) is False
+        assert runtime.active is False
+        assert await runtime.should_prompt_login_consent() is False
+        assert await runtime.consent_status() == (False, False, False)
+    finally:
+        await runtime.stop()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oss_runtime_prompt_hidden_when_enterprise_or_env_locked() -> None:
+    db: Final = _FakeConfigDatabase()
+    ent_runtime: Final = OssTelemetryRuntime()
+    await ent_runtime.start(
+        litellm_version="1.115.0",
+        is_enterprise=lambda: True,
+        db=lambda: db,
+        snapshot_provider=GatewayFeatureSnapshot,
+        env={},
+        interval_seconds=3600.0,
+    )
+    assert await ent_runtime.should_prompt_login_consent() is False
+    assert await ent_runtime.consent_status() == (False, None, True)
+
+    dnt_runtime: Final = OssTelemetryRuntime()
+    await dnt_runtime.start(
+        litellm_version="1.115.0",
+        is_enterprise=lambda: False,
+        db=lambda: db,
+        snapshot_provider=GatewayFeatureSnapshot,
+        env={"DO_NOT_TRACK": "1"},
+        interval_seconds=3600.0,
+    )
+    assert await dnt_runtime.should_prompt_login_consent() is False
+    assert await dnt_runtime.consent_status() == (False, None, True)
 
 
 @pytest.mark.asyncio
@@ -99,7 +213,10 @@ async def test_oss_runtime_sends_heartbeat_and_first_request_milestone_once() ->
             db=lambda: None,
             snapshot_provider=lambda: GatewayFeatureSnapshot(has_db=False, rust_router_enabled=True),
             http_client=lambda: client,
-            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
             interval_seconds=3600.0,
         )
         runtime.record_request("/chat/completions", handled_by_rust=True)
@@ -143,7 +260,10 @@ async def test_oss_runtime_usage_callback_records_provider_model_and_cache() -> 
             db=lambda: None,
             snapshot_provider=lambda: GatewayFeatureSnapshot(callback_types=("otel_v2",)),
             http_client=lambda: client,
-            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
             interval_seconds=3600.0,
             register_callback=registered.append,
         )
@@ -210,7 +330,10 @@ async def test_oss_runtime_heartbeat_failure_does_not_abort_start_or_loop() -> N
             db=lambda: None,
             snapshot_provider=_flaky_snapshot,
             http_client=lambda: client,
-            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
             interval_seconds=3600.0,
         )
         await runtime.send_heartbeat()
@@ -234,7 +357,10 @@ async def test_oss_runtime_flushes_activity_on_graceful_shutdown() -> None:
             db=lambda: None,
             snapshot_provider=GatewayFeatureSnapshot,
             http_client=lambda: client,
-            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
             interval_seconds=21_600.0,
             warmup_seconds=900.0,
         )
@@ -264,7 +390,10 @@ async def test_oss_runtime_sends_early_warmup_heartbeat_before_steady_interval()
             db=lambda: None,
             snapshot_provider=GatewayFeatureSnapshot,
             http_client=lambda: client,
-            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            env={
+                "LITELLM_TELEMETRY": "true",
+                "LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events",
+            },
             interval_seconds=60.0,
             warmup_seconds=0.01,
         )
