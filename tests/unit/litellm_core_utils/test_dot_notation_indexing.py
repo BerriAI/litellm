@@ -180,7 +180,8 @@ class TestDeleteNestedValue:
         path: Final = "config\\.v1.optional"
         assert get_nested_value(payload, path) == 1
         assert get_nested_value(delete_nested_value(payload, path), path) is None
-        assert delete_nested_values(payload, [path, "plain.optional"]) == {"config.v1": {"keep": 2}, "plain": {"keep": 4}}
+        expected: Final = {"config.v1": {"keep": 2}, "plain": {"keep": 4}}
+        assert delete_nested_values(payload, [path, "plain.optional"]) == expected
         assert payload == {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}
 
 
