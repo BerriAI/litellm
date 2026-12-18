@@ -15,7 +15,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Download, FileText, FileWarning, Trash2, TriangleAlert, Upload } from "lucide-react";
-import { userCreateCall, invitationCreateCall, getProxyUISettings, getUiPageUrl } from "./networking";
+import { userCreateCall, invitationCreateCall, getProxyUISettings, getUiPageUrl, getProxyBaseUrl } from "./networking";
+import { buildOnboardingUrl } from "./onboarding_link";
 import Papa from "papaparse";
 import { CheckCircleIcon, XCircleIcon, ExclamationIcon } from "@heroicons/react/outline";
 import { CopyToClipboard } from "react-copy-to-clipboard";
@@ -68,7 +69,6 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
   const [fileError, setFileError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uiSettings, setUISettings] = useState<UISettings | null>(null);
-  const [baseUrl, setBaseUrl] = useState("http://localhost:4000");
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const csvInputId = React.useId();
@@ -85,10 +85,6 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
     };
 
     if (!controlPlane) fetchUISettings();
-
-    // Set base URL
-    const base = new URL("/", window.location.href);
-    setBaseUrl(base.toString());
   }, [accessToken, controlPlane]);
 
   const downloadTemplate = () => {
@@ -324,6 +320,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
     setParsedData(updatedData);
 
     let anySuccessful = false;
+    const linkBase = { baseUrl: getProxyBaseUrl(), resetPassword: false };
 
     for (let index = 0; index < updatedData.length; index++) {
       if (!isSameSession()) break;
@@ -389,9 +386,10 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
             if (!controlPlane && !uiSettings?.SSO_ENABLED) {
               const invitationData = await invitationCreateCall(accessToken, user_id);
               invitationUrl = getUiPageUrl(
-                new URL(`/ui/onboarding?invitation_id=${invitationData.id}`, baseUrl).toString(),
+                buildOnboardingUrl({ ...linkBase, invitationId: invitationData.id, hasUserSetupSso: false }),
               );
-            } else if (!controlPlane) invitationUrl = new URL("/ui", baseUrl).toString();
+            } else if (!controlPlane)
+              invitationUrl = buildOnboardingUrl({ ...linkBase, invitationId: undefined, hasUserSetupSso: true });
             setParsedData((current) =>
               current.map((u, i) =>
                 i === index
