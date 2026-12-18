@@ -869,6 +869,18 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
             "sage",
             id="params-voice-follows-other-model",
         ),
+        pytest.param(
+            {"health_check_model": "dashscope/qwen3-tts-flash"},
+            {"model": "dashscope/*", "voice": "Puck"},
+            "Puck",
+            id="wildcard-serves-health-check-model",
+        ),
+        pytest.param(
+            {"health_check_model": "openai/gpt-4o-mini-tts"},
+            {"model": "dashscope/*", "voice": "Puck"},
+            "alloy",
+            id="deployment-voice-skipped-for-model-outside-wildcard",
+        ),
     ],
 )
 def test_audio_speech_probe_keeps_the_configured_voice(
