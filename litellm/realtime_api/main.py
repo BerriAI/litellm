@@ -55,6 +55,7 @@ from ..litellm_core_utils.credential_accessor import CredentialAccessor
 from ..litellm_core_utils.get_litellm_params import get_litellm_params
 from ..litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from ..litellm_core_utils.realtime_errors import realtime_error_event, websocket_close_reason
+from ..litellm_core_utils.realtime_guardrails import PRE_CALL_HOOK_METADATA_KEY, warn_of_guardrails_realtime_skips
 from ..litellm_core_utils.realtime_streaming import (
     TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE,
     client_sent_openai_beta_realtime_header,
@@ -185,6 +186,14 @@ def _build_litellm_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
 
 
 _GUARDRAIL_OPT_OUT_METADATA_KEYS: Final = ("user_api_key_metadata", "user_api_key_team_metadata")
+
+
+def _model_group(model: str, kwargs: Mapping[str, object]) -> str:
+    model_groups: Final = (
+        _OBJECT_MAPPING.validate_python(kwargs.get(field) or {}).get("model_group")
+        for field in ("litellm_metadata", "metadata")
+    )
+    return next((model_group for model_group in model_groups if isinstance(model_group, str)), model)
 
 
 def _query_params_with_provider_model(
@@ -1088,6 +1097,7 @@ async def _arealtime(
     realtime_mode: str = "realtime",
     live_attach: LiveAttach | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
+    pre_call_hook_metadata: Mapping[str, object] | None = None,
     **kwargs: object,
 ) -> None:
     """
@@ -1131,7 +1141,13 @@ async def _arealtime(
     )
 
     session_litellm_metadata: Final = (
-        _build_litellm_metadata(kwargs) if live_session_start is not None else dict(_session_litellm_metadata(kwargs))
+        _build_litellm_metadata(kwargs)
+        if live_session_start is not None
+        else {
+            "model_group": model,
+            **_session_litellm_metadata(kwargs),
+            **({PRE_CALL_HOOK_METADATA_KEY: pre_call_hook_metadata} if pre_call_hook_metadata is not None else {}),
+        }
     )
     translation_rejection: Final = (
         _translation_rejection(_custom_llm_provider, _WEBSOCKET_TRANSLATION_PROVIDERS, session_litellm_metadata)
@@ -1144,6 +1160,9 @@ async def _arealtime(
         )
         return
 
+    warn_of_guardrails_realtime_skips(
+        _model_group(model, kwargs), {"litellm_metadata": session_litellm_metadata}, litellm.callbacks
+    )
     deployment_params: Final = _OBJECT_MAPPING.validate_python(kwargs)
     if live_session_start is not None:
         await _alive_session(

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from litellm.caching.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
@@ -25,7 +26,9 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import CallTypes, UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks, LoggingOnlyScope, Mode
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
+    CallTypesLiteral,
     Choices,
     GenericGuardrailAPIInputs,
     GuardrailTracingDetail,
@@ -4748,3 +4751,36 @@ def test_responses_guardrail_messages_leave_out_a_resent_gemini_web_search() -> 
     )
 
     assert [message.get("content") for message in messages] == ["find a fruit tree", "thanks"]
+
+
+class _MessagesReplacingGuardrail(CustomGuardrail):
+    def __init__(self, replacement: list[AllMessageValues]) -> None:
+        super().__init__(guardrail_name="replacing-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.replacement = replacement
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> None:
+        data["messages"] = self.replacement
+
+
+@pytest.mark.asyncio
+async def test_messages_a_pre_call_hook_replaces_in_place_come_back_from_screening_as_they_do_on_chat() -> None:
+    replacement: Final[list[AllMessageValues]] = [{"role": "user", "content": "my code is [MASKED]"}]
+
+    screened: Final = await _MessagesReplacingGuardrail(replacement).async_pre_call_hook_on_messages(
+        request_data={}, messages=({"role": "user", "content": "my code is hunter2"},)
+    )
+
+    assert screened == tuple(replacement)
+
+
+@pytest.mark.asyncio
+async def test_a_system_message_a_pre_call_hook_adds_in_front_never_comes_back_as_screened_text() -> None:
+    masked: Final[AllMessageValues] = {"role": "user", "content": "my code is [MASKED]"}
+
+    screened: Final = await _MessagesReplacingGuardrail(
+        [{"role": "system", "content": "follow the safety policy"}, masked]
+    ).async_pre_call_hook_on_messages(request_data={}, messages=({"role": "user", "content": "my code is hunter2"},))
+
+    assert screened == (masked,)

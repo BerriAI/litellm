@@ -1,11 +1,12 @@
 import asyncio
 import functools
 import json
+import logging
 import os
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -16,11 +17,14 @@ import httpx
 import openai
 import pytest
 import respx
+from fastapi import Request
 from openai import AsyncOpenAI
+from pydantic import TypeAdapter
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.constants import REALTIME_SESSION_FAILURE_LOGGED_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -32,8 +36,12 @@ from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
 from litellm.llms.openai.workload_identity import _workload_identity_auth
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.models.credentials import CredentialItem
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.litellm_pre_call_utils import _apply_resolved_guardrails_to_metadata
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import ProxyLogging
 from litellm.realtime_api import main as realtime_main
 from litellm.realtime_api.main import with_resolved_session_model
 from litellm.types.guardrails import GuardrailEventHooks
@@ -2507,13 +2515,19 @@ class _RecordingClientWebSocket:
         self.close_code = code
 
 
+class _NativeLifecycleGuardrail(CustomGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+
 def _block_every_request_with_a_guardrail(
-    monkeypatch: pytest.MonkeyPatch, event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call
+    monkeypatch: pytest.MonkeyPatch,
+    event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+    guardrail_type: type[CustomGuardrail] = CustomGuardrail,
 ) -> None:
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [CustomGuardrail(guardrail_name="translation-blocker", event_hook=event_hook, default_on=True)],
+        [guardrail_type(guardrail_name="translation-blocker", event_hook=event_hook, default_on=True)],
     )
 
 
@@ -2600,11 +2614,15 @@ async def test_translation_http_routes_refuse_a_provider_other_than_openai_and_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_hook", (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call))
+@pytest.mark.parametrize(
+    "guardrail_type", (CustomGuardrail, _NativeLifecycleGuardrail), ids=("apply_guardrail", "native lifecycle")
+)
 async def test_translation_websocket_closes_1008_for_a_guarded_request_before_the_upstream_connect(
     monkeypatch: pytest.MonkeyPatch,
     event_hook: GuardrailEventHooks,
+    guardrail_type: type[CustomGuardrail],
 ) -> None:
-    _block_every_request_with_a_guardrail(monkeypatch, event_hook)
+    _block_every_request_with_a_guardrail(monkeypatch, event_hook, guardrail_type)
     websocket: Final = _RecordingClientWebSocket()
     connect: Final = _CapturingConnect()
 
@@ -2622,6 +2640,220 @@ async def test_translation_websocket_closes_1008_for_a_guarded_request_before_th
     assert [json.loads(event)["error"]["message"] for event in websocket.sent] == [
         TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
     ]
+
+
+@pytest.fixture
+def litellm_log(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            yield caplog
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "warnings_expected"),
+    (
+        pytest.param(GuardrailEventHooks.during_call, ("will not screen this session",), id="during_call only"),
+        pytest.param([GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call], (), id="pre_call and during_call"),
+        pytest.param(GuardrailEventHooks.pre_call, (), id="pre_call"),
+        pytest.param(GuardrailEventHooks.post_call, ("will not screen this session",), id="post_call only"),
+        pytest.param(
+            [GuardrailEventHooks.during_call, GuardrailEventHooks.post_call],
+            ("will not screen this session",),
+            id="during_call and post_call",
+        ),
+        pytest.param(
+            [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            ("will not check or change the model's replies",),
+            id="pre_call and post_call",
+        ),
+        pytest.param(
+            [GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.during_call],
+            (),
+            id="realtime_input_transcription and during_call",
+        ),
+    ),
+)
+async def test_a_realtime_session_warns_about_each_default_on_guardrail_step_it_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_log: pytest.LogCaptureFixture,
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
+    warnings_expected: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="moderation-during-call", event_hook=event_hook, default_on=True)],
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "voice-agent", "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"}}
+        ]
+    )
+
+    with patch("websockets.connect", _ConnectThatStopsAfterCapturingTheUrl()):
+        await router._arealtime(model="voice-agent", websocket=_ClosableGaClientWebSocket())
+
+    warnings: Final = [
+        record.getMessage()
+        for record in dict.fromkeys(litellm_log.records)
+        if "moderation-during-call" in record.getMessage()
+    ]
+    assert len(warnings) == len(warnings_expected), warnings
+    assert all(any(expected in warning for warning in warnings) for expected in warnings_expected), warnings
+    assert all(warning.startswith("[realtime guardrail] voice-agent:") for warning in warnings), warnings
+
+
+class _ModelRecordingHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="model-recording-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.models_seen: tuple[object, ...] = ()
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        self.models_seen = (*self.models_seen, data["model"])
+        return data
+
+
+class _ClientThatTypesOneMessage:
+    def __init__(self, text: str) -> None:
+        self.scope: Final = {"headers": ()}
+        self._events: Final = iter(
+            (
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+                    }
+                ),
+            )
+        )
+
+    async def receive_text(self) -> str:
+        event: Final = next(self._events, None)
+        return event if event is not None else await asyncio.get_running_loop().create_future()
+
+    async def send_text(self, data: str) -> None:
+        return None
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+
+class _BackendThatClosesOnceTheClientMessageArrives:
+    def __init__(self) -> None:
+        self._client_message_arrived: Final = asyncio.Event()
+
+    async def send(self, message: str) -> None:
+        if json.loads(message).get("type") == "conversation.item.create":
+            self._client_message_arrived.set()
+
+    async def recv(self) -> str:
+        await self._client_message_arrived.wait()
+        raise ConnectionClosed(None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("routed", "model_seen"),
+    [pytest.param(True, "voice-agent", id="routed model group"), pytest.param(False, "gpt-realtime", id="unrouted")],
+)
+async def test_a_pre_call_hook_on_a_realtime_turn_reads_the_sessions_model_as_a_chat_hook_does(
+    monkeypatch: pytest.MonkeyPatch, routed: bool, model_seen: str
+) -> None:
+    guardrail: Final = _ModelRecordingHookGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    websocket: Final = _ClientThatTypesOneMessage("hello")
+
+    with patch("websockets.connect", _CapturingConnect(_BackendThatClosesOnceTheClientMessageArrives())):
+        if routed:
+            await litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "voice-agent",
+                        "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"},
+                    }
+                ]
+            )._arealtime(model="voice-agent", websocket=websocket)
+        else:
+            await realtime_main._arealtime.__wrapped__(
+                model="openai/gpt-realtime",
+                websocket=websocket,
+                api_key="fake-key",
+                litellm_logging_obj=_realtime_websocket_logging(),
+            )
+
+    assert guardrail.models_seen == (model_seen,)
+
+
+_METADATA: Final = TypeAdapter(Mapping[str, object])
+
+
+class _MetadataRecordingHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="metadata-recording-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+        self.metadata_seen: tuple[Mapping[str, object], ...] = ()
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is True:
+            self.metadata_seen = (*self.metadata_seen, _METADATA.validate_python(data["metadata"]))
+        return data
+
+
+async def _proxy_prepared_request(
+    data: dict[str, object], route_type: Literal["acompletion", "_arealtime"], key: UserAPIKeyAuth
+) -> dict[str, object]:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = MagicMock(spec=Request)
+    request.headers = {}
+    prepared, _ = await ProxyBaseLLMRequestProcessing(data=data).common_processing_pre_call_logic(
+        request=request,
+        general_settings={},
+        user_api_key_dict=key,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=MagicMock(spec=ProxyConfig),
+        route_type=route_type,
+    )
+    return prepared
+
+
+@pytest.mark.asyncio
+async def test_a_pre_call_hook_on_a_realtime_turn_gets_the_metadata_a_chat_hook_gets_for_the_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _MetadataRecordingHookGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    key: Final = UserAPIKeyAuth(
+        api_key="hashed-session-key", user_id="intern", team_id="voice-team", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "voice-agent", "litellm_params": {"model": "openai/gpt-realtime", "api_key": "fake-key"}}]
+    )
+
+    await _proxy_prepared_request(
+        {"model": "voice-agent", "messages": [{"role": "user", "content": "hello"}]}, "acompletion", key
+    )
+    session: Final = await _proxy_prepared_request(
+        {"model": "voice-agent", "websocket": _ClientThatTypesOneMessage("hello"), "realtime_mode": "realtime"},
+        "_arealtime",
+        key,
+    )
+    with patch("websockets.connect", _CapturingConnect(_BackendThatClosesOnceTheClientMessageArrives())):
+        await router._arealtime(**{**session, "user_api_key_dict": key})
+
+    chat_metadata, _session_start_metadata, turn_metadata = guardrail.metadata_seen
+    key_fields: Final = {name: value for name, value in chat_metadata.items() if name.startswith("user_api_key_")}
+    assert {name: turn_metadata.get(name) for name in key_fields} == key_fields
+    assert chat_metadata.keys() <= turn_metadata.keys()
 
 
 @pytest.mark.asyncio
@@ -2681,39 +2913,6 @@ async def test_translation_websocket_refusal_logs_the_session_as_a_failure(monke
     ]
     assert TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE in str(recorder.failures[0])
     assert logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] is True
-
-
-class _NativeLifecycleGuardrail(CustomGuardrail):
-    use_native_lifecycle_hooks: ClassVar[bool] = True
-
-
-@pytest.mark.asyncio
-async def test_translation_websocket_opens_under_a_native_pre_call_guardrail(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [
-            _NativeLifecycleGuardrail(
-                guardrail_name="runner-skipped", event_hook=GuardrailEventHooks.pre_call, default_on=True
-            )
-        ],
-    )
-    websocket: Final = _RecordingClientWebSocket()
-    connect: Final = _CapturingConnect()
-
-    with patch("websockets.connect", connect):
-        await realtime_main._arealtime.__wrapped__(
-            model="openai/gpt-realtime-translate",
-            websocket=websocket,
-            api_key="fake-key",
-            realtime_mode="translation",
-            litellm_logging_obj=FakeLogging(),
-        )
-
-    assert connect.url == "wss://api.openai.com/v1/realtime/translations?model=gpt-realtime-translate"
-    assert all(TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE not in event for event in websocket.sent)
 
 
 @pytest.mark.asyncio

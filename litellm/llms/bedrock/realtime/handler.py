@@ -540,11 +540,11 @@ class BedrockRealtimeGuardrails:
         return self._failed
 
     async def _verdict(
-        self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks"
+        self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks", tool_call_id: str = ""
     ) -> RealtimeGuardrailVerdict | _GuardrailUnavailable:
         try:
             return await realtime_guardrail_verdict(
-                texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks()
+                texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks(), tool_call_id
             )
         except Exception as e:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a Bedrock failure
             verbose_proxy_logger.warning("Bedrock Realtime: a guardrail failed, ending the session: %s", e)
@@ -576,7 +576,8 @@ class BedrockRealtimeGuardrails:
         held: Final = json.dumps(client_event)
         client_ws.scope[BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY] = held  # rebind-ok: replayed on fallback
         role: Final = "tool" if isinstance(guarded_item, RealtimeToolOutput) else "user"
-        match await self._verdict(guarded_item.texts, role, GuardrailEventHooks.pre_call):
+        tool_call_id: Final = guarded_item.call_id if isinstance(guarded_item, RealtimeToolOutput) else ""
+        match await self._verdict(guarded_item.texts, role, GuardrailEventHooks.pre_call, tool_call_id):
             case None:
                 return _ClientEventRoute.FORWARD
             case RealtimeGuardrailRewrite(texts=texts):

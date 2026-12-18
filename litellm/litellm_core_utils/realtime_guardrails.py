@@ -3,21 +3,37 @@ from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.exceptions import ModifyResponseException
+from litellm.exceptions import APIConnectionError, ModifyResponseException, Timeout
+from litellm.litellm_core_utils.core_helpers import error_status_code
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionAssistantMessage,
+    ChatCompletionSystemMessage,
+    ChatCompletionToolMessage,
+    ChatCompletionUserMessage,
+)
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _DEFAULT_VIOLATION_MESSAGE: Final = "I'm sorry, that request was blocked by the content filter."
+_GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "I'm sorry, the content filter could not check that request, so it was blocked."
+_GUARDRAIL_SERVICE_FAILURES: Final = (httpx.HTTPError, APIConnectionError, Timeout)
 BLOCKED_TOOL_OUTPUT: Final = json.dumps({"error": "Tool output blocked by content policy"})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _TEXTS: Final = TypeAdapter(tuple[str, ...])
 _TYPED_TEXT_PART_TYPES: Final = frozenset({"input_text", "output_text", "text"})
+_SESSION_AUTH_KEY: Final = "user_api_key_dict"
+PRE_CALL_HOOK_METADATA_KEY: Final = "pre_call_hook_metadata"
+_TURN_HOOK_METADATA_KEY: Final = "_pre_call_hook_metadata"
+_TURN_ONLY_KEYS: Final = frozenset({_SESSION_AUTH_KEY, _TURN_HOOK_METADATA_KEY})
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +66,7 @@ class RealtimeMessageText:
 class RealtimeToolOutput:
     texts: tuple[str, ...]
     sanitized_event: str
+    call_id: str
 
 
 RealtimeGuardedItem: TypeAlias = RealtimeMessageText | RealtimeToolOutput
@@ -93,8 +110,11 @@ def _tool_output(client_event: Mapping[str, object], item: Mapping[str, object])
     text: Final = output if isinstance(output, str) else json.dumps(output)
     if not text:
         return None
+    call_id: Final[object] = item.get("call_id")
     sanitized_event: Final = json.dumps({**client_event, "item": {**item, "output": BLOCKED_TOOL_OUTPUT}})
-    return RealtimeToolOutput(texts=(text,), sanitized_event=sanitized_event)
+    return RealtimeToolOutput(
+        texts=(text,), sanitized_event=sanitized_event, call_id=call_id if isinstance(call_id, str) else ""
+    )
 
 
 def realtime_guarded_item(client_event: Mapping[str, object]) -> RealtimeGuardedItem | None:
@@ -138,7 +158,11 @@ def _violation_text(error: Exception) -> str:
 
 
 def _is_guardrail_block(error: Exception) -> bool:
-    return hasattr(error, "status_code") or isinstance(error, (ValueError, ModifyResponseException))
+    return (
+        hasattr(error, "status_code")
+        or error_status_code(error, default=0) != 0
+        or isinstance(error, (ValueError, ModifyResponseException))
+    )
 
 
 def _screened_texts(screened: object, texts: tuple[str, ...]) -> tuple[str, ...]:
@@ -150,43 +174,151 @@ def _screened_texts(screened: object, texts: tuple[str, ...]) -> tuple[str, ...]
     return returned if len(returned) == len(texts) else texts
 
 
-async def _guardrail_outcome(
-    guardrail: "CustomGuardrail", texts: tuple[str, ...], request_data: Mapping[str, object]
+def _chat_message(text: str, role: str, tool_call_id: str) -> AllMessageValues:
+    match role:
+        case "tool":
+            return ChatCompletionToolMessage(role="tool", content=text, tool_call_id=tool_call_id)
+        case "assistant":
+            return ChatCompletionAssistantMessage(role="assistant", content=text)
+        case "system":
+            return ChatCompletionSystemMessage(role="system", content=text)
+        case _:
+            return ChatCompletionUserMessage(role="user", content=text)
+
+
+def _session_auth(request_data: Mapping[str, object]) -> "UserAPIKeyAuth | None":
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+    auth: Final = request_data.get(_SESSION_AUTH_KEY)
+    return auth if isinstance(auth, UserAPIKeyAuth) else None
+
+
+def _block(guardrail: "CustomGuardrail", reason: str) -> RealtimeGuardrailBlock:
+    return RealtimeGuardrailBlock(
+        message=guardrail.realtime_violation_message or reason,
+        ends_session_on_violation=guardrail.on_violation == "end_session",
+        end_session_after_n_fails=guardrail.end_session_after_n_fails,
+    )
+
+
+def _guardrail_request_data(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    session_metadata: Final = _json_object(request_data.get("litellm_metadata"))
+    if session_metadata is None or PRE_CALL_HOOK_METADATA_KEY not in session_metadata:
+        return request_data
+    return {
+        **request_data,
+        "litellm_metadata": {
+            key: value for key, value in session_metadata.items() if key != PRE_CALL_HOOK_METADATA_KEY
+        },
+    }
+
+
+def _hook_metadata(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    session_metadata: Final = _json_object(request_data.get("litellm_metadata")) or {}
+    chat_metadata: Final = _json_object(session_metadata.get(PRE_CALL_HOOK_METADATA_KEY)) or {}
+    return {
+        **chat_metadata,
+        **{key: value for key, value in session_metadata.items() if key != PRE_CALL_HOOK_METADATA_KEY},
+    }
+
+
+async def _pre_call_hook_texts(
+    guardrail: "CustomGuardrail",
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    try:
-        screened: Final = await guardrail.apply_guardrail(
-            inputs={"texts": list(texts), "images": []},
-            request_data=dict(request_data),
-            input_type="request",
-        )
-    except Exception as error:
-        if not _is_guardrail_block(error):
-            verbose_logger.exception("[realtime guardrail] unexpected error in apply_guardrail: %s", error)
-            raise
-        return RealtimeGuardrailBlock(
-            message=guardrail.realtime_violation_message or _violation_text(error),
-            ends_session_on_violation=guardrail.on_violation == "end_session",
-            end_session_after_n_fails=guardrail.end_session_after_n_fails,
-        )
+    from litellm.integrations.custom_guardrail import is_advisory_message
+    from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
+
+    messages: Final = tuple(_chat_message(text, role, tool_call_id) for text in texts)
+    hook_metadata: Final = _json_object(request_data.get(_TURN_HOOK_METADATA_KEY)) or {}
+    screened: Final = await guardrail.async_pre_call_hook_on_messages(
+        request_data={
+            "model": hook_metadata.get("model_group"),
+            "metadata": dict(hook_metadata),
+            **{key: value for key, value in request_data.items() if key not in _TURN_ONLY_KEYS},
+            "stream": True,
+        },
+        messages=messages,
+        user_api_key_dict=_session_auth(request_data),
+    )
+    if any(is_advisory_message(message) for message in screened):
+        return _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
+    kept: Final = tuple(convert_content_list_to_str(message) for message in screened)
+    if len(kept) == len(texts):
+        return kept
+    return ("\n".join(kept),) if kept else _block(guardrail, _DEFAULT_VIOLATION_MESSAGE)
+
+
+async def _screened_by(
+    guardrail: "CustomGuardrail",
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
+) -> RealtimeGuardrailBlock | tuple[str, ...]:
+    if guardrail.use_native_lifecycle_hooks or not guardrail.uses_apply_guardrail_interface():
+        return await _pre_call_hook_texts(guardrail, texts, request_data, role, tool_call_id)
+    screened: Final = await guardrail.apply_guardrail(
+        inputs={"texts": list(texts), "images": []},
+        request_data={key: value for key, value in request_data.items() if key != _TURN_HOOK_METADATA_KEY},
+        input_type="request",
+    )
     return _screened_texts(screened, texts)
 
 
+async def _guardrail_outcome(
+    guardrail: "CustomGuardrail",
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
+) -> RealtimeGuardrailBlock | tuple[str, ...]:
+    try:
+        screened: Final = await _screened_by(guardrail, texts, request_data, role, tool_call_id)
+    except _GUARDRAIL_SERVICE_FAILURES as error:
+        verbose_logger.warning(
+            "[realtime guardrail] %s could not check the turn because its service call failed, so the turn is blocked: %s",
+            guardrail.guardrail_name,
+            error,
+        )
+        return _block(guardrail, _GUARDRAIL_UNAVAILABLE_MESSAGE)
+    except Exception as error:
+        if not _is_guardrail_block(error):
+            verbose_logger.exception("[realtime guardrail] unexpected error in %s: %s", guardrail.guardrail_name, error)
+            raise
+        return _block(guardrail, _violation_text(error))
+    return screened
+
+
 async def _screen(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
     if not guardrails:
         return texts
-    outcome: Final = await _guardrail_outcome(guardrails[0], texts, request_data)
+    outcome: Final = await _guardrail_outcome(guardrails[0], texts, request_data, role, tool_call_id)
     if isinstance(outcome, RealtimeGuardrailBlock):
         return outcome
-    return await _screen(guardrails[1:], outcome, request_data)
+    return await _screen(guardrails[1:], outcome, request_data, role, tool_call_id)
 
 
 async def _screened_until_block(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
 ) -> AsyncIterator[RealtimeGuardrailBlock | str]:
     for text in texts:
-        if isinstance(outcome := await _screen(guardrails, (text,), request_data), RealtimeGuardrailBlock):
+        if isinstance(
+            outcome := await _screen(guardrails, (text,), request_data, role, tool_call_id), RealtimeGuardrailBlock
+        ):
             yield outcome
             return
         for screened in outcome:
@@ -194,9 +326,15 @@ async def _screened_until_block(
 
 
 async def _screen_each(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    outcomes: Final = tuple([outcome async for outcome in _screened_until_block(guardrails, texts, request_data)])
+    outcomes: Final = tuple(
+        [outcome async for outcome in _screened_until_block(guardrails, texts, request_data, role, tool_call_id)]
+    )
     block: Final = next((outcome for outcome in outcomes if isinstance(outcome, RealtimeGuardrailBlock)), None)
     return block if block is not None else tuple(outcome for outcome in outcomes if isinstance(outcome, str))
 
@@ -209,13 +347,17 @@ def _joins(texts: tuple[str, ...]) -> tuple[str, ...]:
 
 
 async def _rewritten_parts(
-    guardrails: Sequence["CustomGuardrail"], texts: tuple[str, ...], request_data: Mapping[str, object]
+    guardrails: Sequence["CustomGuardrail"],
+    texts: tuple[str, ...],
+    request_data: Mapping[str, object],
+    role: str,
+    tool_call_id: str,
 ) -> RealtimeGuardrailBlock | tuple[str, ...]:
-    parts: Final = await _screen_each(guardrails, texts, request_data)
+    parts: Final = await _screen_each(guardrails, texts, request_data, role, tool_call_id)
     if isinstance(parts, RealtimeGuardrailBlock):
         return parts
     rejoined: Final = _joins(parts)
-    screened_rejoined: Final = await _screen_each(guardrails, rejoined, request_data)
+    screened_rejoined: Final = await _screen_each(guardrails, rejoined, request_data, role, tool_call_id)
     if isinstance(screened_rejoined, RealtimeGuardrailBlock):
         return screened_rejoined
     masked_join: Final = next((text for text, join in zip(screened_rejoined, rejoined) if text != join), None)
@@ -245,12 +387,65 @@ def realtime_runner_guardrail(
 ) -> "CustomGuardrail | None":
     from litellm.integrations.custom_guardrail import CustomGuardrail
 
-    if not isinstance(callback, CustomGuardrail) or callback.use_native_lifecycle_hooks:
+    if not isinstance(callback, CustomGuardrail):
         return None
     runs: Final = any(
         callback.should_run_guardrail(data=check_data, event_type=event_hook) for event_hook in event_hooks
     )
     return callback if runs else None
+
+
+def _guardrail_realtime_never_runs(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    screening_event_hooks: Final = (GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.pre_call)
+    unrun_event_hooks: Final = (GuardrailEventHooks.during_call, GuardrailEventHooks.post_call)
+    unrun: Final = realtime_runner_guardrail(callback, check_data, unrun_event_hooks)
+    if unrun is None or realtime_runner_guardrail(callback, check_data, screening_event_hooks) is not None:
+        return None
+    return unrun
+
+
+def _guardrail_post_call_never_runs(callback: object, check_data: Mapping[str, object]) -> "CustomGuardrail | None":
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    screening_event_hooks: Final = (GuardrailEventHooks.realtime_input_transcription, GuardrailEventHooks.pre_call)
+    if realtime_runner_guardrail(callback, check_data, screening_event_hooks) is None:
+        return None
+    return realtime_runner_guardrail(callback, check_data, (GuardrailEventHooks.post_call,))
+
+
+def _guardrail_names(guardrails: Iterable["CustomGuardrail | None"]) -> str:
+    return ", ".join(
+        guardrail.guardrail_name or type(guardrail).__name__ for guardrail in guardrails if guardrail is not None
+    )
+
+
+def warn_of_guardrails_realtime_skips(
+    model: str, request_data: Mapping[str, object], callbacks: Iterable[object]
+) -> None:
+    check_data: Final = {**request_data, "stream": True}
+    candidates: Final = tuple(callbacks)
+    never_screening: Final = _guardrail_names(
+        _guardrail_realtime_never_runs(callback, check_data) for callback in candidates
+    )
+    replies_unchecked: Final = _guardrail_names(
+        _guardrail_post_call_never_runs(callback, check_data) for callback in candidates
+    )
+    if never_screening:
+        verbose_logger.warning(
+            "[realtime guardrail] %s: realtime sessions never run during_call or post_call guardrails, "
+            "so %s will not screen this session",
+            model,
+            never_screening,
+        )
+    if replies_unchecked:
+        verbose_logger.warning(
+            "[realtime guardrail] %s: realtime sessions never run post_call guardrails, "
+            "so %s will not check or change the model's replies in this session",
+            model,
+            replies_unchecked,
+        )
 
 
 def realtime_screening_guardrails(
@@ -275,20 +470,27 @@ async def realtime_guardrail_verdict(
     request_data: Mapping[str, object],
     user_api_key_dict: object | None,
     callbacks: Iterable[object],
+    tool_call_id: str = "",
 ) -> RealtimeGuardrailVerdict:
-    check_data: Final = {**request_data, "transcript": " ".join(texts), "stream": True}
+    guardrail_data: Final = _guardrail_request_data(request_data)
+    check_data: Final = {**guardrail_data, "transcript": " ".join(texts), "stream": True}
     in_scope: Final = realtime_screening_guardrails(role, event_hooks, check_data, callbacks)
     guardrail_request_data: Final = {
-        **{key: _turn_copy(value) for key, value in request_data.items()},
-        "user_api_key_dict": user_api_key_dict,
+        **{key: _turn_copy(value) for key, value in guardrail_data.items()},
+        _SESSION_AUTH_KEY: user_api_key_dict,
+        _TURN_HOOK_METADATA_KEY: _hook_metadata(request_data),
     }
     joined: Final = _joins(texts)
-    screened: Final = await _screen_each(in_scope, joined, guardrail_request_data)
+    screened: Final = await _screen_each(in_scope, joined, guardrail_request_data, role, tool_call_id)
     if isinstance(screened, RealtimeGuardrailBlock):
         return screened
     if screened == joined:
         return None
-    rewritten: Final = screened if len(texts) < 2 else await _rewritten_parts(in_scope, texts, guardrail_request_data)
+    rewritten: Final = (
+        screened
+        if len(texts) < 2
+        else await _rewritten_parts(in_scope, texts, guardrail_request_data, role, tool_call_id)
+    )
     if isinstance(rewritten, RealtimeGuardrailBlock):
         return rewritten
     return None if rewritten == texts else RealtimeGuardrailRewrite(texts=rewritten)

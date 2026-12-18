@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.constants import (
     BEDROCK_REALTIME_SDK_SUPPORTED_RANGE,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
@@ -42,7 +43,9 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.realtime_api import main as realtime_main
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
+    CallTypesLiteral,
     GenericGuardrailAPIInputs,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
@@ -1896,6 +1899,26 @@ class CrashingGuardrail(BlockedWordGuardrail):
         raise RuntimeError("guardrail backend down")
 
 
+class HookMaskingGuardrail(CustomGuardrail):
+    def __init__(self, masked_word: str) -> None:
+        super().__init__(guardrail_name="hook_mask", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.masked_word = masked_word
+        self.seen_messages: list[list[AllMessageValues]] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        messages: Final = data["messages"]
+        assert isinstance(messages, list)
+        self.seen_messages.append(messages)
+        return {
+            **data,
+            "messages": [
+                {**message, "content": message["content"].replace(self.masked_word, "[MASKED]")} for message in messages
+            ],
+        }
+
+
 class TestBedrockRealtimeGuardrails:
     """Realtime guardrails must screen Nova Sonic sessions the way they screen OpenAI realtime sessions"""
 
@@ -1962,7 +1985,7 @@ class TestBedrockRealtimeGuardrails:
     async def _forward_client(
         self,
         messages: list[str],
-        guardrail: BlockedWordGuardrail,
+        guardrail: CustomGuardrail,
         client_ws_type: type[DisconnectingClientWS] | type[ConnectedClientWS] = DisconnectingClientWS,
     ) -> tuple[FakeBedrockStream, DisconnectingClientWS | ConnectedClientWS]:
         stream: Final = FakeBedrockStream()
@@ -2155,6 +2178,27 @@ class TestBedrockRealtimeGuardrails:
         assert [event["toolResult"]["content"] for event in events if "toolResult" in event] == [
             "my secret is [MASKED]"
         ]
+        assert client_ws.sent_to_client == []
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_masks_in_its_pre_call_hook_gets_the_tool_output_with_its_call_id(
+        self, stub_aws_models: None
+    ) -> None:
+        guardrail: Final = HookMaskingGuardrail("hunter2")
+        tool_output: Final = json.dumps(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": "tool_1", "output": self.BLOCKED_TEXT},
+            }
+        )
+
+        stream, client_ws = await self._forward_client([tool_output], guardrail)
+
+        events: Final = self._bedrock_events(stream)
+        assert [event["toolResult"]["content"] for event in events if "toolResult" in event] == [
+            "my secret is [MASKED]"
+        ]
+        assert guardrail.seen_messages == [[{"role": "tool", "content": self.BLOCKED_TEXT, "tool_call_id": "tool_1"}]]
         assert client_ws.sent_to_client == []
 
     @pytest.mark.asyncio

@@ -649,6 +649,28 @@ class GuardrailSetupError(Exception):
     pass
 
 
+class _AdvisoryMessage(dict[str, str]):
+    pass
+
+
+def is_advisory_message(message: Mapping[str, object]) -> bool:
+    return isinstance(message, _AdvisoryMessage)
+
+
+def _without_hook_added_messages(
+    scanned: tuple[AllMessageValues, ...], sent: Sequence[AllMessageValues]
+) -> tuple[AllMessageValues, ...]:
+    sent_ones: Final = tuple(message for message in scanned if any(message is original for original in sent))
+    if len(sent_ones) == len(sent):
+        return tuple(
+            message
+            for message in scanned
+            if is_advisory_message(message) or any(message is original for original in sent)
+        )
+    sent_roles: Final = frozenset(message["role"] for message in sent)
+    return tuple(message for message in scanned if is_advisory_message(message) or message["role"] in sent_roles)
+
+
 class CustomGuardrail(CustomLogger):
     mcp_block_behavior: Literal["tool_result", "raise"] | None = None
     # If True, during_call runs async_moderation_hook instead of the unified apply_guardrail path.
@@ -866,7 +888,7 @@ class CustomGuardrail(CustomLogger):
             land and degrade to blocking instead of silently letting the
             flagged request through unmodified.
         """
-        advisory_message: Final = {"role": "system", "content": message}
+        advisory_message: Final = _AdvisoryMessage(role="system", content=message)
         existing_messages: Final = data.get("messages")
         existing_input: Final = data.get("input")
         existing_instructions: Final = data.get("instructions")
@@ -1405,6 +1427,7 @@ class CustomGuardrail(CustomLogger):
         self,
         request_data: Mapping[str, object],
         messages: Sequence[AllMessageValues],
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.proxy.guardrails.exception_utils import (
             enrich_http_exception_with_guardrail_context,
@@ -1419,7 +1442,9 @@ class CustomGuardrail(CustomLogger):
         }
         try:
             result: Final = await target.async_pre_call_hook(
-                user_api_key_dict=_user_api_key_auth_from_request(scan_request),
+                user_api_key_dict=(
+                    _user_api_key_auth_from_request(scan_request) if user_api_key_dict is None else user_api_key_dict
+                ),
                 cache=dc,
                 data=scan_request,
                 call_type="acompletion",
@@ -1435,11 +1460,12 @@ class CustomGuardrail(CustomLogger):
         except Exception as e:
             enrich_http_exception_with_guardrail_context(e, self)
             raise
-        if result is None:
-            return tuple(messages)
-        if isinstance(result, dict):
-            scanned: Final = result.get("messages")
-            return tuple(scanned) if isinstance(scanned, list) else tuple(messages)
+        if result is None or isinstance(result, dict):
+            scanned: Final = (scan_request if result is None else result).get("messages")
+            scanned_messages: Final[tuple[AllMessageValues, ...]] = (
+                tuple(scanned) if isinstance(scanned, list) else tuple(messages)
+            )
+            return _without_hook_added_messages(scanned_messages, messages)
         if isinstance(result, str):
             rejection: Final = pre_call_rejection(result, self.guardrail_name)
             enrich_http_exception_with_guardrail_context(rejection, self)

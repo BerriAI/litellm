@@ -4103,9 +4103,12 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
-        messages_before_hooks: Final = _messages_beside_responses_input(
-            cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
-            route_type,
+        request_before_hooks: Final = cast("Mapping[str, object]", self.data)  # cast-ok: untyped JSON request body
+        messages_before_hooks: Final = _messages_beside_responses_input(request_before_hooks, route_type)
+        metadata_before_hooks: Final = (
+            {**_REQUEST_FIELDS.validate_python(request_before_hooks.get(metadata_variable_name) or {})}
+            if route_type == "_arealtime"
+            else None
         )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4153,6 +4156,8 @@ class ProxyBaseLLMRequestProcessing:
             customer_auth,
             llm_router,
         )
+        if metadata_before_hooks is not None:
+            self.data["pre_call_hook_metadata"] = metadata_before_hooks  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
 
         return self.data, logging_obj
 

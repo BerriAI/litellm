@@ -11,6 +11,7 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -48,6 +49,7 @@ from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, Re
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
+from litellm.types.llms.openai import AllMessageValues
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 
@@ -59,7 +61,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, Usage
+from litellm.types.utils import CallTypes, CallTypesLiteral, GenericGuardrailAPIInputs, Usage
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 
@@ -1106,12 +1108,31 @@ async def test_a_non_string_transcript_does_not_end_the_session(transcript: obje
     backend_ws.send.assert_not_called()
 
 
+def _native_lifecycle_transcription_guardrail() -> CustomGuardrail:
+    class _NativeLifecycleGuardrail(CustomGuardrail):
+        use_native_lifecycle_hooks = True
+
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            return inputs
+
+    return _NativeLifecycleGuardrail(
+        guardrail_name="test_native_guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transcript", [None, 123, ["a"]])
+@pytest.mark.parametrize(
+    "guardrail_factory",
+    [lambda: _transcription_guardrail(), _native_lifecycle_transcription_guardrail],
+    ids=["apply_guardrail", "native lifecycle"],
+)
 async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guardrail_would_screen_it(
-    transcript: object, monkeypatch: pytest.MonkeyPatch
+    transcript: object, guardrail_factory: Callable[[], CustomGuardrail], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
+    monkeypatch.setattr(litellm, "callbacks", [guardrail_factory()])
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
     client_ws.close = AsyncMock()
@@ -1246,20 +1267,6 @@ async def test_a_session_that_only_listens_to_a_call_sends_nothing_into_it_when_
     assert [json.loads(call.args[0])["type"] for call in backend_ws.send.call_args_list] == sent_into_the_call
 
 
-def _native_lifecycle_transcription_guardrail() -> CustomGuardrail:
-    class _NativeLifecycleGuardrail(CustomGuardrail):
-        use_native_lifecycle_hooks = True
-
-        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
-            return inputs
-
-    return _NativeLifecycleGuardrail(
-        guardrail_name="test_native_guard",
-        event_hook=GuardrailEventHooks.realtime_input_transcription,
-        default_on=True,
-    )
-
-
 def _tool_results_only_transcription_guardrail() -> CustomGuardrail:
     class _ToolResultsOnlyGuardrail(CustomGuardrail):
         scan_only_tool_results = True
@@ -1275,13 +1282,10 @@ def _tool_results_only_transcription_guardrail() -> CustomGuardrail:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "guardrail_factory", [_native_lifecycle_transcription_guardrail, _tool_results_only_transcription_guardrail]
-)
 async def test_a_non_string_transcript_keeps_the_session_when_no_guardrail_would_screen_the_users_turn(
-    guardrail_factory: Callable[[], CustomGuardrail], monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [guardrail_factory()])
+    monkeypatch.setattr(litellm, "callbacks", [_tool_results_only_transcription_guardrail()])
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
     transcript_event: Final = json.dumps(
@@ -2462,6 +2466,60 @@ async def test_realtime_function_call_output_guardrail_allows_clean_output(monke
         and json.loads(m).get("item", {}).get("type") == "function_call_output"
     ]
     assert len(forwarded) == 1, f"Clean function_call_output should be forwarded, got: {forwarded}"
+
+
+class _KeywordHookGuardrail(CustomGuardrail):
+    def __init__(self, keyword: str) -> None:
+        super().__init__(guardrail_name="keyword-hook", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.keyword = keyword
+        self.seen_messages: list[list[AllMessageValues]] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        messages: Final = data["messages"]
+        assert isinstance(messages, list)
+        self.seen_messages.append(messages)
+        if any(self.keyword in message["content"] for message in messages):
+            raise HTTPException(status_code=400, detail="blocked by keyword-hook")
+        return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("item", "hook_message"),
+    [
+        pytest.param(
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "email test@example.com"}]},
+            {"role": "user", "content": "email test@example.com"},
+            id="typed user text",
+        ),
+        pytest.param(
+            {"type": "function_call_output", "call_id": "call_123", "output": "email test@example.com"},
+            {"role": "tool", "content": "email test@example.com", "tool_call_id": "call_123"},
+            id="function_call_output",
+        ),
+    ],
+)
+async def test_a_guardrail_that_screens_only_in_its_pre_call_hook_keeps_client_text_from_the_model(
+    item: Mapping[str, object], hook_message: AllMessageValues, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = _KeywordHookGuardrail("test@example.com")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps({"type": "conversation.item.create", "item": item}), Exception("connection closed")]
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+
+    await RealTimeStreaming(client_ws, backend_ws, _mock_logging()).client_ack_messages()
+
+    sent_to_client: Final = [json.loads(call.args[0]) for call in client_ws.send_text.call_args_list]
+    assert [event["error"]["type"] for event in sent_to_client if event["type"] == "error"] == ["guardrail_violation"]
+    assert guardrail.seen_messages == [[hook_message]]
+    assert all("test@example.com" not in str(call.args) for call in backend_ws.send.call_args_list)
 
 
 @pytest.mark.asyncio
