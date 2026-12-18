@@ -2118,6 +2118,11 @@ async def _common_key_generation_helper(
             as_str_mapping(_as_object_dict(data_json).get("object_permission")) or {},
             grants,
             team_table,
+            owner_role=(
+                await _stored_user_role(prisma_client, data.user_id)
+                if data.team_id is None and litellm.personal_key_model_access_from_teams
+                else None
+            ),
         )
         if grants
         else None

@@ -66,6 +66,8 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
             "shared": {**archive, "server_id": _SHARED, "alias": "shared", "allow_all_keys": True},
         }
         config.write_text(_DEFAULTS.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
+        with issuer.lock:
+            issuer.clients.update(dict.fromkeys(("reader", "writer", "ordinary"), _ENV["TEST_MACHINE_SECRET"]))
         with owned_proxy(gateway, directory, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as active:
             yield active, peer, issuer
 
@@ -252,6 +254,14 @@ def test_profile_grant_respects_inherited_scope(inherited_scope: Gateway, person
         assert _row_counts(gateway) == before
         key: Final = scenario.key(**fields, object_permission=_permission(_SERVER, "default"))
         response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
+        assert response.status_code == 200, response.text
+
+
+def test_admin_personal_key_does_not_require_team_membership(inherited_scope: Gateway) -> None:
+    with inherited_scope.scenario() as scenario:
+        owner: Final = scenario.user(user_role="proxy_admin")
+        key: Final = scenario.key(user_id=owner, team_id=None, object_permission=_permission(_SERVER, "default"))
+        response: Final = call_tool(inherited_scope, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
         assert response.status_code == 200, response.text
 
 
