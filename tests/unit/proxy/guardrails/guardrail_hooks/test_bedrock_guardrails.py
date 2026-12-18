@@ -8980,3 +8980,30 @@ async def test_masking_on_a_responses_stream_rewrites_the_events_the_client_read
 
     assert "".join(event.delta for event in yielded[:-1]) == "Hello <NAME>"
     assert "Hello world" not in yielded[-1].model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", [CallTypes.embedding.value, CallTypes.aembedding.value])
+async def test_during_call_hook_scans_embedding_input_without_adding_chat_messages(call_type):
+    guardrail = BedrockGuardrail(
+        guardrail_name="bedrock-embedding",
+        guardrailIdentifier="gid",
+        guardrailVersion="1",
+        event_hook=GuardrailEventHooks.during_call,
+        default_on=True,
+    )
+    data = {"model": "text-embedding-3-small", "input": ["first", "second"]}
+
+    with patch.object(guardrail, "make_bedrock_api_request", new_callable=AsyncMock) as mock_api:
+        mock_api.return_value = MagicMock(action="NONE", output=[], outputs=[], assessments=[])
+        await guardrail.async_moderation_hook(
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u"),
+            call_type=call_type,
+        )
+
+    assert guardrail._message_texts(mock_api.call_args.kwargs["messages"]) == ("first", "second")
+    assert {key: value for key, value in data.items() if key in ("model", "input", "messages")} == {
+        "model": "text-embedding-3-small",
+        "input": ["first", "second"],
+    }
