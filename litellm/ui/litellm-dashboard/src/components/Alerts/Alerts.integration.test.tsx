@@ -67,6 +67,7 @@ const thresholds = {
 };
 let monitoring = {
   model_deprecations_enabled: true,
+  prompt_cache_alerts_enabled: false,
   enabled: true,
   alerts_used: 0,
   alert_limit: 5 as number | null,
@@ -145,6 +146,7 @@ describe("Alerts", () => {
     rejectMonitoring = false;
     monitoring = {
       model_deprecations_enabled: true,
+      prompt_cache_alerts_enabled: false,
       enabled: true,
       alerts_used: 0,
       alert_limit: 5,
@@ -479,6 +481,20 @@ describe("Alerts", () => {
     expect(await screen.findByRole("heading", { name: /Spend on Research agent/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark resolved" })).not.toBeInTheDocument();
+  });
+  it("turns prompt cache alerts on without touching the other switches", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<Alerts />);
+    await user.click(await screen.findByRole("button", { name: "Manage alerts" }));
+    const toggle = await screen.findByRole("switch", { name: "Prompt cache alerts" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(calls.filter((call) => call.method === "PATCH")).toEqual([
+      expect.objectContaining({ path: "/alerts/monitoring", body: { prompt_cache_alerts_enabled: true } }),
+    ]);
+    expect(screen.getByRole("switch", { name: "Model deprecations" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Performance monitoring" })).toBeChecked();
   });
   it("keeps notification opt-in separate from the model deprecation toggle", async () => {
     const user = userEvent.setup();
