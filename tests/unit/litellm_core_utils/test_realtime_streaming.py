@@ -3593,13 +3593,9 @@ def _sent_text_turn_refusal_then_closed_with(streaming: RealTimeStreaming, backe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("defer_setup", "audio_reaches_backend", "closed_with"),
-    ((False, True, None), (True, False, 1011)),
-    ids=["default_mode_session_continues", "deferred_setup_session_ends"],
-)
-async def test_a_text_turn_held_until_the_setup_on_a_live_translate_model_gets_the_refusal_as_an_error_event(
-    monkeypatch: pytest.MonkeyPatch, defer_setup: bool, audio_reaches_backend: bool, closed_with: int | None
+@pytest.mark.parametrize("defer_setup", (False, True), ids=["default_mode", "deferred_setup"])
+async def test_a_text_turn_held_until_the_setup_on_a_live_translate_model_gets_the_refusal_and_the_session_goes_on(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool
 ) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
@@ -3608,22 +3604,21 @@ async def test_a_text_turn_held_until_the_setup_on_a_live_translate_model_gets_t
         defer_setup=defer_setup,
     )
     streaming.websocket.close = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
 
     await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
 
-    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (
-        audio_reaches_backend,
-        [] if closed_with is None else [closed_with],
-    )
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
 
 
 @pytest.mark.asyncio
-async def test_a_text_turn_buffered_behind_audio_until_a_deferred_setup_completes_gets_the_refusal(
+async def test_a_text_turn_buffered_behind_audio_until_a_deferred_setup_completes_is_refused_and_audio_goes_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_TRANSLATE_SESSION_UPDATE, _AUDIO_APPEND, _TEXT_ITEM_CREATE, _RESPONSE_CREATE],
+        [_TRANSLATE_SESSION_UPDATE, _AUDIO_APPEND, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _AUDIO_APPEND],
         model="gemini-4-live-translate",
         defer_setup=True,
     )
@@ -3633,7 +3628,8 @@ async def test_a_text_turn_buffered_behind_audio_until_a_deferred_setup_complete
     await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
     await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
 
-    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [1011])
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
+    assert sum("realtimeInput" in json.loads(call.args[0]) for call in backend_ws.send.await_args_list) == 2
 
 
 @pytest.mark.asyncio

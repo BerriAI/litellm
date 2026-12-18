@@ -3683,6 +3683,7 @@ def test_session_update_forwards_translation_config_into_the_setup(
     ("translation_config", "param"),
     [
         ("ko", "session.translation_config"),
+        ({"target_language": "ko"}, "session.translation_config"),
         ({"target_language_code": ""}, "session.translation_config.target_language_code"),
         ({"targetLanguageCode": 7}, "session.translation_config.target_language_code"),
         (
@@ -3720,6 +3721,7 @@ def test_session_update_with_a_well_formed_translation_config_is_not_rejected(
     [
         ({"target_language_code": "", "echo_target_language": True}, {"echoTargetLanguage": True}),
         ({"target_language_code": "ko", "echo_target_language": "true"}, {"targetLanguageCode": "ko"}),
+        ({"target_language": "ko", "echo_target_language": True}, {"echoTargetLanguage": True}),
         ("ko", None),
     ],
 )
@@ -3759,6 +3761,7 @@ def test_live_translate_session_close_bills_every_usage_frame_once() -> None:
     assert flushed is not None
     input_tokens, _, input_audio_tokens, output_audio_tokens, _ = _billed_tokens(flushed)
     assert (input_tokens, input_audio_tokens, output_audio_tokens) == (200, 200, 200)
+    assert (flushed["response"]["status"], flushed["response"]["status_details"]) == ("completed", None)
     assert config.unbilled_response_on_session_close(_LIVE_TRANSLATE_MODEL) is None
 
 

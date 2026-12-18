@@ -21,7 +21,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError, new_event_id
+from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
@@ -179,6 +179,11 @@ class _TranslationGenerationConfig(TypedDict, total=False):
     translationConfig: ReadOnly[TranslationConfig]
 
 
+_TRANSLATION_CONFIG_KEYS: Final = frozenset(
+    ("target_language_code", "targetLanguageCode", "echo_target_language", "echoTargetLanguage")
+)
+
+
 def _translation_target(settings: Mapping[str, object]) -> object:
     return settings.get("target_language_code", settings.get("targetLanguageCode"))
 
@@ -199,6 +204,9 @@ def _malformed_translation_param(value: object) -> tuple[str, str] | None:
     settings: Final = as_str_mapping(value)
     if settings is None:
         return "session.translation_config", "an object"
+    unknown_key: Final = next((key for key in settings if key not in _TRANSLATION_CONFIG_KEYS), None)
+    if unknown_key is not None:
+        return "session.translation_config", f"only target_language_code and echo_target_language, not '{unknown_key}'"
     target: Final = _translation_target(settings)
     if target is not None and (not isinstance(target, str) or not target):
         return "session.translation_config.target_language_code", "a non-empty language code"
@@ -1107,7 +1115,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not text:
             return []
         if self._is_translation_live_model(model):
-            raise RealtimeTranscriptionProtocolError(
+            raise RealtimeClientEventRefusedError(
                 f"{model} translates speech and takes audio input only, so text conversation items are not supported"
             )
 
@@ -2034,8 +2042,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             current_response_id=response_id,
             current_conversation_id=None,
             output_items=None,
-            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
+            cancel_reason=self._session_close_cancel_reason(
+                cancelled_response_id, finished_translation=unbilled_translation and not unbilled_cancellation
+            ),
         )
+
+    @staticmethod
+    def _session_close_cancel_reason(
+        cancelled_response_id: str | None, *, finished_translation: bool
+    ) -> Literal["turn_detected", "client_cancelled"] | None:
+        if finished_translation:
+            return None
+        return "client_cancelled" if cancelled_response_id is None else "turn_detected"
 
     def transform_realtime_response(
         self,

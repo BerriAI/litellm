@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.realtime.transcription_protocol import (
     SESSION_UPDATE_EVENT_TYPES,
+    RealtimeClientEventRefusedError,
     RealtimeTranscriptionProtocolError,
 )
 from litellm.llms.base_llm.realtime.transformation import (
@@ -1387,7 +1388,7 @@ class RealTimeStreaming:
             return await self._send_to_backend(message)
         except RealtimeTranscriptionProtocolError as e:
             await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
-            if self._uses_deferred_backend_setup():
+            if self._uses_deferred_backend_setup() and not isinstance(e, RealtimeClientEventRefusedError):
                 await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
                 raise
             return False
