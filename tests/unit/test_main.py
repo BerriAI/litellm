@@ -20,9 +20,10 @@ from importlib import import_module
 from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import Final, Literal, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 import respx
@@ -2983,6 +2984,33 @@ def test_responses_bridge_preserves_reasoning_effort_with_drop_params(
 
     request_body: Final = json.loads(response_route.calls[0].request.content)
     assert request_body["reasoning"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("api_base", "env_base"),
+    [
+        ("https://gateway.example.com", "https://api.perplexity.ai"),
+        (None, "https://gateway.example.com"),
+    ],
+)
+def test_perplexity_namespaced_model_uses_chat_on_custom_gateway(
+    api_base: str | None, env_base: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setenv("PERPLEXITY_API_BASE", env_base)
+    model: Final = "vendor/model-missing-from-cost-map"
+    chat: Final = respx_mock.post("https://gateway.example.com/chat/completions").mock(
+        return_value=_mocked_openai_chat_response(model)
+    )
+
+    response: Final = litellm.completion(
+        model=f"perplexity/{model}",
+        messages=[{"role": "user", "content": "ping"}],
+        api_key="<API_KEY>",
+        api_base=api_base,
+    )
+
+    assert response.choices[0].message.content == "Hello from mocked response!"
+    assert json.loads(chat.calls[0].request.content)["model"] == model
 
 
 @pytest.mark.parametrize("agent_api_model", ["perplexity/sonar", "vendor/model-missing-from-cost-map"])
@@ -6982,6 +7010,66 @@ async def test_mock_completion_prices_azure_ai_router_deployment_with_custom_pri
 
     assert response._hidden_params["response_cost"] == pytest.approx(_expected_custom_price(response))
     assert response._hidden_params["custom_llm_provider"] == "azure_ai"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ("flex", "priority"))
+@pytest.mark.parametrize("priced_in", ("litellm_params", "model_info"))
+async def test_a_tier_price_on_the_deployment_bills_a_call_whose_logging_object_predates_routing(
+    tier: str, priced_in: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_rate: Final = 1e-06
+    tier_rate: Final = 0.0005
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-tiered",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": catalog_rate,
+            "output_cost_per_token": catalog_rate,
+            f"input_cost_per_token_{tier}": catalog_rate,
+            f"output_cost_per_token_{tier}": catalog_rate,
+        },
+    )
+    price: Final = {f"input_cost_per_token_{tier}": tier_rate}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/acme-tiered",
+                    "api_key": "fake-key",
+                    **(price if priced_in == "litellm_params" else {}),
+                },
+                "model_info": {"id": f"tiered-{tier}-{priced_in}", **(price if priced_in == "model_info" else {})},
+            }
+        ]
+    )
+    answer: Final = {**_openai_chat_answer().json(), "model": "acme-tiered", "service_tier": tier}
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="tiered",
+        messages=[{"role": "user", "content": "hi"}],
+        service_tier=tier,
+        litellm_call_id=f"call-{tier}-{priced_in}",
+    )
+
+    response: Final = await router.acompletion(
+        **request,
+        litellm_logging_obj=logging_obj,
+        client=AsyncOpenAI(
+            api_key="fake-key",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=answer))),
+        ),
+    )
+
+    usage: Final = response.usage
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        usage.prompt_tokens * tier_rate + usage.completion_tokens * catalog_rate
+    )
 
 
 @pytest.mark.parametrize(
@@ -16193,7 +16281,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     if custom_llm_provider == "azure_text":
         return "azure_text"
     if custom_llm_provider == "deepseek":
-        return "deepseek"
+        return "with_provider_config"
     if custom_llm_provider == "azure_ai":
         return "azure_ai"
     if (
@@ -16204,41 +16292,41 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     ):
         return "text_completion_openai"
     if custom_llm_provider == "fireworks_ai":
-        return "fireworks_ai"
+        return "with_provider_config"
     if custom_llm_provider == "together_ai":
-        return "together_ai"
+        return "with_provider_config"
     if custom_llm_provider == "heroku":
-        return "heroku"
+        return "with_provider_config"
     if custom_llm_provider == "ragflow":
-        return "ragflow"
+        return "with_provider_config"
     if custom_llm_provider == "scaledown":
-        return "scaledown"
+        return "with_provider_config"
     if custom_llm_provider == "xai":
-        return "xai"
+        return "with_provider_config"
     if custom_llm_provider == "groq":
-        return "groq"
+        return "with_provider_config"
     if custom_llm_provider == "opencode_go":
-        return "opencode_go"
+        return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
-        return "bedrock_mantle"
+        return "with_provider_config"
     if custom_llm_provider == "a2a":
-        return "a2a"
+        return "with_provider_config"
     if custom_llm_provider == "gigachat":
-        return "gigachat"
+        return "with_provider_config"
     if custom_llm_provider == "sap":
         return "sap"
     if custom_llm_provider == "aiohttp_openai":
         return "aiohttp_openai"
     if custom_llm_provider == "cometapi":
-        return "cometapi"
+        return "with_provider_config"
     if custom_llm_provider == "minimax":
-        return "minimax"
+        return "with_provider_config"
     if custom_llm_provider == "hosted_vllm":
-        return "hosted_vllm"
+        return "with_provider_config"
     if custom_llm_provider == "edenai":
-        return "edenai"
+        return "with_provider_config"
     if custom_llm_provider == "fal_ai":
-        return "fal_ai"
+        return "with_provider_config"
     if (
         model in litellm.open_ai_chat_completion_models
         and custom_llm_provider in (None, "openai")
@@ -16262,7 +16350,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
     ):
         return "custom_openai"
     if custom_llm_provider == "mistral":
-        return "mistral"
+        return "with_provider_config"
     if "replicate" in model or custom_llm_provider == "replicate" or model in litellm.replicate_models:
         return "replicate"
     if "clarifai" in model or custom_llm_provider == "clarifai" or model in litellm.clarifai_models:
@@ -16272,7 +16360,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
 
 def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str | None) -> str | None:
     if custom_llm_provider == "anthropic_text":
-        return "anthropic_text"
+        return "with_provider_config"
     if custom_llm_provider == "anthropic":
         return "anthropic"
     if custom_llm_provider == "anthropic_google_cloud":
@@ -16282,29 +16370,29 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider == "aleph_alpha":
         return "aleph_alpha"
     if custom_llm_provider == "cohere_chat" or custom_llm_provider == "cohere":
-        return "cohere_chat"
+        return "with_provider_config"
     if custom_llm_provider == "maritalk":
         return "maritalk"
     if custom_llm_provider == "amazon_nova":
         return "amazon_nova"
     if custom_llm_provider == "huggingface":
-        return "huggingface"
+        return "with_provider_config"
     if custom_llm_provider == "oci":
-        return "oci"
+        return "with_provider_config"
     if custom_llm_provider == "compactifai":
-        return "compactifai"
+        return "with_provider_config"
     if custom_llm_provider == "oobabooga":
         return "oobabooga"
     if custom_llm_provider == "databricks":
-        return "databricks"
+        return "with_provider_config"
     if custom_llm_provider == "datarobot":
-        return "datarobot"
+        return "with_provider_config"
     if custom_llm_provider == "openrouter":
-        return "openrouter"
+        return "with_provider_config"
     if custom_llm_provider == "nadir":
-        return "nadir"
+        return "with_provider_config"
     if custom_llm_provider == "vercel_ai_gateway":
-        return "vercel_ai_gateway"
+        return "with_provider_config"
     if custom_llm_provider == "palm":
         return "palm"
     if custom_llm_provider == "vertex_ai_beta" or custom_llm_provider == "gemini":
@@ -16318,7 +16406,7 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider == "text-completion-inception":
         return "text_completion_inception"
     if custom_llm_provider in ("sagemaker_chat", "sagemaker_nova"):
-        return "sagemaker_chat"
+        return "with_provider_config"
     if custom_llm_provider == "sagemaker":
         return "sagemaker"
     if custom_llm_provider == "bedrock":
@@ -16326,27 +16414,27 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider == "watsonx":
         return "watsonx"
     if custom_llm_provider == "watsonx_text":
-        return "watsonx_text"
+        return "with_provider_config"
     if custom_llm_provider == "vllm":
         return "vllm"
     if custom_llm_provider == "ollama":
-        return "ollama"
+        return "with_provider_config"
     if custom_llm_provider == "ollama_chat":
-        return "ollama_chat"
+        return "with_provider_config"
     if custom_llm_provider == "triton":
-        return "triton"
+        return "with_provider_config"
     if custom_llm_provider == "cloudflare":
-        return "cloudflare"
+        return "with_provider_config"
     if custom_llm_provider == "petals" or model in litellm.petals_models:
         return "petals"
     if custom_llm_provider == "snowflake" or model in litellm.snowflake_models:
         return "snowflake"
     if custom_llm_provider == "gradient_ai":
-        return "gradient_ai"
+        return "with_provider_config"
     if custom_llm_provider == "gdc":
         return "gdc"
     if custom_llm_provider == "bytez":
-        return "bytez"
+        return "with_provider_config"
     if custom_llm_provider == "lemonade":
         return "lemonade"
     if custom_llm_provider == "ovhcloud" or model in litellm.ovhcloud_models:
@@ -16356,13 +16444,13 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider in litellm._custom_providers:
         return "custom_providers"
     if custom_llm_provider == "langgraph":
-        return "langgraph"
+        return "with_provider_config"
     if custom_llm_provider == "microsoft_365_copilot":
         return "microsoft_365_copilot"
     if custom_llm_provider == "langflow":
-        return "langflow"
+        return "with_provider_config"
     if custom_llm_provider == "databricks_agent":
-        return "databricks_agent"
+        return "with_provider_config"
     return None
 
 
@@ -16420,3 +16508,423 @@ def test_completion_routes_split_every_provider_and_cost_map_model_the_way_the_i
         (reached, routed, None if routed is None else getattr(litellm_main, f"_complete_{routed}"))
         for reached, routed, _ in pairings
     }
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, (kwargs.get("api_key"), kwargs.get("original_response")))
+
+
+class _OciSignerThatSignsNothing:
+    def do_request_sign(self, request: object, enforce_content_headers: bool = True) -> None:
+        return None
+
+
+_PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST: Final[Mapping[str, Mapping[str, object]]] = {
+    "oci": {"oci_signer": _OciSignerThatSignsNothing(), "oci_compartment_id": "a-compartment"},
+    "sagemaker_chat": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
+    "sagemaker_nova": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
+}
+
+
+def _provider_params(model: str) -> Mapping[str, object]:
+    return _PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST.get(model.partition("/")[0], {})
+
+
+def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) -> tuple[tuple[object, object], ...]:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = httpx.MockTransport(lambda _: httpx.Response(500, json={"error": "upstream failed"}))
+    with pytest.raises((litellm.InternalServerError, litellm.ServiceUnavailableError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=api_key,
+            api_base="https://example.invalid",
+            client=HTTPHandler(client=httpx.Client(transport=upstream)),
+            num_retries=0,
+            **_provider_params(model),
+        )
+    return recorder.failures
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek/deepseek-chat",
+        "together_ai/some-model",
+        "heroku/some-model",
+        "ragflow/chat/abc/model",
+        "scaledown/compress",
+        "xai/grok-3",
+        "fireworks_ai/some-model",
+        "databricks/some-model",
+    ],
+)
+def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, '{"error":"upstream failed"}'),)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opencode_go/some-model",
+        "oci/some-model",
+        "datarobot/azure/gpt-4o",
+        "sagemaker_chat/some-endpoint",
+        "sagemaker_nova/some-endpoint",
+        "groq/some-model",
+        "mistral/some-model",
+        "minimax/some-model",
+        "compactifai/some-model",
+    ],
+)
+def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)
+
+
+def _sent_request(monkeypatch: pytest.MonkeyPatch, model: str, **call: object) -> httpx.Request:
+    sent: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    with pytest.raises((litellm.APIError, litellm.InternalServerError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            num_retries=0,
+            **call,
+        )
+    return sent[0]
+
+
+def _requests_per_client(
+    monkeypatch: pytest.MonkeyPatch, model: str, **call: object
+) -> tuple[tuple[httpx.Request, ...], tuple[httpx.Request, ...]]:
+    on_callers_client: Final[list[httpx.Request]] = []  # mutable-ok: filled by the caller's mock transport
+    on_default_client: Final[list[httpx.Request]] = []  # mutable-ok: filled by the default mock transport
+
+    def answer_caller(request: httpx.Request) -> httpx.Response:
+        on_callers_client.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    def answer_default(request: httpx.Request) -> httpx.Response:
+        on_default_client.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    monkeypatch.setattr(litellm, "sync_transport", httpx.MockTransport(answer_default), raising=False)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+
+    with pytest.raises((litellm.APIError, litellm.InternalServerError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_caller))),
+            **call,
+        )
+    return tuple(on_callers_client), tuple(on_default_client)
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("cohere/command-r", "http://cohere.invalid/v1/chat"),
+        ("cohere_chat/command-r", "http://cohere.invalid/v1/chat"),
+        ("anthropic_text/claude-2", "http://anthropic.invalid/v1/complete"),
+        ("triton/some-model", "http://triton.invalid/v2/models/some-model/infer"),
+        ("cloudflare/some-model", "http://cloudflare.invalid/run/"),
+        ("gradient_ai/some-model", "http://gradient.invalid/v1/chat/completions"),
+    ],
+)
+def test_calls_do_not_go_out_on_the_callers_client_for_providers_that_never_used_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str
+) -> None:
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_key="-".join(["caller", "key"]), api_base=api_base
+    )
+
+    assert (len(on_callers_client), [request.url.host for request in on_default_client]) == (
+        0,
+        [httpx.URL(api_base).host],
+    )
+
+
+@pytest.mark.parametrize("model", ["groq/some-model", "mistral/some-model", "huggingface/together/some-model"])
+def test_calls_go_out_on_the_callers_client(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_key="-".join(["caller", "key"]), api_base="http://provider.invalid/v1"
+    )
+
+    assert (len(on_callers_client), len(on_default_client)) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("model", "env_var", "header", "scheme"),
+    [
+        ("anthropic_text/claude-2", "ANTHROPIC_API_KEY", "x-api-key", ""),
+        ("huggingface/together/some-model", "HF_TOKEN", "authorization", "Bearer "),
+        ("huggingface/together/some-model", "HUGGINGFACE_API_KEY", "authorization", "Bearer "),
+        ("ollama_chat/llama3", "OLLAMA_API_KEY", "authorization", "Bearer "),
+    ],
+)
+def test_a_key_set_only_in_the_environment_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, model: str, env_var: str, header: str, scheme: str
+) -> None:
+    key: Final = "-".join(["env", "only", "key"])
+    for name in ("ANTHROPIC_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, key)
+
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_base="http://provider.invalid/v1"
+    )
+
+    assert [request.headers[header] for request in (*on_callers_client, *on_default_client)] == [f"{scheme}{key}"]
+
+
+_CHAT_COMPLETION: Final[Mapping[str, object]] = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "some-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _response_and_what_the_logger_saw(model: str) -> tuple[object, tuple[object, ...]]:
+    seen: Final[list[object]] = []  # mutable-ok: filled by the logger_fn below
+
+    def logger_fn(model_call_details: Mapping[str, object]) -> None:
+        seen.append(model_call_details.get("original_response"))
+
+    upstream: Final = httpx.MockTransport(lambda _: httpx.Response(200, json=dict(_CHAT_COMPLETION)))
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="-".join(["caller", "key"]),
+        api_base="https://example.invalid",
+        client=HTTPHandler(client=httpx.Client(transport=upstream)),
+        logger_fn=logger_fn,
+    )
+    return response, tuple(seen)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "cometapi/some-model",
+        "minimax/some-model",
+        "hosted_vllm/some-model",
+        "nadir/some-model",
+        "edenai/openai/some-model",
+        "openrouter/openai/some-model",
+    ],
+)
+def test_the_parsed_response_is_logged_for_providers_that_always_logged_it(model: str) -> None:
+    response, seen = _response_and_what_the_logger_saw(model)
+
+    assert [logged for logged in seen if logged is response] == [response]
+
+
+@pytest.mark.parametrize("model", ["groq/some-model", "mistral/some-model", "deepseek/some-model"])
+def test_the_parsed_response_is_not_logged_for_providers_that_never_logged_it(model: str) -> None:
+    response, seen = _response_and_what_the_logger_saw(model)
+
+    assert len(seen) > 0
+    assert [logged for logged in seen if logged is response] == []
+
+
+@pytest.mark.parametrize("provider", ["openai_like", "custom"])
+def test_an_ovhcloud_catalog_model_goes_to_ovhcloud_under_another_provider_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    key: Final = "-".join(["ovhcloud", "env", "key"])
+    monkeypatch.setenv("OVHCLOUD_API_KEY", key)
+    monkeypatch.delenv("OVHCLOUD_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "ovhcloud_models", {"ovhcloud/some-catalog-model"})
+
+    request: Final = _sent_request(monkeypatch, "ovhcloud/some-catalog-model", custom_llm_provider=provider)
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_groq_key_set_on_litellm_reaches_groq_at_the_env_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["groq", "module", "key"])
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GROQ_API_BASE", "https://groq.example.invalid/v1")
+    monkeypatch.setattr(litellm, "groq_key", key)
+
+    request: Final = _sent_request(monkeypatch, "groq/llama-3.1-8b-instant")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://groq.example.invalid/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_minimax_env_key_wins_over_the_global_litellm_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_key: Final = "-".join(["minimax", "env", "key"])
+    monkeypatch.setenv("MINIMAX_API_KEY", env_key)
+    monkeypatch.delenv("MINIMAX_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_key", "-".join(["global", "key"]))
+
+    request: Final = _sent_request(monkeypatch, "minimax/MiniMax-M2")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://api.minimax.io/v1/chat/completions",
+        f"Bearer {env_key}",
+    )
+
+
+def test_ollama_chat_global_api_base_wins_over_the_callers_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["ollama", "caller", "key"])
+    monkeypatch.setattr(litellm, "api_base", "https://global.example.invalid")
+
+    request: Final = _sent_request(
+        monkeypatch, "ollama_chat/llama3", api_base="https://caller.example.invalid", api_key=key
+    )
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://global.example.invalid/api/chat",
+        f"Bearer {key}",
+    )
+
+
+def test_openrouter_sends_its_attribution_headers_under_the_global_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OR_SITE_URL", raising=False)
+    monkeypatch.setenv("OR_APP_NAME", "my-app")
+    monkeypatch.setattr(litellm, "headers", {"X-Title": "from-global", "x-team": "sdk"})
+
+    request: Final = _sent_request(monkeypatch, "openrouter/openai/gpt-4o-mini", api_key="-".join(["or", "key"]))
+
+    assert (
+        str(request.url),
+        request.headers["http-referer"],
+        request.headers["x-title"],
+        request.headers["x-team"],
+    ) == ("https://openrouter.ai/api/v1/chat/completions", "https://litellm.ai", "from-global", "sdk")
+
+
+def test_mistral_falls_back_to_the_key_set_on_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["global", "only", "key"])
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_key", key)
+
+    request: Final = _sent_request(monkeypatch, "mistral/mistral-small-latest")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://api.mistral.ai/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_fal_ai_refuses_streaming_before_any_request_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    with pytest.raises(litellm.BadRequestError, match="do not support streaming"):
+        litellm.completion(
+            model="fal_ai/openai/gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="-".join(["fal", "key"]),
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            stream=True,
+            num_retries=0,
+        )
+
+    assert sent == []
+
+
+class _ConnectorThatRefusesEveryRequest(aiohttp.BaseConnector):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests_refused = 0
+
+    async def connect(self, req: object, traces: object, timeout: object) -> NoReturn:
+        self.requests_refused += 1
+        raise aiohttp.ClientConnectionError("no network in unit tests")
+
+
+async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.MonkeyPatch, model: str) -> int:
+    connector: Final = _ConnectorThatRefusesEveryRequest()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    async with aiohttp.ClientSession(connector=connector) as shared_session:
+        with pytest.raises(
+            (
+                litellm.APIConnectionError,
+                litellm.APIError,
+                litellm.InternalServerError,
+                litellm.ServiceUnavailableError,
+            )
+        ):
+            await litellm.acompletion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="-".join(["caller", "key"]),
+                api_base="http://192.0.2.1",
+                shared_session=shared_session,
+                num_retries=0,
+                **_provider_params(model),
+            )
+    return connector.requests_refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek/deepseek-chat",
+        "together_ai/some-model",
+        "opencode_go/some-model",
+        "groq/some-model",
+        "mistral/some-model",
+    ],
+)
+async def test_async_calls_send_the_request_on_the_callers_shared_session(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "oci/some-model",
+        "datarobot/azure/gpt-4o",
+        "sagemaker_chat/some-endpoint",
+        "sagemaker_nova/some-endpoint",
+        "huggingface/together/some-model",
+        "compactifai/some-model",
+        "databricks/some-model",
+    ],
+)
+async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_never_used_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
