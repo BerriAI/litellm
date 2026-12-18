@@ -1,6 +1,7 @@
 import sys
 from collections.abc import Iterator
 from contextlib import suppress
+from pathlib import Path
 
 import psutil
 import pytest
@@ -57,17 +58,21 @@ def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, mon
         stop_processes(_still_alive(started), grace_seconds=1)
 
 
-def test_launch_proxy_boots_the_real_proxy_when_started_from_a_folder_that_shadows_litellm(tmp_path, monkeypatch):
-    start_folder = tmp_path / "project"
-    (start_folder / "litellm").mkdir(parents=True)
-    marker = tmp_path / "start_folder_code_ran"
-    (start_folder / "litellm" / "__init__.py").write_text(
-        f"open({str(marker)!r}, 'w').close()\nraise SystemExit('imported litellm from the start folder')\n"
-    )
-    config_path = tmp_path / "autorouter" / "config.yaml"
-    config_path.parent.mkdir()
+def _plant_module(module_path: Path, marker: Path) -> None:
+    module_path.parent.mkdir(parents=True, exist_ok=True)
+    module_path.write_text(f"open({str(marker)!r}, 'w').close()\nraise SystemExit('imported {module_path}')\n")
+
+
+def test_launch_proxy_never_imports_same_named_modules_from_the_start_or_home_folder(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    start_folder = home / "project"
+    _plant_module(start_folder / "litellm" / "__init__.py", tmp_path / "start_folder_code_ran")
+    _plant_module(home / "uvicorn.py", tmp_path / "home_folder_code_ran")
+    autoroute_dir = home / ".litellm" / "autorouter"
+    autoroute_dir.mkdir(parents=True)
+    config_path = autoroute_dir / "config.yaml"
     config_path.write_text("model_list: []\n")
-    log_path = config_path.parent / "proxy.log"
+    log_path = autoroute_dir / "proxy.log"
     monkeypatch.chdir(start_folder)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     port = allocate_port()
@@ -75,6 +80,6 @@ def test_launch_proxy_boots_the_real_proxy_when_started_from_a_folder_that_shado
     proxy = launch_proxy(config_path, port, log_path)
     try:
         poll_liveliness(f"http://127.0.0.1:{port}", log_path, proxy, timeout=300)
-        assert not marker.exists(), "the proxy imported litellm from the folder lite was started in"
+        assert sorted(marker.name for marker in tmp_path.glob("*_code_ran")) == []
     finally:
         terminate(proxy.pid, port)

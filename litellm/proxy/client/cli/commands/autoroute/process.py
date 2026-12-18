@@ -67,8 +67,9 @@ def is_port_available(port: int) -> bool:
 
 
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
-    """Starts the proxy in the log's folder, never the caller's, since ``python -m`` puts the current folder first."""
-    working_dir: Final = log_path.parent
+    """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
+    ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside lite's folder."""
+    working_dir: Final = log_path.parent / "proxy"
     working_dir.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
