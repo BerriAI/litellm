@@ -278,7 +278,7 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
+    img_data: bytes | None = None
     if data.startswith(("http://", "https://")):
         try:
             client: Final = get_httpx_client()
@@ -293,10 +293,14 @@ def get_image_dimensions(
                     img_data = body
         except Exception:
             pass
+    else:
+        _header, separator, payload = data.partition(",")
+        try:
+            img_data = base64.b64decode(payload if separator else data)
+        except ValueError:
+            pass
     if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
+        return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
 
     return _image_dimensions_from_bytes(img_data)
 
