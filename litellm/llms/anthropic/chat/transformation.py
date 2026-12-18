@@ -3750,6 +3750,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
+        if self.custom_llm_provider == "claude_subscription":
+            _hidden_params["custom_llm_provider"] = self.custom_llm_provider
         model_response.hidden_params = _hidden_params
         return model_response
 

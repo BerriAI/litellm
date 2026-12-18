@@ -1,6 +1,9 @@
 import json
+import subprocess
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Final
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -8,7 +11,7 @@ import respx
 
 import litellm
 from litellm import Router
-from litellm.llms.claude_subscription import MESSAGES_URL
+from litellm.llms.claude_subscription import MESSAGES_URL, ClaudeCodeSubscriptionClient
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.router import RouterRateLimitError
@@ -56,6 +59,7 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         request: Final = upstream.calls.last.request
         assert response.choices[0].message.content == "pong"
         assert litellm.completion_cost(completion_response=response, custom_llm_provider="claude_subscription") == 0
+        assert litellm.completion_cost(completion_response=response) == 0
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert "x-api-key" not in request.headers
         assert json.loads(request.content)["messages"] == [
@@ -130,13 +134,8 @@ def test_subscription_token_is_never_sent_to_a_custom_endpoint() -> None:
     assert not transport.calls
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_mode", (False, True))
-@pytest.mark.parametrize("failure_status", (401, 429, 503))
-async def test_router_fails_over_to_another_subscription_and_keeps_failed_account_in_cooldown(
-    failure_status: int, async_mode: bool, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
-) -> None:
-    router: Final = Router(
+def subscription_router() -> Router:
+    return Router(
         model_list=[
             {
                 "model_name": "subscriptions",
@@ -154,6 +153,15 @@ async def test_router_fails_over_to_another_subscription_and_keeps_failed_accoun
         cooldown_time=60,
         retry_after=0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", (False, True))
+@pytest.mark.parametrize("failure_status", (401, 429, 503))
+async def test_router_fails_over_to_another_subscription_and_keeps_failed_account_in_cooldown(
+    failure_status: int, async_mode: bool, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    router: Final = subscription_router()
 
     def serve(request: httpx.Request) -> httpx.Response:
         if request.headers.get("authorization") == f"Bearer {TOKEN}":
@@ -281,6 +289,9 @@ async def test_subscription_stream_emits_text_and_finish_reason(
     chunks: Final = tuple([chunk async for chunk in stream])
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "pong"
     assert any(chunk.choices and chunk.choices[0].finish_reason == "stop" for chunk in chunks)
+    answer: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[{"role": "user", "content": "ping"}])
+    assert answer.usage.total_tokens == 12
+    assert litellm.completion_cost(completion_response=answer) == 0
 
 
 def test_subscription_tool_call_round_trip_preserves_history() -> None:
@@ -319,3 +330,86 @@ def test_subscription_tool_call_round_trip_preserves_history() -> None:
         assert json.loads(upstream.calls.last.request.content)["messages"][-1]["content"] == [
             {"type": "tool_result", "tool_use_id": tool.id, "content": "sunny"}
         ]
+
+
+def print_result(status: int) -> subprocess.CompletedProcess[bytes]:
+    payload: Final = {
+        "is_error": status != 200,
+        "result": "pong" if status == 200 else "private provider detail",
+        "api_error_status": status if status != 200 else None,
+        "usage": {"input_tokens": 4, "output_tokens": 2, "cache_read_input_tokens": 9},
+    }
+    return subprocess.CompletedProcess(["claude"], int(status != 200), stdout=json.dumps(payload).encode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", (401, 402, 403, 408, 429, 503))
+@pytest.mark.parametrize("async_mode", (False, True))
+async def test_local_client_switches_credentials_and_isolates_logins(
+    status: int, async_mode: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated-api-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.org")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-login")
+    client: Final = ClaudeCodeSubscriptionClient(tmp_path / "claude")
+    router: Final = subscription_router()
+    with patch("subprocess.run", side_effect=[print_result(status), print_result(200), print_result(200)]) as run:
+        for content in ("--help", "second prompt"):
+            answer: Final = (
+                await router.acompletion(
+                    model="subscriptions", client=client, messages=[{"role": "user", "content": content}]
+                )
+                if async_mode
+                else router.completion(
+                    model="subscriptions", client=client, messages=[{"role": "user", "content": content}]
+                )
+            )
+            assert answer.choices[0].message.content == "pong"
+            assert answer.usage.total_tokens == 15
+            assert litellm.completion_cost(completion_response=answer, custom_llm_provider="claude_subscription") == 0
+            assert litellm.completion_cost(completion_response=answer) == 0
+    assert [call.kwargs["env"]["CLAUDE_CODE_OAUTH_TOKEN"] for call in run.call_args_list] == [
+        TOKEN,
+        OTHER_TOKEN,
+        OTHER_TOKEN,
+    ]
+    assert [call.kwargs["input"] for call in run.call_args_list] == [b"--help", b"--help", b"second prompt"]
+    for call in run.call_args_list:
+        assert "ANTHROPIC_API_KEY" not in call.kwargs["env"]
+        assert "ANTHROPIC_BASE_URL" not in call.kwargs["env"]
+        assert not Path(call.kwargs["cwd"]).exists()
+        assert not {TOKEN, OTHER_TOKEN, "--help", "second prompt"}.intersection(call.args[0])
+        assert call.args[0][call.args[0].index("--tools") + 1] == ""
+
+
+@pytest.mark.parametrize("status", (400, 401, 402, 408, 429, 503))
+def test_local_client_does_not_echo_private_errors(status: int, tmp_path: Path) -> None:
+    expected: Final = {
+        400: litellm.BadRequestError,
+        401: litellm.AuthenticationError,
+        402: litellm.PaymentRequiredError,
+        408: litellm.Timeout,
+        429: litellm.RateLimitError,
+        503: litellm.ServiceUnavailableError,
+    }
+    with patch("subprocess.run", return_value=print_result(status)), pytest.raises(expected[status]) as caught:
+        litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            client=ClaudeCodeSubscriptionClient(tmp_path / "claude"),
+            api_key=TOKEN,
+            messages=[{"role": "user", "content": "hello"}],
+        )
+    assert "private provider detail" not in str(caught.value)
+    assert TOKEN not in str(caught.value)
+
+
+def test_local_client_rejects_unsupported_options_before_starting(tmp_path: Path) -> None:
+    with patch("subprocess.run") as run, pytest.raises(litellm.BadRequestError, match="generation options"):
+        litellm.completion(
+            model=f"claude_subscription/{MODEL}",
+            client=ClaudeCodeSubscriptionClient(tmp_path / "claude"),
+            api_key=TOKEN,
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=2,
+        )
+    run.assert_not_called()

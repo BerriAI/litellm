@@ -3274,7 +3274,10 @@ def _complete_anthropic_text(
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    from litellm.llms.claude_subscription import subscription_url
+    from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
+
+    if ctx.custom_llm_provider == "claude_subscription" and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+        return ctx.client.completion(ctx)
 
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base

@@ -4,14 +4,17 @@ The `claude_subscription/` route authenticates with an existing Claude subscript
 
 Anthropic controls which subscriptions, clients, and models may use these credentials. Check its [authentication documentation](https://code.claude.com/docs/en/authentication) and [credential-use rules](https://code.claude.com/docs/en/legal-and-compliance). Use only your own credentials in a permitted environment. Do not offer Claude sign-in or proxy subscription access for other users. When all deployments fail, the Router can report that all deployments are in cooldown. This message alone does not establish why a request failed upstream
 
-## Router configuration
+## Python Router with the local Claude Code client
 
-This example shows how to configure the SDK. During live testing, direct SDK requests returned HTTP 429, including the same request sent directly to Anthropic. Use the [Claude Code example](#claude-code-through-the-gateway) for the client tested successfully
+For your own single-turn text prompts, install the official Claude Code CLI. Point the SDK at the trusted executable using an absolute path. This example uses Claude Code 2.1.305 and separate subscription tokens. The SDK starts a new process for each attempt with tools, skills and session persistence disabled. Each process has an empty working directory and a private configuration directory. The prompt goes to standard input
 
 ```python
 import os
+from pathlib import Path
 from litellm import Router
+from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient
 
+client = ClaudeCodeSubscriptionClient(Path.home() / ".local/bin/claude")
 router = Router(
     model_list=[
         {
@@ -38,17 +41,22 @@ router = Router(
 )
 
 response = router.completion(
+    client=client,
     model="claude-subscriptions",
     messages=[{"role": "user", "content": "Hello"}],
 )
 print(response.choices[0].message.content)
 ```
 
-The same model list can be used in a proxy YAML configuration, with token values such as `os.environ/CLAUDE_SUBSCRIPTION_PRIMARY`. Both OpenAI chat completions and Anthropic Messages requests use the existing Anthropic transformations, including streaming and tool calls. Existing Router retries and cooldowns move requests to the next configured deployment after authentication, quota, or transient upstream failures. Streaming follows the Router's existing replay settings. Set the retry count high enough to attempt the accounts you configure. Never configure a lower-priority API deployment unless you intend to allow API-billed fallback
+For async calls, use `await router.acompletion(..., client=client)`. The Python client accepts one plain user message per call and rejects streaming, tool calls, message history and generation options. Use the [Claude Code gateway](#claude-code-through-the-gateway) for interactive conversations, streaming and tools. A gateway request cannot opt in to local execution
 
-This route rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. It only sends its token to Anthropic's official HTTPS Messages endpoint. Ordinary `anthropic/` deployments retain their existing authentication and pricing behavior
+Without the client object, Chat Completions and native Messages use Anthropic HTTP directly. Plain OAuth requests returned HTTP 429 during testing, even when the official client succeeded. Do not depend on direct HTTP for subscription access. A failed HTTP request never launches a local process
 
-LiteLLM reports zero marginal cost for subscription tokens by default. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. A zero estimate on a response without billing headers cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
+The Router uses the same retry order and cooldowns for both paths. The local client reports authentication failures, quota limits and upstream server errors using the status returned by Claude Code. Set the retry count high enough to attempt the accounts you configure. Keep metered deployments and fallbacks out of the group for subscription-only routing
+
+This route rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. The HTTP route pins the destination to Anthropic’s HTTPS Messages endpoint. The local client supplies only the selected deployment’s token through `CLAUDE_CODE_OAUTH_TOKEN` to the executable you trust. Ordinary `anthropic/` deployments retain their existing authentication and pricing behavior
+
+LiteLLM reports zero marginal cost for subscription tokens by default. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. The local CLI does not provide billing headers. A zero estimate cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
 
 ## Add Model
 
