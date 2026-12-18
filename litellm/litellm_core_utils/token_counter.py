@@ -437,7 +437,6 @@ _TILE_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
 _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
     {
         "gpt-6-astra": 1.2,
-        "gpt-6-luna": 1.2,
         "gpt-5.6-sol": 1.2,
         "gpt-5.6-terra": 1.2,
         "gpt-5.6-luna": 1.2,
@@ -532,23 +531,14 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
 def _patch_image_limits(model: str, detail: str) -> tuple[int, int | None] | None:
     if model in ("gpt-5.2", "gpt-4.1-mini"):
         return None if detail == "original" else (2048, 6144)
-    original_default: Final = model in (
-        "gpt-6-astra",
-        "gpt-6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-    )
+    original_default: Final = model in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5")
     effective_detail: Final = ("original" if original_default else "high") if detail == "auto" else detail
     if effective_detail == "low":
         return (2048, 6144) if model in ("gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano") else (512, None)
     if effective_detail == "high":
         return (65_535 if model == "gpt-6-astra" else 2048, 2500)
     return (
-        (65_535, None)
-        if model in ("gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
-        else (6000, 10_000)
+        (65_535, None) if model in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna") else (6000, 10_000)
     )
 
 
@@ -683,14 +673,20 @@ def _provider_image_family(model: str) -> str | None:
     return _anthropic_image_family(model) or _cohere_embed_image_family(model)
 
 
+def _canonical_openai_image_model(model: str) -> str | None:
+    provider_model: Final = _image_policy_model_name(model)
+    if provider_model is None:
+        return None
+    family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
+    return litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
+
+
 def _image_model_family(model: str) -> str | None:
     if model.startswith("voyage/"):
         return "voyage"
-    provider_model: Final = _image_policy_model_name(model)
-    if provider_model is None:
+    canonical: Final = _canonical_openai_image_model(model)
+    if canonical is None:
         return _provider_image_family(model)
-    family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
-    canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
     return (
         canonical
         if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
@@ -705,7 +701,13 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
+_ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES: Final = MappingProxyType({"gpt-6-luna": (65_535, None, 1.2)})
+
+
 def original_detail_image_policy(model: str) -> tuple[int, int | None, float] | None:
+    original_only: Final = _ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES.get(_canonical_openai_image_model(model) or "")
+    if original_only is not None:
+        return original_only
     family: Final = _image_model_family(model)
     multiplier: Final = None if family is None else _PATCH_IMAGE_MULTIPLIERS.get(family)
     limits: Final = None if family is None else _patch_image_limits(family, "original")
