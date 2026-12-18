@@ -5,6 +5,7 @@
   "ignore": ["src/lib/http/schema.d.ts"],
   "ignoreDependencies": [
     "openapi-typescript",
+    "html-to-image",
     "@headlessui/tailwindcss",
     "@tailwindcss/forms",
     "tailwindcss",
