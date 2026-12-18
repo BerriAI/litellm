@@ -16,7 +16,7 @@ CHECKED: Final = (
     "proxy/hooks/prompt_injection_detection.py",
     "proxy/guardrails/guardrail_hooks/pangea/pangea.py",
     "llms/topaz/image_variations/transformation.py",
-    "cost/shared/utils.py",
+    "cost/shared/token_cost.py",
     "cost/chat/providers/vertex_ai.py",
 )
 

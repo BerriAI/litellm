@@ -255,13 +255,18 @@ def request_body_kind(content_type: str) -> RequestBodyKind:
 def form_labelled_body_error(request: Request, error: Exception) -> Exception:
     """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
     ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
-    return json_route_form_error(request) or error
+    if not is_form_content_type(_request_content_type(request)):
+        return error
+    return _json_required_error()
 
 
 def json_route_form_error(request: Request) -> ProxyException | None:
-    content_type: Final = _request_content_type(request)
-    if request_body_kind(content_type) != "form" or _is_unparsed_form_label(content_type):
+    if request_body_kind(_request_content_type(request)) != "form":
         return None
+    return _json_required_error()
+
+
+def _json_required_error() -> ProxyException:
     return ProxyException(
         message="Send the request body as JSON with the header 'Content-Type: application/json'",
         type="invalid_request_error",
