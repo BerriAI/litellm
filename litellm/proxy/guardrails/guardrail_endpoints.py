@@ -19,6 +19,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     GuardrailSetupError,
@@ -2648,6 +2649,20 @@ async def _run_guardrail(
     )
 
 
+async def _run_guardrail_answering_blocks(
+    active_guardrail: CustomGuardrail,
+    request: ApplyGuardrailRequest,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
+    input_type: Literal["request", "response"],
+) -> GenericGuardrailAPIInputs:
+    try:
+        return await _run_guardrail(active_guardrail, request, request_data, input_type)
+    except ModifyResponseException as block:
+        if getattr(active_guardrail, "disable_exception_on_block", False) is not True:
+            raise
+        return {"texts": [block.message]}
+
+
 def _record_verdict_for_logging(
     request_data: dict[str, object],  # mutable-ok: the logging bridge takes the request dict itself
     data: dict[str, object],  # mutable-ok: the logged request receives the guardrail's verdict
@@ -2782,7 +2797,9 @@ async def apply_guardrail(
         request_data: Final = dict(response_handler.prepare_request_data(request))
         input_type: Final = response_handler.resolve_input_type(request, active_guardrail)
         try:
-            guardrailed_inputs: Final = await _run_guardrail(active_guardrail, request, request_data, input_type)
+            guardrailed_inputs: Final = await _run_guardrail_answering_blocks(
+                active_guardrail, request, request_data, input_type
+            )
         finally:
             _record_verdict_for_logging(request_data, data, litellm_logging_obj)
         response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)

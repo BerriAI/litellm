@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
     dispatches_url_model,
     numeric_form_fields,
+    read_json_route_body,
     resolve_inference_model,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
@@ -196,7 +197,7 @@ async def image_generation(
     data = {"litellm_call_id": litellm_call_id}
     try:
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await request.body()
+        body: Final = await read_json_route_body(request)
         data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data

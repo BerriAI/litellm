@@ -571,9 +571,11 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]
@@ -3788,6 +3790,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
@@ -4855,6 +4858,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"
