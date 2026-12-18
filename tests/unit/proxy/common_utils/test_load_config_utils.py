@@ -575,6 +575,28 @@ class TestLastGoodBucketConfig:
         assert list((await self._read(store))["litellm_settings"]) == ["callbacks", "guardrails"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "changed_models",
+        [
+            [{"model_name": "a-model", "litellm_params": {"max_retries": True}}, {"model_name": "b-model"}],
+            [{"model_name": "a-model", "litellm_params": {"max_retries": 1}}],
+        ],
+    )
+    async def test_a_runtime_read_that_changes_the_model_list_replaces_the_saved_copy(
+        self, monkeypatch, tmp_path, changed_models
+    ):
+        store = _store(tmp_path)
+        models = [{"model_name": "a-model", "litellm_params": {"max_retries": 1}}, {"model_name": "b-model"}]
+        loaded = {"model_list": models}
+        changed = {"model_list": changed_models}
+        save_last_good_bucket_config(store, FreshBucketConfig(loaded, read_started_ns=1))
+
+        save_synced_bucket_config(store, RunningBucketConfig(loaded), FreshBucketConfig(changed, read_started_ns=2))
+
+        self._serve(monkeypatch, {})
+        assert repr(await self._read(store)) == repr(changed)
+
+    @pytest.mark.asyncio
     async def test_a_config_with_a_date_key_is_saved_again_only_when_it_changes(self, monkeypatch, tmp_path):
         store = _store(tmp_path)
         loaded = yaml.safe_load("model_group_alias:\n  2026-01-01: dated-model\n")

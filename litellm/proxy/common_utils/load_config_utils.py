@@ -324,17 +324,11 @@ def _saved_config_files(store: LastGoodBucketConfigStore) -> tuple[str, ...]:
     return tuple(sorted((name for name in names if _SAVED_CONFIG_FILE.fullmatch(name)), reverse=True))
 
 
-def _as_saved(config: Mapping[str, object]) -> bytes | yaml.YAMLError:
-    try:
-        return yaml.safe_dump(dict(config), sort_keys=False).encode()
-    except yaml.YAMLError as e:
-        return e
-
-
 def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBucketConfig) -> None:
-    dumped: Final = _as_saved(read.config)
-    if isinstance(dumped, yaml.YAMLError):
-        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, dumped)
+    try:
+        dumped: Final = yaml.safe_dump(dict(read.config), sort_keys=False).encode()
+    except yaml.YAMLError as e:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
         return
     _write_encrypted(store, f"config-{read.read_started_ns:020d}.yaml", dumped)
     for older in _saved_config_files(store)[1:]:
@@ -347,7 +341,7 @@ def save_synced_bucket_config(
 ) -> None:
     if store is None:
         return
-    if _as_saved(synced.config) != _as_saved(running.config):
+    if repr(dict(synced.config)) != repr(dict(running.config)):
         save_last_good_bucket_config(store, synced)
 
 
