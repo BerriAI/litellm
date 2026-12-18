@@ -23,7 +23,7 @@ from litellm.a2a_protocol.litellm_completion_bridge.transformation import (
 )
 from litellm.a2a_protocol.providers.config_manager import A2AProviderConfigManager
 from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS, A2A_COMPLETION_BRIDGE_WORKING_MESSAGE
-from litellm.interactions.agents.utils import merge_agent_headers
+from litellm.interactions.agents.utils import merge_agent_headers, resolve_agent_secret_ref
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
@@ -65,7 +65,7 @@ def agent_completion_kwargs(litellm_params: Mapping[str, object]) -> Mapping[str
     """The agent's litellm_params that are valid litellm.acompletion kwargs (api_key, api_base, ...)."""
     return MappingProxyType(
         {
-            key: value
+            key: (resolve_agent_secret_ref(value) if key == "api_key" and isinstance(value, str) else value)
             for key, value in litellm_params.items()
             if key not in ("model", "custom_llm_provider") and key not in _AGENT_ONLY_PARAMS
         }
