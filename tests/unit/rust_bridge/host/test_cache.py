@@ -24,6 +24,7 @@ from litellm.rust_bridge.host.cache import (
     wrap_stream,
 )
 from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG, CACHED_STREAM_EVENTS_KEY, LiteLLMCacheType
+from litellm.types.utils import CallTypes
 
 
 def test_configured_cache_preserves_identity_and_observes_runtime_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -40,7 +41,7 @@ def test_configured_cache_preserves_identity_and_observes_runtime_replacement(mo
 
 
 _REQUEST: Final = {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]}
-_MESSAGES_ENDPOINT: Final = {CACHE_KEY_ENDPOINT_KWARG: "anthropic_messages"}
+_MESSAGES_ENDPOINT: Final = {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
 
 
 async def _stored(response: dict[str, object], store: Callable[..., None] = store_response) -> object:

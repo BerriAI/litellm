@@ -51,7 +51,7 @@ from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
-from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
+from litellm.types.utils import CallTypes, EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
 from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
@@ -1020,8 +1020,8 @@ class Cache:
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
             yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
-        if (endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG)) is not None:
-            yield f"endpoint: {endpoint}"
+        if isinstance(endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG), CallTypes):
+            yield f"endpoint: {endpoint.value}"
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)

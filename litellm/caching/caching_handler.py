@@ -732,9 +732,9 @@ class LLMCachingHandler:
     def _endpoint_key_kwargs(self, cache: "litellm.Cache") -> Mapping[str, object]:
         call_type: Final = self.original_function.__name__
         if call_type in _ANTHROPIC_MESSAGES_CALL_TYPES:
-            return {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages.value}
+            return {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
         if call_type in _RESPONSES_CALL_TYPES and cache.is_semantic_cache():
-            return {CACHE_KEY_ENDPOINT_KWARG: CallTypes.responses.value}
+            return {CACHE_KEY_ENDPOINT_KWARG: CallTypes.responses}
         return {CACHE_KEY_ENDPOINT_KWARG: None}
 
     def sync_get_cache(

@@ -44,6 +44,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.caching import (
+    CACHE_KEY_ENDPOINT_KWARG,
     DEFAULT_CACHING_SUPPORTED_CALL_TYPES,
     EMBEDDING_CACHE_FORMAT_VERSION,
     CachingSupportedCallTypes,
@@ -52,7 +53,7 @@ from litellm.types.caching import (
     SemanticCacheScope,
 )
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
-from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponse, Usage
+from litellm.types.utils import CallTypes, Embedding, EmbeddingResponse, ModelResponse, Usage
 
 _CACHING_TEST_MESSAGES: Final = [{"role": "user", "content": "who is ishaan 5222"}]
 
@@ -1648,6 +1649,16 @@ def test_response_cache_reuses_requests_across_top_level_parameter_order() -> No
 
     assert cache.get_cache(stream=True, max_tokens=40, temperature=0, messages=messages, model="model") == response
     assert cache.get_cache(stream=True, max_tokens=41, temperature=0, messages=messages, model="model") is None
+
+
+@pytest.mark.parametrize("sent_value", ["anthropic_messages", "responses", 7])
+def test_cache_key_ignores_an_endpoint_marker_sent_as_request_data(sent_value: object) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}]}
+    plain_key: Final = cache.get_cache_key(**request)
+
+    assert cache.get_cache_key(**request, **{CACHE_KEY_ENDPOINT_KWARG: sent_value}) == plain_key
+    assert cache.get_cache_key(**request, **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}) != plain_key
 
 
 _SCHEMA_PROPERTIES: Final = MappingProxyType({"first_name": {"type": "string"}, "last_name": {"type": "string"}})

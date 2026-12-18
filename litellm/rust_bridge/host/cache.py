@@ -48,7 +48,7 @@ def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     if isinstance(handler, LLMCachingHandler):
         return handler.known_cache_key_kwargs(kwargs)
-    return {} if "cache_key" in kwargs else {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages.value}
+    return {} if "cache_key" in kwargs else {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
 
 
 def store_response(
