@@ -2506,6 +2506,27 @@ async def test_bucket_config_reload_warns_once_about_an_unchanged_refused_upload
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_a_db_model_whose_id_a_refused_upload_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    assert proxy_config._add_deployment(db_models=[_db_model("db-luna", "luna-db")]) == 1
+    bucket.config = {
+        "model_list": [
+            *_LUNA_V1["model_list"],
+            {**_luna_entry("luna-db-from-file"), "model_info": {"id": "db-luna"}},
+            {"model_name": "luna-next", "litellm_params": {"model": "gpt-6-luna-next", "api_key": "fake-luna-key"}},
+        ]
+    }
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-fast", "luna-old", "luna-db"}
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_restores_the_environment_and_logs_one_error_when_the_rollback_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -3240,12 +3261,20 @@ async def test_bucket_config_reload_warns_that_a_router_redis_change_needs_a_res
         ({}, {"litellm_settings": {"drop_params": True}}),
         ({}, {"router_settings": {"redis_host": "luna-cache.internal", "redis_port": 6380}}),
         ({}, {"router_settings": {"content_policy_fallbacks": [{"luna-fast": ["luna-old"]}]}}),
+        ({}, {"general_settings": {"coordination_redis": {"host": "luna-coord.internal"}}}),
         (
             _LUNA_ORGS,
             {"model_list": [*_LUNA_ORGS["model_list"][:1], _luna_entry("luna-orgs", {"organization": ["org-a"]})]},
         ),
     ],
-    ids=["master-key", "litellm-setting", "router-redis", "content-policy-fallbacks", "organization-list"],
+    ids=[
+        "master-key",
+        "litellm-setting",
+        "router-redis",
+        "content-policy-fallbacks",
+        "coordination-redis",
+        "organization-list",
+    ],
 )
 async def test_bucket_config_reload_stops_warning_about_a_restart_once_the_running_value_is_back(
     monkeypatch: pytest.MonkeyPatch,

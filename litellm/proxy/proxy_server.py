@@ -5555,6 +5555,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "alerting_threshold",
         "background_health_check_model_groups",
         "background_health_checks",
+        "coordination_redis",
         "custom_auth",
         "custom_auth_settings",
         "custom_key_generate",
@@ -5811,6 +5812,11 @@ def _remove_deployments_outside(router: Router, served_ids: frozenset[str]) -> f
         if model_id not in served_ids:
             router.apply(ChangeSet(delete=[model_id]))
     return served_ids
+
+
+def _deployments_served_before(router: Router, model_ids: Iterable[str]) -> Mapping[str, Deployment]:
+    served: Final = ((model_id, router.registry().deployment(model_id)) for model_id in model_ids)
+    return MappingProxyType({model_id: deployment for model_id, deployment in served if deployment is not None})
 
 
 def _router_refusal(
@@ -9587,10 +9593,15 @@ class ProxyConfig:
         delete_ids: Final = tuple(
             model_id for model_id in previous if model_id not in upload.models and model_id not in restart_only_ids
         )
+        served_before: Final = _deployments_served_before(
+            llm_router, (model_id for model_id in upsert_ids if model_id not in previous)
+        )
         refusal: Final = _router_refusal(llm_router, upload, upsert_ids)
         if refusal is not None:
             litellm.credential_list[:] = credentials_before
-            rollback_failure: Final = self._roll_back_bucket_models(llm_router, previous, upload, upsert_ids)
+            rollback_failure: Final = self._roll_back_bucket_models(
+                llm_router, previous, upload, upsert_ids, served_before
+            )
             refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
             if rollback_failure is None:
                 self._log_refused_bucket_config_once(
@@ -9647,29 +9658,35 @@ class ProxyConfig:
         previous: Mapping[str, Mapping[str, object]],
         upload: _BucketConfigUpload,
         upsert_ids: tuple[str, ...],
+        served_before: Mapping[str, Deployment],
     ) -> tuple[Sequence[str], str] | None:
         restored: Final = tuple(model_id for model_id in upsert_ids if model_id in previous)
         added: Final = tuple(
             model_id
             for model_id in upsert_ids
-            if model_id not in previous and router.registry().has_deployment(model_id)
+            if model_id not in previous and model_id not in served_before and router.registry().has_deployment(model_id)
         )
-        if not restored and not added:
+        if not restored and not added and not served_before:
             return None
         try:
             router.apply(
                 ChangeSet(
-                    upsert=tuple(
-                        config_model_deployment(
-                            model_id, previous[model_id], config_file_path=self._config_models_file_path
-                        )
-                        for model_id in restored
+                    upsert=(
+                        *(
+                            config_model_deployment(
+                                model_id, previous[model_id], config_file_path=self._config_models_file_path
+                            )
+                            for model_id in restored
+                        ),
+                        *served_before.values(),
                     ),
                     delete=added,
                 )
             )
         except Exception as e:  # noqa: BLE001  # a failed rollback must still restore the environment
-            return sorted(_config_model_names(previous, restored) | _config_model_names(upload.models, added)), str(e)
+            return sorted(
+                _config_model_names(previous, restored) | _config_model_names(upload.models, (*added, *served_before))
+            ), str(e)
         return None
 
     def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
