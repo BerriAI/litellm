@@ -93,6 +93,75 @@ function SsoEnabledNotice() {
   );
 }
 
+function shouldShowOssTelemetryPrompt(
+  uiConfig: { oss_telemetry_consent_prompt?: boolean } | undefined,
+  selectedWorkerId: string | null,
+): boolean {
+  return Boolean(uiConfig?.oss_telemetry_consent_prompt) && !selectedWorkerId;
+}
+
+function buildLoginPayload(
+  values: LoginFormValues,
+  selectedWorker: boolean,
+  ossTelemetryOptIn: boolean | undefined,
+) {
+  return {
+    username: values.username,
+    password: values.password,
+    useV3: selectedWorker,
+    ...(ossTelemetryOptIn !== undefined ? { ossTelemetryOptIn } : {}),
+  };
+}
+
+function OssTelemetryConsentCheckbox({
+  visible,
+  checked,
+  disabled,
+  onCheckedChange,
+}: {
+  visible: boolean;
+  checked: boolean;
+  disabled: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const id = useId();
+  if (!visible) {
+    return null;
+  }
+  return (
+    <div className="flex items-start gap-2.5 rounded-md border border-border/60 bg-muted/40 p-3">
+      <Checkbox
+        id={id}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={(next) => onCheckedChange(Boolean(next))}
+        className="mt-0.5"
+      />
+      <div className="space-y-0.5 text-xs leading-relaxed">
+        <label htmlFor={id} className="cursor-pointer font-medium text-foreground">
+          {t("login.form.ossTelemetryConsent.label")}
+        </label>
+        <p className="text-muted-foreground">
+          <Trans
+            i18nKey="login.form.ossTelemetryConsent.description"
+            components={{
+              docs: (
+                <a
+                  href="https://docs.litellm.ai/docs/proxy/telemetry"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:text-foreground"
+                />
+              ),
+            }}
+          />
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function LoginPageContent() {
   const { t } = useTranslation();
   const [isLoading, setIsLoading] = useState(true);
@@ -102,7 +171,6 @@ function LoginPageContent() {
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [ossTelemetryOptIn, setOssTelemetryOptIn] = useState(true);
   const workerFieldId = useId();
-  const ossTelemetryConsentId = useId();
   const form = useZodForm(loginSchema, { defaultValues: { username: "", password: "" } });
 
   // Pre-select worker from URL param (e.g. /ui/login?worker=team-b)
@@ -175,20 +243,20 @@ function LoginPageContent() {
     setIsLoading(false);
   }, [isConfigLoading, uiConfig]);
 
-  const handleSubmit = ({ username, password }: LoginFormValues) => {
+  const showOssTelemetryPrompt = shouldShowOssTelemetryPrompt(uiConfig, selectedWorkerId);
+
+  const handleSubmit = (values: LoginFormValues) => {
     // If a worker is selected, point proxyBaseUrl at it before login
     const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
     if (selectedWorker) {
       switchToWorkerUrl(selectedWorker.url);
     }
 
-    const showOssTelemetryPrompt = Boolean(uiConfig?.oss_telemetry_consent_prompt) && !selectedWorker;
-    const loginPayload = {
-      username,
-      password,
-      useV3: !!selectedWorker,
-      ...(showOssTelemetryPrompt ? { ossTelemetryOptIn } : {}),
-    };
+    const loginPayload = buildLoginPayload(
+      values,
+      !!selectedWorker,
+      showOssTelemetryPrompt ? ossTelemetryOptIn : undefined,
+    );
 
     loginMutation.mutate(loginPayload, {
         onSuccess: (data) => {
@@ -343,37 +411,12 @@ function LoginPageContent() {
                     )}
                   </FormField>
 
-                  {uiConfig?.oss_telemetry_consent_prompt && !selectedWorkerId && (
-                    <div className="flex items-start gap-2.5 rounded-md border border-border/60 bg-muted/40 p-3">
-                      <Checkbox
-                        id={ossTelemetryConsentId}
-                        checked={ossTelemetryOptIn}
-                        disabled={isLoginLoading}
-                        onCheckedChange={(checked) => setOssTelemetryOptIn(Boolean(checked))}
-                        className="mt-0.5"
-                      />
-                      <div className="space-y-0.5 text-xs leading-relaxed">
-                        <label htmlFor={ossTelemetryConsentId} className="cursor-pointer font-medium text-foreground">
-                          {t("login.form.ossTelemetryConsent.label")}
-                        </label>
-                        <p className="text-muted-foreground">
-                          <Trans
-                            i18nKey="login.form.ossTelemetryConsent.description"
-                            components={{
-                              docs: (
-                                <a
-                                  href="https://docs.litellm.ai/docs/proxy/telemetry"
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="underline hover:text-foreground"
-                                />
-                              ),
-                            }}
-                          />
-                        </p>
-                      </div>
-                    </div>
-                  )}
+                  <OssTelemetryConsentCheckbox
+                    visible={showOssTelemetryPrompt}
+                    checked={ossTelemetryOptIn}
+                    disabled={isLoginLoading}
+                    onCheckedChange={setOssTelemetryOptIn}
+                  />
 
                   <Button type="submit" size="lg" disabled={isLoginLoading} className="w-full">
                     {isLoginLoading && (
