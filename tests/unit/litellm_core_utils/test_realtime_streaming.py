@@ -5716,6 +5716,49 @@ async def test_a_rejected_deferred_setup_reaches_the_client_as_one_error_then_a_
     assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
 
 
+class _TranscriptionConfigRefusingOneAudioFrame(_PassthroughRealtimeConfig):
+    def transform_realtime_request(
+        self, message: str, model: str, session_configuration_request: str | None = None
+    ) -> Sequence[str | bytes]:
+        if json.loads(message).get("audio") == "not-pcm16":
+            raise RealtimeTranscriptionProtocolError("requires pcm16 input audio")
+        return (message,)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_audio_frame_held_until_a_deferred_setup_ends_the_session_with_nothing_sent_after_the_close():
+    client_ws: Final = MagicMock()
+    client_ws.headers = {}
+    client_ws.receive_text = AsyncMock(
+        side_effect=[
+            json.dumps({"type": "input_audio_buffer.append", "audio": "not-pcm16"}),
+            json.dumps({"type": "input_audio_buffer.append", "audio": "AAE="}),
+            ConnectionClosed(None, None),
+        ]
+    )
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        MagicMock(send=AsyncMock()),
+        _mock_logging(),
+        provider_config=_TranscriptionConfigRefusingOneAudioFrame(),
+        model="chirp_3",
+    )
+    await streaming.client_ack_messages()
+    streaming.backend_ws.recv = AsyncMock(
+        side_effect=[json.dumps({"type": "session.created", "session": {"id": "sess_1"}}), ConnectionClosed(None, None)]
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [
+        json.loads(args[0])["type"] if name == "send_text" else kwargs["code"]
+        for name, args, kwargs in client_ws.mock_calls
+        if name in ("send_text", "close")
+    ] == ["error", 1011]
+
+
 @pytest.mark.asyncio
 async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_failed_not_the_upstream():
     client_ws: Final = _client_ws_that_never_sends()
@@ -8693,6 +8736,66 @@ async def test_a_cancelled_live_translation_is_done_before_the_next_translated_a
         "response.created",
     ], [event["type"] for event in after_cancel]
     assert after_cancel[3]["response"]["status"] == "cancelled", after_cancel[3]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_reaches_a_provider_that_cancels_upstream_while_a_transcript_guardrail_is_still_checking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail_checking: Final = asyncio.Event()
+    cancel_reached_the_provider: Final = asyncio.Event()
+
+    class _GuardrailStillChecking(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            guardrail_checking.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(cancel_reached_the_provider.wait(), timeout=1)
+            return inputs
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _GuardrailStillChecking(
+                guardrail_name="still_checking",
+                event_hook=GuardrailEventHooks.realtime_input_transcription,
+                default_on=True,
+            )
+        ],
+    )
+
+    async def provider_receives(message: str) -> None:
+        if json.loads(message)["type"] == "response.cancel":
+            cancel_reached_the_provider.set()
+
+    async def cancel_while_the_guardrail_checks() -> str:
+        await guardrail_checking.wait()
+        return json.dumps({"type": "response.cancel"})
+
+    async def hang_up() -> str:
+        raise ConnectionClosed(None, None)
+
+    backend_ws: Final = MagicMock(
+        recv=AsyncMock(
+            side_effect=[_make_transcript_event("what are the opening hours tomorrow"), ConnectionClosed(None, None)]
+        ),
+        send=AsyncMock(side_effect=provider_receives),
+    )
+    streaming: Final = RealTimeStreaming(
+        _client_ws_receiving(cancel_while_the_guardrail_checks, hang_up),
+        backend_ws,
+        _mock_logging(),
+        provider_config=_RefusingRealtimeConfig(None),
+    )
+
+    await asyncio.wait_for(
+        asyncio.gather(streaming.client_ack_messages(), streaming.backend_to_client_send_messages()), timeout=5
+    )
+
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.await_args_list] == [
+        "response.cancel",
+        "response.create",
+    ]
 
 
 @pytest.mark.asyncio

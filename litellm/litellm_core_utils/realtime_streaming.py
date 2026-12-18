@@ -1639,7 +1639,7 @@ class RealTimeStreaming:
         return event
 
     async def _send_event_to_client(self, event: object, event_str: str) -> bool:
-        if self._should_drop_event_from_client(event):
+        if self._client_closed or self._should_drop_event_from_client(event):
             return False
         fields: Final = as_str_mapping(event)
         if isinstance(fields, dict):
@@ -2062,11 +2062,12 @@ class RealTimeStreaming:
             await self._relay_transformed_response(returned_object)
 
     async def _cancelled_response_locally(self, message: str) -> bool:
-        if self.provider_config is None:
+        provider_config: Final = self.provider_config
+        if provider_config is None or not provider_config.cancels_responses_locally():
             return False
         requested_response_id: Final = _decode_json_object(message).get("response_id")
         async with self._response_relay_lock:
-            returned_object: Final = self.provider_config.cancel_response_locally(
+            returned_object: Final = provider_config.cancel_response_locally(
                 {
                     "session_configuration_request": self.session_configuration_request,
                     "current_output_item_id": self.current_output_item_id,

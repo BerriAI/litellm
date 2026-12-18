@@ -1539,6 +1539,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     def _holds_turn(self, turn_in_progress: bool, turn_cancelled: bool) -> bool:
         return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
 
+    def cancels_responses_locally(self) -> bool:
+        return True
+
     def cancel_response_locally(
         self,
         realtime_response_transform_input: RealtimeResponseTransformInput,
