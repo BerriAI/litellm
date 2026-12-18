@@ -2,6 +2,7 @@
 #    This tests litellm.token_counter.token_counter() function
 import asyncio
 import base64
+import contextlib
 import copy
 import importlib
 import io
@@ -17,6 +18,7 @@ from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
+from uuid import uuid4
 
 import anyio.to_thread
 import pytest
@@ -58,6 +60,10 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     openai_tokenizer_encoding,
     split_embedding_input_tokens,
+)
+from litellm.litellm_core_utils.token_counter import (
+    get_image_dimensions,
+    image_urls_sized_once_per_call,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -4304,6 +4310,74 @@ def test_cohere_image_embedding_batch_reserves_its_billed_image_tokens(backend: 
     images: Final = [_png_data_url(640, 640), _png_data_url(1000, 750)]
     _, media_tokens = split_embedding_input_tokens(images, lambda: (backend,))
     assert billed <= media_tokens <= billed + len(images)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "hosted_vllm/litellm-unmapped-text-embedder",
+        "openrouter/litellm-unmapped-text-embedder",
+        "litellm_proxy/litellm-unmapped-text-embedder",
+    ],
+)
+def test_a_data_uri_to_an_embedding_model_the_cost_map_lacks_counts_as_its_text_toward_usage_based_routing(
+    backend: str,
+) -> None:
+    data_uri: Final = _png_data_url(40, 40)
+    deployment: Final = {"litellm_params": {"model": backend}}
+
+    assert deployment_input_tokens(None, [data_uri], [deployment])(deployment) == token_counter_new(text=[data_uri])
+
+
+class _ImageDownloads:
+    def __init__(self, *outcomes: bytes | Exception) -> None:
+        self.outcomes: Final = iter(outcomes)
+        self.urls: Final[list[str]] = []
+
+    def safe_get(self, _client: object, url: str, **_kwargs: object) -> MagicMock:
+        self.urls.append(url)
+        outcome: Final = next(self.outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return MagicMock(headers={"Content-Length": str(len(outcome))}, read=MagicMock(return_value=outcome))
+
+
+def _png_bytes(width: int, height: int) -> bytes:
+    return base64.b64decode(_png_data_url(width, height).split(",", 1)[1])
+
+
+def test_an_image_url_is_downloaded_once_per_call_however_often_the_call_sizes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384), _png_bytes(256, 128))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        first_call: Final = [get_image_dimensions(url), get_image_dimensions(url)]
+        with image_urls_sized_once_per_call():
+            first_call_nested: Final = get_image_dimensions(url)
+    with image_urls_sized_once_per_call():
+        next_call: Final = get_image_dimensions(url)
+
+    assert (first_call, first_call_nested, next_call) == ([(512, 384), (512, 384)], (512, 384), (256, 128))
+    assert downloads.urls == [url, url]
+
+
+def test_an_image_url_whose_download_failed_is_downloaded_again_in_the_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with contextlib.suppress(ValueError):
+            get_image_dimensions(url)
+        retried: Final = get_image_dimensions(url)
+
+    assert retried == (512, 384)
+    assert downloads.urls == [url, url]
 
 
 def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:

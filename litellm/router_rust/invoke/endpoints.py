@@ -295,6 +295,13 @@ class Plan:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
 
+    def itpm_estimated(self, named: Mapping[str, object]) -> Mapping[str, object]:
+        return named if self.kind in ("text", "embedding") else {}
+
+    @property
+    def sizes_itpm_before_the_call(self) -> bool:
+        return self.kind in ("chat", "text", "embedding", "generic")
+
     def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""
@@ -1080,8 +1087,14 @@ def _attempt_call(
             )
             return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
+            kwargs.update(plan.itpm_estimated(named))
             update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
+                shaping,
+                deployment,
+                kwargs,
+                usage=core.router_usage,
+                splits_stream_timeout=plan.splits_stream_timeout,
+                produces_output_tokens=plan.kind != "embedding",
             )
             refused: Final = embedding_batch_refusal(plan, deployment, named.get("input"), kwargs, requested)
             if refused is not None:
