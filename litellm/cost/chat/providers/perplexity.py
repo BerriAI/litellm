@@ -6,14 +6,15 @@ Helper util for handling perplexity-specific cost calculation
 from datetime import datetime
 from typing import Final
 
-from litellm.cost.shared.utils import call_context
+from litellm.cost.shared.billed_usage import call_context, prices_for
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
-from litellm.rust_bridge._rust import RustPrices
-from litellm.types.utils import Usage
+from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
 
 
-def cost_per_token(model: str, usage: Usage, current_time: datetime | None = None) -> tuple[float, float]:
+def cost_per_token(
+    model: str, usage: Usage, current_time: datetime | None = None, row: ModelInfo | None = None
+) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
     The manual fallback swaps in the model's off_peak_pricing rates while one of its windows is open.
@@ -22,6 +23,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         - model: str, the model name without provider prefix
         - usage: LiteLLM Usage block, containing perplexity-specific usage information
         - current_time: the moment the request is billed at; defaults to now, UTC
+        - row: the prices to bill instead of the model's cost map row
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -42,7 +44,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
 
     ## FALLBACK: Calculate cost manually if Perplexity doesn't provide it
     ## GET MODEL INFO
-    model_info: Final = get_model_info(model=model, custom_llm_provider="perplexity")
+    model_info: Final = get_model_info(model=model, custom_llm_provider="perplexity") if row is None else row
 
     def _safe_float_cast(value: str | float | None | object, default: float = 0.0) -> float:
         """Safely cast a value to float with proper type handling for mypy."""
@@ -53,7 +55,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         except (ValueError, TypeError):
             return default
 
-    quote: Final = RustPrices(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
+    quote: Final = prices_for(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
     input_cost_per_token: Final = quote.input
     output_cost_per_token: Final = quote.output
 

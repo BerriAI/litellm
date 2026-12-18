@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { VectorStore } from "./types";
 import { vectorStoreListCall } from "../networking";
 import { MultiSelect } from "@/components/shared/MultiSelect";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import i18n from "@/i18n/i18n";
 interface VectorStoreSelectorProps {
   id?: string;
@@ -24,12 +26,15 @@ const VectorStoreSelector: React.FC<VectorStoreSelectorProps> = ({
   placeholder = i18n.t("vectorStoreSelector.placeholder"),
   disabled = false,
 }) => {
+  const { t } = useTranslation();
+  const unavailable = Boolean(useControlPlane());
+  const unavailableId = useId();
   const [vectorStores, setVectorStores] = useState<VectorStore[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     const fetchVectorStores = async () => {
-      if (!accessToken) return;
+      if (!accessToken || unavailable) return;
 
       setLoading(true);
       try {
@@ -45,25 +50,30 @@ const VectorStoreSelector: React.FC<VectorStoreSelectorProps> = ({
     };
 
     fetchVectorStores();
-  }, [accessToken]);
+  }, [accessToken, unavailable]);
 
   return (
     <div className="min-w-0">
       <MultiSelect
         id={id}
-        aria-describedby={describedBy}
+        aria-describedby={unavailable ? [describedBy, unavailableId].filter(Boolean).join(" ") : describedBy}
         placeholder={placeholder}
         onValueChange={onChange}
         value={value}
         loading={loading}
         className={className}
-        disabled={disabled}
+        disabled={disabled || unavailable}
         options={vectorStores.map((store) => ({
           label: `${store.vector_store_name || store.vector_store_id} (${store.vector_store_id})`,
           value: store.vector_store_id,
           description: store.vector_store_description || undefined,
         }))}
       />
+      {unavailable && (
+        <p id={unavailableId} className="text-sm text-muted-foreground">
+          {t("controlPlane.actionUnavailable")}
+        </p>
+      )}
     </div>
   );
 };
