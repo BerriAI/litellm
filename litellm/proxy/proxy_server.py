@@ -8489,10 +8489,9 @@ class ProxyConfig:
             proxy_logging_obj.alert_types = alert_types
             proxy_logging_obj.slack_alerting_instance.update_values(alert_types=alert_types, llm_router=llm_router)
 
-        webhook_url: Final = self.settings.get("alert_to_webhook_url")
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=webhook_url, llm_router=llm_router
+                alert_to_webhook_url=db_values["alert_to_webhook_url"], llm_router=llm_router
             )
 
         if "plugins" in db_values and self.settings.source("plugins") == "db":

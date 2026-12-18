@@ -1619,19 +1619,26 @@ def test_get_config_callbacks_returns_saved_webhook_env_references_instead_of_th
     from litellm.proxy._types import AlertType, LitellmUserRoles
 
     _install_callbacks_config(monkeypatch, mock_prisma)
-    resolved_webhook: Final = "https://chat.example.com/hooks/exceptions-from-env"
-    monkeypatch.setenv("TEST_EXCEPTIONS_WEBHOOK", resolved_webhook)
+    loaded_webhook: Final = "https://chat.example.com/hooks/exceptions-at-boot"
+    rotated_webhook: Final = "https://chat.example.com/hooks/exceptions-after-rotation"
+    stored_row: Final = {"alert_to_webhook_url": {"llm_exceptions": "os.environ/TEST_EXCEPTIONS_WEBHOOK"}}
+    booted: Final = ps.ProxyConfig()
+    booted.settings.apply_db_row("general_settings", stored_row)
+    booted.settings.apply_runtime_values({"alert_to_webhook_url": {"llm_exceptions": loaded_webhook}})
+    monkeypatch.setattr(ps, "general_settings", booted.settings)
     slack_alerting: Final = SlackAlerting(alerting=["slack"])
-    slack_alerting.update_values(alert_to_webhook_url={AlertType.llm_exceptions: "os.environ/TEST_EXCEPTIONS_WEBHOOK"})
     monkeypatch.setattr(ps.proxy_logging_obj, "slack_alerting_instance", slack_alerting)
+    monkeypatch.setenv("TEST_EXCEPTIONS_WEBHOOK", rotated_webhook)
 
+    asyncio.run(booted._update_general_settings(stored_row))
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.get("/get/config/callbacks")
 
     assert response.status_code == 200
     slack: Final = next(alert for alert in response.json()["alerts"] if alert["name"] == "slack")
     assert slack["alerts_to_webhook"] == {"llm_exceptions": "os.environ/TEST_EXCEPTIONS_WEBHOOK"}
-    assert resolved_webhook not in response.text
+    assert "chat.example.com" not in response.text
+    assert slack_alerting.alert_to_webhook_url == {AlertType.llm_exceptions: rotated_webhook}
 
 
 def test_get_config_callbacks_appends_runtime_only_callbacks(client, auth_as, mock_prisma, monkeypatch):
