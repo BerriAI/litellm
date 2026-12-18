@@ -7144,3 +7144,41 @@ async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_
 
     (posted,) = writer.posted
     assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]
+
+
+def test_sanitize_error_information_preserves_and_scrubs_provider_specific_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "400",
+        "error_class": "ContentPolicyViolationError",
+        "llm_provider": "azure",
+        "traceback": "",
+        "error_message": "The response was filtered due to Azure content management policy.",
+        "provider_specific_fields": {
+            "innererror": {
+                "code": "ContentFiltered",
+                "origin": "client 203.0.113.42 blocked",
+                "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
+            },
+            "input": [{"content": "private user prompt"}],
+        },
+    }
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"disable_requester_ip_address_logging": True, "store_prompts_in_spend_logs": False},
+    )
+    sanitized: Final = sanitize_error_information_for_spend_logs(error_information=error_info)
+    assert sanitized is not None
+    provider_fields: Final = sanitized.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    innererror: Final = provider_fields["innererror"]
+    assert isinstance(innererror, Mapping)
+    assert innererror["code"] == "ContentFiltered"
+    assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
+    assert "203.0.113.42" not in str(innererror["origin"])
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"

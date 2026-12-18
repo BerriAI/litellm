@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 from collections import OrderedDict
@@ -2332,6 +2333,27 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     span=span,
                     key=ErrorAttributes.ERROR_STACK_TRACE,
                     value=error_information["traceback"],
+                )
+
+            provider_specific_fields: Final[object] = (
+                cast(Mapping[str, object], error_information).get("provider_specific_fields")
+                if isinstance(error_information, Mapping)
+                else None
+            )
+            if provider_specific_fields:
+                from litellm.litellm_core_utils.provider_error_fields import (
+                    redact_prompt_fields_from_provider_error,
+                )
+
+                safe_provider_fields: Final[object] = (
+                    provider_specific_fields
+                    if self._capture_in_span()
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                )
+                self.safe_set_attribute(
+                    span=span,
+                    key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS,
+                    value=json.dumps(safe_provider_fields, default=str),
                 )
 
         except Exception as e:
