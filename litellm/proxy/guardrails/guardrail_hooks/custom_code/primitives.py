@@ -124,9 +124,11 @@ _REGEX_FLAG_LETTERS: Final = MappingProxyType(
 )
 
 
-def _regex_flags(flags: int | str) -> int:
+def _regex_flags(flags: object) -> int:
     if isinstance(flags, int):
         return flags
+    if not isinstance(flags, str):
+        raise TypeError(f"regex flags must be an int or letters from 'aimsx', got {type(flags).__name__}")
     letters: Final = frozenset(flags.lower())
     unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
     if unknown:

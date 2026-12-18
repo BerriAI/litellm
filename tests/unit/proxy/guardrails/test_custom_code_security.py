@@ -185,21 +185,22 @@ async def test_regex_primitives_accept_letter_flags() -> None:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("call", "message"),
     [
-        'regex_replace(text, r"litellm", "aigateway", flags="iq")',
-        'str(regex_match(text, r"litellm", flags="q"))',
-        'str(regex_match_all(text, r"litellm", flags="q"))',
-        '",".join(regex_find_all(text, r"litellm", flags="q"))',
+        ('regex_replace(text, r"litellm", "aigateway", flags="iq")', "unknown regex flags 'q'"),
+        ('str(regex_match(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
+        ('str(regex_match_all(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
+        ('",".join(regex_find_all(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
+        ('regex_replace(text, r"litellm", "aigateway", flags=None)', "regex flags must be an int or letters"),
     ],
 )
-async def test_regex_primitives_fail_the_guardrail_on_unknown_letter_flags(call: str) -> None:
+async def test_regex_primitives_fail_the_guardrail_on_unusable_flags(call: str, message: str) -> None:
     code: Final = (
         "def apply_guardrail(inputs, request_data, input_type):\n"
         '    text = inputs["texts"][0]\n'
         f"    return modify(texts=[{call}])\n"
     )
-    with pytest.raises(CustomCodeExecutionError, match="unknown regex flags 'q'"):
+    with pytest.raises(CustomCodeExecutionError, match=message):
         await _compile(code).apply_guardrail(
             inputs=GenericGuardrailAPIInputs(texts=["litellm"]),
             request_data={},
