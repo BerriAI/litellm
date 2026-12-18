@@ -2,6 +2,7 @@ import asyncio
 import copy
 import hmac
 import math
+import queue
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -17,8 +18,10 @@ from litellm.constants import (
     REDACTED_BY_LITELLM,
 )
 from litellm.integrations import prefix_block_hashes
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.litellm_logging import (
     Logging,
@@ -26,6 +29,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     get_custom_logger_compatible_class,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
 from litellm.utils import (
     encode,  # pyright: ignore[reportUnknownVariableType]  # tokenizer SDKs have partial return types
@@ -98,6 +102,163 @@ async def test_success_logging_respects_no_log_in_spend_metadata(
     metadata: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
     spend: Final = TypeAdapter(dict[str, object]).validate_python(metadata.get("spend_logs_metadata") or {})
     assert ("prefix_block_hashes" in spend) is not honor_no_log
+
+
+_EMAIL: Final = "jane.doe@example.com"
+_MASKED_EMAIL: Final = "<EMAIL_ADDRESS>"
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    async def async_logging_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+        result: object,
+        call_type: str,
+    ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+        for message in as_object_list(kwargs.get("messages")) or ():
+            if isinstance(message, dict) and isinstance(content := message.get("content"), str):
+                message["content"] = content.replace(_EMAIL, _MASKED_EMAIL)
+        return kwargs, result
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # legacy base accepts untyped optional kwargs
+        self.received: Final[asyncio.Queue[Mapping[str, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.received.put_nowait(kwargs)
+
+
+class _SyncSuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # legacy base accepts untyped optional kwargs
+        self.received: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.received.put_nowait(kwargs)
+
+
+def _prompt_tokens(model: str, prompt: str) -> tuple[int, ...]:
+    return tuple(prompt.encode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_first", (True, False), ids=("guardrail-first", "hasher-first"))
+async def test_callbacks_and_spend_row_get_hashes_of_the_unmasked_prompt(
+    monkeypatch: pytest.MonkeyPatch, guardrail_first: bool
+) -> None:
+    prompt: Final = f"reach me at {_EMAIL}"
+    expected, _ = await PrefixBlockHashes(tokenizer=_prompt_tokens).async_logging_hook(
+        _logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": prompt}]}), {}, "acompletion"
+    )
+    guardrail: Final = _EmailMaskingGuardrail(
+        guardrail_name="mask-email", event_hook=GuardrailEventHooks.logging_only, default_on=True
+    )
+    hasher: Final = PrefixBlockHashes(tokenizer=_prompt_tokens)
+    recorder: Final = _SuccessRecorder()
+    sync_recorder: Final = _SyncSuccessRecorder()
+    configured: Final = (guardrail, hasher) if guardrail_first else (hasher, guardrail)
+    monkeypatch.setattr(litellm, "_async_success_callback", [*configured, recorder])
+    monkeypatch.setattr(litellm, "success_callback", [sync_recorder])
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        stream=False,
+        call_type="acompletion",
+        start_time=timestamp,
+        litellm_call_id="masked-prompt",
+        function_id="unit",
+    )
+    logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy method accepts untyped dictionaries
+        litellm_params={"acompletion": True}, optional_params={}
+    )
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+    logging.handle_sync_success_callbacks_for_async_calls(result=response, start_time=timestamp, end_time=timestamp)
+    await logging.async_success_handler(result=response, start_time=timestamp, end_time=timestamp)
+    expected_ids: Final = _hashes(TypeAdapter(dict[str, object]).validate_python(expected["litellm_params"]))
+    payload: Final = get_logging_payload(logging.model_call_details, response, timestamp, timestamp)
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
+    assert _hashes({"metadata": stored}) == expected_ids
+    received: Final = recorder.received.get_nowait()
+    assert _hashes(TypeAdapter(dict[str, object]).validate_python(received["standard_logging_object"])) == expected_ids
+    assert received["messages"] == [{"role": "user", "content": f"reach me at {_MASKED_EMAIL}"}]
+    sync_received: Final = await asyncio.to_thread(sync_recorder.received.get, timeout=10)
+    sync_payload: Final = TypeAdapter(dict[str, object]).validate_python(sync_received["standard_logging_object"])
+    assert _hashes(sync_payload) == expected_ids
+
+
+def _async_chat_logging(call_type: str, prompt: str, call_id: str) -> Logging:
+    logging: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id=call_id,
+        function_id="unit",
+    )
+    logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy method accepts untyped dictionaries
+        litellm_params={"acompletion": True}, optional_params={}
+    )
+    return logging
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "has_secret"), (("aembedding", True), ("acompletion", False)), ids=("embedding", "no-secret")
+)
+async def test_sync_callbacks_are_not_held_for_calls_the_hasher_skips(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, has_secret: bool
+) -> None:
+    if not has_secret:
+        monkeypatch.delenv("LITELLM_PREFIX_BLOCK_HASHES_SECRET")
+    sync_recorder: Final = _SyncSuccessRecorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [PrefixBlockHashes(tokenizer=_prompt_tokens)])
+    monkeypatch.setattr(litellm, "success_callback", [sync_recorder])
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = _async_chat_logging(call_type, "hello", f"not-held-{call_type}")
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+
+    logging.handle_sync_success_callbacks_for_async_calls(result=response, start_time=timestamp, end_time=timestamp)
+
+    received: Final = await asyncio.to_thread(sync_recorder.received.get, timeout=10)
+    assert received["litellm_call_id"] == f"not-held-{call_type}"
+
+
+@pytest.mark.asyncio
+async def test_logging_payload_gets_the_hashes_written_to_the_spend_row() -> None:
+    kwargs: Final = {
+        **_logging_kwargs({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}),
+        "standard_logging_object": {
+            "id": "logged",
+            "metadata": {
+                "user_api_key_alias": "alias",
+                "spend_logs_metadata": {"existing": "retained", "prefix_block_hashes_status": "queue_full"},
+            },
+        },
+    }
+    before: Final = copy.deepcopy(kwargs)
+    updated, _ = await PrefixBlockHashes(tokenizer=lambda model, prompt: (1,)).async_logging_hook(
+        kwargs, {}, "acompletion"
+    )
+    assert kwargs == before
+    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
+    params_metadata: Final = TypeAdapter(dict[str, object]).validate_python(params["metadata"])
+    params_spend: Final = TypeAdapter(dict[str, object]).validate_python(params_metadata["spend_logs_metadata"])
+    logged: Final = TypeAdapter(dict[str, object]).validate_python(updated["standard_logging_object"])
+    logged_metadata: Final = TypeAdapter(dict[str, object]).validate_python(logged["metadata"])
+    assert logged["id"] == "logged"
+    assert logged_metadata["user_api_key_alias"] == "alias"
+    assert logged_metadata["spend_logs_metadata"] == {
+        "existing": "retained",
+        "prefix_block_hashes": params_spend["prefix_block_hashes"],
+    }
 
 
 @pytest.mark.asyncio
@@ -199,6 +360,7 @@ async def test_preserves_metadata_and_reaches_spend_row(bucket: str, stream: boo
     callback: Final = PrefixBlockHashes()
     updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
     assert kwargs == before
+    assert "standard_logging_object" not in updated
     result: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     hash_ids: Final = _hashes(result, bucket)
@@ -359,22 +521,43 @@ async def test_busy_hash_workers_wait_in_success_logging_and_preserve_every_hash
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ("queue_full", "deadline_exceeded"))
-async def test_hash_admission_pressure_is_visible_in_spend_metadata(
+async def test_hash_admission_pressure_is_visible_in_spend_metadata_but_not_sent_to_integrations(
     status: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admission: Final = threading.BoundedSemaphore(1)
     monkeypatch.setattr(prefix_block_hashes, "_MAX_HASH_CALLBACK_SECONDS", 0.05)
     if status == "queue_full":
         monkeypatch.setattr(prefix_block_hashes, "_ADMISSION_WAITERS", threading.BoundedSemaphore(0))
-    callback: Final = PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=admission)
-    kwargs: Final = _logging_kwargs(
-        {"messages": [{"role": "user", "content": "hello"}], "metadata": {"spend_logs_metadata": {"existing": 3}}}
+    recorder: Final = _SuccessRecorder()
+    sync_recorder: Final = _SyncSuccessRecorder()
+    monkeypatch.setattr(
+        litellm,
+        "_async_success_callback",
+        [PrefixBlockHashes(tokenizer=lambda model, prompt: (1,), hash_jobs=admission), recorder],
     )
+    monkeypatch.setattr(litellm, "success_callback", [sync_recorder])
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging: Final = _async_chat_logging("acompletion", "hello", f"pressure-{status}")
+    response: Final = ModelResponse(id="served", model="gpt-4o", usage=Usage(prompt_tokens=1, completion_tokens=1))
+
     with admission:
-        updated, _ = await callback.async_logging_hook(kwargs, {}, "acompletion")
-    params: Final = TypeAdapter(dict[str, object]).validate_python(updated["litellm_params"])
-    metadata: Final = TypeAdapter(dict[str, object]).validate_python(params["metadata"])
-    assert metadata["spend_logs_metadata"] == {"existing": 3, "prefix_block_hashes_status": status}
+        logging.handle_sync_success_callbacks_for_async_calls(result=response, start_time=timestamp, end_time=timestamp)
+        await logging.async_success_handler(result=response, start_time=timestamp, end_time=timestamp)
+
+    payload: Final = get_logging_payload(logging.model_call_details, response, timestamp, timestamp)
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(payload["metadata"])
+    assert stored["spend_logs_metadata"] == {"prefix_block_hashes_status": status}
+    delivered: Final = (
+        recorder.received.get_nowait(),
+        await asyncio.to_thread(sync_recorder.received.get, timeout=10),
+    )
+    logged_metadata: Final = tuple(
+        TypeAdapter(dict[str, object]).validate_python(
+            TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])["metadata"]
+        )
+        for kwargs in delivered
+    )
+    assert [metadata["spend_logs_metadata"] for metadata in logged_metadata] == [None, None]
 
 
 @pytest.mark.asyncio

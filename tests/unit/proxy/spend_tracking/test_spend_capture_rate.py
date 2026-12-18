@@ -14,6 +14,7 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
     SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
 )
+from litellm.cost.billing.anthropic import ANTHROPIC_ADMIN_KEY_ENV_VAR
 from litellm.cost.billing.openai import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     AZURE_BILLED_LITELLM_PROVIDERS,
@@ -76,6 +77,7 @@ def _page(*buckets: dict[str, object], next_page: str | None = None) -> dict[str
 _UNFILTERED_OPENAI_SCOPE: Final = bill_scope(
     "openai",
     openai_project_ids=(),
+    anthropic_workspace_ids=(),
     bedrock_scope=BedrockBillingScope(),
     azure_scope=AzureBillingScope(),
     gcp_scope=GcpBillingScope(),
@@ -502,7 +504,7 @@ def test_settings_reject_typos_and_out_of_range_values():
     with pytest.raises(ValidationError, match="providers"):
         SpendCaptureRateCheckSettings.model_validate({"providers": []})
     with pytest.raises(ValidationError, match="providers"):
-        SpendCaptureRateCheckSettings.model_validate({"providers": ["anthropic"]})
+        SpendCaptureRateCheckSettings.model_validate({"providers": ["cohere"]})
     with pytest.raises(ValidationError, match="lookback_days"):
         SpendCaptureRateCheckSettings.model_validate({"lookback_days": SPEND_CAPTURE_RATE_MAX_RANGE_DAYS + 1})
     with pytest.raises(ValidationError, match="upper_threshold"):
@@ -951,3 +953,91 @@ async def test_vertex_ai_without_a_configured_export_table_alerts_instead_of_rea
 
     assert isinstance(result, ProviderBillingRequestFailed)
     assert "gcp_billing_export_table" in alert.await_args.args[0]
+
+
+def _anthropic_cost_page(day: str, cents: str) -> dict[str, object]:
+    return {"data": [{"starting_at": f"{day}T00:00:00Z", "cost": {"currency": "USD", "amount": cents}}]}
+
+
+@pytest.mark.asyncio
+async def test_check_compares_anthropic_direct_spend_against_the_bill_of_the_configured_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ANTHROPIC_ADMIN_KEY_ENV_VAR, "anthropic-admin-key-for-tests")
+    api: Final = _FakeCostsApi(_anthropic_cost_page("2026-09-22", "20000.000000"))
+    prisma: Final = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
+    alert: Final = AsyncMock()
+    publish: Final = MagicMock()
+
+    (report,) = await run_spend_capture_rate_check(
+        prisma,
+        SpendCaptureRateCheckSettings(
+            providers=("anthropic",), lookback_days=1, settle_days=1, anthropic_workspace_ids=("wrkspc_prod",)
+        ),
+        alert=alert,
+        publish=publish,
+        today=date(2026, 9, 23),
+        http_get=api,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert (report.provider, report.provider_spend, report.capture_rate) == ("anthropic", 200.0, 0.5)
+    assert api.calls[0][1]["workspace_ids[]"] == ("wrkspc_prod",)
+    assert prisma.db.query_raw.await_args.args[3] == ("anthropic", "anthropic_text")
+    publish.assert_called_once_with("anthropic", 0.5)
+    assert "anthropic" in alert.await_args.args[0] and "50.0%" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_without_an_admin_key_alerts_instead_of_reading_a_bill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(ANTHROPIC_ADMIN_KEY_ENV_VAR, raising=False)
+    api: Final = _FakeCostsApi()
+    alert: Final = AsyncMock()
+
+    (result,) = await run_spend_capture_rate_check(
+        _fake_prisma([]),
+        SpendCaptureRateCheckSettings(providers=("anthropic",)),
+        alert=alert,
+        publish=MagicMock(),
+        today=date(2026, 9, 23),
+        http_get=api,
+    )
+
+    assert result == ProviderBillingCredentialMissing("anthropic", ANTHROPIC_ADMIN_KEY_ENV_VAR)
+    assert api.calls == []
+    assert ANTHROPIC_ADMIN_KEY_ENV_VAR in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_report_does_not_reuse_an_anthropic_day_stored_for_other_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ANTHROPIC_ADMIN_KEY_ENV_VAR, "anthropic-admin-key-for-tests")
+    db: Final = _FakeSpendDb({})
+    await run_spend_capture_rate_check(
+        _spend_prisma(db),
+        SpendCaptureRateCheckSettings(
+            providers=("anthropic",), lookback_days=1, settle_days=1, anthropic_workspace_ids=("wrkspc_a",)
+        ),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(_anthropic_cost_page("2026-09-20", "5000")),
+    )
+
+    same_workspace, other_workspace = [
+        await capture_rate_report(
+            _spend_prisma(db),
+            provider="anthropic",
+            start_date=date(2026, 9, 20),
+            end_date=date(2026, 9, 20),
+            threshold=0.9,
+            anthropic_workspace_ids=workspaces,
+            http_get=_FakeCostsApi(_anthropic_cost_page("2026-09-20", "10000")),
+            use_stored_bill=True,
+        )
+        for workspaces in (("wrkspc_a",), ("wrkspc_b",))
+    ]
+
+    assert isinstance(same_workspace, CaptureRateReport) and isinstance(other_workspace, CaptureRateReport)
+    assert (same_workspace.provider_spend, other_workspace.provider_spend) == (50.0, 100.0)

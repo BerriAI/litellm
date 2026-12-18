@@ -1,7 +1,7 @@
 """
 Characterization of the generic endpoints (Responses API and its get/delete/cancel/compact/input
 items, Google GenAI, OCR, search, decisions, video, containers, skills, interactions, managed
-agents, realtime, fine-tuning, files, image edit, LLM pass-through, vector stores, assistants,
+agents, realtime, fine-tuning, files, image edit, LLM pass-through, vector stores,
 guardrails): which host op each reaches, the kwargs the core builds, and how an id in the request
 pins the deployment.
 
@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
@@ -36,6 +37,7 @@ from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, fresh, provider_status_error
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
@@ -663,6 +665,30 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
     )
 
 
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 422, 500, 503])
+async def test_a_pass_through_error_that_is_no_rate_limit_is_retried_and_cools_no_deployment(
+    make_core: MakeCore, host: EndpointHost, status: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(status)), None)
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (len(host.deployments_called()), list(cooled_down(core, ["a", "b"]))) == (2, [])
+
+
+async def test_a_pass_through_rate_limit_cools_the_deployment_that_answered_it(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(429)))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called()
+
+
 @pytest.mark.parametrize(
     "model, endpoint, expected",
     [
@@ -808,67 +834,6 @@ async def test_managed_agent_endpoints_keep_the_given_provider(make_core: MakeCo
     core: Final = make_core(model_list=[deployment("g", "d1")])
     await _call(core, endpoint, {"name": "a", "custom_llm_provider": "vertex_ai"})
     assert host.calls[0].kwargs["custom_llm_provider"] == "vertex_ai"
-
-
-# --- assistants ----------------------------------------------------------------------------
-
-ASSISTANT_ENDPOINTS: Final = (
-    "acreate_assistants",
-    "adelete_assistant",
-    "aget_assistants",
-    "acreate_thread",
-    "aget_thread",
-    "a_add_message",
-    "aget_messages",
-    "arun_thread",
-)
-
-
-@pytest.mark.parametrize("endpoint", ASSISTANT_ENDPOINTS)
-async def test_assistants_endpoints_without_a_provider_or_config_raise(
-    make_core: MakeCore, host: EndpointHost, endpoint: str
-):
-    core: Final = make_core(model_list=[deployment("g", "d1")])
-    with pytest.raises(Exception, match=re.escape("'custom_llm_provider' must be set. Either via:")):
-        await getattr(core, endpoint)()
-    assert host.calls == []
-
-
-@pytest.mark.parametrize("endpoint", ASSISTANT_ENDPOINTS)
-async def test_assistants_endpoints_use_the_assistants_config(make_core: MakeCore, host: EndpointHost, endpoint: str):
-    core: Final = make_core(
-        model_list=[deployment("g", "d1")],
-        assistants_config={
-            "custom_llm_provider": "azure",
-            "litellm_params": {"api_key": "k", "api_base": "https://az"},
-        },
-    )
-    await getattr(core, endpoint)(thread_id="t")
-    call: Final = host.calls[0]
-    assert (call.op, call.kwargs["custom_llm_provider"], call.kwargs["api_key"], call.kwargs["api_base"]) == (
-        endpoint,
-        "azure",
-        "k",
-        "https://az",
-    )
-    assert (call.kwargs["client"], call.kwargs["thread_id"]) == (None, "t")
-
-
-async def test_assistants_endpoint_with_an_explicit_provider_ignores_the_config(
-    make_core: MakeCore, host: EndpointHost
-):
-    client: Final = object()
-    core: Final = make_core(
-        model_list=[deployment("g", "d1")],
-        assistants_config={"custom_llm_provider": "azure", "litellm_params": {"api_key": "k"}},
-    )
-    await core.arun_thread(custom_llm_provider="openai", client=client, thread_id="t")
-    call: Final = host.calls[0]
-    assert (call.kwargs["custom_llm_provider"], call.kwargs["client"], "api_key" in call.kwargs) == (
-        "openai",
-        client,
-        False,
-    )
 
 
 # --- vector stores ---------------------------------------------------------------------------
