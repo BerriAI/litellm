@@ -65,6 +65,7 @@ class GradientAIConfig(OpenAILikeChatConfig):
             "stream_options",
             "temperature",
             "top_p",
+            "user",
             # GradientAI specific parameters
             "k",
             "kb_filters",

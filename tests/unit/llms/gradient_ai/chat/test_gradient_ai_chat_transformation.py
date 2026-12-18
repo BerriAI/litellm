@@ -122,8 +122,13 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(monkeypatch, conf
 
 
 @respx.mock
-@pytest.mark.parametrize("passthrough_params", [{"max_retries": 2}, {"user": "user-1"}])
-def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(monkeypatch, passthrough_params):
+@pytest.mark.parametrize(
+    ("passthrough_params", "forwarded_params"),
+    [({"max_retries": 2}, {}), ({"user": "user-1"}, {"user": "user-1"})],
+)
+def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(
+    monkeypatch, passthrough_params, forwarded_params
+):
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
     messages = [{"role": "user", "content": "hi"}]
     route = respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(
@@ -152,4 +157,5 @@ def test_completion_sends_request_when_caller_sets_provider_unvalidated_params(m
         "model": "test-model",
         "messages": messages,
         "temperature": 0.5,
+        **forwarded_params,
     }
