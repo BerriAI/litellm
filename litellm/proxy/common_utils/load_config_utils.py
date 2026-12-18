@@ -1,11 +1,13 @@
 import asyncio
 import atexit
+import base64
 import contextlib
 import hashlib
 import os
 import posixpath
 import re
 import shutil
+import ssl
 import tempfile
 import time
 from collections.abc import Awaitable, Mapping, MutableMapping
@@ -14,6 +16,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
 import yaml
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import assert_never
@@ -21,8 +24,10 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import S3_OBJECT_READ_SESSION_POLICY, WebIdentitySessionPolicy
+from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.config_includes import resolve_includes
-from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
+from litellm.proxy.common_utils.encrypt_decrypt_utils import fips_open_with_derived_key, fips_seal_with_derived_key
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build, fips_build
 
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
@@ -224,9 +229,40 @@ def _remove_directory_created_by(creator_pid: int, directory: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class FipsBootKey:
+    salt_key: str
+    boot_key: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class LastGoodBucketConfigStore:
     directory: str
-    fernet: Fernet
+    cipher: Fernet | FipsBootKey
+
+
+_FIPS_KEY_LABEL: Final = b"litellm-last-good-bucket-config:aes-256-gcm:"
+
+
+def _cipher(boot_key: str) -> Fernet | FipsBootKey:
+    if fips_build():
+        return FipsBootKey(salt_key=os.getenv(SALT_KEY_ENV_VAR) or "", boot_key=boot_key.encode())
+    return Fernet(boot_key)
+
+
+def _seal(cipher: Fernet | FipsBootKey, plaintext: bytes) -> bytes | None:
+    match cipher:
+        case Fernet():
+            return cipher.encrypt(plaintext)
+        case FipsBootKey(salt_key=salt_key, boot_key=boot_key):
+            return fips_seal_with_derived_key(salt_key, _FIPS_KEY_LABEL, boot_key, plaintext)
+
+
+def _open(cipher: Fernet | FipsBootKey, sealed: bytes) -> bytes:
+    match cipher:
+        case Fernet():
+            return cipher.decrypt(sealed)
+        case FipsBootKey(salt_key=salt_key, boot_key=boot_key):
+            return fips_open_with_derived_key(salt_key, _FIPS_KEY_LABEL, boot_key, sealed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,10 +301,10 @@ def export_last_good_bucket_config_store(
         )
         return None
     atexit.register(_remove_directory_created_by, os.getpid(), directory)
-    key: Final = Fernet.generate_key()
+    key: Final = base64.urlsafe_b64encode(ssl.RAND_bytes(32)).decode()
     environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
-    environ[LAST_GOOD_CONFIG_KEY_ENV] = key.decode()  # rebind-ok: exported to every worker started after this
-    return LastGoodBucketConfigStore(directory=directory, fernet=Fernet(key))
+    environ[LAST_GOOD_CONFIG_KEY_ENV] = key  # rebind-ok: exported to every worker started after this
+    return LastGoodBucketConfigStore(directory=directory, cipher=_cipher(key))
 
 
 def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketConfigStore | None:
@@ -277,7 +313,7 @@ def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketC
     if directory is None or key is None:
         return None
     try:
-        return LastGoodBucketConfigStore(directory=directory, fernet=Fernet(key))
+        return LastGoodBucketConfigStore(directory=directory, cipher=_cipher(key))
     except ValueError as e:
         verbose_proxy_logger.warning("Ignoring the last good bucket config, its key is not usable: %s", e)
         return None
@@ -285,13 +321,21 @@ def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketC
 
 def _write_encrypted(store: LastGoodBucketConfigStore, file_name: str, plaintext: bytes) -> None:
     try:
+        sealed: Final = _seal(store.cipher, plaintext)
+    except ValueError as e:
+        verbose_proxy_logger.warning("Could not encrypt %s for %s: %s", file_name, store.directory, e)
+        return
+    if sealed is None:
+        verbose_proxy_logger.warning("Could not encrypt %s for %s with the FIPS provider", file_name, store.directory)
+        return
+    try:
         descriptor, temporary_path = tempfile.mkstemp(dir=store.directory, suffix=".tmp")
     except OSError as e:
         verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
         return
     try:
         with os.fdopen(descriptor, "wb") as temporary_file:
-            temporary_file.write(store.fernet.encrypt(plaintext))
+            temporary_file.write(sealed)
         os.replace(temporary_path, os.path.join(store.directory, file_name))
     except OSError as e:
         verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
@@ -309,8 +353,8 @@ def _read_encrypted(store: LastGoodBucketConfigStore, file_name: str) -> bytes |
         verbose_proxy_logger.warning("Could not read %s in %s: %s", file_name, store.directory, e)
         return None
     try:
-        return store.fernet.decrypt(encrypted)
-    except InvalidToken:
+        return _open(store.cipher, encrypted)
+    except (InvalidToken, InvalidTag, ValueError):
         verbose_proxy_logger.warning("Could not decrypt %s in %s", file_name, store.directory)
         return None
 

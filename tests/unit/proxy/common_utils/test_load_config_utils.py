@@ -1,14 +1,20 @@
+import _hashlib
 import asyncio
+import base64
+import hmac
 import logging
 import os
 import re
 import stat
 import threading
+from pathlib import Path
+from typing import Final
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 import yaml
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from litellm.proxy.common_utils.load_config_utils import (
     _remove_directory_created_by,
@@ -468,7 +474,14 @@ class TestBucketConfigIncludes:
 
 
 def _store(directory):
-    return LastGoodBucketConfigStore(directory=str(directory), fernet=Fernet(Fernet.generate_key()))
+    return LastGoodBucketConfigStore(directory=str(directory), cipher=Fernet(Fernet.generate_key()))
+
+
+_FIPS_SALT_KEY: Final = "sk-" + bytes(range(32)).hex()
+_OTHER_BOOT_KEY: Final = base64.urlsafe_b64encode(bytes(range(32))).decode()
+_needs_shared_openssl: Final = pytest.mark.skipif(
+    not hasattr(_hashlib, "__file__"), reason="this Python links OpenSSL statically, out of ctypes reach"
+)
 
 
 class TestLastGoodBucketConfig:
@@ -671,8 +684,8 @@ class TestLastGoodBucketConfig:
         "corrupt",
         [
             pytest.param(lambda store: b"- not\n- a mapping\n", id="not-encrypted"),
-            pytest.param(lambda store: store.fernet.encrypt(b"- not\n- a mapping\n"), id="not-a-mapping"),
-            pytest.param(lambda store: store.fernet.encrypt(b"model_list: [\n"), id="not-yaml"),
+            pytest.param(lambda store: store.cipher.encrypt(b"- not\n- a mapping\n"), id="not-a-mapping"),
+            pytest.param(lambda store: store.cipher.encrypt(b"model_list: [\n"), id="not-yaml"),
         ],
     )
     async def test_a_corrupted_saved_config_reads_as_nothing_saved(self, monkeypatch, tmp_path, corrupt):
@@ -725,6 +738,95 @@ class TestLastGoodBucketConfig:
         assert await self._read(last_good_bucket_config_store(dict(environ))) == {
             "model_list": [{"model_name": "a-model"}]
         }
+
+    @_needs_shared_openssl
+    @pytest.mark.usefixtures("fips_mode")
+    @pytest.mark.asyncio
+    async def test_a_fips_build_seals_the_saved_copy_with_the_fips_provider_under_a_key_from_the_salt_key(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+        monkeypatch.setattr(os, "urandom", bytes)
+        environ = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}
+        export_last_good_bucket_config_store(environ)
+        objects = {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}}
+        self._serve(monkeypatch, objects)
+        await self._read(last_good_bucket_config_store(dict(environ)))
+        objects.clear()
+
+        assert await self._read(last_good_bucket_config_store(dict(environ))) == {
+            "model_list": [{"model_name": "a-model"}]
+        }
+        boot_key = environ[LAST_GOOD_CONFIG_KEY_ENV]
+        assert boot_key != base64.urlsafe_b64encode(bytes(32)).decode()
+        [saved] = Path(environ[LAST_GOOD_CONFIG_DIR_ENV]).glob("config-*.yaml")
+        sealed = saved.read_bytes()
+        fixed_input = (
+            (1).to_bytes(4, "big")
+            + b"litellm-last-good-bucket-config:aes-256-gcm:\x00"
+            + boot_key.encode()
+            + (256).to_bytes(4, "big")
+        )
+        key = hmac.digest(_FIPS_SALT_KEY.encode(), fixed_input, "sha256")
+        assert yaml.safe_load(AESGCM(key).decrypt(sealed[:12], sealed[12:], None)) == {
+            "model_list": [{"model_name": "a-model"}]
+        }
+        assert sealed[:12] != bytes(12)
+
+    @_needs_shared_openssl
+    @pytest.mark.usefixtures("fips_mode")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("salt_key", "store_env"),
+        [
+            pytest.param("sk-" + bytes(range(1, 33)).hex(), {}, id="another-salt-key"),
+            pytest.param(_FIPS_SALT_KEY, {LAST_GOOD_CONFIG_KEY_ENV: _OTHER_BOOT_KEY}, id="another-boot-key"),
+        ],
+    )
+    async def test_a_fips_copy_reads_back_only_under_the_salt_key_and_boot_key_that_sealed_it(
+        self, monkeypatch, salt_key, store_env
+    ):
+        monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+        environ = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}
+        export_last_good_bucket_config_store(environ)
+        objects = {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}}
+        self._serve(monkeypatch, objects)
+        await self._read(last_good_bucket_config_store(dict(environ)))
+        objects.clear()
+        monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+
+        assert await self._read(last_good_bucket_config_store({**environ, **store_env})) is None
+
+    @_needs_shared_openssl
+    @pytest.mark.usefixtures("fips_mode")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cannot_seal",
+        [
+            pytest.param(lambda monkeypatch: None, id="no-salt-key"),
+            pytest.param(
+                lambda monkeypatch: (
+                    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY),
+                    monkeypatch.setattr(
+                        "litellm.proxy.common_utils.load_config_utils.fips_seal_with_derived_key",
+                        lambda *args: None,
+                    ),
+                ),
+                id="provider-cannot-encrypt",
+            ),
+        ],
+    )
+    async def test_a_fips_worker_that_cannot_seal_keeps_its_fresh_config_and_saves_nothing(
+        self, monkeypatch, tmp_path, cannot_seal
+    ):
+        cannot_seal(monkeypatch)
+        store = last_good_bucket_config_store(
+            {LAST_GOOD_CONFIG_DIR_ENV: str(tmp_path), LAST_GOOD_CONFIG_KEY_ENV: _OTHER_BOOT_KEY}
+        )
+        self._serve(monkeypatch, {"configs/config.yaml": {"model_list": [{"model_name": "a-model"}]}})
+
+        assert await self._read(store) == {"model_list": [{"model_name": "a-model"}]}
+        assert list(tmp_path.iterdir()) == []
 
     def test_each_boot_exports_its_own_private_directory_and_key(self):
         first = {"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}

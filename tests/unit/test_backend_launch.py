@@ -1,3 +1,4 @@
+import base64
 import os
 import tempfile
 from collections.abc import Sequence
@@ -50,6 +51,18 @@ def test_workers_a_supervisor_can_restart_inherit_a_last_good_store(
     assert served_argv == (BACKEND_APP, *argv)
     assert store is not None and os.path.dirname(store.directory) == str(tmp_path)
     assert os.path.isdir(store.directory)
+
+
+def test_the_store_key_the_launcher_exports_comes_from_openssl(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+    _without_a_store(monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(os, "urandom", bytes)
+
+    [(_, store)] = _served(("--workers", "2"))
+
+    assert store is not None
+    assert os.environ[LAST_GOOD_CONFIG_KEY_ENV] != base64.urlsafe_b64encode(bytes(32)).decode()
 
 
 @pytest.mark.parametrize("argv", [(), ("--workers", "1")])

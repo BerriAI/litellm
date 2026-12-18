@@ -13,6 +13,7 @@ import base64
 import logging
 import os
 import shutil
+import ssl
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -48,7 +49,7 @@ def export_last_good_bucket_config_store(
         return
     atexit.register(_remove_directory_created_by, os.getpid(), directory)
     environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
-    environ[LAST_GOOD_CONFIG_KEY_ENV] = base64.urlsafe_b64encode(os.urandom(32)).decode()  # rebind-ok: same
+    environ[LAST_GOOD_CONFIG_KEY_ENV] = base64.urlsafe_b64encode(ssl.RAND_bytes(32)).decode()  # rebind-ok: same
 
 
 def _uvicorn_workers(params: Mapping[str, object]) -> int:
