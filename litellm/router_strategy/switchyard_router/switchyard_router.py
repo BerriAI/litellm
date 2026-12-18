@@ -69,6 +69,10 @@ def _unresolved_baseline(model: str) -> None:
     return None
 
 
+def _unversioned() -> int:
+    return 0
+
+
 _SESSION_ALIASES: Final = frozenset(
     {_SESSION_HEADER, "x-claude-code-session-id", "x-nemo-relay-session-id", "x-session-id", "session-id"}
 )
@@ -116,6 +120,7 @@ class SwitchyardRouter:
         completion: JudgeCompletion,
         decide: DecisionCompletion,
         resolve_baseline: BaselineResolver = _unresolved_baseline,
+        baseline_version: Callable[[], int] = _unversioned,
     ) -> None:
         self.model_name = model_name
         self.config = config
@@ -123,15 +128,15 @@ class SwitchyardRouter:
         self.completion = completion
         self.decide = decide
         self._resolve_baseline = resolve_baseline
-        self._savings_baseline: Baseline | None = None
-        self._savings_baseline_resolved = False
+        self._baseline_version = baseline_version
+        self._savings_baseline: tuple[int, Baseline | None] | None = None
 
     @property
     def savings_baseline(self) -> Baseline | None:
-        if not self._savings_baseline_resolved:
-            self._savings_baseline = self._resolve_baseline(self.config.models.capable)
-            self._savings_baseline_resolved = True
-        return self._savings_baseline
+        version: Final = self._baseline_version()
+        if self._savings_baseline is None or self._savings_baseline[0] != version:
+            self._savings_baseline = (version, self._resolve_baseline(self.config.models.capable))
+        return self._savings_baseline[1]
 
     def _savings_fields(self, judge_costs: Sequence[float | None]) -> StandardLoggingRoutingDecision:
         baseline: Final = self.savings_baseline
@@ -209,11 +214,15 @@ class SwitchyardRouter:
             response: Final = await self.completion(
                 self._internal_call(judge_request(call.request, call.models[0]), caller, "metadata")
             )
-            converted: Final = judge_response(response)
         except Exception as error:  # noqa: BLE001  # judge/provider failures are inputs to Switchyard's fall-open decision
             await call.fail(error)
             return None
-        await call.respond(_resolved(converted))
+        try:
+            converted: Final = judge_response(response)
+        except Exception as error:  # noqa: BLE001  # an unusable verdict is an input to Switchyard's fall-open decision
+            await call.fail(error)
+        else:
+            await call.respond(_resolved(converted))
         return _response_cost(response)
 
     async def _answer_decision(self, call: DecisionCall, caller: Mapping[str, object]) -> float | None:
@@ -221,11 +230,15 @@ class SwitchyardRouter:
             response: Final = await self.decide(
                 self._internal_call(decision_request(call.request, call.model), caller, "litellm_metadata")
             )
-            answer: Final = decision_response(response, call.request)
         except Exception as error:  # noqa: BLE001  # decision/provider failures are inputs to Switchyard's fall-open decision
             await call.fail(error)
             return None
-        await call.respond(_resolved(answer))
+        try:
+            answer: Final = decision_response(response, call.request)
+        except Exception as error:  # noqa: BLE001  # an unusable answer is an input to Switchyard's fall-open decision
+            await call.fail(error)
+        else:
+            await call.respond(_resolved(answer))
         return _response_cost(response)
 
     def _outcome(

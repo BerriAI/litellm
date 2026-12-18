@@ -561,3 +561,32 @@ async def test_a_failed_judge_records_no_classifier_cost() -> None:
 
     _, decision = await route(config(classifier={}, threshold=1.0), HELLO, completion=failing)
     assert "classifier_cost" not in decision
+
+
+@pytest.mark.asyncio
+async def test_a_refused_decision_still_charges_its_classifier_cost() -> None:
+    async def refused_at_a_price(request: Mapping[str, object]) -> OpenAIDecisionResponse:
+        response: Final = await decision_refused(request)
+        response._hidden_params = {"response_cost": 0.25}  # pyright: ignore[reportPrivateUsage]  # where litellm records a call's cost
+        return response
+
+    model, decision = await route(
+        config(classifier={"kind": "decision"}, picker="efficient_first", threshold=1.0),
+        HELLO,
+        decide=refused_at_a_price,
+    )
+    assert (model, decision["classifier_cost"]) == ("fast", 0.25)
+
+
+@pytest.mark.asyncio
+async def test_the_baseline_follows_an_edited_capable_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy: Final = priced_router({"models": {"capable": "strong", "efficient": "fast"}})
+    _, before = await routed_decision(monkeypatch, proxy, HELLO)
+    repointed: Final = {
+        "model_name": "strong",
+        "litellm_params": {"model": "openai/stronger", "api_key": "k", "mock_response": "strong"},
+        "model_info": {"id": "strong-id", **PRICES["strong"]},
+    }
+    _ = proxy.apply(ChangeSet(upsert=[Deployment(**repointed)]))
+    _, after = await routed_decision(monkeypatch, proxy, HELLO)
+    assert (before["savings_baseline_model"], after["savings_baseline_model"]) == ("openai/strong", "openai/stronger")
