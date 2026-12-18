@@ -321,9 +321,7 @@ async def get_oss_telemetry_consent(
         raise HTTPException(status_code=403, detail="Only proxy admin roles can view OSS telemetry settings")
     db: Final = _oss_telemetry_db()
     effective, stored, locked = await runtime.consent_status(database=db)
-    editable: Final = (
-        user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN and db is not None and not locked
-    )
+    editable: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN and db is not None and not locked
     return OssTelemetryConsentResponse(
         enabled=effective,
         stored_consent=stored,
