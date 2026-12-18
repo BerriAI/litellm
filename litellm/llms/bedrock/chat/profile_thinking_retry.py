@@ -160,7 +160,7 @@ def _caller_budget_effort(ctx: CompletionDispatchContext, drop_params: bool) -> 
     thinking: Final = validated_object_mapping(ctx.request_params.get("thinking"))
     if thinking is None or thinking.get("type") != "enabled":
         return None
-    return AnthropicModelInfo.effort_from_legacy_budget(thinking, ctx.model, ctx.custom_llm_provider, drop_params)
+    return AnthropicModelInfo.adaptive_only_effort_from_legacy_budget(thinking, drop_params)
 
 
 def _output_config_effort(reasoning_effort: object) -> str | None:

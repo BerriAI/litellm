@@ -1457,27 +1457,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
-    def effort_from_legacy_budget(
-        thinking: Mapping[object, object], model: str, custom_llm_provider: str, drop_params: bool
-    ) -> str | None:
+    def adaptive_only_effort_from_legacy_budget(thinking: Mapping[object, object], drop_params: bool) -> str | None:
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return None
-        return AnthropicModelInfo._legacy_budget_to_effort(
-            model=model, budget_tokens=budget_tokens, custom_llm_provider=custom_llm_provider
-        )
+        return _effort_for_budget(budget_tokens, takes_xhigh=True)
 
     @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
-            AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
-        ):
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
+        return _effort_for_budget(
+            budget_tokens,
+            takes_xhigh=budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET
+            and AnthropicModelInfo._supports_model_capability(
+                model, "supports_xhigh_reasoning_effort", custom_llm_provider
+            ),
+        )
 
     def is_effort_used(
         self,
@@ -2402,6 +2396,16 @@ def adaptive_thinking_from_legacy(
         "type": "adaptive",
         **({"display": display} if keeps_display else {}),
     }
+
+
+def _effort_for_budget(budget_tokens: int, *, takes_xhigh: bool) -> str:
+    if takes_xhigh and budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
+        return "high"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
+        return "medium"
+    return "low"
 
 
 def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:

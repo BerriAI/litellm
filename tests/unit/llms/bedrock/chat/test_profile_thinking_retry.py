@@ -19,6 +19,8 @@ import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
 
@@ -366,6 +368,21 @@ def test_denied_lookup_retries_with_adaptive_thinking_at_the_effort_the_caller_a
     assert (answer, bedrock.statuses(), bedrock.lookups.call_count) == ("hi", (400, 200), 1)
 
 
+def test_denied_lookup_retry_under_drop_params_drops_a_non_numeric_budget_and_adds_no_effort(
+    router: respx.MockRouter,
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+
+    answer: Final = _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {"thinking": {"type": "enabled", "budget_tokens": "lots"}, "drop_params": True},
+    )
+
+    _, retry = bedrock.bodies()
+    assert _model_fields(retry) == _adaptive(None)
+    assert (answer, bedrock.statuses()) == ("hi", (400, 200))
+
+
 def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: respx.MockRouter) -> None:
     bedrock: Final = _bedrock(router, _deny)
     block_binding: Final = {"prefix_mismatch_behavior": "error"}
@@ -384,6 +401,29 @@ def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: re
 
     _, retry = bedrock.bodies()
     assert _thinking_of(retry) == {"type": "adaptive", "display": "summarized", "block_binding": block_binding}
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        1024,
+        DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+        DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+        DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET - 1,
+        DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
+    ],
+)
+def test_denied_lookup_retry_sends_the_effort_the_named_model_gets_for_a_budget(
+    router: respx.MockRouter, budget: int
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    thinking: Final = {"thinking": {"type": "enabled", "budget_tokens": budget}}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", thinking)
+    _complete(f"bedrock/converse/{HAIKU_5_5}", thinking)
+
+    _, retry, named = bedrock.bodies()
+    assert _model_fields(retry) == _model_fields(named)
 
 
 @pytest.mark.parametrize("lookup_answer", [_control_plane, _deny], ids=["found", "denied"])
