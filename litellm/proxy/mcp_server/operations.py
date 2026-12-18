@@ -100,6 +100,7 @@ from litellm.proxy.mcp_server.capabilities import (
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.contracts import (
     AuthorizedToolCall,
+    CatalogRead,
     OperationContext,
     ProgressCallback,
     ToolCallLoggingData,
@@ -4390,6 +4391,8 @@ def prepare_context(
     wire_compat: WireCompat = WireCompat.LEGACY,
     protocol_version: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    *,
+    catalog_read: CatalogRead | None = None,
 ) -> OperationContext:
     return OperationContext(
         _caller=user_api_key_auth,
@@ -4403,6 +4406,7 @@ def prepare_context(
         wire_compat=wire_compat,
         protocol_version=protocol_version,
         incoming_bearer_token=incoming_bearer_token,
+        catalog_read=catalog_read,
     )
 
 

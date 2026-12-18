@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -60,6 +61,20 @@ def copy_caller(auth: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
     return deepcopy(auth, {id(span): span} if span is not None else None)
 
 
+def async_discovery_enabled(value: str | None) -> bool:
+    if value is None or value == "legacy":
+        return False
+    if value == "async":
+        return True
+    raise ValueError("LITELLM_MCP_AGGREGATE_DISCOVERY must be legacy or async")
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogRead:
+    intent: Literal["client", "discover", "digest"]
+    received_at: float = field(default_factory=time.monotonic)
+
+
 @dataclass(frozen=True, slots=True)
 class OperationContext:
     _caller: UserAPIKeyAuth | None = field(repr=False)
@@ -73,6 +88,8 @@ class OperationContext:
     wire_compat: WireCompat = WireCompat.LEGACY
     protocol_version: str | None = None
     incoming_bearer_token: SecretStr | None | EllipsisType = field(default=..., repr=False)
+
+    catalog_read: CatalogRead | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_caller", copy_caller(self._caller))
