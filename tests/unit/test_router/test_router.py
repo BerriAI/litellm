@@ -5273,17 +5273,8 @@ async def test_acompletion_counts_an_original_detail_image_against_the_context_w
         )
 
 
-@pytest.mark.asyncio
-async def test_acompletion_counts_an_original_detail_image_with_each_deployments_own_image_policy():
-    ihdr: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (6400).to_bytes(4, "big") * 2
-    image: Final = "data:image/png;base64," + base64.b64encode(ihdr + b"\x08\x06\x00\x00\x00").decode()
-    messages: Final = [
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image, "detail": "original"}}]}
-    ]
-    budgeted_count: Final = litellm.token_counter(model="gpt-5.5", messages=messages)
-    full_resolution_count: Final = litellm.token_counter(model="gpt-5.6-sol", messages=messages)
-    window: Final = (budgeted_count + full_resolution_count) // 2
-    router: Final = litellm.Router(
+def _mixed_image_policy_router(window: int) -> litellm.Router:
+    return litellm.Router(
         model_list=[
             {
                 "model_name": "vision",
@@ -5295,12 +5286,46 @@ async def test_acompletion_counts_an_original_detail_image_with_each_deployments
         enable_pre_call_checks=True,
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_in", ["messages", "system"])
+async def test_acompletion_counts_an_original_detail_image_with_each_deployments_own_image_policy(image_in: str):
+    ihdr: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (6400).to_bytes(4, "big") * 2
+    image: Final = "data:image/png;base64," + base64.b64encode(ihdr + b"\x08\x06\x00\x00\x00").decode()
+    image_blocks: Final = [{"type": "image_url", "image_url": {"url": image, "detail": "original"}}]
+    image_message: Final = [{"role": "user", "content": image_blocks}]
+    budgeted_count: Final = litellm.token_counter(model="gpt-5.5", messages=image_message)
+    full_resolution_count: Final = litellm.token_counter(model="gpt-5.6-sol", messages=image_message)
+    window: Final = (budgeted_count + full_resolution_count) // 2
+    router: Final = _mixed_image_policy_router(window)
+    request: Final = (
+        {"messages": image_message}
+        if image_in == "messages"
+        else {"messages": [{"role": "user", "content": "describe it"}], "system": image_blocks}
+    )
+
     served: Final = {
-        (await router.acompletion(model="vision", messages=messages)).choices[0].message.content for _ in range(10)
+        (await router.acompletion(model="vision", **request)).choices[0].message.content for _ in range(10)
     }
 
     assert budgeted_count < window < full_resolution_count
     assert served == {"gpt-5.5"}
+
+
+@pytest.mark.asyncio
+async def test_acompletion_serves_a_request_nested_deeper_than_the_recursion_limit():
+    nested: Final[list[object]] = []
+    innermost = nested
+    for _ in range(sys.getrecursionlimit() * 2):
+        deeper: list[object] = []
+        innermost.append(deeper)
+        innermost = deeper
+
+    response: Final = await _mixed_image_policy_router(1_000_000).acompletion(
+        model="vision", messages=[{"role": "user", "content": nested}]
+    )
+
+    assert response.choices[0].message.content in ("gpt-5.6-sol", "gpt-5.5")
 
 
 def _embedding_router(max_input_tokens: int) -> litellm.Router:

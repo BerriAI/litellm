@@ -2603,15 +2603,25 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
 
-def contains_original_detail_image(value: object) -> bool:
-    """True when a request's messages or Responses input carry an image sent with detail ``original``."""
-    normalized: Final[object] = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
-    mapping: Final = as_str_mapping(normalized)
-    if mapping is not None:
-        return mapping.get("detail") == "original" or any(map(contains_original_detail_image, mapping.values()))
-    return isinstance(normalized, (list, tuple)) and any(
-        map(contains_original_detail_image, cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
-    )
+def contains_original_detail_image(*values: object) -> bool:
+    """True when any of a request's messages, Responses input, or system blocks carry a ``detail: original`` image."""
+    pending: Final[list[object]] = list(values)  # mutable-ok: explicit stack, deep nesting cannot overflow
+    seen: Final[set[int]] = set()  # mutable-ok: ids of walked containers, a cycle terminates
+    while pending:
+        value = pending.pop()
+        normalized: object = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
+        mapping = as_str_mapping(normalized)
+        identity = id(normalized)
+        if identity in seen or (mapping is None and not isinstance(normalized, (list, tuple))):
+            continue
+        seen.add(identity)
+        if mapping is None:
+            pending.extend(cast("Sequence[object]", normalized))  # cast-ok: items are read as objects
+        elif mapping.get("detail") == "original":
+            return True
+        else:
+            pending.extend(mapping.values())
+    return False
 
 
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:

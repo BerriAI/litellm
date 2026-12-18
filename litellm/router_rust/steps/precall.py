@@ -651,7 +651,10 @@ class PreCallFacts:
         }
 
     def _has_original_detail_image(self) -> bool:
-        return contains_original_detail_image(self._messages if self._messages is not None else self._input)
+        try:
+            return contains_original_detail_image(self._messages, self._input, _extras(self._request).get("system"))
+        except (ValueError, RecursionError):
+            return True
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
