@@ -109,8 +109,10 @@ export const useAssignBudget = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: budgetKeys.all });
-      queryClient.invalidateQueries({ queryKey: ["customers"] });
+      queryClient.invalidateQueries({ queryKey: ["get", "/customer/list"] });
+      queryClient.invalidateQueries({ queryKey: ["get", "/customer/info"] });
       queryClient.invalidateQueries({ queryKey: ["tags"] });
+      queryClient.invalidateQueries({ queryKey: ["get", "/tag/summary"] });
     },
   });
 };

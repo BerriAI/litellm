@@ -34,7 +34,15 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 
 vi.mock("@/app/(dashboard)/hooks/budgets/useBudgetOptions", () => ({
   useBudgetOptions: () => ({
-    data: [{ budget_id: "cap-1", max_budget: 25, budget_duration: "30d" }],
+    data: [
+      { budget_id: "cap-1", max_budget: 25, budget_duration: "30d", budget_limits: null },
+      {
+        budget_id: "window-cap",
+        max_budget: null,
+        budget_duration: null,
+        budget_limits: [{ budget_duration: "1d", max_budget: 10 }],
+      },
+    ],
   }),
 }));
 
@@ -137,5 +145,17 @@ describe("AssignBudgetModal", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Select a team for every User-Agent assignment.");
     expect(mockPost).not.toHaveBeenCalled();
+  });
+
+  it("excludes window budgets from the budget dropdown", async () => {
+    const user = userEvent.setup();
+
+    renderWithProviders(
+      <AssignBudgetModal isModalVisible setIsModalVisible={vi.fn()} accessToken="test-token" />,
+    );
+
+    await user.click(screen.getByLabelText("Budget"));
+    expect(await screen.findByText("cap-1")).toBeInTheDocument();
+    expect(screen.queryByText("window-cap")).not.toBeInTheDocument();
   });
 });

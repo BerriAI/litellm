@@ -134,6 +134,7 @@ const AssignBudgetForm: React.FC<AssignBudgetFormProps> = ({ accessToken, initia
               if (validationError) setValidationError(null);
             }}
             canEdit={!assignBudget.isPending}
+            excludeWindowBudgets
           />
         </div>
 

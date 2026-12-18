@@ -87,7 +87,7 @@ function BudgetRowActions({ budget, onAssignClick, onEditClick, onDeleteClick }:
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
-        {onAssignClick && (
+        {onAssignClick && !budget.budget_limits?.length && (
           <DropdownMenuItem data-testid="budget-action-assign" onClick={() => onAssignClick(budget)}>
             <UserPlus />
             {t("budgets.table.rowActions.assign")}

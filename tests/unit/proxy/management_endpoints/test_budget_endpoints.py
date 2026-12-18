@@ -1038,6 +1038,9 @@ def test_assign_budget_upserts_end_users_and_user_agent_tags_and_evicts_caches(
     end_user_table: Final = types.SimpleNamespace(upsert=AsyncMock())
     tag_table: Final = types.SimpleNamespace(upsert=AsyncMock())
     database.db.litellm_teamtable = team_table
+    database.reader_db = types.SimpleNamespace(
+        litellm_teamtable=types.SimpleNamespace(find_many=AsyncMock(return_value=[]))
+    )
     database.writer_db = database.db
     tx: Final = database.tx.return_value.__aenter__.return_value
     tx.litellm_endusertable = end_user_table
@@ -1047,6 +1050,7 @@ def test_assign_budget_upserts_end_users_and_user_agent_tags_and_evicts_caches(
     monkeypatch.setattr(ps, "user_api_key_cache", cache)
     tag_name: Final = "LITELLM_AI_TOOL:claude-code:team:team-alpha"
     cache.set_cache(value={"stale": True}, key=AuthObject.end_user("cust-1"), local_only=True)
+    cache.set_cache(value=False, key=AuthObject.end_user_validation("cust-2"), local_only=True)
     cache.set_cache(value={"stale": True}, key=AuthObject.end_user_restricted_registry(), local_only=True)
     cache.set_cache(value={"stale": True}, key=AuthObject.tag(tag_name), local_only=True)
     cache.set_cache(value={"stale": True}, key=AuthObject.tag_registry(), local_only=True)
@@ -1076,6 +1080,7 @@ def test_assign_budget_upserts_end_users_and_user_agent_tags_and_evicts_caches(
     assert end_user_table.upsert.await_count == 2
     assert tag_table.upsert.await_count == 1
     assert cache.get_cache(AuthObject.end_user("cust-1"), local_only=True) is None
+    assert cache.get_cache(AuthObject.end_user_validation("cust-2"), local_only=True) is None
     assert cache.get_cache(AuthObject.end_user_restricted_registry(), local_only=True) is None
     assert cache.get_cache(AuthObject.tag(tag_name), local_only=True) is None
     assert cache.get_cache(AuthObject.tag_registry(), local_only=True) is None

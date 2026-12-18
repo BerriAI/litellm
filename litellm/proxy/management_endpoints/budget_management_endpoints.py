@@ -76,7 +76,6 @@ from litellm.repositories.table_repositories import (
     CustomerOrganizationRepository,
     CustomerTeamRepository,
 )
-from litellm.repositories.team_repository import TeamRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -788,7 +787,7 @@ async def assign_budget(
 
     if resolved_user_agents:
         unique_team_ids: Final = tuple(dict.fromkeys(item.team_id for item in resolved_user_agents))
-        team_rows: Final = await find_many_in(TeamRepository(prisma_client).table, "team_id", unique_team_ids)
+        team_rows: Final = await find_many_in(prisma_client.db.litellm_teamtable, "team_id", unique_team_ids)
         found_team_ids: Final = frozenset(row.team_id for row in team_rows)
         missing_team_ids: Final = tuple(tid for tid in unique_team_ids if tid not in found_team_ids)
         if missing_team_ids:
@@ -831,7 +830,11 @@ async def assign_budget(
             )
 
     end_user_cache_keys: Final = (
-        (*(AuthObject.end_user(eid).key for eid in end_user_ids), AuthObject.end_user_restricted_registry().key)
+        (
+            *(AuthObject.end_user(eid).key for eid in end_user_ids),
+            *(AuthObject.end_user_validation(eid).key for eid in end_user_ids),
+            AuthObject.end_user_restricted_registry().key,
+        )
         if end_user_ids
         else ()
     )
