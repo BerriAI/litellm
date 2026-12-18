@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 
 class BaseModelConfig(BaseModel):
@@ -12,19 +12,19 @@ class BaseModelConfig(BaseModel):
     reasoning_effort_levels: tuple[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"], ...] | None = (
         None
     )
-    supports_audio_input: bool = False
-    supports_audio_output: bool = False
-    supports_computer_use: bool = False
-    supports_function_calling: bool = False
-    supports_low_reasoning_effort: bool = False
-    supports_max_reasoning_effort: bool = False
-    supports_minimal_reasoning_effort: bool = False
-    supports_none_reasoning_effort: bool = False
-    supports_parallel_function_calling: bool = False
-    supports_pdf_input: bool = False
-    supports_reasoning: bool = False
-    supports_sampling_params: bool = False
-    supports_system_messages: bool = False
-    supports_video_input: bool = False
-    supports_vision: bool = False
-    supports_xhigh_reasoning_effort: bool = False
+    supports_audio_input: StrictBool | None = None
+    supports_audio_output: StrictBool | None = None
+    supports_computer_use: StrictBool | None = None
+    supports_function_calling: StrictBool | None = None
+    supports_low_reasoning_effort: StrictBool | None = None
+    supports_max_reasoning_effort: StrictBool | None = None
+    supports_minimal_reasoning_effort: StrictBool | None = None
+    supports_none_reasoning_effort: StrictBool | None = None
+    supports_parallel_function_calling: StrictBool | None = None
+    supports_pdf_input: StrictBool | None = None
+    supports_reasoning: StrictBool | None = None
+    supports_sampling_params: StrictBool | None = None
+    supports_system_messages: StrictBool | None = None
+    supports_video_input: StrictBool | None = None
+    supports_vision: StrictBool | None = None
+    supports_xhigh_reasoning_effort: StrictBool | None = None

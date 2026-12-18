@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 
 class BaseProviderConfig(BaseModel):
@@ -6,13 +6,13 @@ class BaseProviderConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    supports_assistant_prefill: bool = False
-    supports_mid_conversation_system: bool = False
-    supports_native_streaming: bool = False
-    supports_native_structured_output: bool = False
-    supports_prompt_cache_breakpoint: bool = False
-    supports_prompt_caching: bool = False
-    supports_response_schema: bool = False
-    supports_tool_choice: bool = False
-    supports_tool_search: bool = False
-    supports_web_search: bool = False
+    supports_assistant_prefill: StrictBool | None = None
+    supports_mid_conversation_system: StrictBool | None = None
+    supports_native_streaming: StrictBool | None = None
+    supports_native_structured_output: StrictBool | None = None
+    supports_prompt_cache_breakpoint: StrictBool | None = None
+    supports_prompt_caching: StrictBool | None = None
+    supports_response_schema: StrictBool | None = None
+    supports_tool_choice: StrictBool | None = None
+    supports_tool_search: StrictBool | None = None
+    supports_web_search: StrictBool | None = None

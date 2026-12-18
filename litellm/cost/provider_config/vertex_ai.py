@@ -1,5 +1,7 @@
 from typing import Literal
 
+from pydantic import StrictBool
+
 from litellm.cost.provider_config.base import BaseProviderConfig
 
 
@@ -8,8 +10,8 @@ class VertexAIProviderConfig(BaseProviderConfig):
 
     audio_api: Literal["lyria_predict", "lyria_interactions"] | None = None
     supported_audio_formats: tuple[Literal["mp3", "wav"], ...] | None = None
-    supports_logprobs: bool | None = None
-    supports_search_tools_with_functions: bool | None = None
-    supports_speech_metadata: bool | None = None
-    supports_url_context: bool | None = None
-    uses_embed_content: bool | None = None
+    supports_logprobs: StrictBool | None = None
+    supports_search_tools_with_functions: StrictBool | None = None
+    supports_speech_metadata: StrictBool | None = None
+    supports_url_context: StrictBool | None = None
+    uses_embed_content: StrictBool | None = None
