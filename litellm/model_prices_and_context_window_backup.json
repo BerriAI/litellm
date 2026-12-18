@@ -38859,7 +38859,7 @@
     "github_copilot/kimi-k3": {
         "cache_read_input_token_cost": 3e-07,
         "deprecation_date": "2026-12-18",
-        "deprecation_source": "https://github.blog/changelog/2026-12-15-github-copilot-models-deprecated-on-december-14-2026",
+        "deprecation_source": "https://github.blog/changelog/2026-12-18-github-copilot-models-deprecated-on-december-18-2026",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 917504,
@@ -38867,6 +38867,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/kimi-k3.1-pro",
         "supported_endpoints": [
             "/v1/chat/completions"
         ],
@@ -38876,7 +38877,7 @@
         "supports_vision": true
     },
     "github_copilot/kimi-latest": {
-        "alias_of": "github_copilot/kimi-k3"
+        "alias_of": "github_copilot/kimi-k3.1-pro"
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
@@ -139380,5 +139381,22 @@
         "supports_audio_output": true,
         "supports_function_calling": true,
         "supports_video_input": true
+    },
+    "github_copilot/gemini-helium": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     }
 }
