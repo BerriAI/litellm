@@ -219,9 +219,13 @@ class PreRoutingStrategies:
     def switchyard(self) -> StrategyRegistry:
         return self._hosted._core_switchyard_routers  # pyright: ignore[reportPrivateUsage]  # see above
 
+    @property
+    def emissary(self) -> StrategyRegistry:
+        return self._hosted._core_emissary_routers  # pyright: ignore[reportPrivateUsage]  # see above
+
     def all(self) -> tuple[StrategyRegistry, ...]:
         """In the order ``_select_pre_routing_strategy`` searches them."""
-        return (self.switchyard, self.auto, self.complexity, self.adaptive, self.quality)
+        return (self.switchyard, self.emissary, self.auto, self.complexity, self.adaptive, self.quality)
 
     def any_registered(self) -> bool:
         return any(self.all())
@@ -234,6 +238,7 @@ class PreRoutingStrategies:
         self._hosted._core_complexity_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_auto_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_switchyard_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
+        self._hosted._core_emissary_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
 
     def register(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         """The end of ``_add_deployment``: an auto, complexity or quality marker registers its router
@@ -247,6 +252,8 @@ class PreRoutingStrategies:
                 self._init_quality_router(deployment, replace_existing=replace_existing)
             case "switchyard":
                 self._init_switchyard_router(deployment, replace_existing=replace_existing)
+            case "emissary":
+                self._init_emissary_router(deployment, replace_existing=replace_existing)
             case _:
                 pass
 
@@ -257,7 +264,7 @@ class PreRoutingStrategies:
         model_name: Final = deployment.model_name
         tags: Final = _deployment_tags(deployment)
         previous: Final = deployment if replaced else None
-        for registry in (self.auto, self.complexity, self.quality, self.switchyard):
+        for registry in (self.auto, self.complexity, self.quality, self.switchyard, self.emissary):
             _ = _unregister(registry, model_name, tags, previous)
         if _unregister(self.adaptive, model_name, tags, previous):
             self._sync_adaptive_router_hooks()
@@ -516,6 +523,42 @@ class PreRoutingStrategies:
 
         router: Final = SwitchyardRouter(deployment.model_name, config, build_algorithm(config), complete_judge, decide)
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
+
+    def _init_emissary_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
+        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.router_strategy.emissary_router.breaker import (
+            EMISSARY_BREAKER_THRESHOLD,
+            ConsecutiveFailureBreaker,
+        )
+        from litellm.router_strategy.emissary_router.client import EmissaryClient
+        from litellm.router_strategy.emissary_router.config import (
+            EmissaryConnection,
+            EmissaryConnectionError,
+            EmissaryRouterConfig,
+            resolve_emissary_connection,
+        )
+        from litellm.router_strategy.emissary_router.emissary_router import EmissaryRouter
+        from litellm.router_strategy.emissary_router.template import RouterConfigTemplate
+        from litellm.types.llms.custom_http import httpxSpecialProvider
+
+        params: Final = deployment.litellm_params
+        config: Final = EmissaryRouterConfig.model_validate(params.emissary_router_config)
+        if deployment.model_name in config.label_by_group:
+            raise ValueError("Emissary cannot route to itself")
+        match resolve_emissary_connection(params.api_key, params.api_base):
+            case EmissaryConnectionError():
+                raise ValueError("Emissary router needs an api_key or EMISSARY_API_KEY")
+            case EmissaryConnection() as connection:
+                http: Final = get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint)
+                client: Final = EmissaryClient(connection, http, config.timeout_ms / 1000)
+        template: Final = RouterConfigTemplate(deployment.model_name, config, self._ctx.registry)  # pyright: ignore[reportAttributeAccessIssue]  # the core's RoutingContext
+        breaker: Final = (
+            ConsecutiveFailureBreaker(EMISSARY_BREAKER_THRESHOLD, config.circuit_breaker_cooldown_seconds)
+            if config.circuit_breaker_enabled
+            else None
+        )
+        router: Final = EmissaryRouter(deployment.model_name, config, client, template, breaker)
+        self._register(self.emissary, deployment, router, "Emissary", replace_existing=replace_existing)
 
     def _init_adaptive_router(self, deployment: Deployment) -> None:
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
