@@ -3351,3 +3351,61 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+def _provider_fields_chunk(provider_specific_fields: dict[str, object]) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-1",
+        created=1,
+        model="gemini-4-argon",
+        choices=[
+            StreamingChoices(
+                index=0, delta=Delta(role="assistant", content="", provider_specific_fields=provider_specific_fields)
+            )
+        ],
+    )
+
+
+def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_tool_invocation():
+    """Live on 2026-12-17, Gemini answered a replayed stream with 400 "Corrupted tool call context" when the
+    rebuilt message kept only the last chunk's signature and the toolResponse half of the invocation."""
+    rebuilt = stream_chunk_builder(
+        chunks=[
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["call-signature"],
+                    "server_side_tool_invocations": [
+                        {"id": "call_1", "tool_type": "MEDIA_PROCESSING", "args": None, "thought_signature": "call-sig"}
+                    ],
+                }
+            ),
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["response-signature"],
+                    "server_side_tool_invocations": [
+                        {
+                            "id": "call_1",
+                            "tool_type": None,
+                            "response": None,
+                            "response_thought_signature": "response-sig",
+                        }
+                    ],
+                }
+            ),
+            _provider_fields_chunk({"thought_signatures": ["answer-signature"]}),
+        ]
+    )
+
+    assert rebuilt.choices[0].message.provider_specific_fields == {
+        "thought_signatures": ["call-signature", "response-signature", "answer-signature"],
+        "server_side_tool_invocations": [
+            {
+                "id": "call_1",
+                "tool_type": "MEDIA_PROCESSING",
+                "args": None,
+                "thought_signature": "call-sig",
+                "response": None,
+                "response_thought_signature": "response-sig",
+            }
+        ],
+    }
