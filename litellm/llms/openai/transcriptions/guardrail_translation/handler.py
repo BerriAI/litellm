@@ -148,18 +148,34 @@ def _mask_copies(piece: str) -> tuple[str, ...]:
     return masks * len(words) if masks and "".join(masks) == words[0] else words
 
 
-def _spread_owners(copies: tuple[str, ...], words: int) -> frozenset[int]:
-    if len(frozenset(copies)) != 1 or not 1 < len(copies) <= words:
-        return frozenset()
-    return frozenset(index * words // len(copies) for index in range(len(copies)))
+def _holds_letters(word: str) -> bool:
+    return _ALNUM_RUN.search(word) is not None
+
+
+def _opens_name(words: tuple[str, ...], index: int) -> bool:
+    previous: Final = words[index - 1] if index else ""
+    return not _holds_letters(previous) or previous.endswith(tuple(_WORD_END_MARKS))
+
+
+def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int, ...]:
+    if len(frozenset(copies)) != 1 and not all(_INNERMOST_BRACKETED.fullmatch(copy) for copy in copies):
+        return ()
+    named: Final = tuple(index for index, word in enumerate(words) if _holds_letters(word))
+    names: Final = tuple(index for index in named if _opens_name(words, index))
+    if len(names) == len(copies):
+        return names
+    if not 1 < len(copies) <= len(named):
+        return ()
+    return tuple(named[index * len(named) // len(copies)] for index in range(len(copies)))
 
 
 def _spread_masks(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    copies: Final = _mask_copies(_joined(guardrailed))
-    owners: Final = _spread_owners(copies, len(originals))
-    if not owners:
-        return _merged_into_first(originals, guardrailed)
-    return tuple(copies[0] if index in owners else "" for index in range(len(originals)))
+    joined: Final = _joined(guardrailed)
+    copies: Final = _mask_copies(joined)
+    owners: Final = _spread_owners(copies, originals) or (0,)
+    if len(owners) == 1:
+        return tuple(joined if index == owners[0] else "" for index in range(len(originals)))
+    return tuple(copies[owners.index(index)] if index in owners else "" for index in range(len(originals)))
 
 
 def _with_added(texts: tuple[str, ...], leading: tuple[str, ...], trailing: tuple[str, ...]) -> tuple[str, ...]:
@@ -194,12 +210,12 @@ def _first_letter(original: str, start: int, end: int) -> int:
     return next((index for index in range(start, end) if original[index].isalnum()), start)
 
 
-def _replaced_pieces(piece: str, first: int, last: int) -> Iterator[tuple[int, str]]:
+def _replaced_pieces(piece: str, first: int, words: tuple[str, ...]) -> Iterator[tuple[int, str]]:
     copies: Final = _mask_copies(piece)
-    owners: Final = _spread_owners(copies, last - first + 1)
-    if not owners:
+    owners: Final = _spread_owners(copies, words)
+    if len(owners) < 2:
         return iter(((first, piece),))
-    return ((first + owner, copies[0]) for owner in sorted(owners))
+    return ((first + owner, copy) for owner, copy in zip(owners, copies, strict=True))
 
 
 def _owned_pieces(
@@ -209,7 +225,10 @@ def _owned_pieces(
     if tag != "equal":
         owner: Final = bisect_right(ends, _first_letter(original, start, end) if end > start else max(start - 1, 0))
         last: Final = bisect_right(ends, end - 1) if end > start else owner
-        return _replaced_pieces(glued[glued_start:glued_end], owner, last)
+        words: Final = tuple(
+            original[_word_start(ends, index) : ends[index]] for index in range(owner, min(last + 1, len(ends)))
+        )
+        return _replaced_pieces(glued[glued_start:glued_end], owner, words)
     return (
         (
             index,

@@ -4579,6 +4579,80 @@ class TestPIIMaskingScenario:
 
         assert [entry["text"] for entry in result.segments] == [masked_segment]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("masks", "segments", "words", "masked_segments", "masked_words"),
+        [
+            (
+                (("Dana Whitfield|Marcus", "REDACTED"),),
+                (" We met Dana Whitfield.", " Marcus agreed.", " Thank you both."),
+                ("We", "met", "Dana", "Whitfield", "Marcus", "agreed", "Thank", "you", "both"),
+                [" We met REDACTED", " REDACTED agreed", " Thank you both"],
+                ["We", "met", "REDACTED", "", "REDACTED", "agreed", "Thank", "you", "both"],
+            ),
+            (
+                (("Dana Whitfield", "[PERSON]"), ("Paris", "[LOCATION]")),
+                (" We met Dana Whitfield.", " Paris agreed.", " Thank you both."),
+                ("We", "met", "Dana", "Whitfield", "Paris", "agreed", "Thank", "you", "both"),
+                [" We met [PERSON]", " [LOCATION] agreed", " Thank you both"],
+                ["We", "met", "[PERSON]", "", "[LOCATION]", "agreed", "Thank", "you", "both"],
+            ),
+            (
+                (("Dana Whitfield", "[PERSON]"), ("Paris", "[LOCATION]")),
+                (" We met Dana Whitfield.", " Paris was rainy."),
+                ("We", "met", "Dana", "Whitfield", "Paris", "was", "rainy"),
+                [" We met [PERSON]", " [LOCATION] was rainy"],
+                ["We", "met", "[PERSON]", "", "[LOCATION]", "was", "rainy"],
+            ),
+            (
+                (("玛丽亚|约翰", "[PERSON]"),),
+                ("我见到了玛丽亚。", "约翰也同意。", "约翰也同意。", "谢谢大家!"),
+                (
+                    "我", "见", "到了", "玛", "丽", "亚。", "约", "翰", "也",
+                    "同", "意。", "约", "翰", "也", "同", "意。", "谢谢", "大家",
+                ),
+                ["我见到了[PERSON]", "[PERSON]也同意", "[PERSON]也同意", "谢谢大家"],
+                [
+                    "我", "见", "到了", "[PERSON]", "", "", "[PERSON]", "", "也",
+                    "同", "意", "[PERSON]", "", "也", "同", "意", "谢谢", "大家",
+                ],
+            ),
+        ],
+    )
+    async def test_each_mask_stays_with_its_own_name_when_one_text_returns_without_sentence_stops(
+        self,
+        masks: tuple[tuple[str, str], ...],
+        segments: tuple[str, ...],
+        words: tuple[str, ...],
+        masked_segments: list[str],
+        masked_words: list[str],
+    ):
+        class FirstTextOnlyUnpunctuatedNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = reduce(lambda text, mask: re.sub(*mask, text), masks, inputs["texts"][0])
+                return {"texts": [re.sub(r" {2,}", " ", re.sub(r"[.!?。]", "", masked)).strip()]}
+
+        response: Final = TranscriptionResponse(
+            text=" ".join(segment.strip() for segment in segments),
+            segments=[
+                {"id": index, "start": index, "end": index + 1, "text": text} for index, text in enumerate(segments)
+            ],
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(words)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyUnpunctuatedNameMask(guardrail_name="first_text_unpunctuated_name")
+        )
+
+        assert [entry["text"] for entry in result.segments] == masked_segments
+        assert [word["word"] for word in result.words] == masked_words
+
 
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
