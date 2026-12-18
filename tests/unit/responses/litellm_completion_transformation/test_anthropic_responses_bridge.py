@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2827,6 +2827,106 @@ def test_a_search_result_arriving_a_response_after_its_search_completes_the_sear
     ], "the result-only response must finish the search it answers, under the same id and query"
     assert _server_tool_uses_without_a_result(_sent(route)) == [], (
         "Anthropic rejects a replayed server_tool_use that has no result"
+    )
+    assert _late_blocks_sent(route) == [_DEFERRED_SEARCH_RESULT], (
+        "Claude needs the result itself to answer from it, the query and source URLs are not enough"
+    )
+
+
+_THINKING_AFTER_THE_RESULT: Final = {"type": "thinking", "thinking": "The rate is in.", "signature": "sig"}
+
+
+def _late_blocks_sent(route: respx.Route) -> list[Mapping[str, object]]:
+    return [
+        block
+        for block in chain.from_iterable(map(_content_blocks_of, _sent(route)["messages"]))
+        if block["type"] in ("web_search_tool_result", "thinking")
+    ]
+
+
+def _late_result_then_thinking(stream: bool) -> tuple[httpx.Response, ...]:
+    first, _, last = _search_beside_a_client_tool_then_its_result_a_response_later(stream)
+    if not stream:
+        return (first, _anthropic_message(_DEFERRED_SEARCH_RESULT, _THINKING_AFTER_THE_RESULT, _STAGE_TWO), last)
+    return (
+        first,
+        _tool_search_stream(
+            {"type": "content_block_start", "index": 0, "content_block": _DEFERRED_SEARCH_RESULT},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "thinking_delta", "thinking": _THINKING_AFTER_THE_RESULT["thinking"]},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "signature_delta", "signature": _THINKING_AFTER_THE_RESULT["signature"]},
+            },
+            {"type": "content_block_stop", "index": 1},
+            *_streamed_tool_use(2, _STAGE_TWO),
+        ),
+        last,
+    )
+
+
+def _items_a_client_keeps(stream: bool, input_items: Sequence[object]) -> list[BaseModel]:
+    if not stream:
+        return _responses_output(stream, input_items)
+    events: Final = litellm.responses(
+        model=_MODEL,
+        input=list(input_items),
+        tools=_SEARCH_AND_EXEC_TOOLS,
+        reasoning={"effort": "high"},
+        stream=True,
+        api_key="mock_api_key",
+    )
+    return [event.item for event in events if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE]
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("responses", "late_blocks"),
+    [
+        (_search_beside_a_client_tool_then_its_result_a_response_later, [_DEFERRED_SEARCH_RESULT]),
+        (_late_result_then_thinking, [_DEFERRED_SEARCH_RESULT, _THINKING_AFTER_THE_RESULT]),
+    ],
+    ids=["no_thinking", "thinking_after_the_result"],
+)
+def test_the_items_a_client_keeps_send_a_late_search_result_back_to_claude(
+    respx_mock: respx.MockRouter,
+    stream: bool,
+    responses: Callable[[bool], tuple[httpx.Response, ...]],
+    late_blocks: list[Mapping[str, object]],
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(side_effect=responses(stream))
+    first_input: Final = [{"role": "user", "content": "Search the rate and run both stages."}]
+
+    second_input: Final = [*first_input, *_with_function_outputs(_items_a_client_keeps(stream, first_input))]
+    _responses_output(stream, [*second_input, *_with_function_outputs(_items_a_client_keeps(stream, second_input))])
+
+    assert _late_blocks_sent(route) == late_blocks
+    assert _server_tool_uses_without_a_result(_sent(route)) == []
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+def test_a_late_search_result_the_client_did_not_resend_leaves_no_search_pending(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=_search_beside_a_client_tool_then_its_result_a_response_later(False)
+    )
+    first_input: Final = [{"role": "user", "content": "Search the rate and run both stages."}]
+
+    second_input: Final = [*first_input, *_with_function_outputs(_responses_output(False, first_input))]
+    kept: Final = [item for item in _responses_output(False, second_input) if item.type != "reasoning"]
+    _responses_output(False, [*second_input, *_with_function_outputs(kept)])
+
+    assert _late_blocks_sent(route) == []
+    assert _server_tool_uses_without_a_result(_sent(route)) == [], (
+        "without its result the search must not be replayed as a server_tool_use"
     )
 
 

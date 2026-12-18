@@ -55,6 +55,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     echoed_reasoning,
+    hosted_tool_results_of,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -298,6 +299,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         self._web_search_calls: dict[str, object] = {}  # mutable-ok: latest call by provider id
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
+        self._late_web_search_call_ids: set[str] = set()  # mutable-ok: calls an earlier response started
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
@@ -758,6 +760,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 continue
             self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
             self._queued_web_search_call_ids.add(call_id)
+            self._late_web_search_call_ids.add(call_id)
 
     def _claimed_tool_call_ids(self, chunk: ModelResponseStream) -> frozenset[str]:
         delta: Final = _first_delta(chunk)
@@ -1232,9 +1235,45 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
             "list[_ThinkingChunk]", [chunk for chunk in self.collected_chat_completion_chunks if chunk.get("choices")]
         )
-        if not chunks:
-            return None
-        return encode_thinking_blocks(ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ())
+        thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
+        return encode_thinking_blocks(thinking_blocks, self._late_hosted_tool_results())
+
+    def _late_hosted_tool_results(self) -> tuple[Mapping[str, object], ...]:
+        return hosted_tool_results_of(self._accumulated_provider_specific_fields, self._late_web_search_call_ids)
+
+    def _queue_reasoning_item_holding_late_search_results(self) -> None:
+        """
+        A late hosted search result rides in the reasoning item's ``encrypted_content``.
+        A response without reasoning gets an item that holds only the result.
+        """
+        if self._reasoning_active or self._reasoning_done_emitted or not self._late_hosted_tool_results():
+            return
+        self._reasoning_done_emitted = True
+        reasoning_item_id: Final = self._cached_reasoning_item_id or mint_reasoning_item_id()
+        self._cached_reasoning_item_id = reasoning_item_id
+        self._pending_response_events.extend(
+            (
+                OutputItemAddedEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+                    output_index=self._reasoning_index(),
+                    item=BaseLiteLLMOpenAIResponseObject.model_validate(
+                        {"id": reasoning_item_id, "type": "reasoning", "status": "in_progress", "summary": None}
+                    ),
+                ),
+                OutputItemDoneEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                    output_index=self._reasoning_index(),
+                    item=BaseLiteLLMOpenAIResponseObject.model_validate(
+                        {
+                            "id": reasoning_item_id,
+                            "type": "reasoning",
+                            "summary": [],
+                            "encrypted_content": self._streamed_encrypted_reasoning(),
+                        }
+                    ),
+                ),
+            )
+        )
 
     def create_reasoning_output_item_done_event(
         self,
@@ -1348,6 +1387,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._queue_compaction_item_added()
             self._queue_compaction_item_done()
             self._queue_held_annotations()
+            self._queue_reasoning_item_holding_late_search_results()
             if self._pending_response_events:
                 return self._pending_response_events.pop(0)
             # If tool calls exist, emit tool events before finishing/response.completed.

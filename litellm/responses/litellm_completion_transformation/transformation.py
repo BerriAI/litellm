@@ -165,6 +165,7 @@ from litellm.types.llms.openai import (
     ValidChatCompletionMessageContentTypesLiteral,
 )
 from litellm.types.responses.main import (
+    WEB_SEARCH_CALL_ID_PREFIX,
     CustomToolCallOutputItem,
     GenericResponseOutputItem,
     GenericResponseOutputItemContentAnnotation,
@@ -211,7 +212,12 @@ from .custom_tools import (
     validated_tool_search_execution,
     without_malformed_tool_flags,
 )
-from .reasoning_items import decode_thinking_blocks, encode_thinking_blocks, mint_reasoning_item_id
+from .reasoning_items import (
+    decode_late_hosted_tool_results,
+    decode_thinking_blocks,
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+)
 from .tool_search import (
     CompletionRoute,
     ToolSearchRouting,
@@ -827,25 +833,56 @@ def hosted_searches_sent(messages: object) -> tuple[Mapping[str, object], ...]:
     return tuple(filter(None, map(_hosted_search_sent, server_tool_calls)))
 
 
+def hosted_tool_results_of(
+    provider_specific_fields: object, tool_use_ids: Container[object]
+) -> tuple[Mapping[str, object], ...]:
+    results: Final = (as_str_mapping(provider_specific_fields) or {}).get("web_search_results")
+    return tuple(
+        result
+        for result in filter(None, map(as_str_mapping, as_object_list(results) or ()))
+        if result.get("tool_use_id") in tool_use_ids
+    )
+
+
 def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") == "web_search_call" and input_item.get("status") == "in_progress"
 
 
+def _late_hosted_tool_results_by_search_id(
+    input_items: Sequence[Mapping[str, object]],
+) -> Mapping[str, Mapping[str, object]]:
+    encrypted_contents: Final = (
+        item.get("encrypted_content") for item in input_items if item.get("type") == "reasoning"
+    )
+    results: Final = chain.from_iterable(
+        decode_late_hosted_tool_results(ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(content)[1])
+        for content in encrypted_contents
+        if isinstance(content, str)
+    )
+    return {f"{WEB_SEARCH_CALL_ID_PREFIX}{result.get('tool_use_id')}": result for result in results}
+
+
 def _without_superseded_hosted_searches(
     input_items: Sequence[Mapping[str, object]],
+    resent_result_search_ids: Container[object],
 ) -> tuple[Mapping[str, object], ...]:
     """
     Anthropic can return a hosted search's result one response after the search
     itself, so the client holds the ``in_progress`` call and its finished copy under
     one id. Replaying the first as a pending ``server_tool_use`` leaves it without a
-    result, which Anthropic rejects.
+    result, which Anthropic rejects, unless the client also resent that result.
     """
     finished_ids: Final = frozenset(
         item.get("id")
         for item in input_items
         if item.get("type") == "web_search_call" and item.get("status") != "in_progress"
     )
-    return tuple(item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in finished_ids))
+    superseded_ids: Final = frozenset(
+        search_id for search_id in finished_ids if search_id not in resent_result_search_ids
+    )
+    return tuple(
+        item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in superseded_ids)
+    )
 
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
@@ -2222,10 +2259,13 @@ class LiteLLMCompletionResponsesConfig:
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
-            for _input in _without_superseded_hosted_searches(_without_paused_turn_thinking(input)):
+            resent_items: Final = _without_paused_turn_thinking(input)
+            late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(resent_items)
+            for _input in _without_superseded_hosted_searches(resent_items, late_hosted_tool_results):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
+                        late_hosted_tool_results=late_hosted_tool_results,
                         replay_reasoning=replay_reasoning,
                         native_compaction=native_compaction,
                         self_named_namespace_members=self_named_namespace_members,
@@ -2531,7 +2571,9 @@ class LiteLLMCompletionResponsesConfig:
         if not (last_message.get("tool_calls") or hosted_search) or new_message.get("tool_calls"):
             return None
         new_content: Final = new_message.get("content")
-        if new_content is None:
+        if new_content is None or "web_search_results" in (
+            as_str_mapping(new_message.get("provider_specific_fields")) or {}
+        ):
             return None
         previous_content: Final = last_message.get("content")
         previous_cache_control: Final = _input_item_cache_control(last_message)
@@ -2876,6 +2918,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -2910,6 +2953,15 @@ class LiteLLMCompletionResponsesConfig:
                 ]
             hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
             pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
+            late_result: Final = late_hosted_tool_results.get(search.id)
+            if pending_server_tool_call is None and late_result is not None:
+                return [
+                    ChatCompletionResponseMessage(
+                        role="assistant",
+                        content=hosted_search_text,
+                        provider_specific_fields={"web_search_results": [late_result]},
+                    )
+                ]
             if pending_server_tool_call is None:
                 return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
             return [
@@ -4319,9 +4371,11 @@ class LiteLLMCompletionResponsesConfig:
         return () if item is None else (item,)
 
     @staticmethod
-    def _encode_thinking_blocks(message: Message) -> str | None:
+    def _encode_thinking_blocks(
+        message: Message, late_hosted_tool_results: Sequence[Mapping[str, object]] = ()
+    ) -> str | None:
         thinking_blocks: Final[Sequence[Mapping[str, object]]] = getattr(message, "thinking_blocks", None) or ()
-        return encode_thinking_blocks(thinking_blocks)
+        return encode_thinking_blocks(thinking_blocks, late_hosted_tool_results)
 
     @staticmethod
     def _extract_reasoning_output_items(
@@ -4332,7 +4386,15 @@ class LiteLLMCompletionResponsesConfig:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
                 reasoning_content: str = getattr(message, "reasoning_content", None) or ""
-                encrypted_content = LiteLLMCompletionResponsesConfig._encode_thinking_blocks(message)
+                late_search_ids = frozenset(
+                    call.id.removeprefix(WEB_SEARCH_CALL_ID_PREFIX)
+                    for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(
+                        chat_completion_response, choices
+                    )
+                )
+                encrypted_content = LiteLLMCompletionResponsesConfig._encode_thinking_blocks(
+                    message, hosted_tool_results_of(message.provider_specific_fields, late_search_ids)
+                )
                 if reasoning_content or encrypted_content:
                     # Only check the first choice for reasoning content
                     return [
