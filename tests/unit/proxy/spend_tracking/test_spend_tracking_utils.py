@@ -19,11 +19,14 @@ import litellm
 import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
+    CALLER_SESSION_ID_METADATA_KEY,
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
+    MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELM_STRING,
@@ -32,42 +35,15 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     UNKNOWN_MODEL_SPEND_LOG_MODEL,
 )
-from litellm.constants import (
-    CALLER_SESSION_ID_METADATA_KEY,
-    INTERNAL_CALL_ORIGIN_METADATA_KEY,
-    MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
-)
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
+from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
-from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_tracking_utils import (
-    _extract_usage_for_ocr_call,
-    _get_session_id_for_spend_log,
-    _get_spend_logs_metadata,
-    _get_vector_store_request_for_spend_logs_payload,
-    is_master_key,
-    redact_logged_api_key,
-    _redact_prompt_leaks_in_error_string,
-    sanitize_error_information_for_spend_logs,
-    _sanitize_guardrail_information_for_spend_logs,
-    _sanitize_request_body_for_spend_logs_payload,
-    configured_spend_logs_metadata_fields,
-    get_logging_payload,
-    get_logging_payload_async,
-    get_spend_logs_id,
-    requester_ip_address_logging_disabled,
-    should_store_prompts_and_responses_in_spend_logs,
-    spend_log_row_with_retained_metadata,
-)
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_messages_for_spend_logs_payload,
     _get_proxy_server_request_for_spend_logs_payload,
@@ -76,22 +52,43 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _scrub_raw_model_from_error_information,
     _stored_request_without_requester_ip_address,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.proxy.spend_tracking.spend_tracking_utils import (
+    _extract_usage_for_ocr_call,
+    _get_session_id_for_spend_log,
+    _get_spend_logs_metadata,
+    _get_vector_store_request_for_spend_logs_payload,
+    _redact_prompt_leaks_in_error_string,
+    _sanitize_guardrail_information_for_spend_logs,
+    _sanitize_request_body_for_spend_logs_payload,
+    configured_spend_logs_metadata_fields,
+    get_logging_payload,
+    get_logging_payload_async,
+    get_spend_logs_id,
+    is_master_key,
+    redact_logged_api_key,
+    requester_ip_address_logging_disabled,
+    sanitize_error_information_for_spend_logs,
+    should_store_prompts_and_responses_in_spend_logs,
+    spend_log_row_with_retained_metadata,
+)
 from litellm.proxy.utils import hash_token
-from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
+    PassthroughStandardLoggingPayload,
 )
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
     LiteLLMBatch,
+    StandardLoggingGuardrailInformation,
     StandardLoggingHiddenParams,
     StandardLoggingMetadata,
     StandardLoggingModelInformation,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
-    StandardLoggingGuardrailInformation,
     StandardLoggingVectorStoreRequest,
 )
 
@@ -1266,8 +1263,8 @@ def test_large_request_no_truncation_threshold():
     and that the new truncation logic keeps beginning (35%) and end (65%) of the string
     """
     from litellm.constants import (
-        MAX_STRING_LENGTH_PROMPT_IN_DB,
         LITELLM_TRUNCATED_PAYLOAD_FIELD,
+        MAX_STRING_LENGTH_PROMPT_IN_DB,
     )
 
     # Create a large string that exceeds the threshold
@@ -1350,6 +1347,7 @@ def test_configurable_string_length_env_var(monkeypatch):
 
     # Import after setting env var to ensure it picks up the new value
     import importlib
+
     import litellm.constants
     import litellm.proxy.spend_tracking.spend_tracking_utils
 
@@ -1357,8 +1355,8 @@ def test_configurable_string_length_env_var(monkeypatch):
     importlib.reload(litellm.proxy.spend_tracking.spend_tracking_utils)
 
     from litellm.constants import (
-        MAX_STRING_LENGTH_PROMPT_IN_DB,
         LITELLM_TRUNCATED_PAYLOAD_FIELD,
+        MAX_STRING_LENGTH_PROMPT_IN_DB,
     )
     from litellm.proxy.spend_tracking.spend_tracking_utils import (
         _sanitize_request_body_for_spend_logs_payload,
@@ -1394,8 +1392,8 @@ def test_truncation_preserves_beginning_and_end():
     Test that truncation preserves the beginning (35%) and end (65%) of content for better debugging
     """
     from litellm.constants import (
-        MAX_STRING_LENGTH_PROMPT_IN_DB,
         LITELLM_TRUNCATED_PAYLOAD_FIELD,
+        MAX_STRING_LENGTH_PROMPT_IN_DB,
     )
 
     # Create content with distinct beginning, middle, and end
@@ -9939,3 +9937,41 @@ def test_failure_spend_request_takes_proxy_only_agent_fields_from_the_key(
         **expected,
         "agent_actor_chain": "<absent>",
     }
+
+
+def test_sanitize_error_information_preserves_and_scrubs_provider_specific_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+
+    error_info: Final[StandardLoggingPayloadErrorInformation] = {
+        "error_code": "400",
+        "error_class": "ContentPolicyViolationError",
+        "llm_provider": "azure",
+        "traceback": "",
+        "error_message": "The response was filtered due to Azure content management policy.",
+        "provider_specific_fields": {
+            "innererror": {
+                "code": "ContentFiltered",
+                "origin": "client 203.0.113.42 blocked",
+                "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
+            },
+            "input": [{"content": "private user prompt"}],
+        },
+    }
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_requester_ip_address_logging": True})
+    sanitized: Final = sanitize_error_information_for_spend_logs(
+        error_information=error_info,
+        metadata={},
+        no_log=True,
+    )
+    assert sanitized is not None
+    provider_fields: Final = sanitized.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    innererror: Final = provider_fields["innererror"]
+    assert isinstance(innererror, Mapping)
+    assert innererror["code"] == "ContentFiltered"
+    assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
+    assert "203.0.113.42" not in str(innererror["origin"])
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"

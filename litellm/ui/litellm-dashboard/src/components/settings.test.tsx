@@ -348,7 +348,7 @@ describe("Settings", () => {
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
 
     await user.click(await findAlertSwitch("Model Deprecation Warnings", true));
-    await user.click(await findAlertSwitch("Performance Alerts", false));
+    await user.click(await findAlertSwitch("All Alerts (daily summary of service and spend alerts)", false));
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
