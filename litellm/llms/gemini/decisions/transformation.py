@@ -43,7 +43,7 @@ class _GeminiUsage(BaseModel):
 
 class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
-    answers: Mapping[str, object]
+    answers: Mapping[str, object] = Field(default_factory=dict)
     usage: _GeminiUsage | None = None
 
 

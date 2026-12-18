@@ -353,6 +353,19 @@ class VertexBase:
 
         return google_auth.default(scopes=scopes)
 
+    def default_credentials_project(self) -> str | None:
+        try:
+            from google.auth.exceptions import DefaultCredentialsError
+        except ImportError:
+            raise ImportError(GOOGLE_IMPORT_ERROR_MESSAGE)
+        try:
+            credentials, project = self._credentials_from_default_auth(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+        except DefaultCredentialsError:
+            return None
+        return project or credentials.quota_project_id
+
     def get_default_vertex_location(self) -> str:
         return "us-central1"
 

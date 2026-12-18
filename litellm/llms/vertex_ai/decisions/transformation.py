@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 from collections.abc import Mapping
@@ -24,6 +25,22 @@ _AUTH: Final = VertexBase()
 # when the loaded cost map has no supported_regions for the model.
 _DEFAULT_LOCATION: Final = "global"
 _GOOGLE_AUTH_HEADERS: Final = frozenset({"authorization", "x-goog-api-key", "x-goog-user-project", "content-type"})
+_CONTAINING_MULTI_REGIONS: Final = (("us-", "us"), ("europe-", "eu"))
+_API_VERSIONS: Final = frozenset({"v1", "v1beta1"})
+
+
+def _containing_multi_region(location: str) -> str:
+    return next((region for prefix, region in _CONTAINING_MULTI_REGIONS if location.startswith(prefix)), location)
+
+
+def _versioned_api_base(api_base: str) -> str:
+    trimmed: Final = api_base.rstrip("/")
+    return trimmed if trimmed.rpartition("/")[2] in _API_VERSIONS else join_api_base(trimmed, "v1")
+
+
+@functools.cache
+def _default_credentials_project(vertex_auth: VertexBase) -> str | None:
+    return vertex_auth.default_credentials_project()
 
 
 class VertexAIDecisionsConfig(GeminiDecisionsConfig):
@@ -32,6 +49,7 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
     api_key_env = ()
     api_base_env = ()
     api_key_required = False
+    max_images = None
 
     def __init__(self, vertex_auth: VertexBase | None = None) -> None:
         self._vertex_auth = vertex_auth or _AUTH
@@ -53,11 +71,8 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
 
     def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
-        return validate_vertex_location(
-            VertexBase.get_vertex_region(
-                VertexBase.safe_get_vertex_ai_location(litellm_params) or _DEFAULT_LOCATION, model
-            )
-        )
+        requested: Final = VertexBase.safe_get_vertex_ai_location(litellm_params) or _DEFAULT_LOCATION
+        return validate_vertex_location(VertexBase.get_vertex_region(_containing_multi_region(requested), model))
 
     def resolve_call_api_base(
         self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
@@ -70,8 +85,8 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
                 "or GOOGLE_CLOUD_PROJECT, or use credentials that carry a project_id or quota_project_id"
             )
         return join_api_base(
-            api_base or get_vertex_base_url(location),
-            f"v1/projects/{encode_url_path_segment(project, field_name='vertex_project')}/locations/{location}",
+            _versioned_api_base(api_base or get_vertex_base_url(location)),
+            f"projects/{encode_url_path_segment(project, field_name='vertex_project')}/locations/{location}",
         )
 
     def get_complete_url(self, api_base: str, model: str) -> str:
@@ -132,18 +147,21 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
         )
         return json.dumps(dict(credentials)) if isinstance(credentials, Mapping) else credentials
 
-    @classmethod
-    def _resolved_project(cls, litellm_params: Mapping[str, object]) -> str | None:
-        return cls._project(litellm_params) or cls._credentials_project(litellm_params)
+    def _resolved_project(self, litellm_params: Mapping[str, object]) -> str | None:
+        return self._project(litellm_params) or self._credentials_project(litellm_params)
 
-    @classmethod
-    def _credentials_project(cls, litellm_params: Mapping[str, object]) -> str | None:
-        """The project the credentials or ADC name, read without minting a token, so the async path never blocks on auth."""
-        credentials: Final = cls._credentials(litellm_params)
+    def _credentials_project(self, litellm_params: Mapping[str, object]) -> str | None:
+        """The project the credentials or ADC name, read without minting a token. ADC that names its project only
+        through the metadata server or gcloud is looked up once per process, so the async path blocks at most once."""
+        credentials: Final = self._credentials(litellm_params)
         if credentials is not None:
-            return cls._json_credentials_project(credentials) or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            return self._json_credentials_project(credentials) or os.environ.get("GOOGLE_CLOUD_PROJECT")
         key_file: Final = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-        return os.environ.get("GOOGLE_CLOUD_PROJECT") or (cls._json_credentials_project(key_file) if key_file else None)
+        return (
+            os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or (self._json_credentials_project(key_file) if key_file else None)
+            or _default_credentials_project(self._vertex_auth)
+        )
 
     @staticmethod
     def _json_credentials_project(credentials: str) -> str | None:

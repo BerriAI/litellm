@@ -1,6 +1,7 @@
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
@@ -8,6 +9,7 @@ from typing import Final, Literal
 import httpx
 import pytest
 import respx
+from google.auth.exceptions import DefaultCredentialsError
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -25,7 +27,26 @@ _CREDENTIALS: Final = {"type": "service_account", "project_id": "credentials-pro
 _QUESTIONS: Final = [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}]
 
 
+@dataclass(frozen=True)
+class _DefaultCredentials:
+    quota_project_id: str | None
+    token: object = None
+    expired: object = False
+
+    def refresh(self, request: object) -> None:
+        pass
+
+
 class _StaticVertexAuth(VertexBase):
+    def __init__(self, default_credentials: tuple[_DefaultCredentials, str | None] | None = None) -> None:
+        super().__init__()
+        self._default_credentials = default_credentials
+
+    def _credentials_from_default_auth(self, scopes: Sequence[str]) -> tuple[_DefaultCredentials, str | None]:
+        if self._default_credentials is None:
+            raise DefaultCredentialsError("no application default credentials on this host")
+        return self._default_credentials
+
     def ensure_access_token(
         self,
         credentials: VERTEX_CREDENTIALS_TYPES | None,
@@ -64,7 +85,9 @@ def _no_ambient_vertex_location(monkeypatch: pytest.MonkeyPatch) -> None:
         ("global", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
         ("us", "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/decisions"),
         ("eu", "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/decisions"),
-        ("us-central1", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
+        ("us-central1", "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/decisions"),
+        ("europe-west4", "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/decisions"),
+        ("asia-northeast1", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
         ("evil.example#", "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"),
     ],
 )
@@ -233,6 +256,32 @@ async def test_the_environment_project_is_the_quota_project_when_neither_the_cal
     assert route.calls.last.request.headers["x-goog-user-project"] == "environment-project"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_project", "quota_project", "project"),
+    [("gcloud-project", None, "gcloud-project"), (None, "quota-project", "quota-project")],
+)
+async def test_an_async_call_with_no_project_uses_the_one_application_default_credentials_resolve(
+    default_project: str | None,
+    quota_project: str | None,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setattr(
+        transformation, "_AUTH", _SyncMintForbidden((_DefaultCredentials(quota_project), default_project))
+    )
+    route: Final = respx_mock.post(
+        f"https://aiplatform.us.rep.googleapis.com/v1/projects/{project}/locations/us/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2", input="cracked mug", questions=_QUESTIONS, vertex_location="us"
+    )
+
+    assert route.calls.last.request.headers["x-goog-user-project"] == project
+
+
 def test_no_project_anywhere_is_a_clear_error_not_a_token_mint() -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_SyncMintForbidden())
 
@@ -292,17 +341,63 @@ def test_an_unset_location_goes_to_global_when_the_cost_map_lists_no_regions(
     assert api_base == "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
 
 
-def test_a_custom_api_base_keeps_the_project_and_location_path() -> None:
+@pytest.mark.parametrize(
+    ("custom_api_base", "url"),
+    [
+        ("https://psc.example.internal", "https://psc.example.internal/v1/projects/my-project/locations/global/decisions"),
+        ("https://corp-proxy.example/v1", "https://corp-proxy.example/v1/projects/my-project/locations/global/decisions"),
+        (
+            "https://corp-proxy.example/v1beta1/",
+            "https://corp-proxy.example/v1beta1/projects/my-project/locations/global/decisions",
+        ),
+    ],
+)
+def test_a_custom_api_base_keeps_the_project_and_location_path(custom_api_base: str, url: str) -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
 
-    api_base: Final = config.resolve_call_api_base(
-        "https://psc.example.internal", "gemini-decision-2", {"vertex_project": "my-project"}
-    )
+    api_base: Final = config.resolve_call_api_base(custom_api_base, "gemini-decision-2", {"vertex_project": "my-project"})
 
     assert api_base is not None
-    assert config.get_complete_url(api_base, "gemini-decision-2") == (
-        "https://psc.example.internal/v1/projects/my-project/locations/global/decisions"
+    assert config.get_complete_url(api_base, "gemini-decision-2") == url
+
+
+@pytest.mark.asyncio
+async def test_the_reported_api_base_names_the_decisions_host_called_not_a_chat_url(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/decisions").respond(
+        json=_ANSWER
     )
+
+    response: Final = await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2",
+        input="cracked mug",
+        questions=_QUESTIONS,
+        api_key="caller-minted-token",
+        vertex_project="my-project",
+        vertex_location="us-central1",
+    )
+
+    assert response._hidden_params["api_base"] == "https://aiplatform.us.rep.googleapis.com"
+
+
+@pytest.mark.asyncio
+async def test_more_images_than_ai_studio_takes_still_reach_vertex(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(
+        "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+
+    await litellm.asystemone(
+        model="vertex_ai/gemini-decision-2",
+        state="Inspect",
+        questions={"damaged": {"type": "noul", "instructions": "Damaged?"}},
+        images=[f"data:image/png;base64,{'A' * (index + 4)}" for index in range(17)],
+        api_key="caller-minted-token",
+        vertex_project="my-project",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sum(part["type"] == "image" for part in sent["input"]) == 17
 
 
 @pytest.mark.asyncio

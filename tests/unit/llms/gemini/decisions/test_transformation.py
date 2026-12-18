@@ -237,6 +237,22 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     assert ir_to_systemone_response(response, request_ir).answers == {}
 
 
+def test_an_input_the_safety_filter_blocks_comes_back_with_no_answers_not_a_500(request_ir: DecisionsIRRequest) -> None:
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2",
+        "gemini",
+        httpx.Response(
+            200,
+            json={"prompt_feedback": {"block_reason": "safety"}, "usage": {"total_input_tokens": 12}},
+        ),
+        request_ir,
+    )
+
+    assert ir_to_systemone_response(response, request_ir).answers == {}
+    assert response.usage is not None
+    assert response.usage.input_tokens == 12
+
+
 @pytest.mark.parametrize(
     "payload",
     [
