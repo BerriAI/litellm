@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -121,7 +122,10 @@ from litellm.router_rust.surface.model_info import HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
-from litellm.router_utils.deployment_numbers import refuse_unservable_numbers, refuse_wide_numbers
+from litellm.router_utils.deployment_numbers import (
+    refuse_unservable_numbers,
+    refuse_wide_numbers,
+)
 from litellm.router_utils.endpoint_eligibility import warn_on_unenforced_endpoint_flag
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_has_io_token_limits
 from litellm.types.router import (
@@ -146,6 +150,7 @@ from litellm.types.utils import (
     CustomPricingLiteLLMParams,
     LlmProviders,
     LlmProvidersSet,
+    is_server_derived_pricing_key,
     shared_backend_model_info,
 )
 from litellm.utils import (
@@ -158,6 +163,7 @@ from litellm.utils import (
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_key,
+    pricing_with_overrides,
 )
 
 if TYPE_CHECKING:
@@ -190,6 +196,8 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
+_TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
+_UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -420,6 +428,66 @@ def _inherited_base_rates_for_service_tier_only(
     }
 
 
+def _is_token_rate(field: str) -> bool:
+    return "token" in field and "cost" in field
+
+
+def _inherited_unset_prices(
+    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
+) -> Mapping[str, object]:
+    """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
+    is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
+    variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
+    never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
+    rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
+    its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
+    rate for its direction's other batch rates."""
+    custom_prices: Final = tuple(
+        field
+        for field, value in model_info.items()
+        if value is not None
+        and is_server_derived_pricing_key(field)
+        and field not in _TIME_WINDOW_PRICING_FIELDS
+        and _UPLIFT_MULTIPLIER_MARKER not in field
+    )
+    if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
+        return {}
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
+    if backend_entry is None:
+        return {}
+    sets_both_flat_rates: Final = all(
+        model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
+    )
+    superseded: Final = base_fields_replaced_by(model_info)
+    modality_rates_of_set_directions: Final = tuple(
+        f"{direction}_cost_per_"
+        for direction in ("input", "output")
+        if model_info.get(f"{direction}_cost_per_token") is not None
+    )
+    batch_rates_of_set_directions: Final = (
+        *(("input_", "cache_") if model_info.get("input_cost_per_token_batches") is not None else ()),
+        *(("output_",) if model_info.get("output_cost_per_token_batches") is not None else ()),
+    )
+    resolved: Final = pricing_with_overrides(
+        {
+            field: value
+            for field, value in backend_entry.items()
+            if (
+                _is_token_rate(field)
+                and not field.startswith(modality_rates_of_set_directions)
+                and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
+            )
+            or (field == "tiered_pricing" and not sets_both_flat_rates)
+        },
+        model_info,
+    )
+    return {
+        field: copy.deepcopy(value)
+        for field, value in resolved.items()
+        if value is not None and model_info.get(field) is None and field not in superseded
+    }
+
+
 def _inherited_tiered_output_rate(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -575,10 +643,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
     }
     off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
+    flat: Final = {**off_peak, **_inherited_unset_prices(host, off_peak, rates_model, provider)}
     cached: Final = (
-        {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
-        if off_peak.get("input_cost_per_token") is not None
-        else off_peak
+        {**flat, **_inherited_cache_pricing(host, flat, rates_model, provider)}
+        if flat.get("input_cost_per_token") is not None
+        else flat
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
@@ -1536,7 +1605,7 @@ class HostRegistry(HostModelInfo):
             Deployment(**entry.extras, model_name=model_name, litellm_params=params, model_info=model_info)  # pyright: ignore[reportArgumentType]  # the entry's extra fields, as the core passes them
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
-        refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
+        self._refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
         register_deployment_pricing(self._host, deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
@@ -1554,6 +1623,23 @@ class HostRegistry(HostModelInfo):
                     f"Invalid regex in tag_regex for model '{deployment.model_name}': {pattern!r} — {exc}"
                 ) from exc
         return deployment
+
+    def _refuse_unservable_numbers(self, stored: Mapping[str, object]) -> None:
+        """``refuse_unservable_numbers``, except that a router that ignores invalid deployments keeps
+        one with a negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` as it is stored, so it
+        answers as it did before, and simple-shuffle counts that value as 0."""
+        refuse_unservable_numbers(stored, routing_metrics=not self.ignore_invalid_deployments)
+        for params in (stored, as_str_mapping(stored.get("litellm_params")) or {}):
+            for metric in invalid_routing_metrics(params):
+                if isinstance(params[metric], str):
+                    continue
+                verbose_router_logger.warning(
+                    "Deployment %r has %s=%r, and the router only balances load with finite values of 0 or more. "
+                    "simple-shuffle counts it as 0. Set it to 0 or more, or remove it.",
+                    stored.get("model_name"),
+                    metric,
+                    params[metric],
+                )
 
     def _validate_added_deployment(self, build: _Build) -> Mapping[str, object]:
         """``add_deployment`` up to ``_add_deployment``: an id the registry holds is skipped."""
@@ -1577,7 +1663,7 @@ class HostRegistry(HostModelInfo):
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
-        refuse_unservable_numbers(build.stored)
+        self._refuse_unservable_numbers(build.stored)
         return {"entry": build.stored}
 
     def _build_provider(self, build: _Build) -> str | None:
