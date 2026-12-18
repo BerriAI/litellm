@@ -2388,24 +2388,30 @@ def test_bedrock_get_document_format_mimetypes_success():
 #     assert result["images"] == ["http://example.com/image.jpg"]
 
 
-def test_vertex_ai_transform_empty_function_call_arguments():
-    """
-    Test that the _transform_parts method handles empty function call arguments correctly
-    """
+@pytest.mark.parametrize(
+    "function",
+    [{"name": "list_directory", "arguments": ""}, {"name": "list_directory"}],
+    ids=["empty_string_arguments", "missing_arguments"],
+)
+@pytest.mark.parametrize("legacy_function_call", [False, True], ids=["tool_calls", "function_call"])
+def test_convert_to_gemini_tool_call_invoke_sends_empty_args_for_a_call_without_arguments(
+    function: dict[str, str], legacy_function_call: bool
+) -> None:
     from litellm.litellm_core_utils.prompt_templates.factory import (
-        VertexFunctionCall,
-        _gemini_tool_call_invoke_helper,
+        convert_to_gemini_tool_call_invoke,
     )
 
-    function_call = {
-        "name": "get_weather",
-        "arguments": "",
-    }
-    result: VertexFunctionCall = _gemini_tool_call_invoke_helper(function_call)
-    print(result)
-    assert result["args"] == {
-        "type": "object",
-    }
+    message: Final = (
+        {"role": "assistant", "content": None, "function_call": function}
+        if legacy_function_call
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+        }
+    )
+    parts: Final = convert_to_gemini_tool_call_invoke(message)
+    assert [part["function_call"] for part in parts] == [{"name": "list_directory", "args": {}}]
 
 
 @pytest.mark.parametrize(

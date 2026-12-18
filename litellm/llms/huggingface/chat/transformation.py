@@ -1,12 +1,15 @@
 import logging
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+import litellm
 from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -167,3 +170,14 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
 
         messages = self._transform_messages(messages=messages, model=mapped_model)
         return dict(ChatCompletionRequest(model=mapped_model, messages=messages, **optional_params))
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.huggingface_key
+            or os.environ.get("HF_TOKEN")
+            or os.environ.get("HUGGINGFACE_API_KEY")
+            or litellm.api_key,
+            headers=target.headers or litellm.headers,
+        )
