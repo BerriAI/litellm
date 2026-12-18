@@ -3725,7 +3725,7 @@ async def test_vector_store_create_with_target_model_names_creates_a_managed_sto
 
 
 @pytest.mark.asyncio
-async def test_managed_vector_store_create_attributes_the_request_to_the_authenticated_key_only(
+async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import Response
@@ -3738,7 +3738,13 @@ async def test_managed_vector_store_create_attributes_the_request_to_the_authent
 
     await vector_store_create(
         request=_vector_store_create_request(
-            {"name": "docs", "target_model_names": "embed-a", **body_identity, "litellm_metadata": body_identity}
+            {
+                "name": "docs",
+                "target_model_names": "embed-a",
+                **body_identity,
+                "metadata": {"project": "search", **body_identity},
+                "litellm_metadata": body_identity,
+            }
         ),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", team_id="real-team"),
@@ -3746,11 +3752,10 @@ async def test_managed_vector_store_create_attributes_the_request_to_the_authent
 
     (call,) = managed.calls
     create_request = call["create_request"]
+    assert create_request["name"] == "docs"
     assert [key for key in create_request if key.startswith("user_api_key_")] == []
-    assert create_request["metadata"]["user_api_key_team_id"] == "real-team"
-    assert create_request["metadata"]["user_api_key_end_user_id"] is None
-    assert "body-team" not in json.dumps(create_request.get("litellm_metadata"), default=str)
-    assert "body-end-user" not in json.dumps(create_request.get("litellm_metadata"), default=str)
+    assert create_request["metadata"] == {"project": "search"}
+    assert create_request.get("litellm_metadata", {}) == {}
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    decoded_json_object,
     require_attributes,
 )
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
@@ -25,7 +26,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
 from litellm.proxy.common_utils.registry_read_through import register_created_vector_store_index
-from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.litellm_pre_call_utils import drop_client_set_proxy_fields, drop_client_set_proxy_metadata_fields
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -212,10 +213,7 @@ async def vector_store_search(
         version,
     )
 
-    data = cast(  # rebind-ok: rebound with the registry fields below  # cast-ok: a JSON request body has string keys
-        "dict[str, object]",
-        await read_request_body(request=request),
-    )
+    data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
     reject_caller_embedding_selection_params(payload=data, source="the search request body")
     data["vector_store_id"] = vector_store_id
     caller_body: Final = JSON_OBJECT_ADAPTER.validate_python(data)
@@ -360,23 +358,13 @@ async def vector_store_create(
                 detail="LLM Router not initialized. Ensure models are added to proxy.",
             )
 
-        create_request: Final = cast(  # cast-ok: the shared setup returns the request dict it was given
-            "Mapping[str, object]",
-            await add_litellm_data_to_request(
-                data=data,
-                request=request,
-                user_api_key_dict=user_api_key_dict,
-                proxy_config=proxy_config,
-                general_settings=general_settings,
-                version=version,
-                route_type="avector_store_create",
-            ),
-        )
+        drop_client_set_proxy_fields(data, user_api_key_dict)
+        drop_client_set_proxy_metadata_fields(data, user_api_key_dict)
         # Create vector store across multiple models
         response: Final = await require_attributes(
             managed_vector_stores, _CreatesManagedVectorStores, "acreate_vector_store"
         ).acreate_vector_store(
-            create_request=create_request,
+            create_request=decoded_json_object(_DECODED_JSON.validate_python(data)),
             llm_router=llm_router,
             target_model_names_list=target_model_names_list,
             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,

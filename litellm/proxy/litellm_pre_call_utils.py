@@ -1014,6 +1014,33 @@ def _key_or_team_allows_client_message_redaction_opt_out(
     )
 
 
+def _drop_proxy_owned_metadata_keys(
+    metadata: MutableMapping[str, object],  # mutable-ok: strips the metadata dict the request carries on
+    allow_client_message_redaction_opt_out: bool,
+) -> None:
+    _strip_untrusted_request_header_controls(
+        metadata.get("headers"),
+        allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
+    )
+    proxy_owned_keys: Final = tuple(key for key in metadata if _is_proxy_owned_metadata_key(key))
+    for key in proxy_owned_keys:
+        metadata.pop(key)
+
+
+def drop_client_set_proxy_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the request dict that later hooks and failure logging share
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    allow_client_message_redaction_opt_out: Final = _key_or_team_allows_client_message_redaction_opt_out(
+        user_api_key_dict
+    )
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            _drop_proxy_owned_metadata_keys(
+                normalized_metadata_slot(data, slot), allow_client_message_redaction_opt_out
+            )
+
+
 def _key_or_team_allows_client_pricing_override(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
@@ -3881,15 +3908,7 @@ async def add_litellm_data_to_request(
     # guardrails, spend tracking, audit logs, and identity resolution. Strip
     # by prefix so new ``user_api_key_*`` fields added in the future are
     # covered without per-key maintenance.
-    for _meta_key in ("metadata", "litellm_metadata"):
-        _user_meta = data.get(_meta_key)
-        if isinstance(_user_meta, dict):
-            _strip_untrusted_request_header_controls(
-                _user_meta.get("headers"),
-                allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
-            )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
-                _user_meta.pop(_k, None)
+    drop_client_set_proxy_metadata_fields(_body, user_api_key_dict)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
 
