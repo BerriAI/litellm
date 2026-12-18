@@ -136760,11 +136760,12 @@
     },
     "runwayml/happywan_prime": {
         "litellm_provider": "runwayml",
-        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p @ $0.01 per credit; input video billed additionally at 4.08/8.4/16.8 credits per input second is not modeled"},
+        "metadata": {"comment":"Output: 6.8/14/28 credits per second at 480p/720p/1080p and 51 at 4K SDR @ $0.01 per credit; the 4K HDR rate (59 credits per output second, dynamicRange: hdr) and input video billed additionally at 4.08/8.4/16.8/31 credits per input second at 480p/720p/1080p/4K are not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.14,
         "output_cost_per_second_1080p": 0.28,
         "output_cost_per_second_480p": 0.068,
+        "output_cost_per_second_4k": 0.51,
         "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
@@ -137179,12 +137180,12 @@
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
-        "metadata": {"notes":"Databricks has not published a rate for GLM 5.4 yet. Costs per token are inherited from databricks/databricks-glm-5-3 (the published 'GLM-5.2, 5.3' Global DBU rates times $0.070 per DBU) until the pricing page lists GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU, from the pricing page's 'GLM-5.2, 5.3, 5.4' Pay Per Token row. The Priority Pay Per Token table lists only 'GLM-5.2, 5.3', so the '*_priority' costs are inherited from databricks/databricks-glm-5-3 until the page lists a Priority rate for GLM 5.4. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "chat",
         "output_cost_per_token": 4.39999e-06,
         "output_cost_per_token_priority": 7.7e-06,
         "output_dbu_cost_per_token": 6.2857e-05,
-        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
             "text",
             "image"
