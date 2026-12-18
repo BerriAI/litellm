@@ -9,9 +9,9 @@ follow-up response is chained as Phase 2 of the same iterator.
 
 In hold-back mode (``hold_back=True``) frames stream live until the first tool_use
 block or the frames that end the message, which are held behind keepalive pings while
-the hooks run. A follow-up then continues the same message, a server-fulfilled tool_use
-the hooks did not replace fails the turn with an error frame, and otherwise the held
-frames replay.
+the hooks run. A follow-up then continues the same message (without its own thinking
+blocks once the client has live blocks), a server-fulfilled tool_use the hooks did not
+replace fails the turn with an error frame, and otherwise the held frames replay.
 """
 
 import asyncio
@@ -57,6 +57,7 @@ _AGENTIC_HOOK_RESULT: Final = TypeAdapter(object)
 _CONTENT_BLOCKS: Final = TypeAdapter(list[object])
 _HOLD_START_EVENTS: Final = frozenset(("message_delta", "message_stop"))
 _CONTENT_BLOCK_EVENTS: Final = frozenset(("content_block_start", "content_block_delta", "content_block_stop"))
+_THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 
 
 class _KeepAlive(Enum):
@@ -111,14 +112,40 @@ def _block_shifted(frame: bytes, event: Mapping[str, object], block_offset: int)
     return anthropic_sse_frame({**event, "index": index + block_offset})
 
 
+def _starts_thinking_block(event: Mapping[str, object]) -> bool:
+    block: Final = object_mapping(event.get("content_block"))
+    return (
+        event.get("type") == "content_block_start" and block is not None and block.get("type") in _THINKING_BLOCK_TYPES
+    )
+
+
 async def _continuing_message(follow_up: AsyncIterator[bytes], block_offset: int) -> AsyncGenerator[bytes, None]:
+    """
+    Continue the message the client is reading with the follow-up's frames.
+
+    Once the client has blocks of the live response, the follow-up's own thinking blocks are dropped. They were
+    signed after a server-side tool round the client never sees, and Anthropic rejects a later request whose last
+    assistant message holds thinking blocks from two responses ("thinking ... blocks in the latest assistant
+    message cannot be modified").
+    """
+    dropped_indices: Final[list[int]] = []  # mutable-ok: grows as the follow-up streams its thinking blocks
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
         async for frame in frames:
             event = _frame_event(frame)
             if event is None:
                 yield frame
-            elif event.get("type") != "message_start":
-                yield _block_shifted(frame, event, block_offset)
+                continue
+            if event.get("type") == "message_start":
+                continue
+            index = event.get("index")
+            if not isinstance(index, int):
+                yield frame
+                continue
+            if block_offset and _starts_thinking_block(event):
+                dropped_indices.append(index)
+            if index in dropped_indices:
+                continue
+            yield _block_shifted(frame, event, block_offset - sum(1 for dropped in dropped_indices if dropped < index))
 
 
 def _without_blocks_the_client_has(
