@@ -103,6 +103,9 @@ ModelAccessGroups: TypeAlias = Callable[[str, str | None], Collection[str]]
 
 _PROVIDER_PREFIXES: Final = tuple(f"{provider.value}/" for provider in LlmProviders)
 
+_CONTEXT_WINDOW_TAIL: Final = re.compile(r"\[?(\w+)\]$")
+_THROUGHPUT_TAIL: Final = re.compile(r"(\d+)k$")
+
 _BUDGET_START_TIME_KEY_PREFIXES: Final = MappingProxyType(
     {
         Litellm_EntityType.KEY: "virtual_key_budget_start_time",
@@ -373,9 +376,12 @@ def entries_outranked_by(entry: str, model_max_budget: Collection[str], routed_m
     members outranks every pattern.
     """
     patterns: Final = tuple(other for other in model_max_budget if _GLOB_WILDCARD in other)
+    suffixes: Final = _bedrock_suffixes((entry, *model_max_budget, *routed_models.served_names))
     if _GLOB_WILDCARD in entry:
         entry_precedence: Final = _glob_precedence(entry)
-        pattern_forms: Final = tuple(_pattern_request_forms(pattern=entry, routed_models=routed_models))
+        pattern_forms: Final = tuple(
+            _pattern_request_forms(pattern=entry, routed_models=routed_models, suffixes=suffixes)
+        )
         yield from (
             other
             for other in patterns
@@ -385,7 +391,7 @@ def entries_outranked_by(entry: str, model_max_budget: Collection[str], routed_m
     entry_members: Final = routed_models.members(entry)
     covers_wildcard_route: Final = any(_GLOB_WILDCARD in member for member in entry_members)
     entry_forms: Final = tuple(
-        _entry_request_forms(entry=entry, entry_members=entry_members, routed_models=routed_models)
+        _entry_request_forms(entry=entry, entry_members=entry_members, routed_models=routed_models, suffixes=suffixes)
     )
     yield from (other for other in patterns if covers_wildcard_route or _resolves_any(pattern=other, forms=entry_forms))
     yield from (
@@ -396,6 +402,34 @@ def entries_outranked_by(entry: str, model_max_budget: Collection[str], routed_m
             entry=entry, entry_members=entry_members, group=other, group_members=routed_models.members(other)
         )
     )
+
+
+def model_entries_displaced_by(
+    entry: str, model_max_budget: Mapping[str, object], routed_models: RoutedModels
+) -> Iterator[str]:
+    """Model entries that some request governed by a new `entry` was drawing from, since `entry` is resolved first."""
+    if _GLOB_WILDCARD in entry:
+        return
+    forms: Final = _entry_request_forms(
+        entry=entry,
+        entry_members=routed_models.members(entry),
+        routed_models=routed_models,
+        suffixes=_bedrock_suffixes((entry, *model_max_budget, *routed_models.served_names)),
+    )
+    displaced: Final = (
+        _entry_displaced_from(entry=entry, candidates=form.candidate_globs, model_max_budget=model_max_budget)
+        for form in forms
+    )
+    yield from dict.fromkeys(name for name in displaced if name is not None)
+
+
+def _entry_displaced_from(entry: str, candidates: Sequence[str], model_max_budget: Mapping[str, object]) -> str | None:
+    resolvable: Final = tuple(
+        name
+        for name in dict.fromkeys(candidates)
+        if name == entry or (name in model_max_budget and is_enforced_budget_entry(model_max_budget[name]))
+    )
+    return resolvable[1] if len(resolvable) > 1 and resolvable[0] == entry else None
 
 
 def _resolves_any(pattern: str, forms: Iterable[_RequestForm]) -> bool:
@@ -437,7 +471,7 @@ def _wildcard_routes(routed_models: RoutedModels) -> tuple[str, ...]:
 
 
 def _entry_request_forms(
-    entry: str, entry_members: frozenset[str], routed_models: RoutedModels
+    entry: str, entry_members: frozenset[str], routed_models: RoutedModels, suffixes: Sequence[str]
 ) -> Iterator[_RequestForm]:
     yield from (
         _served_form(name)
@@ -448,21 +482,24 @@ def _entry_request_forms(
         _RequestForm(name_globs=(route, f"*/{entry}"), candidate_globs=_budget_model_candidates(entry))
         for route in routes
     )
-    yield from _bedrock_request_forms_naming(entry=entry, routes=routes)
+    yield from _bedrock_request_forms_naming(entry=entry, routes=routes, suffixes=suffixes)
 
 
-def _bedrock_request_forms_naming(entry: str, routes: Sequence[str]) -> Iterator[_RequestForm]:
+def _bedrock_request_forms_naming(entry: str, routes: Sequence[str], suffixes: Sequence[str]) -> Iterator[_RequestForm]:
     entry_bedrock_names: Final = _bedrock_candidates(entry)
     forms: Final = _bedrock_request_forms(
         bedrock_models=tuple(
             model for model in _bedrock_base_models() if entry in _bedrock_names(model) or model in entry_bedrock_names
         ),
         routes=routes,
+        suffixes=suffixes,
     )
     yield from (form for form in forms if entry in form.candidate_globs)
 
 
-def _pattern_request_forms(pattern: str, routed_models: RoutedModels) -> Iterator[_RequestForm]:
+def _pattern_request_forms(
+    pattern: str, routed_models: RoutedModels, suffixes: Sequence[str]
+) -> Iterator[_RequestForm]:
     yield _RequestForm(name_globs=(pattern,))
     yield from (
         _served_form(name)
@@ -475,7 +512,7 @@ def _pattern_request_forms(pattern: str, routed_models: RoutedModels) -> Iterato
         yield from (_RequestForm(name_globs=(route, f"*/{pattern}"), candidate_globs=(pattern,)) for route in routes)
     yield from (
         _narrowed_to(pattern=pattern, form=form)
-        for form in _bedrock_request_forms(bedrock_models=_bedrock_base_models(), routes=routes)
+        for form in _bedrock_request_forms(bedrock_models=_bedrock_base_models(), routes=routes, suffixes=suffixes)
         if _resolves(pattern=pattern, form=form)
     )
 
@@ -486,33 +523,58 @@ def _narrowed_to(pattern: str, form: _RequestForm) -> _RequestForm:
     return _RequestForm(name_globs=(*form.name_globs, pattern), candidate_globs=form.candidate_globs)
 
 
-def _bedrock_request_forms(bedrock_models: Iterable[str], routes: Sequence[str]) -> Iterator[_RequestForm]:
+def _bedrock_request_forms(
+    bedrock_models: Iterable[str], routes: Sequence[str], suffixes: Sequence[str]
+) -> Iterator[_RequestForm]:
     """Wildcard-routed request names that resolve to a Bedrock model: its id, under a cross-region prefix or with a
     context or throughput suffix, as the whole name or after any routing prefix, region path or ARN."""
     forms: Final = itertools.chain.from_iterable(
-        _bedrock_model_request_forms(model=model, routes=routes) for model in bedrock_models
+        _bedrock_model_request_forms(model=model, routes=routes, suffixes=suffixes) for model in bedrock_models
     )
     yield from (form for form in forms if _globs_share_a_name(*form.name_globs))
 
 
-def _bedrock_model_request_forms(model: str, routes: Sequence[str]) -> Iterator[_RequestForm]:
-    names: Final = _bedrock_names(model)
+def _bedrock_model_request_forms(model: str, routes: Sequence[str], suffixes: Sequence[str]) -> Iterator[_RequestForm]:
     return (
         _RequestForm(
             name_globs=(route, f"{prefix}{profile_id}{suffix}"),
-            candidate_globs=(f"{profile_id}{suffix}", profile_id, *names),
+            candidate_globs=tuple(dict.fromkeys((f"{profile_id}{suffix}", *profile_candidates))),
         )
-        for route, (profile_id, suffix), prefix in itertools.product(
-            routes, _bedrock_profile_ids_and_suffixes(model), ("", "*/")
+        for route, (profile_id, profile_candidates), suffix, prefix in itertools.product(
+            routes, _bedrock_profiles(model), _bedrock_suffixes_taken_by(model=model, suffixes=suffixes), ("", "*/")
         )
     )
 
 
-def _bedrock_profile_ids_and_suffixes(model: str) -> tuple[tuple[str, str], ...]:
+def _bedrock_profiles(model: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     profile_ids: Final = (model, *(f"{region}.{model}" for region in get_bedrock_cross_region_inference_regions()))
+    resolved: Final = ((profile_id, _bedrock_candidates(profile_id)) for profile_id in profile_ids)
+    return tuple((profile_id, candidates) for profile_id, candidates in resolved if candidates)
+
+
+def _bedrock_suffixes(names: Iterable[str]) -> tuple[str, ...]:
+    """Concrete suffixes to try on each Bedrock profile id, since a `*` in their place matches names no request sends.
+
+    Each context window or throughput suffix that `names` end in is one, and `[1m]` and `:1k` stand in for the rest.
+    """
+    tails: Final = tuple(name.rpartition(_GLOB_WILDCARD)[2] for name in names)
+    context_windows: Final = ("1m", *_first_groups(_CONTEXT_WINDOW_TAIL, tails))
+    throughputs: Final = ("1", *_first_groups(_THROUGHPUT_TAIL, tails))
+    return (
+        "",
+        *dict.fromkeys(f"[{context_window}]" for context_window in context_windows),
+        *dict.fromkeys(f":{throughput}k" for throughput in throughputs),
+    )
+
+
+def _first_groups(pattern: re.Pattern[str], texts: Iterable[str]) -> Iterator[str]:
+    return (match.group(1) for text in texts if (match := pattern.search(text)) is not None)
+
+
+def _bedrock_suffixes_taken_by(model: str, suffixes: Sequence[str]) -> tuple[str, ...]:
     _, version_separator, version = model.rpartition(":")
-    suffixes: Final = ("", "[*]", *((":*k",) if version_separator and version.isdigit() else ()))
-    return tuple(itertools.product(profile_ids, suffixes))
+    takes_throughput: Final = bool(version_separator) and version.isdigit()
+    return tuple(suffix for suffix in suffixes if takes_throughput or not suffix.startswith(":"))
 
 
 def _model_cost() -> Mapping[str, object]:

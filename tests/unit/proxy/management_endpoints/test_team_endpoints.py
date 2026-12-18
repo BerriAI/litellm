@@ -18728,12 +18728,58 @@ def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedro
     assert f"'{cap}'" in exc.value.detail["error"]
 
 
-def test_team_admin_can_add_a_profile_entry_beside_another_regions_cap_through_a_bedrock_wildcard_route() -> None:
-    region_cap: Final = {"us.*": {"max_budget": 10.0, "budget_duration": "1d"}}
+@pytest.mark.parametrize(
+    ("cap", "added_entry"),
+    [
+        ("us.*", "in.anthropic.claude-haiku-5-5"),
+        ("eu.*", "openai.gpt-5.5"),
+        ("*claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("*gpt-5.6-luna[1m]", "global.anthropic.claude-haiku-5-5"),
+        ("*claude-haiku-4-5-20251001-v1:0:28k", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+    ],
+    ids=[
+        "another_region",
+        "region_the_model_is_not_priced_in",
+        "another_models_context_window",
+        "another_vendors_context_window",
+        "another_models_throughput",
+    ],
+)
+def test_team_admin_can_add_a_profile_entry_beside_a_cap_it_never_governs_through_a_bedrock_wildcard_route(
+    cap: str, added_entry: str
+) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
     assert (
         _check_team_admin_model_caps(
-            existing=region_cap,
-            requested={**region_cap, "in.anthropic.claude-haiku-5-5": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"), [("gpt-5.5", "openai.gpt-5.5"), ("gpt-5.6-luna", "openai.gpt-5.6-luna")]
+)
+def test_team_admin_cannot_lift_a_model_cap_with_a_bedrock_model_id_entry(cap: str, added_entry: str) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert f"'{cap}'" in exc.value.detail["error"]
+
+
+def test_team_admin_can_add_a_tighter_bedrock_model_id_entry_under_a_model_cap() -> None:
+    existing: Final = {"gpt-5.5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    assert (
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, "openai.gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
             routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
         )
         is None
