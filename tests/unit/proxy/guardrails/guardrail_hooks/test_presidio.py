@@ -3898,12 +3898,12 @@ _NAME_AND_THE_CHARACTER_AFTER_IT: Final = re.compile(r"John Smith.", re.DOTALL)
 @pytest.mark.parametrize(
     ("value", "masked"),
     [
-        ('John Smith" said hello', "<PERSON> said hello"),
-        ("C:\\Users\\John Smith\\Documents", "C:\\Users\\<PERSON>Documents"),
+        ('John Smith" said hello', '<PERSON>" said hello'),
+        ("C:\\Users\\John Smith\\Documents", "C:\\Users\\<PERSON>\\Documents"),
     ],
     ids=["before-a-quote", "before-a-backslash"],
 )
-async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, masked: str):
+async def test_a_mask_in_a_json_text_leaves_an_escape_after_the_name_whole(value: str, masked: str):
     """A span from Presidio can end one character past a name. In serialized JSON that character can be the
     backslash of an escaped quote, and masking it there left text the caller could not parse (#59676)."""
     document: Final = {"output": value, "items": [value], "id": 7}
@@ -3937,7 +3937,7 @@ async def test_a_mask_in_a_json_text_stays_inside_its_own_value(value: str, mask
         "John Smith",
     ],
 )
-async def test_a_text_that_masking_does_not_break_is_masked_whole(text: str):
+async def test_a_text_without_a_cut_json_escape_is_masked_as_detected(text: str):
     async with _guardrail_over_regex_presidio(
         PiiEntityType.PERSON, _NAME_AND_THE_CHARACTER_AFTER_IT, PiiAction.MASK
     ) as guardrail:
@@ -3947,7 +3947,7 @@ async def test_a_text_that_masking_does_not_break_is_masked_whole(text: str):
 
 
 @pytest.mark.asyncio
-async def test_a_json_text_masked_value_by_value_is_recorded_as_one_run_with_only_the_tokens_it_sent():
+async def test_a_json_text_with_an_escape_after_the_name_records_the_name_without_the_escape():
     request_data: Final = {"metadata": {}}
 
     async with _guardrail_over_regex_presidio(
@@ -3962,13 +3962,25 @@ async def test_a_json_text_masked_value_by_value_is_recorded_as_one_run_with_onl
 
     metadata: Final = request_data["metadata"]
     recorded: Final = metadata["standard_logging_guardrail_information"]
-    assert [json.loads(scanned) for scanned in result.get("texts", [])] == [{"output": "<PERSON_1> said hello"}]
-    assert metadata["pii_tokens"] == {"<PERSON_1>": 'John Smith"'}
+    assert [json.loads(scanned) for scanned in result.get("texts", [])] == [{"output": '<PERSON_1>" said hello'}]
+    assert metadata["pii_tokens"] == {"<PERSON_1>": "John Smith"}
     assert [entry["masked_entity_count"] for entry in recorded] == [{"PERSON": 1}]
 
 
 @pytest.mark.asyncio
-async def test_a_text_nested_too_deep_to_parse_is_masked_whole():
+async def test_a_mask_in_a_json_text_takes_the_whole_escape_it_starts_inside():
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PERSON, re.compile(r".John Smith.", re.DOTALL), PiiAction.MASK
+    ) as guardrail:
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [json.dumps({"output": 'by "John Smith" today'})]}, request_data={}, input_type="request"
+        )
+
+    assert [json.loads(scanned) for scanned in result.get("texts", [])] == [{"output": 'by <PERSON>" today'}]
+
+
+@pytest.mark.asyncio
+async def test_a_text_nested_too_deep_to_parse_is_masked_as_detected():
     text: Final = "[" * 100_000 + "John Smith" + "]" * 100_000
 
     async with _guardrail_over_regex_presidio(
