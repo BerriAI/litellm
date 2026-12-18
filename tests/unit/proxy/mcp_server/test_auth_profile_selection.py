@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth_profile_selection import (
     AmbiguousProfile,
@@ -448,6 +450,47 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 ) -> None:
     resolved: Final = await resolve_effective_server(_server(), None, _Source((_grants({"tickets": granted}),)))
     assert resolved == refusal
+
+
+@pytest.mark.asyncio
+async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="link", mcp_servers=["plain", "tickets"])
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = True
+    plain: Final = _server("plain", profiles=())
+    with shared_grant_memo():
+        assert await resolve_effective_server(plain, caller) is plain
+        assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
+    assert isinstance(
+        await resolve_effective_server(plain.model_copy(update={"auth_profiles_unreadable": True}), caller),
+        UnreadableGrants,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({"mcp_auth_profiles": None}, None),
+        ({"mcp_auth_profiles": {}}, None),
+        ({"mcp_auth_profiles": {"tickets": "Reader"}}, MissingProfile("tickets", "Reader")),
+        ({"mcp_auth_profiles": {"tickets": ["Reader"]}}, UnreadableGrants()),
+    ],
+)
+async def test_db_free_custom_auth_honors_explicit_assignments_on_a_plain_server(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object], expected: MissingProfile | UnreadableGrants | None
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    permission: Final = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "link", **fields})
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = True
+    plain: Final = _server(profiles=())
+    assert await resolve_effective_server(plain, caller) == (plain if expected is None else expected)
 
 
 @pytest.mark.asyncio

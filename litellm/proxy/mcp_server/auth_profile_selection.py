@@ -13,7 +13,7 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
+from litellm.proxy.mcp_server.auth.auth_profile_grants import OmittedCustomAuthGrants, caller_auth_profile_grants
 from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import (
@@ -345,6 +345,12 @@ async def resolve_effective_server(
     # A key can still name a profile after the last one was removed.
     carriers: Final = await _read_grants(caller, source)
     if isinstance(carriers, UnreadableGrants):
+        if (
+            isinstance(carriers, OmittedCustomAuthGrants)
+            and server.additional_auth is None
+            and not server.auth_profiles_unreadable
+        ):
+            return server
         return carriers
     selection: Final = select_auth_profile(server, carriers)
     if isinstance(selection, _REFUSALS):

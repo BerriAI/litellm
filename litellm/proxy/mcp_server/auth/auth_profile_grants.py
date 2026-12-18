@@ -11,6 +11,18 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandle
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
 
 
+class OmittedCustomAuthGrants(UnreadableGrants):
+    """A database-free custom auth handler supplied the permission but no profile field."""
+
+
+def _is_database_free_custom_auth(caller: UserAPIKeyAuth) -> bool:
+    if not caller.authenticated_by_custom_auth or caller.via_virtual_key:
+        return False
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client
+
+    return not database_url_configured and prisma_client is None
+
+
 def _is_unreadable(link: str | None, permission: LiteLLM_ObjectPermissionTable | None) -> bool:
     return bool(link) and (permission is None or link != permission.object_permission_id)
 
@@ -96,6 +108,12 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         )
         if _is_unreadable(key_id, key):
             return UnreadableGrants()
+        if (
+            key is not None
+            and "mcp_auth_profiles" not in key.model_fields_set
+            and _is_database_free_custom_auth(caller)
+        ):
+            return OmittedCustomAuthGrants()
         team: Final = (
             await _optional_permission_team(caller) if not admitted_subject and _inherits_one_team(caller) else None
         )
