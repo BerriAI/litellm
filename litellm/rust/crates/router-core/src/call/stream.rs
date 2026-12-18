@@ -734,7 +734,9 @@ fn regular_fallback_available(
 
 /// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
 /// and a target is left that is not the bare name of a group already tried. A dict target that
-/// carries more than its `model` is its own attempt, so it counts in the failed group too.
+/// carries more than its `model` is its own attempt, so on the first hop it counts in the failed
+/// group too. A later hop does not know which dict targets were tried, so there a target counts
+/// only when it names a group other than the stream's own and the requested one.
 fn chain_is_runnable(
     snapshot: &RouterStateSnapshot,
     request: &RouterRequest,
@@ -756,9 +758,12 @@ fn chain_is_runnable(
         .iter()
         .map(FallbackTarget::identity)
         .any(|identity| match identity {
-            FallbackTarget::Params(_) => true,
-            FallbackTarget::Name(name) => {
-                name != failed && origin.has_unattempted(request, Some(vec![name]))
+            FallbackTarget::Name(name) if name == failed => false,
+            target => {
+                origin.depth == 0
+                    || target
+                        .model()
+                        .is_some_and(|model| model != origin.target.group && model != request.model)
             }
         })
 }
