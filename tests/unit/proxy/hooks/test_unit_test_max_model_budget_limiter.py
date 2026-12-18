@@ -91,6 +91,7 @@ def test_budget_model_candidates():
             (
                 "bedrock/in.openai.gpt-5.6-luna[1m]",
                 "in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna",
                 "openai.gpt-5.6-luna",
                 "gpt-5.6-luna",
             ),
@@ -100,6 +101,7 @@ def test_budget_model_candidates():
             (
                 "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
                 "in.openai.gpt-5.6-luna[1m]",
+                "in.openai.gpt-5.6-luna",
                 "openai.gpt-5.6-luna",
                 "gpt-5.6-luna",
             ),
@@ -163,6 +165,26 @@ def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
 def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model):
     for candidate in _budget_model_candidates(model):
         assert candidate in (model, model.split("/")[-1])
+
+
+@pytest.mark.parametrize(
+    "model,profile_id",
+    [
+        ("bedrock/in.anthropic.claude-haiku-5-5[1m]", "in.anthropic.claude-haiku-5-5"),
+        ("bedrock/global.anthropic.claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-5-5"),
+        ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0:28k", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        (
+            "bedrock/converse/arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna[1m]",
+            "in.openai.gpt-5.6-luna",
+        ),
+    ],
+)
+def test_a_profile_id_budget_governs_its_suffixed_deployments(model, profile_id):
+    resolved = resolve_model_budget(
+        model=model, model_max_budget={profile_id: {"budget_limit": 1.0, "time_period": "1d"}}
+    )
+    assert resolved is not None
+    assert resolved.budget_model == profile_id
 
 
 # Test resolve_model_budget

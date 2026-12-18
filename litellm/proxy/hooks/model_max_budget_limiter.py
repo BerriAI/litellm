@@ -663,7 +663,7 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
         return ()
     base_model: Final = get_bedrock_base_model(model)
     priced_as_bedrock: Final = any(_priced_as_bedrock(_model_cost().get(name)) for name in (base_model, profile_id))
-    return _bedrock_names(base_model) if priced_as_bedrock else ()
+    return (profile_id, *_bedrock_names(base_model)) if priced_as_bedrock else ()
 
 
 def _bedrock_profile_id(model: str) -> str:
