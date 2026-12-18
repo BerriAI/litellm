@@ -20,6 +20,7 @@ from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_sett
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
+from litellm.types.router import RouterModelGroupAliasItem
 
 ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
@@ -101,25 +102,32 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     assert latest_alias_versioned_models(requested, _router(*entries)) == expected
 
 
-def _aliased_router(alias: str) -> litellm.Router:
+def _aliased_router(alias: str, target: str | RouterModelGroupAliasItem = "ours") -> litellm.Router:
     return litellm.Router(
         model_list=[
             {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}},
             {"model_name": "flash-pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
         ],
-        model_group_alias={alias: "ours"},
+        model_group_alias={alias: target},
     )
 
 
+@pytest.mark.parametrize("target", ["ours", {"model": "ours", "hidden": True}], ids=["plain", "hidden item"])
 @pytest.mark.parametrize(
     ("alias", "unaliased"),
     [(ALIAS, ALIAS.split("/", 1)[1]), (ALIAS.split("/", 1)[1], ALIAS)],
     ids=["provider name", "bare name"],
 )
-def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(alias: str, unaliased: str) -> None:
-    router: Final = _aliased_router(alias)
+def test_a_model_group_alias_on_a_latest_name_keeps_its_own_routing(
+    alias: str, unaliased: str, target: str | RouterModelGroupAliasItem
+) -> None:
+    router: Final = _aliased_router(alias, target)
     assert latest_alias_versioned_models(alias, router) == ()
     assert latest_alias_versioned_models(unaliased, router) == expand_model_latest_alias(unaliased)[1:]
+
+
+def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on() -> None:
+    assert latest_alias_versioned_models(ALIAS, _aliased_router(ALIAS, "")) == expand_model_latest_alias(ALIAS)[1:]
 
 
 @pytest.mark.asyncio
