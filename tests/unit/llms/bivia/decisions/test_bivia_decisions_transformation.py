@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 import pytest
@@ -27,6 +27,7 @@ from litellm.types.decisions import (
     DecisionsIRScoreLevel,
     DecisionsIRScoreQuestion,
     DecisionsIRState,
+    DecisionsJSON,
     DecisionsResponse,
     OpenAIDecisionResponse,
 )
@@ -318,16 +319,43 @@ def test_bivia_noul_sends_the_callers_instructions_with_its_criteria(
     assert body["questions"]["refund"]["instructions"] == sent
 
 
-def test_bivia_serializes_json_state() -> None:
+@pytest.mark.parametrize(
+    ("criteria", "sent"),
+    (
+        (
+            {"true": {"asks": "返金"}, "false": ["No refund ask", "Asks for an exchange"]},
+            'Refund?\ntrue: {"asks":"返金"}; false: ["No refund ask","Asks for an exchange"]',
+        ),
+        ({"true": "Asks for money back", "false": None}, "Refund?\ntrue: Asks for money back"),
+        ({"true": None, "false": None}, "Refund?"),
+    ),
+    ids=("structured_criteria", "one_criterion_without_description", "no_criterion_descriptions"),
+)
+def test_bivia_noul_sends_criteria_values_as_readable_text(
+    criteria: dict[Literal["true", "false"], DecisionsJSON | None], sent: str
+) -> None:
+    request: Final = DecisionsIRRequest(
+        input=DecisionsIRState(state="Please refund my order."),
+        questions=(DecisionsIRPredicateQuestion(name="refund", instructions="Refund?", criteria=criteria),),
+    )
+
+    body: Final = BiviaDecisionsConfig().transform_decisions_request(
+        model="dec-1", request=request, custom_llm_provider="bivia"
+    )
+
+    assert isinstance(body, Mapping)
+    assert body["questions"]["refund"]["instructions"] == sent
+
+
+def test_bivia_sends_json_state_as_readable_text() -> None:
     cfg: Final = BiviaDecisionsConfig()
     request: Final = DecisionsIRRequest(
-        input=DecisionsIRState(state={"ticket": 42, "urgent": True}),
+        input=DecisionsIRState(state={"ticket": 42, "note": "返金を希望", "urgent": True}),
         questions=(DecisionsIRPredicateQuestion(name="urgent", instructions="Is this urgent?"),),
     )
     body: Final = cfg.transform_decisions_request(model="dec-1", request=request, custom_llm_provider="bivia")
     assert isinstance(body, Mapping)
-    assert isinstance(body["state"], str)
-    assert json.loads(body["state"]) == {"ticket": 42, "urgent": True}
+    assert body["state"] == '{"ticket":42,"note":"返金を希望","urgent":true}'
 
 
 _SYSTEMONE_URL: Final = "https://api.articul8.ai/bivia/v1/systemone"

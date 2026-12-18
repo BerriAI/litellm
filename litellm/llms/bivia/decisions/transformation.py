@@ -58,23 +58,21 @@ def _is_blank(value: object) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _with_criteria(instructions: object, criteria: Mapping[str, object]) -> str:
-    folded: Final = "; ".join(f"{key}: {value}" for key, value in criteria.items())
-    if _is_blank(instructions):
-        return folded
-    text: Final = (
-        instructions
-        if isinstance(instructions, str)
-        else json.dumps(instructions, separators=(",", ":"), ensure_ascii=False)
-    )
-    return f"{text}\n{folded}"
+def _bivia_text(value: object) -> str:
+    return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _criteria_line(criteria: Mapping[str, object]) -> str:
+    return "; ".join(f"{key}: {_bivia_text(value)}" for key, value in criteria.items() if value is not None)
 
 
 def _noul_question(question: Mapping[str, object]) -> Mapping[str, object]:
     criteria: Final = _as_mapping(question.get("criteria"))
-    if criteria is None:
+    line: Final = "" if criteria is None else _criteria_line(criteria)
+    if not line:
         return question
-    return {**question, "instructions": _with_criteria(question.get("instructions"), criteria)}
+    instructions: Final = question.get("instructions")
+    return {**question, "instructions": line if _is_blank(instructions) else f"{_bivia_text(instructions)}\n{line}"}
 
 
 def _score_question(question: Mapping[str, object]) -> Mapping[str, object]:
@@ -148,7 +146,7 @@ class BiviaDecisionsConfig(BaseDecisionsConfig):
         return {
             **request.provider_fields,
             **transformed,
-            **({"state": json.dumps(state)} if state is not None and not isinstance(state, str) else {}),
+            **({"state": _bivia_text(state)} if state is not None else {}),
             **({"questions": {name: _bivia_question(q) for name, q in questions.items()}} if questions else {}),
             **({"images": [_bivia_media_ref(image, "image/png") for image in images]} if images else {}),
             **({"audio": [_bivia_media_ref(clip, "audio/wav") for clip in audio]} if audio else {}),
