@@ -13,13 +13,13 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -27,7 +27,8 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
@@ -50,7 +51,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error, safe_get_request_parsed_body
 from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
@@ -144,7 +145,7 @@ def _post_url(url: object) -> str:
 
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
-    return f"data: {json.dumps(payload)}\n\n"
+    return f"data: {json.dumps(payload, default=jsonable_or_str)}\n\n"
 
 
 def _to_jsonrpc_object(chunk: object) -> object:
@@ -330,7 +331,7 @@ async def _decode_jsonrpc_body(
 ) -> dict[str, object] | JSONResponse:  # mutable-ok: invoke_agent_a2a moves litellm params out of the body in place
     try:
         decoded: Final = _DECODED_JSON.validate_python(await request.json())
-    except (ValueError, RuntimeError):  # RuntimeError: auth already consumed the stream as a form body
+    except ValueError:
         return _jsonrpc_error(None, -32700, "Parse error")
     if not is_str_keyed_dict(decoded):
         return _jsonrpc_error(None, -32600, "Invalid Request: the body must be a JSON object")
@@ -356,11 +357,14 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     )
 
     error: Final = refusal if isinstance(refusal, ProxyException) else status_typed_proxy_exception(refusal)
-    _close_dangling_otel_server_span(request, int(error.code), exc=refusal)
+    raised_status: Final = http_response_status(error.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
+    _close_dangling_otel_server_span(request, status_code, exc=refusal)
     if error.param == "request_body":
-        decoded_body: Final = await _decode_jsonrpc_body(request)
-        if isinstance(decoded_body, JSONResponse):
-            return decoded_body
+        with suppress(RuntimeError):  # auth already drained a form-labelled body: answer its own refusal
+            decoded_body: Final = await _decode_jsonrpc_body(request)
+            if isinstance(decoded_body, JSONResponse):
+                return decoded_body
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
@@ -368,10 +372,14 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             "error": {
                 "code": -32000,
                 "message": error.message,
-                "data": {"type": error.type, "param": error.param, "code": error.code},
+                "data": {
+                    "type": error.type,
+                    "param": error.param,
+                    "code": error.code if raised_status is not None else str(status_code),
+                },
             },
         },
-        status_code=int(error.code),
+        status_code=status_code,
         headers=sendable_headers(error.headers),
     )
 
@@ -561,9 +569,6 @@ async def _forward_jsonrpc_sse(
         served_version=served_version,
     )
 
-    def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
-
     def _serialize_error(proxy_exc: object) -> str:
         return (
             "data: "
@@ -593,14 +598,14 @@ async def _forward_jsonrpc_sse(
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
             proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=_serialize_chunk,
+            serialize_chunk=_sse_event,
             serialize_error=_serialize_error,
         )
     else:
 
         async def _passthrough() -> AsyncGenerator[str, None]:
             async for chunk in event_source:
-                yield _serialize_chunk(chunk)
+                yield _sse_event(chunk)
 
         generator = _passthrough()
 
@@ -884,7 +889,13 @@ async def invoke_agent_a2a(
     body: dict[str, Any] = {}
     request_data: dict[str, object] = body
     try:
-        decoded_body: Final = await _decode_jsonrpc_body(request)
+        try:
+            decoded_body: Final = await _decode_jsonrpc_body(request)
+        except RuntimeError as error:
+            refusal: Final = form_labelled_body_error(request, error)
+            if not isinstance(refusal, ProxyException):
+                raise
+            return await _jsonrpc_refusal(request, refusal)
         if isinstance(decoded_body, JSONResponse):
             await _log_agent_rejection(
                 proxy_logging_obj=proxy_logging_obj,

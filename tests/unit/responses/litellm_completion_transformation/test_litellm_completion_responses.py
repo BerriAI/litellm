@@ -1906,10 +1906,14 @@ class TestToolChoiceTransformation:
             ("any", "auto"),
             ("run_command", "auto"),
             ({"name": "run_command"}, "auto"),
+            (
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+            ),
         ],
     )
     def test_transform_tool_choice_for_responses_api_response(
-        self, request_tool_choice: object, expected: str | dict[str, str]
+        self, request_tool_choice: object, expected: str | dict[str, object]
     ) -> None:
         result: Final = LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
             request_tool_choice
@@ -6797,6 +6801,33 @@ def test_transform_chat_completion_response_echoes_request_params():
     assert result_unset.parallel_tool_calls is False
     assert result_unset.tools == []
     assert result_unset.text == {}
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ({"effort": "high"}, {"effort": "high", "summary": None}),
+        ({"summary": "auto"}, {"effort": None, "summary": "auto"}),
+        ({"effort": "low", "summary": "detailed"}, {"effort": "low", "summary": "detailed"}),
+        ({}, {"effort": None, "summary": None}),
+    ],
+)
+def test_transform_echoes_reasoning_with_both_effort_and_summary_keys(
+    requested: dict[str, object], expected: dict[str, object]
+) -> None:
+    response: Final = ModelResponse(
+        id="resp-reasoning-echo",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content="hi", role="assistant"))],
+        model="gpt-4o",
+    )
+
+    result: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={"reasoning": requested},
+        chat_completion_response=response,
+    )
+
+    assert result.model_dump(mode="json")["reasoning"] == expected
 
 
 @pytest.mark.parametrize(

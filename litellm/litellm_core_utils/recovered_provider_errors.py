@@ -7,7 +7,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import redact_string, verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.types.utils import StandardLoggingRecoveredProviderError
 
 if TYPE_CHECKING:
@@ -81,11 +81,11 @@ def extract_status_code_from_exception(error: Exception) -> int:
     if isinstance(error, httpx.HTTPStatusError):
         raw_status: Final[object] = getattr(error.response, "status_code", 0)
         return raw_status if isinstance(raw_status, int) else 0
-    direct_status: Final[object] = getattr(error, "status_code", None)
+    direct_status: Final = attribute_or_none(error, "status_code")
     if isinstance(direct_status, int):
         return direct_status
-    response: Final[object] = getattr(error, "response", None)
-    response_status: Final[object] = getattr(response, "status_code", None)
+    response: Final = attribute_or_none(error, "response")
+    response_status: Final = attribute_or_none(response, "status_code")
     return response_status if isinstance(response_status, int) else 0
 
 
@@ -97,7 +97,7 @@ def build_recovered_provider_error_from_exception(
 ) -> StandardLoggingRecoveredProviderError:
     status_code: Final[int] = extract_status_code_from_exception(error)
     if isinstance(error, httpx.HTTPStatusError):
-        raw_text_attr: Final[object] = getattr(error.response, "text", None)
+        raw_text_attr: Final = attribute_or_none(error.response, "text")
         raw_text: Final[str] = raw_text_attr if isinstance(raw_text_attr, str) else str(error)
         return build_recovered_provider_error(
             attempt=attempt,
@@ -106,10 +106,10 @@ def build_recovered_provider_error_from_exception(
             trigger=trigger,
         )
 
-    body_type, body_message = _extract_error_fields_from_body(getattr(error, "body", None))
-    response: Final[object] = getattr(error, "response", None)
-    response_text: Final[object] = getattr(response, "text", None)
-    message_attr: Final[object] = getattr(error, "message", None)
+    body_type, body_message = _extract_error_fields_from_body(attribute_or_none(error, "body"))
+    response: Final = attribute_or_none(error, "response")
+    response_text: Final = attribute_or_none(response, "text")
+    message_attr: Final = attribute_or_none(error, "message")
     raw_text_fallback: Final[str] = (
         response_text
         if isinstance(response_text, str) and response_text
