@@ -80,7 +80,6 @@ from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
-from litellm.litellm_core_utils.per_call_pricing import request_set_prices
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
@@ -383,7 +382,7 @@ def completion_cost(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
-        request_set_prices=request_set_prices(getattr(litellm_logging_obj, "litellm_params", None)),
+        request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
     )

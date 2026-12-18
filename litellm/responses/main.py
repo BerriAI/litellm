@@ -64,7 +64,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     update_responses_input_with_model_file_ids,
     update_responses_tools_with_model_file_ids,
@@ -2174,7 +2174,8 @@ def responses(
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
         elif custom_llm_provider is not None:
             litellm_logging_obj.set_per_call_pricing(
-                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat")
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                request_set_prices(request_kwargs),
             )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = with_compaction_items_as_summaries(

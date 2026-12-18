@@ -21,14 +21,10 @@ def model_info_with_request_prices(
     return {**model_info, _REQUEST_SET_PRICES: True} if sets_prices else model_info
 
 
-def request_set_prices(litellm_params: object) -> bool:
+def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
     deployment's price."""
-    deployment: Final = (
-        _router_deployment_model_info(_STR_MAPPING.validate_python(litellm_params))
-        if isinstance(litellm_params, Mapping)
-        else None
-    )
+    deployment: Final = _router_deployment_model_info(kwargs)
     return deployment is not None and deployment.get(_REQUEST_SET_PRICES) is True
 
 
