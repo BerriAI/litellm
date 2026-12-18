@@ -68,6 +68,10 @@ from litellm.router_utils.endpoint_eligibility import endpoint_for_call, endpoin
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
+from collections.abc import AsyncIterable
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+import anyio
+
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
     from litellm.redis.stores.router_pod_sessions import PodAttemptLease
@@ -1662,7 +1666,7 @@ def _generic_silent_snapshot(
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
         "litellm_metadata": metadata,
-        "stream": False,
+        "stream": bool(kwargs.get("stream", False)),
     }
 
 
@@ -1698,7 +1702,22 @@ async def _run_generic_silent(core: EndpointCore, plan: Plan, target: str, kwarg
             verbose_router_logger.debug("Silent experiment skipped for model %s: not admitted for this caller", target)
             return
         with mirrored_call():
-            await core.drive(plan, {**kwargs, "model": target})
+            response = await core.drive(plan, {**kwargs, "model": target})
+            
+            if isinstance(response, AsyncIterable):
+                try:
+                    async for _ in response:
+                        pass
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await aclose_if_supported(response)
+                        except Exception as error:
+                            verbose_router_logger.debug(
+                                "Error closing silent experiment stream: %s",
+                                type(error).__name__,
+                            )
+
     except Exception as error:  # noqa: BLE001  # a background mirror must not fail the primary request
         verbose_router_logger.error("Silent experiment failed for model %s: %s", target, type(error).__name__)
 
