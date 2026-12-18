@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { slackToPayload, type SavedSlackAlerting } from "./mapper";
+import { slackToPayload, webhookText, type SavedSlackAlerting } from "./mapper";
 import type { SlackWebhook } from "./types";
 
 const savedWithOneWebhook: SavedSlackAlerting = {
@@ -32,5 +32,15 @@ describe("slackToPayload", () => {
         savedWithOneWebhook,
       ),
     ).toEqual({ general_settings: { alert_to_webhook_url: { llm_exceptions: saved } } });
+  });
+});
+
+describe("webhookText", () => {
+  it.each<[unknown, string]>([
+    [5, ""],
+    [{ url: "https://example.invalid/a" }, ""],
+    [["https://example.invalid/a", 5], "https://example.invalid/a"],
+  ])("shows the saved webhook %j as %j", (saved, shown) => {
+    expect(webhookText(saved)).toBe(shown);
   });
 });

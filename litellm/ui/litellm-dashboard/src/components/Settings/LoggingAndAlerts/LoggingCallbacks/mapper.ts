@@ -47,8 +47,12 @@ export type SavedSlackAlerting = {
   destinationsSetInConfig: boolean;
 };
 
-export const webhookText = (webhook: SlackWebhook | undefined): string =>
-  typeof webhook === "string" ? webhook : webhook?.join(",") ?? "";
+export const webhookText = (webhook: unknown): string => {
+  if (typeof webhook === "string") {
+    return webhook;
+  }
+  return Array.isArray(webhook) ? webhook.filter((url: unknown) => typeof url === "string").join(",") : "";
+};
 
 const toWebhook = (text: string): SlackWebhook => {
   const trimmed = text.replace(/[\s,]+$/, "");
