@@ -314,6 +314,32 @@ def _expand_wildcard_models(
     return tuple(dict.fromkeys((*remaining, *expanded)))
 
 
+def _lists_only_under_a_known_provider(route: str) -> bool:
+    provider, has_provider, _ = route.partition("*")[0].partition("/")
+    return bool(has_provider) and provider in LLM_PROVIDER_PREFIXES
+
+
+def _can_list_a_name_matching(route: str, patterns: Sequence[str]) -> bool:
+    if not _lists_only_under_a_known_provider(route):
+        return True
+    route_start: Final = route.partition("*")[0]
+    return any(_prefixes_overlap(route_start, pattern.partition("*")[0]) for pattern in patterns)
+
+
+def _without_routes_needing_no_expansion(
+    models: Sequence[str], expanded_elsewhere: Collection[str], *patterns_to_match: Sequence[str]
+) -> tuple[str, ...]:
+    return tuple(
+        model
+        for model in models
+        if "*" not in model
+        or (
+            model not in expanded_elsewhere
+            and all(_can_list_a_name_matching(model, patterns) for patterns in patterns_to_match)
+        )
+    )
+
+
 def _intersect_key_and_team_models(
     key_models: Sequence[str],
     team_models: Sequence[str],
@@ -358,7 +384,13 @@ def _intersect_key_and_team_models(
     )
     expanded_team_models: Final = (
         _expand_wildcard_models(
-            effective_team_models,
+            (
+                _without_routes_needing_no_expansion(
+                    effective_team_models, key_wildcard_patterns, key_wildcard_patterns
+                )
+                if expand_wildcard_routes
+                else effective_team_models
+            ),
             return_wildcard_routes=return_wildcard_routes,
             llm_router=llm_router,
             team_id=team_id,
@@ -369,7 +401,12 @@ def _intersect_key_and_team_models(
     )
     expanded_proxy_models: Final = (
         _expand_wildcard_models(
-            proxy_model_list,
+            _without_routes_needing_no_expansion(
+                proxy_model_list,
+                frozenset((*key_wildcard_patterns, *team_wildcard_patterns)),
+                key_wildcard_patterns,
+                team_wildcard_patterns,
+            ),
             return_wildcard_routes=False,
             llm_router=llm_router,
             team_id=team_id,

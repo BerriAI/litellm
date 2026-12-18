@@ -3291,6 +3291,53 @@ def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildca
     assert all(model.startswith("openai/gpt-") for model in result)
 
 
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        (["openai/*"], ["openai/*"]),
+        (["openai/*"], ["hosted_vllm/*", "openai/gpt-4o-mini"]),
+        (["hosted_vllm/*"], ["hosted_vllm/*"]),
+    ],
+)
+@respx.mock
+def test_team_scoped_listing_asks_a_provider_catalog_only_as_often_as_the_keys_own_listing(
+    key_models: list[str], team_models: list[str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    catalog_route: Final = respx.get("http://vllm-catalog-down.test:8000/v1/models").mock(
+        return_value=httpx.Response(401, json={"error": "invalid api key"})
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}},
+            {
+                "model_name": "hosted_vllm/*",
+                "litellm_params": {
+                    "model": "hosted_vllm/*",
+                    "api_base": "http://vllm-catalog-down.test:8000/v1",
+                    "check_provider_endpoint": True,
+                },
+            },
+        ]
+    )
+    proxy_model_list: Final = router.registry().names()
+
+    def catalog_calls_for(team_models_to_intersect: list[str]) -> int:
+        calls_before: Final = catalog_route.call_count
+        get_complete_model_list(
+            key_models=key_models,
+            team_models=team_models_to_intersect,
+            proxy_model_list=proxy_model_list,
+            user_model=None,
+            infer_model_from_keys=False,
+            llm_router=router,
+        )
+        return catalog_route.call_count - calls_before
+
+    assert catalog_calls_for(team_models) == catalog_calls_for([])
+
+
 def test_get_complete_model_list_preserves_router_model_group_alias_across_key_team_intersection() -> None:
     from litellm import Router
     from litellm.proxy.auth.model_checks import get_complete_model_list
