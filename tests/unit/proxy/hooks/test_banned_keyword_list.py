@@ -3,6 +3,8 @@
 
 
 import sys, os, asyncio, time, random
+from pathlib import Path
+from typing import Final
 from datetime import datetime
 import traceback
 from dotenv import load_dotenv
@@ -70,20 +72,22 @@ async def test_banned_keywords_check():
         "trailing newline",
         "empty line between keywords",
         "leading empty line",
-        "whitespace only line",
+        "whitespace only keyword",
         "padded keyword",
         "empty file",
     ],
 )
-def test_blank_lines_in_the_banned_keywords_file_do_not_reject_unrelated_text(monkeypatch, tmp_path, file_contents):
-    keyword_file = tmp_path / "keywords.txt"
+def test_blank_lines_in_the_banned_keywords_file_do_not_reject_unrelated_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_contents: str
+) -> None:
+    keyword_file: Final = tmp_path / "keywords.txt"
     keyword_file.write_text(file_contents, encoding="utf-8")
     monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
-    hook = ENTERPRISE_BannedKeywords()
+    hook: Final = ENTERPRISE_BannedKeywords()
 
     hook.test_violation("innocent text")
 
-    keywords = [line for line in file_contents.split("\n") if line.strip()]
+    keywords: Final = [line for line in file_contents.split("\n") if line]
     for keyword in keywords:
         with pytest.raises(HTTPException) as blocked:
             hook.test_violation(f"this has {keyword} in it")
@@ -91,9 +95,11 @@ def test_blank_lines_in_the_banned_keywords_file_do_not_reject_unrelated_text(mo
 
 
 @pytest.mark.parametrize("empty_entry", ["", None], ids=["empty string", "empty yaml item"])
-def test_an_empty_entry_in_the_banned_keywords_list_does_not_reject_unrelated_text(monkeypatch, empty_entry):
+def test_an_empty_entry_in_the_banned_keywords_list_does_not_reject_unrelated_text(
+    monkeypatch: pytest.MonkeyPatch, empty_entry: str | None
+) -> None:
     monkeypatch.setattr(litellm, "banned_keywords_list", [empty_entry, "badword"])
-    hook = ENTERPRISE_BannedKeywords()
+    hook: Final = ENTERPRISE_BannedKeywords()
 
     hook.test_violation("innocent text")
 
@@ -102,7 +108,7 @@ def test_an_empty_entry_in_the_banned_keywords_list_does_not_reject_unrelated_te
     assert blocked.value.detail == {"error": "Keyword banned. Keyword=badword"}
 
 
-def test_a_whitespace_keyword_in_the_banned_keywords_list_is_still_banned(monkeypatch):
+def test_a_whitespace_keyword_in_the_banned_keywords_list_is_still_banned(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "banned_keywords_list", [" "])
 
     with pytest.raises(HTTPException) as blocked:
@@ -110,10 +116,10 @@ def test_a_whitespace_keyword_in_the_banned_keywords_list_is_still_banned(monkey
     assert blocked.value.detail == {"error": "Keyword banned. Keyword= "}
 
 
-def test_a_keyword_added_to_the_configured_list_after_startup_is_banned(monkeypatch):
-    keywords = ["badword"]
+def test_a_keyword_added_to_the_configured_list_after_startup_is_banned(monkeypatch: pytest.MonkeyPatch) -> None:
+    keywords: Final = ["badword"]
     monkeypatch.setattr(litellm, "banned_keywords_list", keywords)
-    hook = ENTERPRISE_BannedKeywords()
+    hook: Final = ENTERPRISE_BannedKeywords()
     keywords.append("later")
 
     with pytest.raises(HTTPException) as blocked:
