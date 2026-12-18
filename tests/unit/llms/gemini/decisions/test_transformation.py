@@ -140,6 +140,26 @@ def test_a_google_request_goes_to_gemini_as_sent_with_the_upstream_model(request
     }
 
 
+def test_a_translated_google_request_without_text_sends_only_its_images() -> None:
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {
+                "state": "",
+                "images": ["data:image/png;base64,YQ=="],
+                "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
+            }
+        )
+    )
+
+    assert GeminiDecisionsConfig().transform_decisions_request(
+        "gemini-decision-2", replace(request, google_route=True), "gemini"
+    ) == {
+        "model": "gemini-decision-2",
+        "input": ({"type": "image", "data": "YQ==", "mime_type": "image/png"},),
+        "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
+    }
+
+
 def test_boolean_choice_response_returns_boolean_not_wire_label() -> None:
     request: Final = openai_request_to_ir(
         OpenAIDecisionRequestBody.model_validate(
