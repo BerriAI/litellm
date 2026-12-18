@@ -232,7 +232,7 @@ async def test_oauth_protected_resource_passthrough_proxies_upstream_metadata():
         "scopes_supported": ["openid", "profile"],
         "bearer_methods_supported": ["header"],
     }
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = upstream_payload
     mock_client = MagicMock()
@@ -271,7 +271,7 @@ async def test_oauth_protected_resource_passthrough_cache_hit():
     )
     global_mcp_server_manager.registry[passthrough_server.server_id] = passthrough_server
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "authorization_servers": ["https://okta.example.com"],
@@ -363,7 +363,7 @@ async def test_oauth_metadata_cache_expired_entry_is_refetched():
         {"authorization_servers": ["https://stale.example.com"]},
     )
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = {
         "authorization_servers": ["https://fresh.example.com"],
@@ -426,7 +426,7 @@ async def test_fetch_upstream_metadata_returns_none_when_not_all_candidates_netw
         oauth_passthrough=True,
     )
 
-    not_found_response = MagicMock()
+    not_found_response = MagicMock(is_redirect=False)
     not_found_response.status_code = 404
     mock_client = MagicMock()
     mock_client.get = AsyncMock(side_effect=[not_found_response, httpx.ConnectError("path fallback failed")])
@@ -489,7 +489,7 @@ def _make_upstream_metadata_client() -> tuple[dict, MagicMock]:
         "scopes_supported": ["openid", "profile"],
         "bearer_methods_supported": ["header"],
     }
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 200
     mock_response.json.return_value = upstream_payload
     mock_client = MagicMock()

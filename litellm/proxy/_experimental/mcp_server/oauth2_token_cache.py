@@ -27,7 +27,9 @@ from litellm.constants import (
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._experimental.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    post_mcp_oauth_endpoint,
     resolve_upstream_resource,
+    should_follow_mcp_oauth_redirects,
     validate_mcp_oauth_endpoint,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
@@ -152,11 +154,16 @@ class MCPOAuth2TokenCache(InMemoryCache):
             server.server_id,
         )
 
-        await validate_mcp_oauth_endpoint(token_url, server, "token")
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, server, "token")
 
         try:
-            response: Final = await client.post(
-                token_url, data=data, headers=token_request.headers or None, follow_redirects=False
+            response: Final = await post_mcp_oauth_endpoint(
+                client,
+                token_url,
+                pinned_ips=pinned_ips,
+                data=data,
+                headers=token_request.headers or None,
+                follow_redirects=should_follow_mcp_oauth_redirects(),
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:

@@ -324,11 +324,21 @@ class UpstreamCredentialProvider:
                 **({"resource": config.resource} if config.resource else {}),
                 **({"scope": " ".join(config.scopes)} if config.scopes else {}),
             }
-            match await self._token_endpoint.fetch(
-                config.org_token_endpoint,
-                config.client_id,
-                leg1_params,
-                config.client_auth,
+            match await (
+                self._token_endpoint.fetch(
+                    config.org_token_endpoint,
+                    config.client_id,
+                    leg1_params,
+                    config.client_auth,
+                    endpoint_trust=config.endpoint_trust,
+                )
+                if isinstance(self._token_endpoint, TokenEndpointClient)
+                else self._token_endpoint.fetch(
+                    config.org_token_endpoint,
+                    config.client_id,
+                    leg1_params,
+                    config.client_auth,
+                )
             ):
                 case Error(err):
                     return Error(err)
@@ -337,11 +347,22 @@ class UpstreamCredentialProvider:
                         "grant_type": _JWT_BEARER_GRANT_TYPE,
                         "assertion": id_jag.access_token,
                     }
-                    return await self._token_endpoint.fetch(
-                        config.resource_token_endpoint,
-                        config.resource_client.client_id,
-                        leg2_params,
-                        config.resource_client.client_auth,
+                    return await (
+                        self._token_endpoint.fetch(
+                            config.resource_token_endpoint,
+                            config.resource_client.client_id,
+                            leg2_params,
+                            config.resource_client.client_auth,
+                            endpoint_trust=config.endpoint_trust,
+                            endpoint_field="id_jag_resource_token_endpoint",
+                        )
+                        if isinstance(self._token_endpoint, TokenEndpointClient)
+                        else self._token_endpoint.fetch(
+                            config.resource_token_endpoint,
+                            config.resource_client.client_id,
+                            leg2_params,
+                            config.resource_client.client_auth,
+                        )
                     )
 
         match await self._exchanged_tokens.get_or_compute(slot, _exchange, fingerprint=fingerprint):

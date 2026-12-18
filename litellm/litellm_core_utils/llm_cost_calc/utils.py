@@ -221,9 +221,10 @@ def generic_cost_per_character(
     ## CALCULATE INPUT COST
     try:
         if custom_prompt_cost is None:
-            assert "input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_prompt_cost = model_info["input_cost_per_character"]
 
         prompt_cost = prompt_characters * custom_prompt_cost
@@ -238,9 +239,10 @@ def generic_cost_per_character(
     ## CALCULATE OUTPUT COST
     try:
         if custom_completion_cost is None:
-            assert "output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_completion_cost = model_info["output_cost_per_character"]
         completion_cost = completion_characters * custom_completion_cost
     except Exception as e:

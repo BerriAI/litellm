@@ -470,7 +470,7 @@ def test_client_private_key_encrypted_at_rest():
     pre-fix code left client_private_key out of encrypt_credentials, so it was stored
     verbatim."""
     private_key = (
-        "<test-private-key>"
+        "-----BEGIN PRIVATE KEY-----\nsensitive-rsa-material\n-----END PRIVATE KEY-----"
     )
     resource_client_secret: Final = "resource-client-secret"
     credentials = {
@@ -2341,3 +2341,4 @@ async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monke
 
     _, captured = await _run_refresh(monkeypatch, _refresh_server())
     assert captured["follow_redirects"] is False
+

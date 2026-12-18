@@ -902,7 +902,7 @@ def get_logging_payload(
         del response_obj_dict, usage, clean_metadata, additional_usage_values
 
         return cast(  # cast-ok: the conformed copy has the payload's keys
-            SpendLogsPayload, conform_spend_log_columns(payload)
+            SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
         )
     except Exception as e:
         spend_log_error("Error creating spendlogs object - %s", str(e), exc=e)
