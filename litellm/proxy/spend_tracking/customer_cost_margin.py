@@ -6,9 +6,9 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, StrictFloat, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
 from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
 from litellm.proxy.common_utils.customer_usage import (
-    CUSTOMER_USAGE_METADATA_KEY,
     CustomerUsageAttribution,
     customer_usage_key_fields,
     customer_usage_requested,

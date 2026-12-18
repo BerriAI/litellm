@@ -8,9 +8,11 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import CUSTOMER_USAGE_METADATA_KEY, EXACT_CACHE_PARTITION_METADATA_KEY
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
@@ -21,7 +23,7 @@ from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
 from litellm.types.router import *
-from litellm.types.utils import StandardLoggingUserAPIKeyMetadata
+from litellm.types.utils import CallerCredentialField, StandardLoggingUserAPIKeyMetadata
 from litellm.utils import ProviderConfigManager, client, exception_type
 
 _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
@@ -33,16 +35,22 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
-_CALLER_TRANSPORT_FIELDS: Final = TypeAdapter(
-    tuple[Literal["api_key", "extra_headers", "headers", "organization", "provider_specific_header"], ...]
-)
+_PROXY_FIELD_NAME_LISTS: Final = ("caller_credential_fields", "credential_fields")
+_FIELD_NAMES: Final = TypeAdapter(tuple[CallerCredentialField, ...])
 _NON_CREDENTIAL_FIELDS: Final = {
     "user_api_key",
     *StandardLoggingUserAPIKeyMetadata.__annotations__,
     "user_api_key_object_permission_id",
     "user_api_key_team_object_permission_id",
+    CUSTOMER_USAGE_METADATA_KEY,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    MODEL_ACCESS_GROUP_METADATA_KEY,
+    "access_group_ids",
     "access_groups",
     "cache_key",
+    "key_alias",
+    "key_type",
+    "matched_model_access_groups",
     "partition_key",
     "return_token_count",
     "sort_key",
@@ -87,19 +95,6 @@ def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, o
     }
 
 
-def _caller_field_names_safe_to_log(request_line: Mapping[str, object]) -> Mapping[str, object]:
-    if "caller_credential_fields" not in request_line:
-        return {}
-    try:
-        return {
-            "caller_credential_fields": _CALLER_TRANSPORT_FIELDS.validate_python(
-                request_line["caller_credential_fields"], strict=True
-            )
-        }
-    except ValidationError:
-        return {}
-
-
 def _request_snapshot_safe_to_log(value: object) -> object:
     snapshot: Final = as_str_mapping(value)
     body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
@@ -109,12 +104,24 @@ def _request_snapshot_safe_to_log(value: object) -> object:
     safe_line: Final = as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}
     return {
         **safe_line,
-        **_caller_field_names_safe_to_log(request_line),
+        **_proxy_field_names(request_line),
         "body": {
             name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
             for name, item in _request_fields_safe_to_log(body).items()
         },
     }
+
+
+def _proxy_field_names(request_line: Mapping[str, object]) -> Mapping[str, object]:
+    validated: Final = {name: _field_names(request_line.get(name)) for name in _PROXY_FIELD_NAME_LISTS}
+    return {name: names for name, names in validated.items() if names is not None}
+
+
+def _field_names(value: object) -> tuple[CallerCredentialField, ...] | None:
+    try:
+        return _FIELD_NAMES.validate_python(value, strict=True)
+    except ValidationError:
+        return None
 
 
 ####### ENVIRONMENT VARIABLES ###################

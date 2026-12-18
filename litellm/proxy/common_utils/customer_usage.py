@@ -12,7 +12,6 @@ from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
 
 CustomerIdentifier: TypeAlias = Annotated[str, Field(strict=True, min_length=1, max_length=256)]
 _IDENTITY_FIELDS: Final = ("customer_org_id", "customer_team_id", "customer_member_id")
-CUSTOMER_USAGE_METADATA_KEY: Final = "user_api_key_customer_usage"
 _FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 

@@ -39,6 +39,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    CUSTOMER_USAGE_METADATA_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -129,7 +130,6 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.customer_usage import (
-    CUSTOMER_USAGE_METADATA_KEY,
     CustomerUsageDatabase,
     CustomerUsageFailure,
     ResolvedCustomerUsage,
@@ -517,6 +517,7 @@ from litellm.types.utils import (
     CAPTURE_MESSAGE_CONTENT_VAR,
     EXCLUDED_SERVICES_VAR,
     OTEL_DESTINATION_VARS,
+    CallerCredentialField,
     CustomPricingLiteLLMParams,
     LlmProviders,
     ProviderSpecificHeader,
@@ -2285,7 +2286,7 @@ def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     ``extra_headers`` that carry any header besides the key and user details the proxy adds under
     ``add_user_information_to_llm_headers`` and the ``anthropic-version`` and ``anthropic-beta`` headers.
     """
-    carried: Final = {
+    carried: Final[Mapping[CallerCredentialField, bool]] = {
         "api_key": "api_key" in data,
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
         "headers": _carries_a_caller_header(data.get("headers")),

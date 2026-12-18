@@ -62,6 +62,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    CUSTOMER_USAGE_METADATA_KEY,
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
@@ -145,7 +146,6 @@ from litellm.proxy.common_request_processing import (
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.customer_usage import (
-    CUSTOMER_USAGE_METADATA_KEY,
     ResolvedCustomerUsage,
     customer_usage_fields,
 )
