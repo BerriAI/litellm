@@ -20157,12 +20157,14 @@ async def login_resume(request: Request) -> RedirectResponse:
 
 async def _maybe_record_login_oss_telemetry_consent(
     body: _LoginRequestBody,
-    user_role: str,
+    login_result: object,
 ) -> None:
     opt_in: Final = body.get("oss_telemetry_opt_in")
     if not isinstance(opt_in, bool):
         return
-    if user_role != LitellmUserRoles.PROXY_ADMIN:
+    if getattr(login_result, "password_reset_required", False):
+        return
+    if getattr(login_result, "user_role", None) != LitellmUserRoles.PROXY_ADMIN:
         return
     if prisma_client is None:
         return
@@ -20203,7 +20205,7 @@ async def login_v2(request: Request):
             general_settings=general_settings,
         )
 
-        await _maybe_record_login_oss_telemetry_consent(body, login_result.user_role)
+        await _maybe_record_login_oss_telemetry_consent(body, login_result)
 
         returned_ui_token_object: Final = create_ui_token_object(
             login_result=login_result,
