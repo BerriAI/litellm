@@ -187,10 +187,9 @@ def _copy_plain_value(
         if isinstance(item, dict):
             copied_dict: dict[object, object] = {}  # mutable-ok: populated before returning so cycles resolve
             memo[identity] = copied_dict
-            recorded.append((item, copied_dict))
-            raw_items = tuple(
-                _RAW_DICT_ITEMS(cast(dict[object, object], item))  # cast-ok: narrowed from object by isinstance(dict)
-            )
+            source = cast(dict[object, object], item)  # cast-ok: isinstance checked, entries remain opaque
+            recorded.append((source, copied_dict))
+            raw_items = tuple(_RAW_DICT_ITEMS(source))
             validated_pairs = tuple((_plain_scalar(key), value) for key, value in raw_items)
             stack.append(("dict", identity, copied_dict, bool(raw_items), store))
             for plain_key, member_value in reversed(validated_pairs):
@@ -254,10 +253,17 @@ def _containers(root: object) -> Mapping[int, object]:
     pending: Final = [root]
     while pending:
         item = pending.pop()
-        if id(item) in found or not isinstance(item, (dict, list)):
+        identity = id(item)
+        if identity in found or not isinstance(item, (dict, list)):
             continue
-        found[id(item)] = item
-        pending.extend(item.values() if isinstance(item, dict) else item)
+        if isinstance(item, dict):
+            mapping = cast(Mapping[object, object], item)  # cast-ok: dict with opaque entries
+            found[identity] = mapping
+            pending.extend(mapping.values())
+        else:
+            items = cast(Sequence[object], item)  # cast-ok: list with opaque elements
+            found[identity] = items
+            pending.extend(items)
     return found
 
 
@@ -285,18 +291,19 @@ def _write_back(root: object, origins: Mapping[int, object], snapshots: Mapping[
             pending.extend(value for value in items if id(value) in origins)
             slots = zip(items, [*previous, *[_NON_PLAIN] * len(items)], [*source, *[_NON_PLAIN] * len(items)])
             resolved = [_resolve(value, was, current, origins) for value, was, current in slots]
-            if len(resolved) != len(original) or any(a is not b for a, b in zip(resolved, source)):
+            if len(resolved) != len(source) or any(a is not b for a, b in zip(resolved, source)):
                 original[:] = resolved
         elif isinstance(original, dict) and isinstance(old, dict) and isinstance(new, dict):
             updated = cast(Mapping[object, object], new)  # cast-ok: dict keys and values stay opaque
             snapshot = cast(Mapping[object, object], old)  # cast-ok: dict keys and values stay opaque
+            destination = cast(dict[object, object], original)  # cast-ok: dict with opaque entries
             pending.extend(value for value in updated.values() if id(value) in origins)
             for key in snapshot.keys() - updated.keys():
-                original.pop(key, None)
+                destination.pop(key, None)
             for key, value in updated.items():
-                target = _resolve(value, old.get(key, _NON_PLAIN), original.get(key, _NON_PLAIN), origins)
-                if original.get(key, _NON_PLAIN) is not target:
-                    original[key] = target
+                target = _resolve(value, snapshot.get(key, _NON_PLAIN), destination.get(key, _NON_PLAIN), origins)
+                if destination.get(key, _NON_PLAIN) is not target:
+                    destination[key] = target
 
 
 class CustomCodeGuardrailError(Exception):

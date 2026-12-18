@@ -78,12 +78,11 @@ def sanitize_openapi_tool_name(raw_name: str) -> str:
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
-    _hop_headers,
-    _is_host_allowlisted,
-    _origin_of,
-    _sni_hop_options,
     async_safe_get,
-    origins_kept_by_redirect,
+    hop_headers_for_request,
+    is_configured_or_allowlisted_url,
+    pinned_sni_hop_options,
+    redirect_keeps_origin,
     validate_url,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -536,9 +535,7 @@ async def _drop_credential_across_origin(request: httpx.Request) -> None:
 async def _keep_redirects_on_starting_origin(request: httpx.Request) -> None:
     if not getattr(litellm, "user_url_validation", True):
         return
-    if _origin_of(str(request.url), allow_userinfo=True) not in origins_kept_by_redirect(
-        _request_upstream_url.get() or ""
-    ):
+    if not redirect_keeps_origin(_request_upstream_url.get() or "", str(request.url)):
         raise SSRFError("OpenAPI tool redirects must stay on the starting origin")
 
 
@@ -557,11 +554,7 @@ async def _check_tool_destination(url: str, configured_urls: Collection[str]) ->
     validate_url, and returns True so each hop connects to the checked address."""
     if not getattr(litellm, "user_url_validation", True):
         return False
-    origin: Final = _origin_of(url, allow_userinfo=True)
-    if origin is not None and (
-        origin in {_origin_of(configured, allow_userinfo=True) for configured in configured_urls}
-        or _is_host_allowlisted(origin[1], origin[2])
-    ):
+    if is_configured_or_allowlisted_url(url, configured_urls):
         return False
     await _validated_tool_url(url)
     return True
@@ -574,9 +567,11 @@ async def _connect_to_checked_address(request: httpx.Request) -> None:
     checked_url, host = await _validated_tool_url(requested_url)
     if checked_url == requested_url:
         return
-    extensions, sni_rewritten = _sni_hop_options(_upstream_client(), requested_url, checked_url, request.extensions)
+    extensions, sni_rewritten = pinned_sni_hop_options(
+        _upstream_client(), requested_url, checked_url, request.extensions
+    )
     request.url = httpx.URL(checked_url)  # rebind-ok: update HTTPX hop
-    request.headers.update(_hop_headers({}, host, close_connection=sni_rewritten))
+    request.headers.update(hop_headers_for_request({}, host, close_connection=sni_rewritten))
     if extensions is not None:
         request.extensions = dict(extensions)  # rebind-ok: update HTTPX hop
     _pinned_hop.set((str(request.url), requested_url))

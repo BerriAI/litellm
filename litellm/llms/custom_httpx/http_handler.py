@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
@@ -1036,7 +1036,7 @@ class AsyncHTTPHandler:
         ssl_context: ssl.SSLContext,
         http2: bool,
         trust_env: bool,
-    ) -> AsyncIterator["AsyncHTTPHandler"]:
+    ) -> AsyncGenerator["AsyncHTTPHandler", None]:
         """Keep a request's validated destinations out of the shared connection pool."""
         async with httpx.AsyncClient(
             transport=transport,

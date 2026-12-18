@@ -924,7 +924,7 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
 
 def test_sni_hop_options_skips_sni_when_client_uses_https_proxy() -> None:
     with httpx.Client(proxy="https://proxy.example:8443") as proxied:
-        extensions, rewritten = url_utils._sni_hop_options(
+        extensions, rewritten = url_utils.pinned_sni_hop_options(
             proxied,
             "https://mcp.example/meta",
             "https://93.184.216.34/meta",

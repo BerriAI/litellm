@@ -35,7 +35,7 @@ from litellm.constants import (
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.url_utils import SSRFError, _origin_of, origins_kept_by_redirect
+from litellm.litellm_core_utils.url_utils import SSRFError, redirect_keeps_origin
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -2302,7 +2302,7 @@ if MCP_AVAILABLE:
     _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
 
     async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
-        if _origin_of(str(request.url), allow_userinfo=True) not in origins_kept_by_redirect(_probe_start_url.get()):
+        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
             raise SSRFError("MCP auth probe redirects must stay on the server's origin")
 
     def _probe_result(response: httpx.Response) -> tuple[int, str | None]:

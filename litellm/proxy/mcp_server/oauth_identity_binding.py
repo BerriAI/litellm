@@ -27,10 +27,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
-    _origin_of,
     async_get_configured_url,
     async_safe_get,
-    origins_kept_by_redirect,
+    redirect_keeps_origin,
 )
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -111,7 +110,7 @@ async def _fetch_issuer_jwks(binding: MCPOAuthIdentityBinding) -> Sequence[Mappi
     cached: Final = await _jwks_cache.async_get_cache(jwks_url)
     if isinstance(cached, list):
         return cached
-    on_issuer_origin: Final = _origin_of(jwks_url, allow_userinfo=True) in origins_kept_by_redirect(binding.issuer)
+    on_issuer_origin: Final = redirect_keeps_origin(binding.issuer, jwks_url)
     response: Final = await _get_identity_document(jwks_url, configured=bool(binding.jwks_url) or on_issuer_origin)
     response.raise_for_status()
     document: Final = _DECODED_JSON.validate_python(response.json())

@@ -462,7 +462,7 @@ def _non_whitespace_chars(body: bytes) -> Iterator[str]:
     bom_len, encoding = _json_wire_layout(body)
     chunk_size: Final = 4096
     for offset in range(bom_len, len(body), chunk_size):
-        text: Final = body[offset : offset + chunk_size].decode(encoding, errors="replace")
+        text = body[offset : offset + chunk_size].decode(encoding, errors="replace")
         yield from text.translate(_WITHOUT_JSON_WHITESPACE)
 
 

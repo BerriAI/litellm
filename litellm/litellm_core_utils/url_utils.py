@@ -22,7 +22,7 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 import asyncio
 import os
 import socket
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
@@ -647,10 +647,10 @@ def safe_get(client: _UrlFetcher, url: str, **kwargs: Unpack[_FetchOptions]) -> 
     caller_extensions: Final = kwargs.get("extensions")
     for _ in range(_MAX_REDIRECTS):
         validated_url, original_host = validate_url(url)
-        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
+        hop_extensions, sni_rewritten = pinned_sni_hop_options(fetcher, url, validated_url, caller_extensions)
         hop_options: _FetchOptions = {
             **kwargs,
-            "headers": dict(_hop_headers(caller_headers, original_host, close_connection=sni_rewritten)),
+            "headers": dict(hop_headers_for_request(caller_headers, original_host, close_connection=sni_rewritten)),
             "follow_redirects": False,
             "extensions": dict(hop_extensions) if hop_extensions is not None else None,
         }
@@ -678,10 +678,10 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
     caller_extensions: Final = kwargs.get("extensions")
     for _ in range(_MAX_REDIRECTS):
         validated_url, original_host = await asyncio.to_thread(validate_url, url)
-        hop_extensions, sni_rewritten = _sni_hop_options(fetcher, url, validated_url, caller_extensions)
+        hop_extensions, sni_rewritten = pinned_sni_hop_options(fetcher, url, validated_url, caller_extensions)
         hop_options: _AsyncFetchOptions = {
             **kwargs,
-            "headers": dict(_hop_headers(caller_headers, original_host, close_connection=sni_rewritten)),
+            "headers": dict(hop_headers_for_request(caller_headers, original_host, close_connection=sni_rewritten)),
             "follow_redirects": False,
             "extensions": dict(hop_extensions) if hop_extensions is not None else None,
         }
@@ -725,6 +725,18 @@ def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
     if origin[0] != "http":
         return frozenset({origin})
     return frozenset({origin, ("https", origin[1], 443 if origin[2] == 80 else origin[2])})
+
+
+def redirect_keeps_origin(start_url: str, target_url: str) -> bool:
+    return _origin_of(target_url, allow_userinfo=True) in origins_kept_by_redirect(start_url)
+
+
+def is_configured_or_allowlisted_url(url: str, configured_urls: Collection[str]) -> bool:
+    origin: Final = _origin_of(url, allow_userinfo=True)
+    return origin is not None and (
+        origin in {_origin_of(configured, allow_userinfo=True) for configured in configured_urls}
+        or _is_host_allowlisted(origin[1], origin[2])
+    )
 
 
 async def async_get_configured_url(
@@ -772,16 +784,6 @@ _CROSS_HOST_HEADERS: Final = frozenset(
         "user-agent",
     }
 )
-
-
-def _hop_headers(base_headers: Mapping[str, str], original_host: str, *, close_connection: bool) -> Mapping[str, str]:
-    headers: Final = dict(base_headers)
-    # A Host the caller configured wins, so the request never carries two Host lines
-    if not any(k.lower() == "host" for k in headers):
-        headers["Host"] = original_host
-    if close_connection and not any(k.lower() == "connection" for k in headers):
-        headers["Connection"] = "close"
-    return headers
 
 
 async def _checked_next_hop(
@@ -852,7 +854,7 @@ async def async_safe_send(
     raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
 
 
-def _sni_hop_options(
+def pinned_sni_hop_options(
     client: object, original_url: str, validated_url: str, caller_extensions: Mapping[str, object] | None
 ) -> tuple[Mapping[str, object] | None, bool]:
     hostname: Final = urlsplit(original_url).hostname
