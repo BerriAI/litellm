@@ -590,3 +590,41 @@ async def test_the_baseline_follows_an_edited_capable_deployment(monkeypatch: py
     _ = proxy.apply(ChangeSet(upsert=[Deployment(**repointed)]))
     _, after = await routed_decision(monkeypatch, proxy, HELLO)
     assert (before["savings_baseline_model"], after["savings_baseline_model"]) == ("openai/strong", "openai/stronger")
+
+
+@pytest.mark.asyncio
+async def test_the_baseline_follows_a_cost_map_price_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    def priced(first: float, second: float) -> Mapping[str, Mapping[str, object]]:
+        return {
+            f"openai/{name}": {"litellm_provider": "openai", "input_cost_per_token": price, "output_cost_per_token": price}
+            for name, price in (("capable-first", first), ("capable-second", second))
+        }
+
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.register_model(priced(2e-6, 1e-6))
+    proxy: Final = litellm.Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "strong",
+                    "litellm_params": {"model": f"openai/{name}", "api_key": "k", "mock_response": "strong"},
+                    "model_info": {"id": f"{name}-id"},
+                }
+                for name in ("capable-first", "capable-second")
+            ),
+            {
+                "model_name": "fast",
+                "litellm_params": {"model": "openai/fast", "api_key": "k", "mock_response": "fast"},
+                "model_info": {"id": "fast-id"},
+            },
+            switchyard_deployment({"models": {"capable": "strong", "efficient": "fast"}}),
+        ]
+    )
+    _, before = await routed_decision(monkeypatch, proxy, HELLO)
+    litellm.register_model(priced(1e-6, 2e-6))
+    await proxy.arefresh_model_info()
+    _, after = await routed_decision(monkeypatch, proxy, HELLO)
+    assert (before["savings_baseline_deployment_id"], after["savings_baseline_deployment_id"]) == (
+        "capable-first-id",
+        "capable-second-id",
+    )

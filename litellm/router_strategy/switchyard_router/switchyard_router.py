@@ -69,7 +69,7 @@ def _unresolved_baseline(model: str) -> None:
     return None
 
 
-def _unversioned() -> int:
+def _unversioned() -> object:
     return 0
 
 
@@ -120,7 +120,7 @@ class SwitchyardRouter:
         completion: JudgeCompletion,
         decide: DecisionCompletion,
         resolve_baseline: BaselineResolver = _unresolved_baseline,
-        baseline_version: Callable[[], int] = _unversioned,
+        baseline_version: Callable[[], object] = _unversioned,
     ) -> None:
         self.model_name = model_name
         self.config = config
@@ -129,7 +129,7 @@ class SwitchyardRouter:
         self.decide = decide
         self._resolve_baseline = resolve_baseline
         self._baseline_version = baseline_version
-        self._savings_baseline: tuple[int, Baseline | None] | None = None
+        self._savings_baseline: tuple[object, Baseline | None] | None = None
 
     @property
     def savings_baseline(self) -> Baseline | None:

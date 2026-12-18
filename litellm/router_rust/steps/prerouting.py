@@ -515,8 +515,9 @@ class PreRoutingStrategies:
                 raise TypeError("Switchyard decision judge must return an OpenAI-shaped decision response")
             return result
 
-        def registry_version() -> int:
-            return ctx.registry().version  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
+        def baseline_version() -> object:
+            registry: Final = ctx.registry()  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
+            return registry.version, registry.prices_version  # pyright: ignore[reportAny]  # see above
 
         router: Final = SwitchyardRouter(
             deployment.model_name,
@@ -525,7 +526,7 @@ class PreRoutingStrategies:
             complete_judge,
             decide,
             lambda capable: resolve_baseline(ctx, (capable,)),  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
-            registry_version,
+            baseline_version,
         )
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
 
