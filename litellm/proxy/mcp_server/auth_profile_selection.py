@@ -28,7 +28,6 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CLEARED_BY_PROFILE: Final = MappingProxyType(
     {
-        "configured_token_url": None,
         "authorization_url": None,
         "configured_authorization_url": None,
         "registration_url": None,
@@ -174,6 +173,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": None,
                 "client_secret": None,
                 "token_url": None,
+                "configured_token_url": None,
                 "scopes": None,
                 "token_endpoint_auth_method": None,
             }
@@ -185,6 +185,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": _plain(profile.client_id),
                 "client_secret": _plain(profile.client_secret),
                 "token_url": profile.token_url,
+                "configured_token_url": profile.token_url,
                 "scopes": None if profile.scopes is None else list(profile.scopes),
                 "token_endpoint_auth_method": profile.token_endpoint_auth_method,
             }

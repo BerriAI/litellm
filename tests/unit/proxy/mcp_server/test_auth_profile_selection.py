@@ -268,7 +268,11 @@ _DEFAULT_CREDENTIALS: Final = MappingProxyType(
     }
 )
 _CLEARED_BY_EVERY_PROFILE: Final = (
-    *(name for name in _DEFAULT_TEXT_FIELDS if name not in ("client_id", "client_secret", "token_url")),
+    *(
+        name
+        for name in _DEFAULT_TEXT_FIELDS
+        if name not in ("client_id", "client_secret", "token_url", "configured_token_url")
+    ),
     "env_vars",
 )
 
@@ -304,6 +308,7 @@ def test_a_static_profile_replaces_the_default_credential_and_clears_the_oauth_c
         "client_id",
         "client_secret",
         "token_url",
+        "configured_token_url",
         "scopes",
         "token_endpoint_auth_method",
     )
@@ -321,6 +326,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         applied.client_id,
         applied.client_secret,
         applied.effective_token_url,
+        applied.configured_token_url,
         applied.scopes,
         applied.token_endpoint_auth_method,
         applied.authentication_token,
@@ -331,6 +337,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         "client_credentials",
         "ops-client",
         "ops-secret",
+        "https://issuer.example/token",
         "https://issuer.example/token",
         ["read", "write"],
         "client_secret_basic",
