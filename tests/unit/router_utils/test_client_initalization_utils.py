@@ -128,3 +128,123 @@ async def test_router_without_any_concurrency_setting_has_no_limit():
     )
 
     assert await _concurrent_outcomes(router, 20) == ["ok"] * 20
+
+
+@pytest.mark.asyncio
+async def test_router_deployment_upsert_updates_and_clears_max_parallel_requests():
+    from litellm.router_api import ChangeSet
+    from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+    model_id: Final = "dep-hot-reload-1"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "k", "max_parallel_requests": 1},
+                "model_info": {"id": model_id},
+            }
+        ],
+        num_retries=0,
+    )
+
+    initial: Final = await _concurrent_outcomes(router, 4)
+    assert initial.count("ok") == 1
+    assert sum("max_parallel_requests=1" in o for o in initial) == 3
+
+    router.apply(
+        ChangeSet(
+            upsert=[
+                Deployment(
+                    model_name="gpt-5.6",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6", api_key="k", max_parallel_requests=4),
+                    model_info=ModelInfo(id=model_id),
+                )
+            ]
+        )
+    )
+    raised: Final = await _concurrent_outcomes(router, 4)
+    assert raised == ["ok"] * 4
+
+    router.apply(
+        ChangeSet(
+            upsert=[
+                Deployment(
+                    model_name="gpt-5.6",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6", api_key="k", max_parallel_requests=2),
+                    model_info=ModelInfo(id=model_id),
+                )
+            ]
+        )
+    )
+    lowered: Final = await _concurrent_outcomes(router, 4)
+    assert lowered.count("ok") == 2
+    assert sum("max_parallel_requests=2" in o for o in lowered) == 2
+
+    router.apply(
+        ChangeSet(
+            upsert=[
+                Deployment(
+                    model_name="gpt-5.6",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6", api_key="k"),
+                    model_info=ModelInfo(id=model_id),
+                )
+            ]
+        )
+    )
+    cleared: Final = await _concurrent_outcomes(router, 6)
+    assert cleared == ["ok"] * 6
+
+
+@pytest.mark.asyncio
+async def test_lowering_max_parallel_requests_preserves_in_flight_count():
+    from litellm.router_api import ChangeSet
+    from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+    model_id: Final = "dep-inflight-1"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "k", "max_parallel_requests": 5},
+                "model_info": {"id": model_id},
+            }
+        ],
+        num_retries=0,
+    )
+
+    in_flight_tasks: Final = [
+        asyncio.create_task(
+            router.acompletion(
+                model="gpt-5.6",
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response="ok",
+                mock_delay=0.4,
+            )
+        )
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.05)
+
+    router.apply(
+        ChangeSet(
+            upsert=[
+                Deployment(
+                    model_name="gpt-5.6",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6", api_key="k", max_parallel_requests=2),
+                    model_info=ModelInfo(id=model_id),
+                )
+            ]
+        )
+    )
+
+    with pytest.raises(litellm.RateLimitError, match="max_parallel_requests=2"):
+        await router.acompletion(
+            model="gpt-5.6",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="ok",
+        )
+
+    await asyncio.gather(*in_flight_tasks)
+    after_drain: Final = await _concurrent_outcomes(router, 3)
+    assert after_drain.count("ok") == 2
+    assert sum("max_parallel_requests=2" in o for o in after_drain) == 1

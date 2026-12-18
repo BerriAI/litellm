@@ -55,9 +55,6 @@ def max_parallel_requests_limit(
     key: Final = f"{model_id}_max_parallel_requests_client"
     span: Final = get_parent_otel_span_from_kwargs(dict(kwargs))
     cache: Final = core.routing_cache
-    cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
-    if cached is not None:
-        return cached  # pyright: ignore[reportUnknownVariableType]  # the cache holds untyped values
     params: Final = as_dict(deployment.get("litellm_params"))
     calculated: Final = calculate_max_parallel_requests(
         rpm=params.get("rpm"),  # pyright: ignore[reportArgumentType]  # the configured value, as the Python router reads it
@@ -65,13 +62,24 @@ def max_parallel_requests_limit(
         tpm=params.get("tpm"),  # pyright: ignore[reportArgumentType]  # same
         default_max_parallel_requests=core.endpoints.default_max_parallel_requests,  # pyright: ignore[reportArgumentType]  # the setting as given, as the Python router passes it
     )
+    model_group: Final = str(deployment.get("model_name", ""))
+    cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
+    if cached is not None:
+        if not isinstance(cached, MaxParallelRequestsLimit):
+            return cached  # pyright: ignore[reportUnknownVariableType]  # the cache holds untyped values
+        if not calculated:
+            cache.in_memory_cache.delete_cache(key)
+            return None
+        if cached.max_parallel_requests != calculated or cached.model_group != model_group:
+            cached.update(max_parallel_requests=calculated, model_group=model_group)
+        return cached
     if calculated:
         cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
             key=key,
             value=MaxParallelRequestsLimit(
                 max_parallel_requests=calculated,
                 model_id=str(model_id),
-                model_group=str(deployment.get("model_name", "")),
+                model_group=model_group,
             ),
             local_only=True,
         )
