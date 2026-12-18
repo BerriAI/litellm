@@ -127,9 +127,12 @@ class UserConfigRouters:
 user_config_routers: Final = UserConfigRouters(max_size=32)
 
 
-async def _route_user_config_request(data: dict, route_type: str) -> object:
+async def _route_user_config_request(
+    data: dict, route_type: str, checked_config: Mapping[str, object] | None = None
+) -> object:
     """Route a request using the user-provided router config."""
-    router_config: Final = data.pop("user_config")
+    sent_config: Final = JSON_OBJECT_ADAPTER.validate_python(data.pop("user_config"))
+    router_config: Final = sent_config if checked_config is None else checked_config
 
     # Filter router_config to only include valid Router.__init__ arguments
     # This prevents TypeError when invalid parameters are stored in the database
@@ -1160,9 +1163,12 @@ async def _route_request_single_attempt(
 
     elif "user_config" in data:
         if route_type in ("adecisions", "asystemone"):
-            from litellm.decisions.call import validate_user_config_connections
+            from litellm.decisions.call import user_config_for_decisions
 
-            validate_user_config_connections(direct_litellm_kwargs().get("user_config"))
+            request: Final = direct_litellm_kwargs()
+            return _route_user_config_request(
+                data, route_type, user_config_for_decisions(request.get("user_config"), request.get("model"))
+            )
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:

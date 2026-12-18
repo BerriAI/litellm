@@ -352,25 +352,51 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
 
 class _UserConfigDeployment(BaseModel):
     model_config = ConfigDict(frozen=True)
+    model_name: str | None = None
     litellm_params: Mapping[str, object] = Field(default_factory=dict)
 
 
 class _UserConfig(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    model_list: tuple[_UserConfigDeployment, ...] = ()
+    model_config = ConfigDict(frozen=True, extra="allow")
+    model_list: tuple[Mapping[str, object], ...] = ()
     default_litellm_params: Mapping[str, object] = Field(default_factory=dict)
 
 
-def validate_user_config_connections(user_config: object) -> None:
+def user_config_for_decisions(user_config: object, model: object) -> Mapping[str, object]:
+    """The user_config without the deployments whose api_base would get the proxy's credentials, refusing the request
+    when only such deployments carry the model name it asks for."""
     try:
         config: Final = _UserConfig.model_validate(user_config)
+        deployments: Final = tuple(map(_UserConfigDeployment.model_validate, config.model_list))
     except ValidationError as error:
         raise litellm.BadRequestError(message=f"Invalid user_config: {error}", model="", llm_provider="") from error
-    for litellm_params in (
-        MappingProxyType({**config.default_litellm_params, **deployment.litellm_params})
-        for deployment in config.model_list
-    ):
+    refusals: Final = tuple(
+        _connection_refusal(MappingProxyType({**config.default_litellm_params, **deployment.litellm_params}))
+        for deployment in deployments
+    )
+    kept_names: Final = frozenset(
+        deployment.model_name for deployment, refusal in zip(deployments, refusals) if refusal is None
+    )
+    refused_for_model: Final = next(
+        (refusal for deployment, refusal in zip(deployments, refusals) if refusal and deployment.model_name == model),
+        None,
+    )
+    if refused_for_model is not None and model not in kept_names:
+        raise refused_for_model
+    return MappingProxyType(
+        {
+            **config.model_dump(exclude_unset=True),
+            "model_list": [entry for entry, refusal in zip(config.model_list, refusals) if refusal is None],
+        }
+    )
+
+
+def _connection_refusal(litellm_params: Mapping[str, object]) -> litellm.BadRequestError | None:
+    try:
         _validate_deployment_connection(litellm_params)
+    except litellm.BadRequestError as error:
+        return error
+    return None
 
 
 def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> None:

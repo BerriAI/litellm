@@ -142,6 +142,17 @@ def _is_other_version_of_key_file(
 
 
 @functools.cache
+def _log_routed_to_supported_region(model: str, vertex_region: str, supported_regions: tuple[str, ...]) -> None:
+    verbose_logger.warning(
+        "Vertex AI model '%s' does not support region '%s' (supported: %s). Routing to '%s'.",
+        model,
+        vertex_region,
+        list(supported_regions),
+        supported_regions[0],
+    )
+
+
+@functools.cache
 def _log_served_from_multi_region(model: str, vertex_region: str, multi_region: str) -> None:
     verbose_logger.warning(
         "Vertex AI model '%s' has no '%s' endpoint, so it is served from the '%s' multi-region.",
@@ -207,13 +218,7 @@ class VertexBase:
                 if multi_region in supported_regions:
                     _log_served_from_multi_region(model, vertex_region, multi_region)
                     return multi_region
-                verbose_logger.warning(
-                    "Vertex AI model '%s' does not support region '%s' (supported: %s). Routing to '%s'.",
-                    model,
-                    vertex_region,
-                    supported_regions,
-                    supported_regions[0],
-                )
+                _log_routed_to_supported_region(model, vertex_region, tuple(supported_regions))
                 return supported_regions[0]
             return vertex_region
         return vertex_region or "us-central1"

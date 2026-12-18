@@ -156,11 +156,15 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
-    provider: Final = getattr(logging_obj, "custom_llm_provider", None)
-    return provider == "bedrock" or (
-        provider == "vertex_ai" and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
+def _is_vertex_decisions(logging_obj: LiteLLMLoggingObject) -> bool:
+    return (
+        getattr(logging_obj, "custom_llm_provider", None) == "vertex_ai"
+        and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
     )
+
+
+def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
+    return getattr(logging_obj, "custom_llm_provider", None) == "bedrock" or _is_vertex_decisions(logging_obj)
 
 
 def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
@@ -173,7 +177,9 @@ def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
     called: Final = _called_url(logging_obj)
-    if configured is None or called is None or _origin(called) == _origin(configured):
+    if called is None or (configured is None and not _is_vertex_decisions(logging_obj)):
+        return configured
+    if configured is not None and _origin(called) == _origin(configured):
         return configured
     return _origin(called)
 

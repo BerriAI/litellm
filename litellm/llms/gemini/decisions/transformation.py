@@ -43,7 +43,7 @@ class _GeminiUsage(BaseModel):
 
 class _GeminiPromptFeedback(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
-    block_reason: str
+    block_reason: str | None = None
 
 
 class _GeminiResponse(BaseModel):
@@ -54,7 +54,7 @@ class _GeminiResponse(BaseModel):
 
     @model_validator(mode="after")
     def _answered_or_blocked(self) -> Self:
-        if self.answers is None and self.prompt_feedback is None:
+        if self.answers is None and (self.prompt_feedback is None or self.prompt_feedback.block_reason is None):
             raise ValueError("the response has neither answers nor a prompt_feedback block_reason")
         return self
 

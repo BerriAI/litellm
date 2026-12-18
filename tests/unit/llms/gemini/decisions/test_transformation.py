@@ -253,11 +253,30 @@ def test_an_input_the_safety_filter_blocks_comes_back_with_no_answers_not_a_500(
     assert response.usage.input_tokens == 12
 
 
+@pytest.mark.parametrize("prompt_feedback", [{}, {"block_reason": None}, {"safety_ratings": []}])
+def test_answers_next_to_a_prompt_feedback_without_a_block_reason_still_come_back(
+    request_ir: DecisionsIRRequest, prompt_feedback: Mapping[str, object]
+) -> None:
+    answers: Final = {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}}
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2",
+        "gemini",
+        httpx.Response(
+            200,
+            json={"answers": answers, "prompt_feedback": prompt_feedback, "usage": {"total_input_tokens": 12}},
+        ),
+        request_ir,
+    )
+
+    assert ir_to_systemone_response(response, request_ir).model_dump(exclude_none=True)["answers"] == answers
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         {},
         {"usage": {"total_input_tokens": 12}},
+        {"prompt_feedback": {"block_reason": None}, "usage": {"total_input_tokens": 12}},
         {"prompt_feedback": {}, "usage": {"total_input_tokens": 12}},
         {"answers": {}, "usage": {"total_input_tokens": -1}},
         {"answers": {}, "usage": {}},

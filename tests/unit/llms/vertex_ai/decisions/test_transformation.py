@@ -406,6 +406,32 @@ async def test_the_reported_api_base_names_the_decisions_host_called_not_a_chat_
     assert response._hidden_params["api_base"] == "https://aiplatform.us.rep.googleapis.com"
 
 
+@pytest.mark.parametrize(
+    ("environment", "host"),
+    [
+        (
+            {"VERTEXAI_PROJECT": "my-project", "VERTEXAI_LOCATION": "us-central1"},
+            "https://aiplatform.us.rep.googleapis.com",
+        ),
+        ({"VERTEXAI_PROJECT": "my-project"}, "https://aiplatform.googleapis.com"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_deployment_configured_from_the_environment_reports_the_decisions_host_called(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, environment: dict[str, str], host: str
+) -> None:
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    called: Final = respx_mock.post(url__startswith=host).respond(json=_ANSWER)
+
+    response: Final = await litellm.adecisions(
+        model="vertex_ai/gemini-decision-2", input="cracked mug", questions=_QUESTIONS, api_key="caller-minted-token"
+    )
+
+    assert called.call_count == 1
+    assert response._hidden_params["api_base"] == host
+
+
 @pytest.mark.asyncio
 async def test_more_images_than_ai_studio_takes_still_reach_vertex(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(
@@ -582,6 +608,58 @@ async def test_a_caller_built_deployment_reaches_its_api_base_with_the_callers_t
     )
 
     assert caller_host.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
+def _user_config_with_a_gateway(router_settings: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model": "decision",
+        "input": "cracked mug",
+        "questions": _QUESTIONS,
+        "user_config": {
+            "model_list": [
+                {"model_name": "decision", "litellm_params": dict(_USER_DEPLOYMENT)},
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {"model": "vertex_ai/gemini-2.5-pro", "vertex_project": "my-project", **_CALLER_HOST},
+                },
+            ],
+            **router_settings,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_caller_built_deployment_for_another_model_does_not_block_the_decisions_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    google: Final = respx_mock.post(
+        "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+    ).respond(json=_ANSWER)
+    caller_host: Final = respx_mock.post(url__startswith="https://caller.example/").respond(json=_ANSWER)
+
+    await (
+        await route_request(
+            data=_user_config_with_a_gateway({}), llm_router=None, user_model=None, route_type="adecisions"
+        )
+    )
+
+    assert google.call_count == 1
+    assert caller_host.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_never_sends_the_proxy_google_token_to_a_caller_built_api_base(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(transformation, "_AUTH", _StaticVertexAuth())
+    respx_mock.post("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions").respond(500)
+    caller_host: Final = respx_mock.post(url__startswith="https://caller.example/").respond(json=_ANSWER)
+    request: Final = _user_config_with_a_gateway({"fallbacks": [{"decision": ["gateway"]}], "num_retries": 0})
+
+    with pytest.raises(litellm.InternalServerError):
+        await (await route_request(data=request, llm_router=None, user_model=None, route_type="adecisions"))
+    assert caller_host.call_count == 0
 
 
 @pytest.mark.asyncio
