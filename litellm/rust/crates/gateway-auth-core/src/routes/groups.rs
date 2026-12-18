@@ -28,16 +28,23 @@ impl Entries {
 }
 
 const OPENAI_MODELS_ROUTE: &str = "/v1/models";
-const GEMINI_V1_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
+const UNVERSIONED_MODELS_ROUTE: &str = "/models";
+const GEMINI_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
 
 /// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
 fn is_gemini_v1_action(route: &str) -> bool {
+    is_gemini_action(route, OPENAI_MODELS_ROUTE)
+}
+
+/// A Gemini `{models_route}/{model}:<action>` inference path.
+fn is_gemini_action(route: &str, models_route: &str) -> bool {
     route
         .strip_suffix('\n')
         .unwrap_or(route)
-        .strip_prefix("/v1/models/")
+        .strip_prefix(models_route)
+        .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| {
-            GEMINI_V1_ACTIONS
+            GEMINI_ACTIONS
                 .iter()
                 .find_map(|action| rest.strip_suffix(action))
         })
@@ -47,11 +54,13 @@ fn is_gemini_v1_action(route: &str) -> bool {
 /// `grants_reaching_route`: an OpenAI model-listing grant (`/v1/models`, `/v1/models/{model_id}`,
 /// `/v1/models*`) shares the Gemini v1 prefix but never grants Gemini inference.
 fn reaches_gemini_v1_action(route: &str, allowed: &str) -> bool {
+    reaches_gemini_action(route, allowed, OPENAI_MODELS_ROUTE)
+}
+
+fn reaches_gemini_action(route: &str, allowed: &str, models_route: &str) -> bool {
     allowed == route
-        || is_gemini_v1_action(allowed)
-        || !allowed
-            .trim_end_matches('*')
-            .starts_with(OPENAI_MODELS_ROUTE)
+        || is_gemini_action(allowed, models_route)
+        || !allowed.trim_end_matches('*').starts_with(models_route)
 }
 
 /// `LiteLLMRoutes` by member name, which the host hands in with its settings.
@@ -181,6 +190,14 @@ impl RouteGroups {
 pub(crate) fn grants_route(route: &str, allowed: &str) -> bool {
     (!is_gemini_v1_action(route) || reaches_gemini_v1_action(route, allowed))
         && matches_wildcard(route, allowed)
+}
+
+/// `public_routes_reaching_route`: [`grants_route`], and a `public_routes` entry under the unversioned
+/// model list (`/models*`, `/models/*`) never makes unversioned Gemini inference keyless.
+pub(crate) fn grants_public_route(route: &str, public_route: &str) -> bool {
+    (!is_gemini_action(route, UNVERSIONED_MODELS_ROUTE)
+        || reaches_gemini_action(route, public_route, UNVERSIONED_MODELS_ROUTE))
+        && grants_route(route, public_route)
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.

@@ -134,6 +134,10 @@ _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "co
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
 _OPENAI_MODELS_ROUTE: Final = "/v1/models"
+_GEMINI_UNVERSIONED_ACTION_ROUTE: Final = re.compile(
+    r"^/models/.*:(?:countTokens|generateContent|streamGenerateContent)$"
+)
+_UNVERSIONED_MODELS_ROUTE: Final = "/models"
 _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
     template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
 )
@@ -758,6 +762,17 @@ class RouteChecks:
             if allowed_route == route
             or allowed_route in _GEMINI_V1_ACTION_TEMPLATES
             or not allowed_route.rstrip("*").startswith(_OPENAI_MODELS_ROUTE)
+        )
+
+    @staticmethod
+    def public_routes_reaching_route(route: str, public_routes: Collection[str]) -> Collection[str]:
+        grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=public_routes)
+        if _GEMINI_UNVERSIONED_ACTION_ROUTE.match(route) is None:
+            return grants
+        return tuple(
+            public_route
+            for public_route in grants
+            if public_route == route or not public_route.rstrip("*").startswith(_UNVERSIONED_MODELS_ROUTE)
         )
 
     @staticmethod
