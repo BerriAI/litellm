@@ -3524,6 +3524,45 @@ def test_responses_api_keeps_rejecting_top_logprobs_the_chat_bridge_cannot_retur
     assert json.loads(upstream.calls[-1].request.read())["top_logprobs"] == 2
 
 
+def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mock: respx.MockRouter) -> None:
+    tool_call: Final = {
+        "id": "call_weather",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}, "finish_reason": "tool_calls"}
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<API_KEY>",
+        num_retries=0,
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert choice.message.content is None
+    assert [tool.model_dump() for tool in choice.message.tool_calls] == [tool_call]
+    usage: Final = response.usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (9, 3, 12)
+
+
 _EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
 _EPHEMERAL: Final = {"type": "ephemeral"}
 
@@ -3872,3 +3911,58 @@ async def test_acompletion_sends_prompt_cache_breakpoint_as_cache_control_on_dat
     assert download.call_count == len(leading_parts)
     assert sent_parts[-1] == {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}
     assert "prompt_cache_breakpoint" not in json.dumps(sent_parts)
+
+
+def _generated_image_block(pixels: str) -> dict[str, object]:
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{pixels}"}}
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+@pytest.mark.parametrize("call", ["completion", "acompletion"])
+def test_gemini_image_model_returns_generated_images_next_to_the_text(respx_mock: respx.MockRouter, call: str) -> None:
+    apple: Final = _generated_image_block("YXBwbGU=")
+    pear: Final = _generated_image_block("cGVhcg==")
+    said: Final = {"type": "text", "text": "Here you go."}
+    remote: Final = {"type": "image_url", "image_url": {"url": "https://example.com/not-generated.png"}}
+    completion: Final = {
+        "id": None,
+        "object": "chat.completion",
+        "created": 0,
+        "model": "databricks-gemini-3-1-flash-image",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": [said, apple, remote, pear]}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+    }
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=completion),
+            httpx.Response(
+                200,
+                content=_sse_stream(
+                    (
+                        {"content": [{"type": "text", "text": "Here you go."}]},
+                        {"content": [apple]},
+                        {"content": [pear]},
+                    ),
+                    "stop",
+                ),
+                headers={"content-type": "text/event-stream"},
+            ),
+        ]
+    )
+    request: Final[dict[str, object]] = {
+        "model": "databricks/databricks-gemini-3-1-flash-image",
+        "messages": [{"role": "user", "content": "Draw an apple and a pear."}],
+        "api_base": DATABRICKS_API_BASE,
+        "api_key": DATABRICKS_API_KEY,
+    }
+    expected_images: Final = [{**apple, "index": 0}, {**pear, "index": 1}]
+
+    response: Final = litellm.completion(**request)
+    message: Final = response.choices[0].message
+    deltas: Final = tuple(chunk.choices[0].delta for chunk in _stream_chunks(request, call) if chunk.choices)
+
+    assert response.id
+    assert message.content == "Here you go."
+    assert message.images == expected_images
+    assert "".join(delta.content or "" for delta in deltas) == "Here you go."
+    assert [image for delta in deltas for image in getattr(delta, "images", None) or ()] == expected_images

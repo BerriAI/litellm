@@ -41,7 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
+from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
 from tests.unit.conftest import NativeStructuredOutputKey
@@ -1757,6 +1757,39 @@ def test_bedrock_converse_like_proxy_uses_bearer_api_key(respx_mock: respx.Route
     assert request.headers["authorization"] == "Bearer Token"
     assert "x-amz-date" not in request.headers
     assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_request_body_has_no_aws_auth_settings(respx_mock: respx.Router, stream: bool) -> None:
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+    aws_settings: Final = {
+        key: f"{key}-value" for key in (*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint")
+    } | {"aws_session_tags": [{"Key": "team", "Value": "genai"}]}
+    litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        api_base="https://some-api-url/models",
+        stream=stream,
+        top_k=5,
+        client=HTTPHandler(),
+        **aws_settings,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {},
+        "additionalModelRequestFields": {"inferenceConfig": {"topK": 5}},
+    }, f"{sorted(aws_settings)} are LiteLLM auth settings and must not reach the Converse body"
 
 
 @pytest.mark.parametrize("stream", [False, True])

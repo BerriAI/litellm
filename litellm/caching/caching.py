@@ -65,6 +65,7 @@ from .redis_semantic_cache import RedisSemanticCache
 from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
+_SHARED_DEFAULT_CALL_TYPES: Final = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
@@ -511,7 +512,7 @@ class Cache:
         default_in_memory_ttl: float | None = None,
         default_in_redis_ttl: float | None = None,
         similarity_threshold: float | None = None,
-        supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+        supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
         # s3 Bucket, boto3 configuration
         azure_account_url: str | None = None,
         azure_blob_container: str | None = None,
@@ -721,10 +722,15 @@ class Cache:
             litellm.logging_callback_manager.add_litellm_success_callback("cache")
         if "cache" not in litellm._async_success_callback:
             litellm.logging_callback_manager.add_litellm_async_success_callback("cache")
+        own_call_types: Final = (
+            list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+            if supported_call_types is _SHARED_DEFAULT_CALL_TYPES
+            else supported_call_types
+        )
         self.supported_call_types = (
-            supported_call_types
-            if supported_call_types is None or not excluded_call_types
-            else [call_type for call_type in supported_call_types if call_type not in excluded_call_types]
+            own_call_types
+            if own_call_types is None or not excluded_call_types
+            else [call_type for call_type in own_call_types if call_type not in excluded_call_types]
         )
         self.type = type
         self.namespace = namespace
@@ -1043,7 +1049,7 @@ class Cache:
         Returns:
             str: The final hashed cache key with the redis namespace.
         """
-        dynamic_cache_control: Final[DynamicCacheControl] = kwargs.get("cache", {})
+        dynamic_cache_control: Final[Mapping[str, object]] = {} if kwargs.get("cache") is None else kwargs["cache"]
         metadata: Final = kwargs.get("metadata") or {}
         namespace: Final = dynamic_cache_control.get("namespace") or metadata.get("redis_namespace") or self.namespace
         if namespace:
@@ -1564,7 +1570,7 @@ def enable_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):
@@ -1614,7 +1620,7 @@ def update_cache(
     host: str | None = None,
     port: str | None = None,
     password: str | None = None,
-    supported_call_types: list[CachingSupportedCallTypes] | None = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES),
+    supported_call_types: list[CachingSupportedCallTypes] | None = _SHARED_DEFAULT_CALL_TYPES,
     excluded_call_types: Sequence[CachingSupportedCallTypes] | None = None,
     **kwargs,
 ):

@@ -1,8 +1,11 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Final, Literal
 
+import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -65,6 +68,7 @@ class GradientAIConfig(OpenAILikeChatConfig):
             "stream_options",
             "temperature",
             "top_p",
+            "user",
             # GradientAI specific parameters
             "k",
             "kb_filters",
@@ -143,15 +147,10 @@ class GradientAIConfig(OpenAILikeChatConfig):
         replace_max_completion_tokens_with_max_tokens: bool = False,
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
-        for param, value in non_default_params.items():
-            if param in supported_openai_params:
-                optional_params[param] = value
-            elif not drop_params:
-                from litellm.utils import UnsupportedParamsError
-
-                raise UnsupportedParamsError(
-                    status_code=400,
-                    message=f"GradientAI does not support parameter '{param}'. To drop unsupported params, set `drop_params=True`.",
-                )
-
+        optional_params.update(
+            {param: value for param, value in non_default_params.items() if param in supported_openai_params}
+        )
         return optional_params
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(target, api_base=litellm.api_base or target.api_base)

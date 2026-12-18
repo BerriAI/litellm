@@ -43,8 +43,9 @@ from litellm.cost.shared.duration import (
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
-from litellm.cost.transcription.calculator import calculate_transcription_cost
+from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
@@ -92,6 +93,7 @@ def cost_per_token(
     bedrock_model_info: ModelInfo | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    deployment_row: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -106,6 +108,10 @@ def cost_per_token(
         custom_llm_provider (str): The llm provider to whom the call was made (see init.py for full list)
         custom_cost_per_token: Optional[CostPerToken]: the cost per input + output token for the llm api call.
         custom_cost_per_second: Optional[float]: the cost per second for the llm api call.
+        requested_model_info_override: Optional[ModelInfo]: the row to price the call from, instead of the cost map.
+        deployment_row: Optional[ModelInfo]: the same row, when it is the Router deployment's own and names the call's
+            provider. That provider's pricing rules then apply to it. Read only together with
+            requested_model_info_override.
         call_type: Optional[str]: the call type
 
     Returns:
@@ -157,6 +163,8 @@ def cost_per_token(
             data_residency=data_residency,
             vertex_location=vertex_location,
             response=response,
+            deployment_row=deployment_row,
+            completion_characters=completion_characters,
         )
 
     key: Final = _cost_map_key(model, custom_llm_provider, region_name)
@@ -302,6 +310,8 @@ def _override_row_cost(
     data_residency: str | None,
     vertex_location: str | None,
     response: object | None,
+    deployment_row: ModelInfo | None,
+    completion_characters: int | None,
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
@@ -314,6 +324,22 @@ def _override_row_cost(
     character_price: Final = row.get("input_cost_per_character")
     if call_type in _SPEECH_CALL_TYPES and character_price is not None:
         return (prompt_characters or 0) * character_price, 0.0
+    transcription_priced: Final = (
+        deployment_row_transcription_cost(
+            deployment_row,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            usage=usage,
+            response=response,
+            duration=audio_transcription_file_duration,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+        if deployment_row is not None and custom_llm_provider is not None and call_type in _TRANSCRIPTION_CALL_TYPES
+        else None
+    )
+    if transcription_priced is not None:
+        return transcription_priced
     per_second: Final = _per_second_pricing_cost_from_info(
         row,
         response_time_ms,
@@ -322,6 +348,21 @@ def _override_row_cost(
     )
     if per_second is not None:
         return per_second
+    if deployment_row is not None and custom_llm_provider is not None:
+        provider_priced: Final = _deployment_row_cost(
+            deployment_row,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            usage=usage,
+            call_type=call_type,
+            prompt_characters=prompt_characters,
+            completion_characters=completion_characters,
+            service_tier=service_tier,
+            data_residency=data_residency,
+            vertex_location=vertex_location,
+        )
+        if provider_priced is not None:
+            return provider_priced
     if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return anthropic_pricing.cost_per_token(
             model=model,
@@ -342,6 +383,48 @@ def _override_row_cost(
     if custom_llm_provider == "gemini":
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
+
+
+def _deployment_row_cost(
+    row: ModelInfo,
+    *,
+    model: str,
+    custom_llm_provider: str,
+    usage: Usage,
+    call_type: CallTypesLiteral,
+    prompt_characters: int | None,
+    completion_characters: int | None,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+) -> tuple[float, float] | None:
+    """Price the call from the deployment's own row with the rule of its call type or provider.
+    None sends the call on to the rules every override row gets."""
+    decisions_priced: Final = (
+        decisions_cost(model, custom_llm_provider, usage, None, None, service_tier, data_residency, row)
+        if is_decisions_call_type(call_type)
+        else None
+    )
+    if decisions_priced is not None:
+        return decisions_priced
+    match custom_llm_provider:
+        case "vertex_ai" if call_type not in ("embedding", "aembedding"):
+            return vertex_ai_pricing.cost_per_character(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                prompt_characters=prompt_characters,
+                completion_characters=completion_characters,
+                usage=usage,
+                service_tier=service_tier,
+                vertex_location=vertex_location,
+                row=row,
+            )
+        case "perplexity":
+            return perplexity_pricing.cost_per_token(model=model, usage=usage, row=row)
+        case "xai":
+            return xai_pricing.cost_per_token(model=model, usage=usage, row=row)
+        case _:
+            return None
 
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
@@ -366,7 +449,7 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
     model_is_str: Final = isinstance(model, str)
 
     if custom_llm_provider is None:
-        _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
+        _, inferred_provider = resolve_model_and_provider_for_metadata(model=model)
         return _resolved_cost_map_key(None, model, model, inferred_provider)
 
     prefix: Final = f"{custom_llm_provider}/"

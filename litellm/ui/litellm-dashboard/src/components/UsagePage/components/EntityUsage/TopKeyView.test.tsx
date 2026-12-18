@@ -530,6 +530,18 @@ describe("TopKeyView", () => {
     });
   });
 
+  it("opens the key detail from its alias in the compact spend summary", async () => {
+    mockKeyInfoV1Call.mockResolvedValue({ key: "key-123" });
+    mockTransformKeyInfo.mockReturnValue({ token: "key-123" } as KeyResponse);
+    render(
+      <TopKeyView {...baseProps} compact topKeys={[{ api_key: "key-123", key_alias: "Production key", spend: 100 }]} />,
+    );
+    expect(screen.getByText("$100.00")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Production key" }));
+    expect(await screen.findByText("Key Info View for key-123")).toBeInTheDocument();
+    expect(mockKeyInfoV1Call).toHaveBeenCalledWith("test-token", "key-123");
+  });
+
   it.each([
     ["raw:unattributed", "unattributed"],
     ["raw:raw:unattributed", "raw:unattributed"],
