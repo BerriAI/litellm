@@ -13,7 +13,7 @@ from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.openai.image_generation.guardrail_translation.handler import (
     OpenAIImageGenerationHandler,
 )
-from litellm.types.utils import CallTypes, ImageObject, ImageResponse
+from litellm.types.utils import CallTypes, ImageObject, ImageResponse, Message
 
 
 class MockGuardrail(CustomGuardrail):
@@ -72,6 +72,17 @@ class TestInputProcessing:
                 ],
                 id="parts_not_typed_text",
             ),
+            pytest.param([Message(role="user", content="A red kite")], id="message_object"),
+            pytest.param(
+                [
+                    {
+                        "role": "user",
+                        "content": "A red ",
+                        "search_results": [{"content": [{"type": "text", "text": "kite"}]}],
+                    }
+                ],
+                id="search_results_text",
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -84,6 +95,15 @@ class TestInputProcessing:
         expected: Final = "A red kite [GUARDRAILED]"
         assert result["prompt"] == expected
         assert result["messages"] == [{"role": "user", "content": expected}]
+
+    @pytest.mark.asyncio
+    async def test_image_prompt_skips_a_single_part_the_endpoint_skips(self) -> None:
+        result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+            {"prompt": "A kite", "messages": [{"role": "user", "content": {"type": "text", "text": "A red kite"}}]},
+            MockGuardrail(guardrail_name="test"),
+        )
+
+        assert result["prompt"] == " [GUARDRAILED]"
 
     @pytest.mark.asyncio
     async def test_process_simple_prompt(self):

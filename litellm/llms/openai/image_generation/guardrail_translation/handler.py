@@ -8,9 +8,8 @@ The handler processes the 'prompt' parameter for guardrails.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
-
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -19,28 +18,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import ImageResponse
-
-
-class _PromptPart(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    text: str | None = None
-
-
-class _PromptMessage(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    content: str | tuple[_PromptPart, ...] | None = None
-
-
-_PROMPT_MESSAGES: Final = TypeAdapter(tuple[_PromptMessage, ...] | None)
-
-
-def _message_text(message: _PromptMessage) -> str:
-    content: Final = message.content
-    if isinstance(content, str):
-        return content
-    return "".join(part.text or "" for part in content or ())
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -79,10 +56,13 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             return data
 
         if isinstance(prompt, str):
-            messages: Final = (
-                _PROMPT_MESSAGES.validate_python(data.get("messages")) if self.prompt_is_mirrored_in_messages else None
+            messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
+            prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
+            text: Final = (
+                get_str_from_messages(messages)  # pyright: ignore[reportArgumentType]  # same untyped hook output the endpoint rebuilds its prompt from
+                if prompt_is_rebuilt_from_messages
+                else prompt
             )
-            text: Final = "".join(map(_message_text, messages)) if messages else prompt
             inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
             if isinstance(model, str) and model:
@@ -96,7 +76,9 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
             guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
             mirrored_messages: Final = (
-                {"messages": [{"role": "user", "content": guardrailed_prompt}]} if messages else {}
+                {"messages": [{"role": "user", "content": guardrailed_prompt}]}
+                if prompt_is_rebuilt_from_messages
+                else {}
             )
 
             verbose_proxy_logger.debug(
