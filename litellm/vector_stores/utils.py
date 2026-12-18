@@ -4,7 +4,11 @@ from typing import Final, cast, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY, VECTOR_STORE_CALLER_METADATA_KWARG
+from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+    VECTOR_STORE_CALLER_METADATA_KWARG,
+)
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
 from litellm.types.vector_stores import (
@@ -21,13 +25,7 @@ LITELLM_WRITTEN_METADATA_KEYS: Final = frozenset(
         "deployment",
         "deployment_model_name",
         "api_base",
-        "agent_id",
-        "actor_agent_id",
-        "target_agent_id",
-        "billing_agent_id",
-        "agent_actor_chain",
-        "agent_execution_mode",
-        "verified_human_user_id",
+        *AGENT_ATTRIBUTION_METADATA_KEYS,
         "litellm_caller_session_id",
     }
 )

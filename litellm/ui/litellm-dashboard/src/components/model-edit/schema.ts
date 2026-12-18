@@ -44,6 +44,7 @@ const modelEditShape = {
   max_retries: scalar,
   timeout: scalar,
   stream_timeout: scalar,
+  keepalive_timeout: scalar,
   input_cost: perMillionToPerToken,
   output_cost: perMillionToPerToken,
   cache_read_cost: perMillionToPerToken,

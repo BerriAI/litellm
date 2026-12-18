@@ -358,9 +358,10 @@ class A2AConfig(BaseConfig):
         # A2A agents don't return token usage; estimate it so per-token pricing
         # produces real cost and callers don't receive usage of 0/0/0.
         try:
+            from litellm.litellm_core_utils.token_counter import without_input_audio
             from litellm.utils import token_counter
 
-            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=messages)
+            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=without_input_audio(messages))
             completion_tokens: Final = token_counter(model="gpt-3.5-turbo", text=text, count_response_tokens=True)
             setattr(
                 model_response,

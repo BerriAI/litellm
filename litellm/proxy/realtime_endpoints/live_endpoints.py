@@ -22,6 +22,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.realtime_endpoints.live_delegation import (
     authorize_live_delegation,
     deployment_delegation,
@@ -100,6 +101,7 @@ async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict:
 
     return await join_sideband(
         _LIVE_SESSIONS_PATH,
+        session.session_id,
         lambda client, metered_seconds: _route_realtime_websocket_session(
             client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
             user_api_key_dict.model_copy(),
@@ -126,6 +128,8 @@ async def _requested_session(request: Request) -> tuple[Mapping[str, object], Ma
         body: Final = as_str_mapping(_DECODED_JSON.validate_python(await request.json()))
     except ValueError:
         return None
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
     session: Final = None if body is None else as_str_mapping(body.get("session"))
     model: Final = None if session is None else session.get("model")
     if body is None or session is None:

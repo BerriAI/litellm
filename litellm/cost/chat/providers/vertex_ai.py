@@ -1,15 +1,14 @@
 # What is this?
 ## Cost calculation for Google AI Studio / Vertex AI models
+from collections.abc import Sequence
 from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.shared.utils import (
-    generic_cost_per_token,
-    get_vertex_regional_endpoint_uplift,
-    is_above_128k,
-)
-from litellm.types.utils import ModelInfo, Usage
+from litellm.cost.shared.rate_keys import is_above_128k
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
+from litellm.types.utils import ModelInfo, ModelResponse, Usage
 
 """
 Gemini pricing covers: 
@@ -249,3 +248,17 @@ def cost_per_token(
         service_tier=service_tier,
         vertex_location=vertex_location,
     )
+
+
+def vertex_prompt_characters(messages: Sequence[object], prompt_characters: int | None) -> int | None:
+    if len(messages) == 0:
+        return prompt_characters
+    return litellm.utils.count_characters(
+        text=litellm.utils.get_formatted_prompt(data={"messages": messages}, call_type="completion")
+    )
+
+
+def vertex_completion_characters(completion_response: object) -> int | None:
+    if not isinstance(completion_response, ModelResponse):
+        return None
+    return litellm.utils.count_characters(text=litellm.utils.get_response_string(response_obj=completion_response))

@@ -103,6 +103,19 @@ def request_root_http_route() -> str | None:
     return route if isinstance(route, str) and route else None
 
 
+_litellm_server_span: Final["ContextVar[Span | None]"] = ContextVar(
+    "litellm_otel_traceresponse_server_span", default=None
+)
+
+
+def claim_server_span(span: Span) -> None:
+    _litellm_server_span.set(span)
+
+
+def claimed_server_span() -> "Span | None":
+    return _litellm_server_span.get()
+
+
 # The W3C trace-context carrier (``traceparent``/``tracestate``/``baggage``) the
 # MCP client propagated in the current request's ``params._meta``. The MCP gateway
 # sets it per message so the MCP span can record the client's span as a span
@@ -572,6 +585,28 @@ def ending_with_masked_observations(observations: frozenset[str]) -> Generator[N
 
 def ending_span_masked_observations() -> frozenset[str]:
     return _ending_span_masked_observations.get()
+
+
+_ending_datastore: Final[ContextVar[tuple[SpanContext, str] | None]] = ContextVar(
+    "litellm_otel_ending_datastore", default=None
+)
+
+
+@contextmanager
+def ending_with_datastore(context: SpanContext, system: str) -> Generator[None]:
+    token: Final = _ending_datastore.set((context, system))
+    try:
+        yield
+    finally:
+        _ending_datastore.reset(token)
+
+
+def ending_datastore_for(context: SpanContext | None) -> str | None:
+    ending: Final = _ending_datastore.get()
+    if context is None or ending is None:
+        return None
+    recorded, system = ending
+    return system if (context.trace_id, context.span_id) == (recorded.trace_id, recorded.span_id) else None
 
 
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.

@@ -4,7 +4,7 @@ import json
 import logging
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, cast
@@ -1507,6 +1507,131 @@ def test_tool_results_answer_calls_from_every_assistant_message_merged_into_one_
     assert [response.get("id") for response in responses] == [call["function_call"].get("id") for call in calls]
 
 
+def _weather_call(city: str) -> dict[str, object]:
+    return {
+        "id": f"call_{city}",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+def test_parallel_tool_results_sent_out_of_call_order_reach_gemini_in_call_order(model: str) -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {"role": "assistant", "content": None, "tool_calls": [_weather_call(c) for c in ("Paris", "Rome", "Oslo")]},
+        {"role": "tool", "tool_call_id": "call_Oslo", "content": "2C"},
+        {"role": "tool", "tool_call_id": "call_Paris", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_Rome", "content": "24C"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model=model)
+
+    assert [part["function_call"]["args"]["city"] for part in contents[1]["parts"]] == ["Paris", "Rome", "Oslo"]
+    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
+        {"content": "18C"},
+        {"content": "24C"},
+        {"content": "2C"},
+    ]
+
+
+def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_results() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {"role": "assistant", "content": None, "tool_calls": [_weather_call(c) for c in ("Paris", "Rome", "Oslo")]},
+        {"role": "function", "name": "get_weather", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_Oslo", "content": "2C"},
+        {"role": "tool", "tool_call_id": "call_Rome", "content": "24C"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
+        {"content": "18C"},
+        {"content": "24C"},
+        {"content": "2C"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids", "sent"),
+    [
+        pytest.param(
+            ("call_a", "call_b", "call_a"),
+            ("call_a", "call_b", "call_a"),
+            ("18C", "24C", "2C"),
+            id="two calls share an id",
+        ),
+        pytest.param(
+            ("call_a", "call_a", "call_a"),
+            ("call_a", "call_a", "call_a"),
+            ("18C", "24C", "2C"),
+            id="every call shares an id",
+        ),
+        pytest.param(
+            ("call_a", "call_b", "call_c"),
+            ("call_a", "call_a", "call_c"),
+            ("18C", "24C", "2C"),
+            id="one call answered twice",
+        ),
+        pytest.param(
+            ("call_a", "call_b", "call_a"),
+            ("unknown", "call_b", "call_a"),
+            ("18C", "24C", "2C"),
+            id="shared and unknown ids",
+        ),
+        pytest.param(
+            ("call_a", "call_a", "call_b"),
+            ("call_b", "call_a", "call_a"),
+            ("24C", "2C", "18C"),
+            id="shared ids arrive late",
+        ),
+    ],
+)
+def test_tool_results_whose_ids_repeat_answer_the_calls_sharing_that_id_in_order(
+    call_ids: Sequence[str], result_ids: Sequence[str], sent: Sequence[str]
+) -> None:
+    cities: Final = ("Paris", "Rome", "Oslo")
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**_weather_call(city), "id": call_id} for city, call_id in zip(cities, call_ids)],
+        },
+        *(
+            {"role": "tool", "tool_call_id": result_id, "name": "get_weather", "content": content}
+            for result_id, content in zip(result_ids, ("18C", "24C", "2C"))
+        ),
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert [part["function_response"]["response"]["content"] for part in contents[2]["parts"]] == list(sent)
+
+
+def test_tool_results_for_different_tools_that_share_an_id_each_carry_the_name_of_their_call() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather and time in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {**_weather_call("Paris"), "id": "call_a"},
+                {"id": "call_a", "type": "function", "function": {"name": "get_time", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_a", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "noon"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert [
+        (part["function_response"]["name"], part["function_response"]["response"]) for part in contents[2]["parts"]
+    ] == [("get_weather", {"content": "18C"}), ("get_time", {"content": "noon"})]
+
+
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:
     messages: Final = [
         {"role": "user", "content": "Weather in Paris?"},
@@ -1529,3 +1654,140 @@ def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> No
 
     with pytest.raises(Exception, match="Missing corresponding tool call"):
         transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash")
+
+
+SPEECH_TTS_MODEL: Final = "gemini-speech-style-tts"
+SPEECH_TEXT_MODEL: Final = "gemini-speech-style-text"
+TTS_TEXT: Final = "Hello from LiteLLM"
+
+
+def _convert_speech_text(
+    speech_metadata: object,
+    model: str = SPEECH_TTS_MODEL,
+    custom_llm_provider: Literal["vertex_ai", "gemini"] = "vertex_ai",
+    drop_params: bool = False,
+) -> list[ContentType]:
+    return transformation.gemini_convert_messages_with_history(
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": speech_metadata}]}
+        ],
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={"drop_params": True} if drop_params else {},
+    )
+
+
+def _text_part(**speech_metadata: str) -> list[ContentType]:
+    part: Final = {"text": TTS_TEXT, "speechMetadata": speech_metadata} if speech_metadata else {"text": TTS_TEXT}
+    return [{"role": "user", "parts": [part]}]
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "expected"),
+    [
+        pytest.param({"style": "Whisper"}, _text_part(style="Whisper"), id="style"),
+        pytest.param({"speaker": "Joe"}, _text_part(speaker="Joe"), id="speaker"),
+        pytest.param({"style": "Whisper", "speaker": "Joe"}, _text_part(style="Whisper", speaker="Joe"), id="both"),
+        pytest.param({}, _text_part(), id="empty"),
+        pytest.param({"style": ""}, _text_part(), id="empty-style"),
+    ],
+)
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+def test_gemini_conversion_sends_speech_metadata_to_a_model_that_takes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    speech_metadata: Mapping[str, object],
+    expected: list[ContentType],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, f"{custom_llm_provider}/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True}
+    )
+
+    assert _convert_speech_text(speech_metadata, custom_llm_provider=custom_llm_provider) == expected
+
+
+def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the_cost_map() -> None:
+    assert _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts") == _text_part(
+        style="Whisper"
+    )
+
+
+def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
+    assert (
+        _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True)
+        == _text_part()
+    )
+
+
+def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": False})
+
+    assert _convert_speech_text({"style": "Whisper"}, custom_llm_provider="vertex_ai") == _text_part(style="Whisper")
+    with pytest.raises(litellm.UnsupportedParamsError, match="does not support speech_metadata"):
+        _convert_speech_text({"style": "Whisper"}, custom_llm_provider="gemini")
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "model", "cost_map_row", "message"),
+    [
+        pytest.param(
+            {"style": "Whisper"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="flag-false",
+        ),
+        pytest.param(
+            {"speaker": "Joe"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="speaker-flag-false",
+        ),
+        pytest.param({"style": "Whisper"}, SPEECH_TEXT_MODEL, {"mode": "chat"}, "does not support", id="text-model"),
+        pytest.param({"style": 3}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-str"),
+        pytest.param(
+            {"tone": "calm"}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="unknown-key"
+        ),
+        pytest.param("Whisper", SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-a-dict"),
+    ],
+)
+def test_gemini_conversion_rejects_speech_metadata_it_cannot_send_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    speech_metadata: object,
+    model: str,
+    cost_map_row: dict[str, object],
+    message: str,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", cost_map_row)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=message) as error:
+        _convert_speech_text(speech_metadata, model=model)
+    assert error.value.status_code == 400
+
+    assert _convert_speech_text(speech_metadata, model=model, drop_params=True) == _text_part()
+
+
+def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    messages: Final = [
+        {"role": "user", "content": "Say it"},
+        {"role": "assistant", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": {"style": "Whisper"}}]},
+        {"role": "user", "content": "Again"},
+    ]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="only on user messages") as error:
+        transformation.gemini_convert_messages_with_history(
+            messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai"
+        )
+    assert error.value.status_code == 400
+
+    dropped: Final = transformation.gemini_convert_messages_with_history(
+        messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
+    )
+    assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}

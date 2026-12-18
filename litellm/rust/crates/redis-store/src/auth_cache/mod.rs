@@ -17,10 +17,10 @@ use parking_lot::Mutex;
 pub use self::keys::AuthObject;
 pub use self::local::TeamRoster;
 pub use self::types::{
-    Bag, BudgetEntry, BudgetFullEntry, BudgetLimitEntry, Dict, EndUserEntry, ExcludedIfNone, Ints,
-    KeyEntry, Lists, MemberEntry, MemberRole, ModelAliases, ModelRegion, ModelTableEntry,
-    ObjectPermissionEntry, OrganizationEntry, OrganizationMembershipEntry, ProfileGrants,
-    ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
+    AppDefinitionEntry, Bag, BudgetEntry, BudgetFullEntry, BudgetLimitEntry, Dict, EndUserEntry,
+    ExcludedIfNone, Ints, KeyEntry, Lists, MemberEntry, MemberRole, ModelAliases, ModelRegion,
+    ModelTableEntry, ObjectPermissionEntry, OrganizationEntry, OrganizationMembershipEntry,
+    ProfileGrants, ProjectEntry, RestrictedEndUsers, Settings, TeamEntry, TeamMembershipEntry,
     TeamMembershipReservation, UserEntry,
 };
 use crate::{

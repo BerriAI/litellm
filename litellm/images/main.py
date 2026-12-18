@@ -452,27 +452,34 @@ def image_generation(
                 or (AZURE_V1_API_VERSION if is_azure_openai_v1_base(api_base) else get_secret_str("AZURE_API_VERSION"))
             )
 
-            api_key = (
-                api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
+            from litellm.llms.azure.common_utils import (
+                get_azure_ad_token_from_entra_id,
+                has_explicit_azure_entra_credentials,
+                resolve_azure_api_key,
             )
 
             azure_ad_token_param: Final = optional_params.pop("azure_ad_token", None)
-            azure_ad_token: Final = (
-                azure_ad_token_param
-                if isinstance(azure_ad_token_param, str) and azure_ad_token_param
-                else get_secret_str("AZURE_AD_TOKEN")
+            request_azure_ad_token: Final = (
+                azure_ad_token_param if isinstance(azure_ad_token_param, str) and azure_ad_token_param else None
             )
+            azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+
+            if not api_key and not (
+                request_azure_ad_token
+                or azure_ad_token_provider is not None
+                or has_explicit_azure_entra_credentials(optional_params)
+                or has_explicit_azure_entra_credentials(kwargs)
+                or bool(str_param(litellm_params_dict, "azure_ad_token"))  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+                or (
+                    bool(str_param(litellm_params_dict, "tenant_id"))  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+                    and bool(str_param(litellm_params_dict, "client_id"))  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+                    and bool(str_param(litellm_params_dict, "client_secret"))  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+                )
+            ):
+                api_key = resolve_azure_api_key(api_key)
 
             # Create azure_ad_token_provider from tenant_id, client_id, client_secret if not already provided
             if azure_ad_token_provider is None:
-                from litellm.llms.azure.common_utils import (
-                    get_azure_ad_token_from_entra_id,
-                )
-
                 # Extract Azure AD credentials from litellm_params
                 tenant_id: Final = litellm_params_dict.get("tenant_id")
                 client_id: Final = litellm_params_dict.get("client_id")
@@ -601,7 +608,7 @@ def image_generation(
             )
 
             api_base = AzureFoundryModelInfo.get_api_base(api_base)
-            api_key = AzureFoundryModelInfo.get_api_key(api_key)
+            api_key = AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params_dict)
             if extra_headers is not None:
                 optional_params["extra_headers"] = extra_headers
 
@@ -844,6 +851,7 @@ def image_variation(
         custom_llm_provider=litellm_params.get("custom_llm_provider", None),
         api_base=litellm_params.get("api_base", None),
         api_key=litellm_params.get("api_key", None),
+        litellm_params=GenericLiteLLMParams(**litellm_params),
     )
 
     # route to the correct provider w/ the params

@@ -225,6 +225,12 @@ export const buildKeyCreatePayload = (input: KeyCreateInput): KeyPayloadResult =
     endpoint: input.keyOwner === "service_account" ? "service_account" : "standard",
     payload: {
       ...withoutKeys(values, dropped),
+      ...(typeof values.allowed_ips === "string" && {
+        allowed_ips: values.allowed_ips
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+      }),
       ...(values.organization_id === null && { organization_id: undefined }),
       ...(values.project_id === null && { project_id: undefined }),
       ...(input.keyOwner === "you" && { user_id: input.userID }),

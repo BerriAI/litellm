@@ -12,6 +12,7 @@ import contextvars
 import copy
 import datetime
 import hashlib
+import importlib.util
 import inspect
 import io
 import itertools
@@ -54,11 +55,12 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import is_internal_call, is_resent_failure
+from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
-    get_default_encoding,
+    get_message_has_media,
     get_messages_reach_token_count,
+    get_openai_tokenizer_encoding,
     get_token_counter_new,
 )
 from litellm._logging import redact_secrets
@@ -98,6 +100,8 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
@@ -152,7 +156,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._rust import ModelCostMap, RustRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
@@ -359,7 +363,8 @@ from collections.abc import (
     Sequence,
     Sized,
 )
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from collections.abc import Set as AbstractSet
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -373,6 +378,7 @@ from litellm import utils as litellm_utils
 # These are lazy loaded via __getattr__
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
+    BaseTokenCounter,
     type_to_response_format_param,
 )
 
@@ -412,7 +418,7 @@ if TYPE_CHECKING:
         get_litellm_params,
     )
     from litellm.litellm_core_utils.get_llm_provider_logic import (
-        get_llm_provider,
+        get_llm_provider,  # pyright: ignore[reportUnusedImport]  # typed re-export of the lazy attribute
         is_non_openai_azure_model,
     )
     from litellm.litellm_core_utils.get_retry_from_policy import (
@@ -522,7 +528,7 @@ if TYPE_CHECKING:
         ChatCompletionToolCallFunctionChunk,
     )
     from litellm.types.rerank import RerankResponse
-    from litellm.types.router import AllowedModelRegion, LiteLLM_Params
+    from litellm.types.router import LiteLLM_Params
 
     executor: BoundedLoggingThreadPoolExecutor
 
@@ -616,7 +622,6 @@ s3Logger: Final = None
 greenscaleLogger: Final = None
 lunaryLogger: Final = None
 aispendLogger: Final = None
-supabaseClient: Final = None
 callback_list: list[str] | None = []
 user_logger_fn = None
 additional_details: Final[dict[str, str] | None] = {}
@@ -1126,10 +1131,21 @@ def is_gemini_tts_model(model: str) -> bool:
     return "gemini" in model_name and "tts" in model_name
 
 
+_ASYNC_CALL_FLAGS: Final = (
+    "aembedding",
+    "atext_completion",
+    "acompletion",
+    "aimg_generation",
+    "atranscription",
+    "arerank",
+    "_arealtime",
+)
 _THOUGHT_SIGNATURE_CALL_TYPES: Final = frozenset(
     {CallTypes.completion.value, CallTypes.acompletion.value, CallTypes.anthropic_messages.value}
 )
 _MESSAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_OBJECT_SEQUENCE: Final = TypeAdapter(Sequence[object])
+_OBJECT_ITERABLE: Final = TypeAdapter(Iterable[object])
 
 
 class _ToolCallIdRef(BaseModel):
@@ -1144,6 +1160,11 @@ class _MessageToolCallIds(BaseModel):
 
 
 def _tool_call_ids(message: object) -> tuple[str | None, ...]:
+    if isinstance(message, Mapping) and (
+        message.keys().isdisjoint(("tool_calls", "tool_call_id"))
+        or not isinstance(message.get("tool_calls"), list | tuple | None)
+    ):
+        return ()
     try:
         refs: Final = _MessageToolCallIds.model_validate(message)
     except ValidationError:
@@ -1169,9 +1190,13 @@ def _unsigned_tool_call(call: object, separator: str) -> object:
     return {key: _unsigned(value, separator) if key == "id" else value for key, value in fields.items()}
 
 
+def _materialized(value: object) -> object:
+    return tuple(_OBJECT_ITERABLE.validate_python(value)) if isinstance(value, Iterator) else value
+
+
 def _unsigned_tool_calls(value: object, separator: str) -> object:
     try:
-        calls: Final = _TOOL_LIST.validate_python(value, strict=True)
+        calls: Final = _OBJECT_SEQUENCE.validate_python(_materialized(value), strict=True)
     except ValidationError:
         return value
     return [_unsigned_tool_call(call, separator) for call in calls]
@@ -1204,8 +1229,30 @@ def _target_provider(model: str, declared: object) -> str | None:
         return None
 
 
+def _keeps_thought_signatures(model: str, provider: str | None, base_model: object, model_group: object) -> bool:
+    if _is_gemini_model(model, provider):
+        return True
+    if provider == "litellm_proxy":
+        return isinstance(model_group, str) and _is_gemini_model(model_group, None)
+    if provider not in ("vertex_ai", "vertex_ai_beta"):
+        return False
+    from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
+
+    return uses_vertex_gemini_api(model.removeprefix(f"{provider}/"), {"base_model": base_model})
+
+
+def _deployment_base_model(base_model: object, model_info: object) -> object:
+    return base_model or (_fields(model_info) or {}).get("base_model")
+
+
 def messages_without_foreign_thought_signatures(
-    call_type: str, model: object, messages: object, custom_llm_provider: object
+    call_type: str,
+    model: object,
+    messages: object,
+    custom_llm_provider: object,
+    *,
+    base_model: object = None,
+    model_group: object = None,
 ) -> Sequence[object] | None:
     """Messages with Gemini thought signatures cut from tool call ids, or None when the call's target keeps them.
 
@@ -1215,17 +1262,43 @@ def messages_without_foreign_thought_signatures(
     if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES or not isinstance(model, str):
         return None
     try:
-        message_list: Final = _TOOL_LIST.validate_python(messages, strict=True)
+        message_list: Final = _OBJECT_SEQUENCE.validate_python(messages, strict=True)
     except ValidationError:
         return None
     signed: Final = any(
         tool_call_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
         for tool_call_id in itertools.chain.from_iterable(map(_tool_call_ids, message_list))
     )
-    if not signed or _is_gemini_model(model, _target_provider(model, custom_llm_provider)):
+    if not signed or _keeps_thought_signatures(
+        model, _target_provider(model, custom_llm_provider), base_model, model_group
+    ):
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
+
+
+def _deployment_model_group(model_info: object, litellm_metadata: object, metadata: object) -> object:
+    return (
+        (_fields(model_info) or {}).get("team_public_model_name")
+        or (_fields(litellm_metadata) or {}).get("deployment_model_name")
+        or (_fields(metadata) or {}).get("deployment_model_name")
+    )
+
+
+def _signature_free_call_messages(call_type: str, model: object, call_kwargs: object) -> Sequence[object] | None:
+    if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES:
+        return None
+    call_settings: Final = _fields(call_kwargs) or {}
+    return messages_without_foreign_thought_signatures(
+        call_type,
+        model,
+        call_settings.get("messages"),
+        call_settings.get("custom_llm_provider"),
+        base_model=_deployment_base_model(call_settings.get("base_model"), call_settings.get("model_info")),
+        model_group=_deployment_model_group(
+            call_settings.get("model_info"), call_settings.get("litellm_metadata"), call_settings.get("metadata")
+        ),
+    )
 
 
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
@@ -1269,7 +1342,7 @@ def responses_input_without_foreign_thought_signatures(
     if custom_llm_provider == "litellm_proxy" or _is_gemini_model(model, custom_llm_provider):
         return request_input
     try:
-        items: Final = _TOOL_LIST.validate_python(request_input, strict=True)
+        items: Final = _OBJECT_SEQUENCE.validate_python(request_input, strict=True)
     except ValidationError:
         return request_input
     unsigned_items: Final = [_unsigned_responses_item(item, THOUGHT_SIGNATURE_SEPARATOR) for item in items]
@@ -1588,7 +1661,11 @@ def function_setup(
         if kwargs.get("success_callback", None) is not None and isinstance(kwargs["success_callback"], list):
             removed_async_items = []
             for index, callback in enumerate(kwargs["success_callback"]):
-                if coroutine_checker.is_async_callable(callback) or callback == "dynamodb" or callback == "s3":
+                if (
+                    coroutine_checker.is_async_callable(_OPAQUE_VALUE.validate_python(callback))
+                    or callback == "dynamodb"
+                    or callback == "s3"
+                ):
                     if dynamic_async_success_callbacks is not None and isinstance(
                         dynamic_async_success_callbacks, list
                     ):
@@ -2004,18 +2081,47 @@ async def _client_async_logging_helper(
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
         GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-            async_coroutine=logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+            async_coroutine=logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time),
+            on_discard=logging_obj.release_held_sync_success,
         )
 
 
-def _get_wrapper_num_retries(kwargs: dict[str, object], exception: Exception) -> tuple[object, dict[str, object]]:
+_CALL_TYPES_THE_WRAPPER_RETRIES: Final = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
+    }
+)
+_CALL_TYPES_WITH_FALLBACK_ATTEMPTS: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
+
+
+class _RetryOwnership(NamedTuple):
+    reads_global: bool
+    retries_itself: bool
+
+
+def _retry_ownership(call_type: str, kwargs: Mapping[str, object]) -> _RetryOwnership:
+    leaves_retries_to_fallback_attempts: Final = call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(
+        kwargs
+    )
+    return _RetryOwnership(
+        reads_global=not inside_retrying_call.get() and not leaves_retries_to_fallback_attempts,
+        retries_itself=call_type in _CALL_TYPES_THE_WRAPPER_RETRIES and not leaves_retries_to_fallback_attempts,
+    )
+
+
+def _get_wrapper_num_retries(
+    kwargs: dict[str, object], exception: Exception, *, reads_global: bool
+) -> tuple[object, dict[str, object]]:
     """
     Get the number of retries from the kwargs and the retry policy.
     Used for the wrapper functions.
     """
 
     num_retries = kwargs.get("num_retries", None)
-    if num_retries is None:
+    if num_retries is None and reads_global:
         num_retries = litellm.num_retries
     if kwargs.get("retry_policy", None):
         get_num_retries_from_retry_policy: Final[Callable[..., int | None]] = (
@@ -2501,6 +2607,12 @@ def clamp_max_tokens(
             print_verbose(f"Error while checking max token limit: {e}")
 
 
+_SYNC_RETRIES_NEED_TENACITY: Final = (
+    "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
+    "Run `pip install tenacity` to enable them."
+)
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
@@ -2511,7 +2623,9 @@ def client(original_function):
     def wrapper(*args, **kwargs):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         if _is_async_request(kwargs):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
@@ -2557,11 +2671,8 @@ def client(original_function):
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
-            signature_free_messages: Final = messages_without_foreign_thought_signatures(
-                call_type,
-                _OPAQUE_VALUE.validate_python(model),
-                _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
-                _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+            signature_free_messages: Final = _signature_free_call_messages(
+                call_type, _OPAQUE_VALUE.validate_python(model), _OPAQUE_VALUE.validate_python(kwargs)
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2597,17 +2708,10 @@ def client(original_function):
                 f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {kwargs.get('cache', {}).get('no-cache', False)}"
             )
             if (
-                (
-                    (kwargs.get("caching", None) is None and litellm.cache is not None)
-                    or kwargs.get("caching", False) is True
-                )
-                and kwargs.get("aembedding", False) is not True
-                and kwargs.get("atext_completion", False) is not True
-                and kwargs.get("acompletion", False) is not True
-                and kwargs.get("aimg_generation", False) is not True
-                and kwargs.get("atranscription", False) is not True
-                and kwargs.get("arerank", False) is not True
-                and kwargs.get("_arealtime", False) is not True
+                (kwargs.get("caching", None) is None and litellm.cache is not None)
+                or kwargs.get("caching", False) is True
+            ) and not any(
+                kwargs.get(flag) is True for flag in _ASYNC_CALL_FLAGS
             ):  # allow users to control returning cached responses from the completion function
                 # checking cache
                 verbose_logger.debug("INSIDE CHECKING SYNC CACHE")
@@ -2628,7 +2732,8 @@ def client(original_function):
             clamp_max_tokens(model, args, kwargs, call_type)
             # MODEL CALL
             try:
-                result = original_function(*args, **kwargs)
+                with retrying_call(retries_itself=retries_itself):
+                    result = original_function(*args, **kwargs)
             except Exception as deployment_error:
                 report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
                 raise
@@ -2739,19 +2844,7 @@ def client(original_function):
         except Exception as e:
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
             if call_type == CallTypes.completion.value:
-                num_retries = kwargs.get("num_retries", None) or litellm.num_retries or None
-                if kwargs.get("retry_policy", None):
-                    get_num_retries_from_retry_policy: Callable[..., int | None] = (
-                        litellm_utils.get_num_retries_from_retry_policy
-                    )
-                    reset_retry_policy = litellm_utils.reset_retry_policy
-                    num_retries = get_num_retries_from_retry_policy(
-                        exception=e,
-                        retry_policy=kwargs.get("retry_policy"),
-                    )
-                    kwargs["retry_policy"] = reset_retry_policy()  # prevent infinite loops
-                if not is_resent_failure(e):
-                    litellm.num_retries = None  # set retries to None to prevent infinite loops
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -2760,15 +2853,13 @@ def client(original_function):
                     and not is_completion_litellm_router_call
                     and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
+                    and isinstance(e, (openai.APIError, openai.Timeout, openai.APIConnectionError))
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
-                    if (
-                        isinstance(e, openai.APIError)
-                        or isinstance(e, openai.Timeout)
-                        or isinstance(e, openai.APIConnectionError)
-                    ):
-                        kwargs["num_retries"] = num_retries
+                    kwargs["num_retries"] = num_retries
+                    if importlib.util.find_spec("tenacity") is not None:
                         return litellm.completion_with_retries(*args, **kwargs)
-                elif (
+                    verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
+                if (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
                     and model in context_window_fallback_dict
@@ -2780,17 +2871,7 @@ def client(original_function):
                         kwargs["model"] = context_window_fallback_dict[model]
                     return original_function(*args, **kwargs)
             elif call_type == CallTypes.responses.value:
-                num_retries = kwargs.get("num_retries", None) or litellm.num_retries or None
-                if kwargs.get("retry_policy", None):
-                    get_num_retries_from_retry_policy = litellm_utils.get_num_retries_from_retry_policy
-                    reset_retry_policy = litellm_utils.reset_retry_policy
-                    num_retries = get_num_retries_from_retry_policy(
-                        exception=e,
-                        retry_policy=kwargs.get("retry_policy"),
-                    )
-                    kwargs["retry_policy"] = reset_retry_policy()  # prevent infinite loops
-                if not is_resent_failure(e):
-                    litellm.num_retries = None  # set retries to None to prevent infinite loops
+                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
                 is_responses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
                 if (
@@ -2806,7 +2887,9 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        return litellm.responses_with_retries(*args, **kwargs)
+                        if importlib.util.find_spec("tenacity") is not None:
+                            return litellm.responses_with_retries(*args, **kwargs)
+                        verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()
 
@@ -2821,7 +2904,9 @@ def client(original_function):
     async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
+        apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
+        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
         logging_obj: LiteLLMLoggingObject | None = kwargs.get("litellm_logging_obj", None)
@@ -2847,11 +2932,8 @@ def client(original_function):
 
             # Type assertion: logging_obj is guaranteed to be non-None after function_setup
             assert logging_obj is not None, "logging_obj should not be None after function_setup"
-            signature_free_messages: Final = messages_without_foreign_thought_signatures(
-                call_type,
-                _OPAQUE_VALUE.validate_python(model),
-                _OPAQUE_VALUE.validate_python(kwargs.get("messages")),
-                _OPAQUE_VALUE.validate_python(kwargs.get("custom_llm_provider")),
+            signature_free_messages: Final = _signature_free_call_messages(
+                call_type, _OPAQUE_VALUE.validate_python(model), _OPAQUE_VALUE.validate_python(kwargs)
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
@@ -2943,7 +3025,8 @@ def client(original_function):
             )
             try:
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
-                    result = await original_function(*args, **call_kwargs)
+                    with retrying_call(retries_itself=retries_itself):
+                        result = await original_function(*args, **call_kwargs)
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3123,9 +3206,10 @@ def client(original_function):
 
                 retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
                 async with pinned(retry_kwargs, retry_model, retry_call_type):
-                    return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+                    with retrying_call(retries_itself=True):
+                        return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
-            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e)
+            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 
@@ -3139,7 +3223,6 @@ def client(original_function):
                     and not is_resent_failure(e)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
-                        litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
                         kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
@@ -3176,7 +3259,6 @@ def client(original_function):
                     and not isinstance(e, litellm.exceptions.UnresolvablePreviousResponseError)
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
                     try:
-                        litellm.num_retries = None  # set retries to None to prevent infinite loops
                         kwargs["num_retries"] = num_retries
                         kwargs["original_function"] = retried_function
                         if isinstance(e, openai.RateLimitError):  # rate limiting specific error
@@ -3214,7 +3296,7 @@ def client(original_function):
                 _restore_correlation_context_if_supported(logging_obj)
 
     get_coroutine_checker: Final = litellm_utils.get_coroutine_checker
-    is_coroutine: Final = get_coroutine_checker().is_async_callable(original_function)
+    is_coroutine: Final = get_coroutine_checker().is_async_callable(_OPAQUE_VALUE.validate_python(original_function))
 
     # Return the appropriate wrapper based on the original function type
     if is_coroutine:
@@ -3371,7 +3453,7 @@ def _select_tokenizer_helper(model: str) -> SelectTokenizerResponse:
 
 
 def _return_openai_tokenizer(model: str) -> SelectTokenizerResponse:
-    return {"type": "openai_tokenizer", "tokenizer": get_default_encoding()}
+    return {"type": "openai_tokenizer", "tokenizer": get_openai_tokenizer_encoding(model)}
 
 
 def uses_anthropic_tokenizer(model: str) -> bool:
@@ -3876,10 +3958,12 @@ def supports_response_schema(model: str, custom_llm_provider: str | None = None)
 
     Does not raise error. Defaults to 'False'. Outputs logging.error.
     """
-    ## GET LLM PROVIDER ##
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model, custom_llm_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
     except Exception as e:
         verbose_logger.debug(
             "Model not found or error in checking response schema support. You passed model=%s, custom_llm_provider=%s. Error: %s",
@@ -4326,8 +4410,10 @@ def get_supported_regions(model: str, custom_llm_provider: str | None = None) ->
     model (str): The model name to be checked.
     custom_llm_provider (Optional[str]): The provider to be checked.
     """
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(
             model=model, custom_llm_provider=custom_llm_provider
         )
 
@@ -4447,10 +4533,12 @@ def _without_synthesized_costs(
     )
 
 
+_REASONING_RATE: Final = "output_cost_per_reasoning_token"
+_SERVICE_REASONING_TIERS: Final = ("priority", "flex", "ultrafast", "balanced")
 _DIRECTION_RATE_FIELDS: Final = MappingProxyType(
     {
         "input_cost_per_token": ("input_cost_per_token",),
-        "output_cost_per_token": ("output_cost_per_token", "output_cost_per_reasoning_token"),
+        "output_cost_per_token": ("output_cost_per_token", _REASONING_RATE),
     }
 )
 _RATE_TABLE: Final = TypeAdapter(Mapping[str, object])
@@ -4468,31 +4556,112 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
     )
 
 
+def _scheduled_token_tier_overrides(
+    tier: Mapping[str, object],
+    flat_prices: Mapping[str, object],
+    input_rates: Mapping[str, object],
+) -> Mapping[str, object]:
+    # Billing inherits the registered row's text output rather than falling back to image output
+    # when the override replaced a tier's billable text rate.
+    registered_output: Final = "output_cost_per_token" in flat_prices and RustPrices.is_unit_price(
+        tier.get("output_cost_per_token")
+    )
+    return {**input_rates, **({"_use_registered_text_output": True} if registered_output else {})}
+
+
 def _rate_table_with_flat_prices(
-    name: str, table: object, overridden_fields: tuple[str, ...], flat_prices: Mapping[str, object]
+    name: str,
+    table: object,
+    overridden_fields: tuple[str, ...],
+    flat_prices: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool,
+    registered_prices: Mapping[str, object],
 ) -> object:
     try:
         if name == "tiered_pricing":
+            tiers: Final = _RATE_TIERS.validate_python(table)
+            input_price: Final = flat_prices.get("input_cost_per_token")
+            # Once the ladder prices input, every prompt band must keep the registered input rate.
+            input_rates: Final = (
+                {"input_cost_per_token": input_price}
+                if preserve_scheduled_precedence
+                and input_price is not None
+                and RustPrices.token_tiers_price_input(tiers)
+                else {}
+            )
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **flat_prices}
-                for tier in _RATE_TIERS.validate_python(table)
+                {
+                    **_without_overridden_rates(tier, overridden_fields),
+                    **(
+                        _scheduled_token_tier_overrides(tier, flat_prices, input_rates)
+                        if preserve_scheduled_precedence and "range" in tier
+                        else flat_prices
+                    ),
+                }
+                for tier in tiers
             ]
         if name == "off_peak_pricing":
-            return dict(_without_overridden_rates(_RATE_TABLE.validate_python(table), overridden_fields))
+            rates: Final = _RATE_TABLE.validate_python(table)
+            kept: Final = _without_overridden_rates(rates, overridden_fields)
+            if not preserve_scheduled_precedence:
+                return dict(kept)
+            # Only a billable window rate takes precedence over the underlying rate.
+            registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
+            overrides: Final = (
+                {
+                    **flat_prices,
+                    _REASONING_RATE: (
+                        registered_reasoning
+                        if RustPrices.is_unit_price(registered_reasoning)
+                        else flat_prices["output_cost_per_token"]
+                    ),
+                }
+                if "output_cost_per_token" in flat_prices
+                else flat_prices
+            )
+            # Only exact customer reasoning rates take precedence over the masked window rate.
+            service_reasoning: Final = (
+                {
+                    tier: rate
+                    for tier in _SERVICE_REASONING_TIERS
+                    if RustPrices.is_unit_price(rate := registered_prices.get(f"{_REASONING_RATE}_{tier}"))
+                }
+                if _REASONING_RATE in overrides and RustPrices.is_unit_price(rates.get(_REASONING_RATE))
+                else {}
+            )
+            return {
+                **kept,
+                **{
+                    rate_field: overrides[rate_field] if RustPrices.is_unit_price(original) else original
+                    for rate_field, original in rates.items()
+                    if rate_field in overrides
+                },
+                **({"_registered_reasoning_by_tier": service_reasoning} if service_reasoning else {}),
+            }
     except ValidationError:
         return table
     return table
 
 
-def _without_overridden_price_variants(
-    entry: Mapping[str, object], value: Mapping[str, object]
+def without_overridden_price_variants(
+    entry: Mapping[str, object],
+    value: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool = False,
 ) -> Mapping[str, object]:
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead."""
+    each tier carries the flat price instead. Scheduled token tiers inherit output prices from the registered row.
+    Scheduled windows carry these registered prices only in place of billable rates the window already sets."""
     flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
+        {
+            cost_field: price
+            for cost_field in _TOKEN_COST_FIELDS
+            if (price := value.get(cost_field)) is not None
+            and (not preserve_scheduled_precedence or RustPrices.is_unit_price(price))
+        }
     )
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
@@ -4501,7 +4670,14 @@ def _without_overridden_price_variants(
         return entry
     return MappingProxyType(
         {
-            name: _rate_table_with_flat_prices(name, field_value, overridden_fields, flat_prices)
+            name: _rate_table_with_flat_prices(
+                name,
+                field_value,
+                overridden_fields,
+                flat_prices,
+                preserve_scheduled_precedence=preserve_scheduled_precedence,
+                registered_prices=value,
+            )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)
         }
@@ -4516,7 +4692,7 @@ def pricing_with_overrides(
     overrides: Final = {
         name: value for name, value in registration.items() if value is not None and is_server_derived_pricing_key(name)
     }
-    return update_dictionary(dict(_without_overridden_price_variants(model_info, overrides)), overrides)
+    return update_dictionary(dict(without_overridden_price_variants(model_info, overrides)), overrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4537,20 +4713,24 @@ class _FallbackRegistration:
     matched_builtin: bool
 
 
-def _fallback_registration(key: str, provider: str, value: Mapping[str, object]) -> _FallbackRegistration:
+def _fallback_registration(
+    key: str, provider: str, value: Mapping[str, object], *, key_has_a_row: bool = True
+) -> _FallbackRegistration:
     """The key keeps its own entry, seeded from the capability rules an unregistered lookup resolves it to, with the
     matched built-in entry on top. The matched row's provider stays behind, since the key's own lookup can reject it
     (an ``azure_ai/`` key never resolves to an ``openai`` entry), and the key keeps the provider its caller gave."""
-    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider)
+    match: Final = _resolve_builtin_model_cost_entry(key=key, provider=provider, key_has_a_row=key_has_a_row)
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
-    inherited: Final = match.entry if match.names_the_row else _without_overridden_price_variants(match.entry, value)
+    inherited: Final = match.entry if match.names_the_row else without_overridden_price_variants(match.entry, value)
     own_fields: Final = {name: field_value for name, field_value in inherited.items() if name != "litellm_provider"}
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 
 
-def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMatch | None:
+def _resolve_builtin_model_cost_entry(
+    key: str, provider: str, *, key_has_a_row: bool = True
+) -> _BuiltinCostMatch | None:
     """Best-effort lookup of a built-in ``model_cost`` entry for a custom key
     whose shape ``get_model_info`` cannot resolve (repeated provider prefixes
     like ``bedrock/bedrock/bedrock/us.anthropic.claude-sonnet-4-6`` or region
@@ -4583,7 +4763,8 @@ def _resolve_builtin_model_cost_entry(key: str, provider: str) -> _BuiltinCostMa
     )
     stripped: Final = _strip_model_name(model=base, custom_llm_provider=match_provider) if match_provider else base
     row_names: Final = (key, *prefix_stripped, base, stripped)
-    candidates: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    named: Final = (key, *prefix_stripped, base, *region_stripped, stripped)
+    candidates: Final = named if key_has_a_row else tuple(name for name in named if name != key)
 
     builtin_cost_map: Final = _builtin_cost_map()
     for candidate in candidates:
@@ -4674,6 +4855,10 @@ def model_cost_registration_key(key: str) -> str:
     return registration_base(key, {}, custom_llm_provider=None).key
 
 
+def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
+    return landed_key.startswith("arn:") and key != landed_key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4681,7 +4866,9 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss):
+    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
+        key, builtin_model_info["key"]
+    ):
         return Landing(
             key=builtin_model_info["key"],
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
@@ -4689,6 +4876,16 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
     return Landing(key=key, base=dict(fallback.entry), matched_builtin=fallback.matched_builtin)
+
+
+def deployment_row_registered_alone(key: str, value: Mapping[str, object]) -> AliasedCostEntry:
+    """The row a ``register_model`` entry writes when no row answers to ``key`` yet. ``registration_base`` starts a
+    key that already has a row of its own from that row."""
+    provider: Final = str(value.get("litellm_provider") or "")
+    if _skips_builtin_registration_lookup(key, provider):
+        return model_cost_registration_write(None, {}, value)
+    base: Final = _fallback_registration(key=key, provider=provider, value=value, key_has_a_row=False).entry
+    return model_cost_registration_write(None, base, value)
 
 
 _CACHE_PRICE_KEYS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
@@ -4769,16 +4966,23 @@ def model_cost_registration_write(
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
+_replaying_onto_a_fresh_table: Final[ContextVar[bool]] = ContextVar("_replaying_onto_a_fresh_table", default=False)
+
+
 def _register_on_current_map(
     entries: Mapping[str, Mapping[str, object]], persist: bool, custom_llm_provider: str | None
 ) -> Mapping[str, Mapping[str, object]]:
     """Writes ``entries`` into the live table and returns those no built-in row matched."""
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
-        written = model_cost_inputs.register(live, entries, persist, custom_llm_provider)
+        written = model_cost_inputs.register(
+            live, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+        )
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
-    last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider)
+    last: Final = model_cost_inputs.register(
+        None, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+    )
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
 
@@ -4898,10 +5102,14 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    if _LiveDeploymentReplay.callback is not None:
-        _LiveDeploymentReplay.callback()
-    for extra_replay in _LiveDeploymentReplay.extra:
-        extra_replay()
+    replaying: Final = _replaying_onto_a_fresh_table.set(True)
+    try:
+        if _LiveDeploymentReplay.callback is not None:
+            _LiveDeploymentReplay.callback()
+        for extra_replay in _LiveDeploymentReplay.extra:
+            extra_replay()
+    finally:
+        _replaying_onto_a_fresh_table.reset(replaying)
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)
@@ -4976,10 +5184,12 @@ def register_model(
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)
     if add_to_provider_model_sets:
-        litellm.openrouter_models.update(
+        openrouter_names: Final = frozenset(
             key.split("/", 1)[-1] for key, value in entries.items() if value.get("litellm_provider") == "openrouter"
         )
-        litellm.add_known_models(loaded_model_cost)
+        adds_openrouter_names: Final = not openrouter_names <= litellm.openrouter_models
+        litellm.openrouter_models.update(openrouter_names)
+        litellm.add_registered_models(loaded_model_cost, refresh_lists=adds_openrouter_names)
     return model_cost
 
 
@@ -5018,11 +5228,14 @@ def _should_drop_param(k: object, additional_drop_params: object) -> bool:
 
 
 def _bedrock_route_for_request(
-    model: str, passed_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    passed_params: Mapping[str, object],
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(model, passed_params, additional_drop_params)
+    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
 
 
 def _get_non_default_params(
@@ -5055,6 +5268,8 @@ def get_optional_params_transcription(
     timestamp_granularities: list[Literal["word", "segment"]] | None = None,
     stream: bool | None = None,
     drop_params: bool | None = None,
+    *,
+    best_effort: object = None,
     **kwargs,
 ):
     from litellm.constants import OPENAI_TRANSCRIPTION_PARAMS
@@ -5066,7 +5281,8 @@ def get_optional_params_transcription(
     passed_params.pop("model")
     passed_params.pop("custom_llm_provider")
     passed_params.pop("drop_params")
-    normalized_drop_params: Final = normalize_drop_params(drop_params)
+    passed_params.pop("best_effort")
+    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}
     from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
         transcription_stream_flag,
@@ -5231,6 +5447,8 @@ def get_optional_params_image_gen(
     additional_drop_params: Sequence[str] | None = None,
     provider_config: BaseImageGenerationConfig | None = None,
     drop_params: bool | None = None,
+    *,
+    best_effort: object = None,
     **kwargs: object,
 ) -> dict[str, object]:
     # retrieve all parameters passed to the function
@@ -5239,7 +5457,8 @@ def get_optional_params_image_gen(
     passed_params.pop("custom_llm_provider")
     passed_params.pop("provider_config", None)
     passed_params.pop("drop_params", None)
-    drop_params = normalize_drop_params(drop_params)
+    passed_params.pop("best_effort")
+    normalized_drop_params: Final = normalize_drop_params(drop_params, best_effort=best_effort)
     passed_params.pop("additional_drop_params", None)
     passed_params.pop("kwargs")
     special_params: Final[Mapping[str, object]] = kwargs
@@ -5282,7 +5501,7 @@ def get_optional_params_image_gen(
 
     ## raise exception if non-default value passed for non-openai/azure embedding calls
     def _check_valid_arg(supported_params: Collection[str], satisfied_params: Collection[str] = ()):
-        can_drop: Final = litellm.drop_params is True or drop_params is True
+        can_drop: Final = litellm.drop_params is True or normalized_drop_params is True
         if len(non_default_params.keys()) > 0:
             keys: Final = list(non_default_params.keys())
             _warn_dropped_params(
@@ -5315,7 +5534,7 @@ def get_optional_params_image_gen(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model or "",
-            drop_params=litellm.drop_params is True or drop_params is True,
+            drop_params=litellm.drop_params is True or normalized_drop_params is True,
         )
     elif _takes_openai_image_params_unmapped(custom_llm_provider):
         optional_params = non_default_params
@@ -5360,6 +5579,9 @@ def get_optional_params_image_gen(
     return optional_params
 
 
+_FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "triton", "databricks"})
+
+
 def get_optional_params_embeddings(
     # 2 optional params
     model: str,
@@ -5370,6 +5592,8 @@ def get_optional_params_embeddings(
     drop_params: bool | None = None,
     additional_drop_params: list[str] | None = None,
     allowed_openai_params: list[str] | None = None,
+    *,
+    best_effort: object = None,
     **kwargs,
 ):
     # Lazy load get_supported_openai_params
@@ -5378,6 +5602,8 @@ def get_optional_params_embeddings(
     # retrieve all parameters passed to the function
     passed_params: Final = locals()
     passed_params.pop("custom_llm_provider", None)
+    passed_params.pop("best_effort")
+    drop_params = normalize_drop_params(drop_params, best_effort=best_effort)
     special_params: Final = {
         k: v
         for k, v in (as_str_mapping(_OPAQUE_VALUE.validate_python(passed_params.pop("kwargs"))) or {}).items()
@@ -5390,7 +5616,6 @@ def get_optional_params_embeddings(
     }
 
     passed_params.pop("drop_params", None)
-    drop_params = normalize_drop_params(drop_params)
     passed_params.pop("additional_drop_params", None)
     passed_params.pop("allowed_openai_params", None)
     # Remove function objects from passed_params to avoid JSON serialization errors
@@ -5419,6 +5644,9 @@ def get_optional_params_embeddings(
         additional_drop_params=additional_drop_params,
         model=model,
     )
+
+    if custom_llm_provider in _FLOAT_ONLY_EMBEDDING_PROVIDERS and non_default_params.get("encoding_format") == "float":
+        non_default_params.pop("encoding_format")
 
     provider_config: BaseEmbeddingConfig | None = None
 
@@ -5505,12 +5733,6 @@ def get_optional_params_embeddings(
             non_default_params=non_default_params, optional_params={}, kwargs=provider_kwargs
         )
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "gemini":
-        # OpenAI SDKs send encoding_format="float" by default; float lists are
-        # exactly what the vertex API returns, so the param is a no-op and the
-        # provider default is not rejected. Other values (e.g. "base64") stay
-        # on the unsupported-param path below.
-        if non_default_params.get("encoding_format") == "float":
-            non_default_params.pop("encoding_format")
         supported_params = get_supported_openai_params(
             model=model,
             custom_llm_provider="vertex_ai",
@@ -5575,7 +5797,7 @@ def get_optional_params_embeddings(
         )
         _check_valid_arg(supported_params=supported_params)
         optional_params = litellm.MistralEmbeddingConfig().map_openai_params(
-            non_default_params=non_default_params, optional_params={}
+            non_default_params=non_default_params, optional_params={}, model=model
         )
     elif custom_llm_provider == "jina_ai":
         supported_params = get_supported_openai_params(
@@ -6280,10 +6502,13 @@ def get_optional_params(
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
+    *,
+    best_effort: object = None,
     **kwargs: object,
 ):
-    drop_params = normalize_drop_params(drop_params)  # rebind-ok: config and DB deployments pass "true" as a string
+    drop_params = normalize_drop_params(drop_params, best_effort=best_effort)  # rebind-ok: normalize before locals()
     passed_params: Final = locals().copy()
+    passed_params.pop("best_effort")
     passed_params.pop("kwargs")
     special_params: Final = kwargs
     # Remove base_model from passed_params so it doesn't interfere with
@@ -6361,7 +6586,7 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params)
+        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -6635,6 +6860,7 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "text-completion-codestral":
         optional_params = litellm.CodestralTextCompletionConfig().map_openai_params(
@@ -6903,6 +7129,11 @@ def get_optional_params(
         nested_paths: Final = [p for p in additional_drop_params if is_nested_path(p)]
         for path in nested_paths:
             optional_params = delete_nested_value(optional_params, path)
+
+    if thinking is not None and _should_drop_param(k="thinking", additional_drop_params=additional_drop_params):
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
 
     return optional_params
 
@@ -7191,77 +7422,6 @@ def _get_model_region(custom_llm_provider: str, litellm_params: LiteLLM_Params) 
     return litellm_params.region_name
 
 
-def _infer_model_region(litellm_params: LiteLLM_Params) -> AllowedModelRegion | None:
-    """
-    Infer if a model is in the EU or US region
-
-    Returns:
-    - str (region) - "eu" or "us"
-    - None (if region not found)
-    """
-    model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-        model=litellm_params.model, litellm_params=litellm_params
-    )
-
-    model_region: Final = _get_model_region(custom_llm_provider=custom_llm_provider, litellm_params=litellm_params)
-
-    if model_region is None:
-        verbose_logger.debug("Cannot infer model region for model: %s", litellm_params.model)
-        return None
-
-    if custom_llm_provider == "azure":
-        eu_regions = litellm.AzureOpenAIConfig().get_eu_regions()
-        us_regions = litellm.AzureOpenAIConfig().get_us_regions()
-    elif custom_llm_provider == "vertex_ai":
-        eu_regions = litellm.VertexAIConfig().get_eu_regions()
-        us_regions = litellm.VertexAIConfig().get_us_regions()
-    elif custom_llm_provider == "bedrock":
-        eu_regions = litellm.AmazonBedrockGlobalConfig().get_eu_regions()
-        us_regions = litellm.AmazonBedrockGlobalConfig().get_us_regions()
-    elif custom_llm_provider == "watsonx":
-        eu_regions = litellm.IBMWatsonXAIConfig().get_eu_regions()
-        us_regions = litellm.IBMWatsonXAIConfig().get_us_regions()
-    else:
-        eu_regions = []
-        us_regions = []
-
-    for region in eu_regions:
-        if region in model_region.lower():
-            return "eu"
-    for region in us_regions:
-        if region in model_region.lower():
-            return "us"
-    return None
-
-
-def _is_region_eu(litellm_params: LiteLLM_Params) -> bool:
-    """
-    Return true/false if a deployment is in the EU
-    """
-    if litellm_params.region_name == "eu":
-        return True
-
-    ## Else - try and infer from model region
-    model_region: Final = _infer_model_region(litellm_params=litellm_params)
-    if model_region is not None and model_region == "eu":
-        return True
-    return False
-
-
-def _is_region_us(litellm_params: LiteLLM_Params) -> bool:
-    """
-    Return true/false if a deployment is in the US
-    """
-    if litellm_params.region_name == "us":
-        return True
-
-    ## Else - try and infer from model region
-    model_region: Final = _infer_model_region(litellm_params=litellm_params)
-    if model_region is not None and model_region == "us":
-        return True
-    return False
-
-
 def is_region_allowed(litellm_params: LiteLLM_Params, allowed_model_region: str) -> bool:
     """
     Return true/false if a deployment is in the EU
@@ -7269,30 +7429,6 @@ def is_region_allowed(litellm_params: LiteLLM_Params, allowed_model_region: str)
     if litellm_params.region_name == allowed_model_region:
         return True
     return False
-
-
-def get_model_region(litellm_params: LiteLLM_Params, mode: str | None) -> str | None:
-    """
-    Pass the litellm params for an azure model, and get back the region
-    """
-    if (
-        "azure" in litellm_params.model
-        and isinstance(litellm_params.api_key, str)
-        and isinstance(litellm_params.api_base, str)
-    ):
-        _model: Final = litellm_params.model.replace("azure/", "")
-        response: Final[dict] = litellm.AzureChatCompletion().get_headers(
-            model=_model,
-            api_key=litellm_params.api_key,
-            api_base=litellm_params.api_base,
-            api_version=litellm_params.api_version or litellm.AZURE_DEFAULT_API_VERSION,
-            timeout=10,
-            mode=mode or "chat",
-        )
-
-        region: Final[str | None] = response.get("x-ms-region", None)
-        return region
-    return None
 
 
 def get_first_chars_messages(kwargs: object) -> str:
@@ -7362,13 +7498,17 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
     response_parts: Final[list[str]] = []
     for choice in _choices:
         if isinstance(choice, Choices):
-            if choice.message.content is not None:
-                response_parts.append(str(choice.message.content))
+            response_parts.extend(_answer_texts(choice.message))
         elif isinstance(choice, StreamingChoices):
-            if choice.delta.content is not None:
-                response_parts.append(str(choice.delta.content))
+            response_parts.extend(_answer_texts(choice.delta))
 
     return "".join(response_parts)
+
+
+def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
+    content: Final = () if payload.content is None else (str(payload.content),)
+    refusal: Final = attribute_or_none(payload, "refusal")
+    return (*content, refusal) if isinstance(refusal, str) else content
 
 
 def get_utc_datetime() -> datetime.datetime:
@@ -7415,8 +7555,9 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+        model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
@@ -7691,10 +7832,10 @@ def _strip_mantle_region_prefix(model: str) -> str:
 
 def get_potential_model_names(model: str, custom_llm_provider: str | None) -> PotentialModelNamesAndCustomLLMProvider:
     if custom_llm_provider is None:
-        # Get custom_llm_provider
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
         try:
-            get_llm_provider: Final = litellm_utils.get_llm_provider
-            split_model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+            split_model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         except Exception:
             split_model = model
         combined_model_name = model
@@ -7716,6 +7857,11 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         combined_stripped_model_name = f"{custom_llm_provider}/{stripped_model_name}"
         provider_prefixed_model_name = combined_model_name
 
+    bedrock_arn: Final = (
+        split_model
+        if custom_llm_provider in ("bedrock", "bedrock_converse") and split_model.startswith("arn:")
+        else None
+    )
     if custom_llm_provider in ("bedrock", "bedrock_converse"):
         from litellm.llms.bedrock.common_utils import (
             extract_model_name_from_bedrock_arn,
@@ -7755,7 +7901,7 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         region_free_combined_model_name=(
             f"bedrock_mantle/{region_free_split_model}"
             if custom_llm_provider == "bedrock_mantle"
-            else combined_model_name
+            else bedrock_arn or combined_model_name
         ),
         stripped_model_name=stripped_model_name,
         combined_stripped_model_name=region_free_combined_stripped_model_name,
@@ -7849,19 +7995,16 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
     return json_provider.provider_info if json_provider is not None and json_provider.provider_info else None
 
 
-def _is_potential_model_name_in_model_cost(
-    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
-) -> bool:
-    """
-    Check if the potential model name is in the model cost (case-insensitive).
-    """
-    return any(
-        get_model_cost_key(str(potential_model_name)) is not None
-        for potential_model_name in potential_model_names.values()
-    )
-
-
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
+# TODO: project supports_sampling_params once a deployment's override of it stops leaking onto the shared model row
+_PUBLIC_MODEL_INFO_KEYS: Final = frozenset(ModelInfo.__required_keys__ | ModelInfo.__optional_keys__) - {
+    "supports_sampling_params",
+    "supported_openai_params",
+}
+
+
+def _is_projected_cost_key(cost_key: str, declared_keys: AbstractSet[str]) -> bool:
+    return cost_key in declared_keys or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
 
 
 def _model_not_mapped_message(model: str, custom_llm_provider: str | None) -> str:
@@ -7902,6 +8045,7 @@ def _look_up_model_info(
     *,
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
+    declared_keys: AbstractSet[str] = frozenset(),
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -8321,6 +8465,7 @@ def _look_up_model_info(
                 supports_audio_output=_model_info.get("supports_audio_output", None),
                 supports_pdf_input=_model_info.get("supports_pdf_input", None),
                 supports_embedding_image_input=_model_info.get("supports_embedding_image_input", None),
+                supports_embedding_dimensions=_model_info.get("supports_embedding_dimensions", None),
                 supports_native_streaming=_model_info.get("supports_native_streaming", None),
                 supports_native_structured_output=native_structured_output_support(_model_info),
                 supports_bedrock_native_structured_output=_model_info.get(
@@ -8341,6 +8486,7 @@ def _look_up_model_info(
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
                 supports_per_turn_effort=_model_info.get("supports_per_turn_effort", None),
+                supports_logprobs=_model_info.get("supports_logprobs", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
                 supports_mid_conversation_system=_model_info.get("supports_mid_conversation_system", None),
                 supports_anthropic_thinking_payload=_model_info.get("supports_anthropic_thinking_payload", None),
@@ -8384,7 +8530,7 @@ def _look_up_model_info(
             )
             cost_entries: Final[Mapping[str, object]] = MappingProxyType(_model_info)
             for cost_key, cost_value in cost_entries.items():
-                if cost_key not in returned_model_info and _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None:
+                if cost_key not in returned_model_info and _is_projected_cost_key(cost_key, declared_keys):
                     returned_model_info[cost_key] = cost_value
             return returned_model_info
     except ModelNotMappedError:
@@ -8410,6 +8556,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8796,9 +8943,11 @@ def create_proxy_transport_and_mounts():
 _ALTERNATE_KEY_ENV_VARS: Final = {
     "COHERE_API_KEY": ("CO_API_KEY",),
     "FEATHERLESS_AI_API_KEY": ("FEATHERLESS_API_KEY",),
+    "OPENROUTER_API_KEY": ("OR_API_KEY",),
     "PERPLEXITYAI_API_KEY": ("PERPLEXITY_API_KEY",),
     "REPLICATE_API_KEY": ("REPLICATE_API_TOKEN",),
     "VOLCENGINE_API_KEY": ("ARK_API_KEY",),
+    "VOYAGE_API_KEY": ("VOYAGE_AI_API_KEY", "VOYAGE_AI_TOKEN"),
 }
 
 
@@ -8828,10 +8977,10 @@ def validate_environment(
             "keys_in_environment": keys_in_environment,
             "missing_keys": missing_keys,
         }
-    ## EXTRACT LLM PROVIDER - if model name provided
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        _, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        _, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
     except Exception:
         custom_llm_provider = None
 
@@ -8982,11 +9131,6 @@ def validate_environment(
                 keys_in_environment = True  # rebind-ok: same flag rebinding every sibling provider branch does
             else:
                 missing_keys.append("NADIR_API_KEY")
-        elif custom_llm_provider == "baseten":
-            if "BASETEN_API_KEY" in os.environ:
-                keys_in_environment = True
-            else:
-                missing_keys.append("BASETEN_API_KEY")
         elif custom_llm_provider == "xai":
             if "XAI_API_KEY" in os.environ:
                 keys_in_environment = True
@@ -9412,9 +9556,10 @@ def register_prompt_template(
     """
     complete_model: Final = model
     potential_models: Final = [complete_model]
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
     try:
-        get_llm_provider: Final = litellm_utils.get_llm_provider
-        model = get_llm_provider(model=model)[0]
+        model = resolve_model_and_provider_for_metadata(model=model)[0]
         potential_models.append(model)
     except Exception:
         pass
@@ -9566,7 +9711,9 @@ def process_messages(messages, max_tokens: float, model: str | None):
     return final_messages
 
 
-def attempt_message_addition(final_messages, message, available_tokens: float, max_tokens: float, model: str | None):
+def attempt_message_addition(
+    final_messages, message: Mapping[str, object], available_tokens: float, max_tokens: float, model: str | None
+):
     temp_messages: Final = [message] + final_messages
     temp_message_tokens: Final = get_token_count(messages=temp_messages, model=model)
     verbose_logger.debug("temp_message_tokens: %s, max_tokens: %s", temp_message_tokens, max_tokens)
@@ -9578,7 +9725,9 @@ def attempt_message_addition(final_messages, message, available_tokens: float, m
         verbose_logger.debug("attempting to shorten message to fit limit")
         # fit updated_message to be within temp_message_tokens - max_tokens (aka the amount temp_message_tokens is greate than max_tokens)
         updated_message: Final = shorten_message_to_fit_limit(message, available_tokens, model)
-        if can_add_message(updated_message, final_messages, max_tokens, model):
+        if (not final_messages and get_message_has_media()(message)) or can_add_message(
+            updated_message, final_messages, max_tokens, model
+        ):
             verbose_logger.debug("can add message, returning [updated_message] + final_messages")
             return [updated_message] + final_messages
         else:
@@ -9594,6 +9743,24 @@ def can_add_message(message, messages, max_tokens: float, model: str | None):
 
 def get_token_count(messages, model) -> int:
     return token_counter(model=model, messages=messages)
+
+
+def _shorten_text(text: str, ratio: float) -> str:
+    kept: Final = max(0, int(len(text) * ratio) - 1) // 2
+    return text[:kept] + ".." + text[len(text) - kept :]
+
+
+def _shorten_part(part: object, ratio: float) -> object:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
+    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+
+
+def _shorten_content(content: object, ratio: float) -> object:
+    if isinstance(content, str):
+        return _shorten_text(content, ratio)
+    parts: Final = as_object_list(content)
+    return content if parts is None else [_shorten_part(part, ratio) for part in parts]
 
 
 def shorten_message_to_fit_limit(
@@ -9628,16 +9795,9 @@ def shorten_message_to_fit_limit(
         if total_tokens <= tokens_needed:
             break
 
-        ratio = (tokens_needed) / total_tokens
-
-        new_length = int(len(content) * ratio) - 1
-        new_length = max(0, new_length)
-
-        half_length = new_length // 2
-        left_half = content[:half_length]
-        right_half = content[-half_length:]
-
-        trimmed_content = left_half + ".." + right_half
+        trimmed_content = _shorten_content(content, tokens_needed / total_tokens)
+        if trimmed_content == content:
+            break
         message["content"] = trimmed_content
         verbose_logger.debug("trimmed_content: %s", trimmed_content)
         content = trimmed_content
@@ -9901,6 +10061,8 @@ def _get_valid_models_from_provider_api(
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
 ) -> list[str]:
+    from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
+
     with _model_cache.listing_lock(custom_llm_provider, litellm_params):
         try:
             cached_result: Final = _model_cache.get_cached_model_info(custom_llm_provider, litellm_params)
@@ -9913,7 +10075,7 @@ def _get_valid_models_from_provider_api(
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
             return models
-        except httpx.TimeoutException as e:
+        except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(
                 custom_llm_provider, litellm_params, ttl_seconds=_FAILED_PROVIDER_LISTING_TTL_SECONDS
@@ -9931,6 +10093,18 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 
 
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
+
+
+def _resolve_check_provider_endpoint(
+    check_provider_endpoint: bool | None,
+    litellm_params: LiteLLM_Params,
+) -> bool:
+    if check_provider_endpoint is not None:
+        return bool(check_provider_endpoint or litellm.check_provider_endpoint)
+    deployment_setting: Final = getattr(litellm_params, "check_provider_endpoint", None)
+    if isinstance(deployment_setting, bool):
+        return deployment_setting
+    return bool(litellm.check_provider_endpoint)
 
 
 def get_valid_models(
@@ -9966,7 +10140,9 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        check_provider_endpoint = check_provider_endpoint or litellm.check_provider_endpoint
+        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+            check_provider_endpoint, litellm_params
+        )
         # get keys set in .env
 
         valid_providers: list[str] = []
@@ -9989,7 +10165,7 @@ def get_valid_models(
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
-            elif provider_config is not None and check_provider_endpoint and provider is not None:
+            elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
                         provider_config,
@@ -10637,6 +10813,7 @@ class ProviderConfigManager:
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
+            LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
             LlmProviders.AZURE_AI: (
@@ -11219,6 +11396,8 @@ class ProviderConfigManager:
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
+        if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:
+            return litellm.AnthropicGoogleCloudMessagesConfig()
         # The 'BEDROCK' provider corresponds to Amazon's implementation of Anthropic Claude v3.
         # This mapping ensures that the correct configuration is returned for BEDROCK.
         elif litellm.LlmProviders.BEDROCK == provider:
@@ -11622,6 +11801,15 @@ class ProviderConfigManager:
         elif LlmProviders.TEXT_COMPLETION_INCEPTION == provider:
             return litellm.InceptionTextCompletionConfig()
         return litellm.OpenAITextCompletionConfig()
+
+    @staticmethod
+    def get_provider_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
+        if provider == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
+
+            return anthropic_google_cloud_token_counter()
+        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
     def get_provider_model_info(  # noqa: C901  # provider dispatch table, one branch per provider
@@ -12328,11 +12516,9 @@ class ProviderConfigManager:
 
             return get_stability_image_edit_config(model)
         elif LlmProviders.BEDROCK == provider:
-            from litellm.llms.bedrock.image_edit.amazon_nova_canvas_image_edit_transformation import (
-                get_bedrock_image_edit_config_for_model,
-            )
+            from litellm.llms.bedrock.image_edit.handler import BedrockImageEdit
 
-            return get_bedrock_image_edit_config_for_model(model)
+            return BedrockImageEdit.get_config_class(model)()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.image_edit import (
                 get_openrouter_image_edit_config,
@@ -12566,6 +12752,10 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
+        elif litellm.LlmProviders.OPENROUTER == provider:
+            from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
+
+            return OpenRouterTextToSpeechConfig()
         return None
 
     @staticmethod

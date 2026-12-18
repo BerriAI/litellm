@@ -42,7 +42,7 @@ pub enum BilledPrices {
         /// The tiers as prompt bands, beside the flat prices they do not replace
         tiers: Prices,
         /// The flat prices alone. An empty prompt picks no tier and reads these
-        empty_prompt: Prices,
+        empty_prompt: Box<Prices>,
     },
 }
 
@@ -71,7 +71,7 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .chain(unparsable_modality_prices(wire))
         .collect();
     let empty_prompt = lower_prices(wire, &flat, Tiers::Unread).0;
-    if !tiers_price(wire, &TEXT_INPUT) {
+    if !wire.token_tiers_price_input() {
         return BilledPrices::Flat(empty_prompt);
     }
     let beside_tiers: Vec<FlatPrice> = flat
@@ -80,7 +80,7 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .collect();
     BilledPrices::Tiered {
         tiers: lower_prices(wire, &beside_tiers, Tiers::WholeCall).0,
-        empty_prompt,
+        empty_prompt: Box::new(empty_prompt),
     }
 }
 
@@ -101,6 +101,13 @@ fn unparsable_modality_prices(wire: &EntryWire) -> impl Iterator<Item = FlatPric
             price: UnitPrice::new(0.0)?,
         })
     })
+}
+
+impl EntryWire {
+    /// Whether the billing reader uses this row's prompt-token tiers.
+    pub fn token_tiers_price_input(&self) -> bool {
+        tiers_price(self, &TEXT_INPUT)
+    }
 }
 
 fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
@@ -153,10 +160,27 @@ enum Tiers {
 
 fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
     let mut problems = Vec::new();
-    let tiered = match tiers {
-        Tiers::Priced => tier_prices(wire, &mut problems),
-        Tiers::WholeCall => with_tier_fallbacks(tier_prices(wire, &mut problems)),
-        Tiers::Unread => Vec::new(),
+    let (tiered, registered_text_output_from) = match tiers {
+        Tiers::Priced => {
+            problems.extend(
+                wire.tier_rows
+                    .iter()
+                    .flatten()
+                    .filter(|row| row.use_registered_text_output.is_some())
+                    .map(|row| {
+                        Error::new(
+                            pointer_child(&row.path, "_use_registered_text_output"),
+                            Repr::UnknownBlockKey,
+                        )
+                    }),
+            );
+            (tier_prices(wire, &mut problems).0, None)
+        }
+        Tiers::WholeCall => {
+            let (rates, registered_text_output_from) = tier_prices(wire, &mut problems);
+            (with_tier_fallbacks(rates), registered_text_output_from)
+        }
+        Tiers::Unread => (Vec::new(), None),
     };
     let sourced = flat_prices(flat)
         .chain(tiered)
@@ -166,9 +190,13 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
     let off_peak = wire
         .off_peak
         .as_ref()
-        .and_then(|block| off_peak(block, &mut problems));
+        .and_then(|block| off_peak(block, tiers != Tiers::Priced, &mut problems));
     let billing = billing(wire, &rates);
-    (Prices::new(rates, off_peak, billing), problems)
+    (
+        Prices::new(rates, off_peak, billing)
+            .with_registered_text_output_from(registered_text_output_from),
+        problems,
+    )
 }
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
@@ -406,9 +434,9 @@ fn tier_basis(row: &TierRow) -> Result<(TierBasis, [u64; 2]), Error> {
     }
 }
 
-fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
+fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Option<Band>) {
     let Some(rows) = wire.tier_rows.as_deref().filter(|rows| !rows.is_empty()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let based: Vec<_> = rows
         .iter()
@@ -421,11 +449,11 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
         })
         .collect();
     let Some(&(basis, ..)) = based.first() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if based.iter().any(|(other, ..)| *other != basis) {
         problems.push(Error::from_key("tiered_pricing", Repr::MixedTierBasis));
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if basis == TierBasis::PromptTokens {
         problems.extend(
@@ -438,10 +466,20 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
     let mut ordered = based;
     ordered.sort_by_key(|(_, [start, _], _)| *start);
     problems.extend(ladder_problems(basis, &ordered));
-    let floors = std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
-    ordered
+    let floors = || std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
+    let registered_text_output_from = if basis == TierBasis::PromptTokens {
+        ordered
+            .iter()
+            .zip(floors())
+            .filter(|((.., row), _)| row.use_registered_text_output == Some(true))
+            .map(|(_, floor)| Band::over_prompt_tokens(floor))
+            .min()
+    } else {
+        None
+    };
+    let rates = ordered
         .iter()
-        .zip(floors)
+        .zip(floors())
         .flat_map(|((basis, [start, _], row), floor)| {
             let over = match basis {
                 TierBasis::PromptTokens => floor,
@@ -456,7 +494,8 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
                 None
             }
         })
-        .collect()
+        .collect();
+    (rates, registered_text_output_from)
 }
 
 fn ladder_problems(basis: TierBasis, ordered: &[(TierBasis, [u64; 2], &TierRow)]) -> Vec<Error> {
@@ -572,10 +611,27 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
     })
 }
 
-fn off_peak(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<OffPeak> {
+fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
     let rates = off_peak_rates(&block.prices, problems);
+    let reasoning_by_tier = match &block.registered_reasoning_by_tier {
+        Some(_) if !runtime => {
+            problems.push(Error::from_key(
+                "off_peak_pricing._registered_reasoning_by_tier",
+                Repr::NotAnOffPeakRate,
+            ));
+            BTreeMap::new()
+        }
+        Some(registered) if rates.reasoning.is_some() => registered.clone(),
+        _ => BTreeMap::new(),
+    };
     let schedule = schedule(block, problems)?;
-    let off_peak = OffPeak::new(schedule, rates);
+    let off_peak = OffPeak::new(
+        schedule,
+        OffPeakRates {
+            reasoning_by_tier,
+            ..rates
+        },
+    );
     if off_peak.is_none() {
         problems.push(Error::from_key("off_peak_pricing", Repr::NoOffPeakPrices));
     }
@@ -1209,6 +1265,33 @@ mod tests {
             }
         );
         assert_eq!(prices.iter().count(), 0);
+    }
+
+    #[rstest]
+    #[case::billable_window(json!(2), UnitPrice::new(4.0))]
+    #[case::omitted_rate(Value::Null, None)]
+    fn registered_reasoning_only_applies_to_billable_windows(
+        #[case] scheduled_rate: Value,
+        #[case] priority_rate: Option<UnitPrice>,
+    ) {
+        let wire = wire(json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": scheduled_rate,
+                "_registered_reasoning_by_tier": {"priority": 4}
+            }
+        }));
+        assert!(Prices::try_from(&wire).is_err());
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert_eq!(
+            rates
+                .reasoning_by_tier
+                .get(&litellm_cost::price::ServiceTier::Priority)
+                .copied(),
+            priority_rate
+        );
     }
 
     #[rstest]

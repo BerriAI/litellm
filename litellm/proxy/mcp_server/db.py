@@ -25,6 +25,7 @@ from litellm.proxy._types import (
     NewMCPServerRequest,
     UpdateMCPServerRequest,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     SecretMapDecodeError,
     _get_salt_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -61,9 +62,10 @@ from litellm.repositories.verification_token_repository import (
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
-from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool
+from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_db_models
     from prisma import types as prisma_db_types
 
@@ -103,6 +105,20 @@ class McpIdentifierConflict:
     field: Literal["server_name", "alias"]
     value: str
     server_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class McpInvalidIdentityBinding:
+    detail: str
+
+
+McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding
+
+
+class _RollbackInvalidBinding(Exception):
+    def __init__(self, failure: McpInvalidIdentityBinding) -> None:
+        super().__init__(failure.detail)
+        self.failure = failure
 
 
 _AUTH_FLOW_SCOPED_FIELDS: Final["frozenset[str]"] = frozenset(
@@ -544,6 +560,8 @@ def _prepare_mcp_server_data(
     if not exclude_unset:
         data_dict["is_byok"] = getattr(data, "is_byok", False)
 
+    if "oauth_identity_binding" in data_dict:
+        data_dict["oauth_identity_binding"] = safe_dumps(data_dict["oauth_identity_binding"])
     if "events" in data_dict:
         return {**data_dict, "events": safe_dumps(_DECODED_JSON.validate_python(data_dict["events"]))}
     return data_dict
@@ -718,7 +736,7 @@ async def find_mcp_server_identifier_conflict(
 
 def _advisory_lock_key(name: str) -> int:
     """Signed 64-bit Postgres advisory-lock key for ``name``: BLAKE2b-64, or the
-    first 8 bytes of SHA-256 when general_settings.fips_mode is on."""
+    first 8 bytes of SHA-256 when fips_mode is on."""
     digest: Final = (
         hashlib.sha256(name.encode()).digest()[:8]
         if fips_mode_active()
@@ -744,7 +762,8 @@ async def _mcp_server_write_if_identifier_free(
     exclude_server_id: str | None,
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+    validate_binding: bool = False,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
     The conflict check and the write share a transaction guarded by per-identifier
@@ -752,22 +771,28 @@ async def _mcp_server_write_if_identifier_free(
     pass the check and both insert.
     """
     lock_keys: Final = _mcp_identifier_lock_keys(server_name, alias)
-    async with _db_transaction_manager(prisma_client) as tx:
-        for lock_key in lock_keys:
-            await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
-        conflict: Final = await _find_mcp_server_identifier_conflict(
-            tx.litellm_mcpservertable,
-            server_name=server_name,
-            alias=alias,
-            exclude_server_id=exclude_server_id,
-        )
-        if conflict is not None:
-            return conflict
-        if lock_server_id is not None:
-            await tx.execute_raw(
-                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+    try:
+        async with _db_transaction_manager(prisma_client) as tx:
+            for lock_key in lock_keys:
+                await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
+            conflict: Final = await _find_mcp_server_identifier_conflict(
+                tx.litellm_mcpservertable,
+                server_name=server_name,
+                alias=alias,
+                exclude_server_id=exclude_server_id,
             )
-        return await write(tx.litellm_mcpservertable)
+            if conflict is not None:
+                return conflict
+            if lock_server_id is not None:
+                await tx.execute_raw(
+                    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+                )
+            row: Final = await write(tx.litellm_mcpservertable)
+            if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
+                raise _RollbackInvalidBinding(failure)
+            return row
+    except _RollbackInvalidBinding as exc:
+        return exc.failure
 
 
 async def _db_find_mcp_server_rows(
@@ -939,11 +964,15 @@ async def get_runtime_mcp_server_rows(
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
 
 
-async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM_MCPServerTable | None:
+async def get_mcp_server(
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
+) -> LiteLLM_MCPServerTable | None:
     """
     Returns the matching mcp server from the db iff exists
     """
-    mcp_server: Final = await _db_find_mcp_server_row(prisma_client, server_id)
+    mcp_server: Final = await MCPServerRepository(prisma_client, use_writer=use_writer).table.find_unique(
+        where={"server_id": server_id}
+    )
     if mcp_server is None:
         return None
     table: Final = LiteLLM_MCPServerTable.model_validate(mcp_server.model_dump())
@@ -1057,13 +1086,35 @@ async def delete_mcp_server_from_virtualkey():
     """
 
 
+async def _delete_server_row(
+    prisma_client: PrismaClient,
+    server_id: str,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None",
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    if drop_grants is None:
+        return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
+    async with prisma_client.tx() as tx:
+        rows: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = getattr(tx, MCPServerRepository.table_name)
+        deleted_server: Final = await rows.delete(where={"server_id": server_id})
+        if deleted_server is not None:
+            await drop_grants(tx, deleted_server)
+    if deleted_server is not None:
+        await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    return deleted_server
+
+
 async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
+    *,
+    drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
+
+    drop_grants runs on the transaction that deletes the row, with the row as deleted, so grants
+    that name the server by id, alias or name go away with it or not at all.
 
     The server-row delete is the commit point. Per-user credential and env var
     rows have no FK cascade, so they are cleaned up afterwards on a best-effort
@@ -1080,11 +1131,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
-    )
+    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants)
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
@@ -1147,9 +1194,48 @@ async def create_mcp_server(
     return LiteLLM_MCPServerTable.model_validate(new_mcp_server.model_dump())
 
 
+_BINDING_FLOW_FIELDS: Final = frozenset(
+    (
+        "oauth_identity_binding",
+        "auth_type",
+        "oauth2_flow",
+        "delegate_auth_to_upstream",
+        "authorization_url",
+        "token_url",
+        "credentials",
+    )
+)
+
+
+def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> McpInvalidIdentityBinding | None:
+    if row.oauth_identity_binding is None:
+        return None
+    server: Final = LiteLLM_MCPServerTable.model_validate(row.model_dump())
+    binding: Final = server.oauth_identity_binding
+    if binding is None or binding.mode == "disabled":
+        return None
+    credentials: Final[MCPCredentials] = (
+        decrypt_credentials(server.credentials.copy()) if server.credentials and server.oauth2_flow is None else {}
+    )
+    flow: Final = resolve_configured_oauth2_flow(
+        auth_type=server.auth_type,
+        oauth2_flow=server.oauth2_flow,
+        token_url=server.token_url,
+        authorization_url=server.authorization_url,
+        client_id=credentials.get("client_id"),
+        client_secret=credentials.get("client_secret"),
+    )
+    if error := binding.flow_error(
+        per_user=server.auth_type == "oauth2" and flow != "client_credentials",
+        delegated=server.delegate_auth_to_upstream,
+    ):
+        return McpInvalidIdentityBinding(error)
+    return None
+
+
 async def create_mcp_server_if_identifier_free(
     prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict:
+) -> LiteLLM_MCPServerTable | McpServerWriteFailure:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
     Returns the McpIdentifierConflict instead of inserting when the collision
@@ -1174,8 +1260,9 @@ async def create_mcp_server_if_identifier_free(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=None,
         write=_create,
+        validate_binding=True,
     )
-    if isinstance(written, McpIdentifierConflict):
+    if isinstance(written, McpServerWriteFailure):
         return written
     if written is None:
         raise RuntimeError("inserted MCP server row missing")
@@ -1301,7 +1388,7 @@ async def _update_mcp_server_row(
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
 
@@ -1323,7 +1410,9 @@ async def _update_mcp_server_row(
             data=data_dict,
         )
 
-    if not identifier_write and not protocol_write:
+    binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
+
+    if not identifier_write and not protocol_write and not binding_write:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1337,7 +1426,8 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update,
-            lock_server_id=server_id if protocol_write else None,
+            lock_server_id=server_id if protocol_write or binding_write else None,
+            validate_binding=binding_write,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1345,7 +1435,8 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update,
-        lock_server_id=server_id if protocol_write else None,
+        lock_server_id=server_id if protocol_write or binding_write else None,
+        validate_binding=binding_write,
     )
 
 
@@ -1355,7 +1446,7 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
+) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
 
@@ -1512,7 +1603,7 @@ async def update_mcp_server(
         expected_updated_at=expected_updated_at,
     )
 
-    if isinstance(updated_mcp_server, McpIdentifierConflict):
+    if isinstance(updated_mcp_server, McpServerWriteFailure):
         return updated_mcp_server
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
@@ -2417,6 +2508,13 @@ async def refresh_user_oauth_token(
     return await get_user_oauth_credential(prisma_client, user_id, server_id, use_writer=True)
 
 
+async def credential_satisfies_binding(user_id: str, server: "MCPServer", cred: OAuthCredentialPayload) -> bool:
+    binding: Final = server.oauth_identity_binding
+    if binding is None or binding.mode != "enforce":
+        return True
+    return await credential_binding_matches(binding, user_id, server.server_id, cred)
+
+
 async def resolve_valid_user_oauth_token(
     user_id: str,
     server: "MCPServer",
@@ -2439,10 +2537,8 @@ async def resolve_valid_user_oauth_token(
     grant: Final = oauth_grant_state(cred)
     if cred is None or grant == "absent":
         return None
-    binding: Final = server.oauth_identity_binding
-    if binding is not None and binding.mode == "enforce":
-        if not await credential_binding_matches(binding, user_id, server.server_id, cred):
-            return None
+    if not await credential_satisfies_binding(user_id, server, cred):
+        return None
     if grant == "valid":
         return cred
     if prisma_client is None:

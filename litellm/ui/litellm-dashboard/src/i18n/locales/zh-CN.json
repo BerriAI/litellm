@@ -1,4 +1,127 @@
 {
+  "controlPlane": {
+    "dashboardMode": "仪表板模式",
+    "fleetMode": "集群",
+    "models": "模型",
+    "selectADataplaneToOpenThisPage": "请选择数据平面以打开此页面。",
+    "dataplaneChanged": "数据平面已更改，未提交剩余更改。"
+  },
+  "conversationChat": {
+    "messages": "对话消息",
+    "emptyThread": "发送消息以开始对话。",
+    "you": "你",
+    "assistant": "助手",
+    "readOnly": "此智能体已不可用。你仍可查看此对话。",
+    "message": "消息",
+    "writeMessage": "输入消息",
+    "agent": "A2A 智能体",
+    "turnModel": "本轮使用的模型",
+    "tools": "工具",
+    "toolRunning": "运行中",
+    "toolDone": "已完成",
+    "toolFailed": "失败",
+    "scrollToBottom": "滚动到最新消息",
+    "toolsUsed": "已使用 {{count}} 个工具",
+    "stop": "停止",
+    "send": "发送",
+    "saved": "已保存的对话",
+    "new": "新建对话",
+    "loadMore": "加载更多",
+    "title": "对话标题",
+    "save": "保存",
+    "cancel": "取消",
+    "rename": "重命名",
+    "delete": "删除",
+    "deleteTitle": "删除此对话？",
+    "deleteDescription": "此操作会永久删除已保存的消息。",
+    "welcome": "有什么可以帮你？",
+    "chooseBackend": "请选择模型或 A2A 智能体以开始对话。对话开始后无法切换智能体。",
+    "renewalPrompt": "起草续约沟通内容",
+    "meetingPrompt": "准备客户会议",
+    "nextStepsPrompt": "总结后续步骤",
+    "draft": "消息草稿",
+    "draftPlaceholder": "输入问题或选择提示",
+    "backend": "对话后端",
+    "noBackends": "没有可用的模型或智能体",
+    "models": "模型",
+    "agents": "A2A 智能体",
+    "start": "开始对话"
+  },
+  "lensCollection": {
+    "messageContent": "包含提示与回复",
+    "headline": "了解 Token 都用在了哪里",
+    "copy": "了解公司在代码审查和客户支持等任务上的花费。使用真实请求测试更便宜的模型并构建防护规则。",
+    "askAdmin": "请联系网关管理员连接 Lens。",
+    "check": "检查连接",
+    "unreachable": "无法连接到 Lens。请检查部署并重试。",
+    "default": "网关默认设置",
+    "rule": "收集规则",
+    "find": "查找组织、团队、用户或密钥",
+    "previous": "上一页",
+    "next": "下一页",
+    "noMatch": "没有匹配项。",
+    "noRules": "没有例外，所有请求均使用网关默认设置。",
+    "chooseScope": "添加规则",
+    "contentLocked": "此选项由部署配置管理。",
+    "contentHelp": "启用后，有权查看跟踪记录的人员可以阅读消息。此设置适用于网关收集的内容，不适用于应用自行上传的遥测数据。",
+    "contentNeedsDefault": "请先在“跟踪收集”中选择网关默认设置，然后再更改此选项。",
+    "yourCollection": "你的收集设置",
+    "scopes": {
+      "organization": "组织",
+      "team": "团队",
+      "user": "用户",
+      "key": "虚拟密钥"
+    },
+    "choices": {
+      "inherit": "继承",
+      "on": "开启",
+      "off": "关闭"
+    },
+    "modes": {
+      "selected": "仅选定范围",
+      "everyone": "所有人",
+      "paused": "已暂停"
+    },
+    "reasons": {
+      "unconfigured": "网关尚未设置收集范围",
+      "gateway": "网关默认",
+      "key": "密钥规则",
+      "user": "用户规则",
+      "team": "团队规则",
+      "organization": "组织规则",
+      "paused": "网关已暂停",
+      "excluded": "管理员已排除",
+      "optedOut": "用户已退出"
+    },
+    "ruleFor": "{{name}}的收集规则",
+    "rules": "收集规则",
+    "ruleHelp": "为组织、团队、用户或密钥设置例外。",
+    "name": "名称",
+    "scope": "范围",
+    "effective": "收集中",
+    "search": "按名称搜索",
+    "dataPrivacy": "数据与隐私",
+    "optOutHelp": "用户可在账户菜单或 Lens 中退出收集。已保存的退出设置始终生效。",
+    "settings": "Lens 设置",
+    "collectionTab": "跟踪收集",
+    "privacyTab": "隐私",
+    "setupDefaultHelp": "已从 Lens 排除的密钥和团队会保持关闭。你可以在下方查看。默认包含提示词和回复，可在“隐私”中关闭。",
+    "defaultHelp": "选择哪些网关请求会显示在 Lens 中。",
+    "modeHelp": {
+      "selected": "仅收集已启用范围的请求。",
+      "everyone": "默认收集整个网关的请求。",
+      "paused": "停止收集所有新请求。"
+    },
+    "yourKeys": "你的虚拟密钥",
+    "connectedShort": "已连接",
+    "manageHelp": "管理网关发送到 Lens 的请求。",
+    "memberHelp": "管理 Lens 如何收集你的网关请求。",
+    "yourApps": "你的应用",
+    "inheritRule": "使用继承设置",
+    "keyInherits": "Lens 收集遵循网关的 Lens 设置。",
+    "override": "为此资源设置 Lens 收集",
+    "formPaused": "此网关的 Lens 收集已暂停。"
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "追踪",
@@ -599,6 +722,7 @@
       }
     },
     "cardDiscovery": {
+      "controlPlaneUnavailable": "无法通过控制平面发现代理卡片。",
       "errors": {
         "noAccessToken": "没有可用的访问令牌，请重新登录。",
         "fillConnectionDetails": "请先在上方填写智能体的连接信息",
@@ -1828,6 +1952,159 @@
       }
     }
   },
+  "artifacts": {
+    "browse": {
+      "library": "资料库",
+      "explore": "探索",
+      "manage": "管理全部作品",
+      "options": "资料库选项",
+      "exploreHint": "浏览共享给整个网关的作品。",
+      "shareFeedback": "分享反馈",
+      "storageRecommendation": "此网关将作品内容存储在 PostgreSQL 中。我们建议使用对象存储。",
+      "storageSetup": "配置 S3 或 Azure Blob Storage",
+      "openGallery": "打开作品库",
+      "allLibrary": "我的资料库",
+      "shared": "与我共享",
+      "sharedDirect": "直接与您共享",
+      "via": "通过 {{team}} 共享",
+      "search": "搜索探索页",
+      "audience": "与此网关上的所有人共享的作品。",
+      "open": "打开作品",
+      "searchExplore": "在探索页搜索此标题",
+      "adminOnly": "只有网关管理员可以管理全部作品。",
+      "empty": "探索页暂无作品",
+      "emptyHint": "与网关所有人共享的作品将显示在这里。",
+      "noMatches": "没有匹配的作品",
+      "previewUnavailable": "预览不可用"
+    },
+    "view": {
+      "title": "制品",
+      "intro": "你的智能体通过网关发布的页面。你可以看到自己的制品以及与你共享的制品（管理员可查看全部）。",
+      "loadMore": "加载更多",
+      "toasts": {
+        "shared": "已更新 {{name}} 的共享设置",
+        "shareFailed": "无法更新共享设置：{{error}}",
+        "deleted": "已删除 {{name}}",
+        "deleteFailed": "删除失败：{{error}}",
+        "linkCopied": "链接已复制"
+      },
+      "deleteModal": {
+        "title": "删除制品",
+        "message": "页面及其链接将失效。此操作无法撤销。",
+        "infoTitle": "制品",
+        "fields": {
+          "title": "标题",
+          "artifactId": "制品 ID",
+          "owner": "所有者"
+        }
+      },
+      "off": {
+        "title": "此网关未开启制品",
+        "description": "为此网关上的所有用户和现有 MCP 密钥启用制品。任何使用共享密钥的人都可以按该密钥的权限创建和访问制品。",
+        "askAdmin": "网关管理员可以在此启用制品。",
+        "config": "网关配置已禁用制品。",
+        "enable": "启用制品"
+      },
+      "loadFailed": "无法加载制品"
+    },
+    "visibility": {
+      "private": "私有",
+      "team": "团队",
+      "org": "组织",
+      "everyone": "此网关上的所有人",
+      "public": "公开链接"
+    },
+    "visibilityHelp": {
+      "private": "只有你和你邀请的人可以打开。",
+      "team": "制品所属团队的成员可以打开。",
+      "org": "制品所属组织中已登录且拥有链接的成员可以打开。",
+      "everyone": "已登录此网关的所有人都可以在探索页找到并打开此作品。",
+      "public": "任何拥有链接的人无需登录即可打开。"
+    },
+    "table": {
+      "empty": {
+        "titleFiltered": "没有匹配的制品",
+        "title": "暂无制品",
+        "descriptionFiltered": "没有制品标题符合此搜索。",
+        "description": "使用 litellm_publish_artifact MCP 工具发布的页面将显示在这里。"
+      },
+      "loading": "正在加载制品…",
+      "searchPlaceholder": "搜索标题…",
+      "actions": {
+        "open": "打开 {{name}} 的操作",
+        "view": "打开",
+        "copyLink": "复制链接",
+        "share": "共享",
+        "delete": "删除"
+      },
+      "columns": {
+        "title": "标题",
+        "visibility": "可见性",
+        "owner": "所有者",
+        "updated": "更新时间",
+        "actions": "操作"
+      }
+    },
+    "reader": {
+      "outline": "大纲",
+      "linkSelection": "链接到所选文本",
+      "copied": "段落链接已复制",
+      "address": "请从地址栏复制段落链接。",
+      "stale": "此文档在创建段落链接后已更改。",
+      "author": "由 {{owner}} 发布"
+    },
+    "settings": {
+      "title": "制品设置",
+      "description": "这些设置适用于整个网关，在已登录的读者打开制品时生效。预览和公开制品始终阻止外部访问。",
+      "data": "外部数据",
+      "specificOrigins": "指定 HTTPS 来源",
+      "dataOrigins": "数据来源",
+      "dataHint": "每行输入一个 HTTPS 来源，例如 https://data.example.org。该来源上的所有路径都将被允许。",
+      "dataInvalid": "最多输入 100 个 HTTPS 来源，不含路径、通配符或凭据。",
+      "dataHelp": "HTML 脚本可以自动发送和接收数据。请仅允许受信任的 API。读取响应需要 CORS 支持。LiteLLM 不提供凭据。",
+      "off": "关闭",
+      "specific": "指定域名",
+      "any": "任何 HTTPS 目标",
+      "managed": "由配置文件管理",
+      "links": "外部链接",
+      "images": "外部图片",
+      "linksDomains": "链接域名",
+      "imagesDomains": "图片域名",
+      "linksHelp": "读者确认目标地址后，链接将在新标签页中打开。",
+      "imagesHelp": "图片会自动加载。仅允许受信任的主机，因为它们可能会收到访问详情和制品中的数据。",
+      "hint": "每行输入一个域名。example.org 仅匹配该域名，*.example.org 仅匹配其子域名。",
+      "invalid": "最多输入 100 个域名，不含协议、路径或端口。使用 *.example.org 匹配子域名。",
+      "saved": "制品设置已保存",
+      "save": "保存更改"
+    },
+    "viewer": {
+      "blocked": "此链接不在允许的 HTTPS 目标范围内。",
+      "confirmLink": "打开外部链接？",
+      "leaving": "在新标签页中打开链接前，请检查目标地址。",
+      "openLink": "打开链接",
+      "loading": "正在加载制品…",
+      "notice": "此页面由用户 {{owner}} 通过此网关发布，并非网关本身提供。切勿在此页面输入密码或 API 密钥。",
+      "frameTitle": "制品：{{title}}",
+      "missingTitle": "无法打开此制品",
+      "missingBody": "它不存在，或尚未与你共享。",
+      "missingId": "此链接中没有制品。",
+      "back": "前往制品"
+    },
+    "shareDialog": {
+      "title": "共享 {{name}}",
+      "description": "选择谁可以打开此制品。更改将在下一次请求时生效。",
+      "visibility": "可见性",
+      "invite": "邀请成员",
+      "invitePlaceholder": "按邮箱或用户 ID 搜索",
+      "inviteHelp": "无论可见性如何都可以打开此制品的网关用户。移除所有人即可撤销全部邀请。",
+      "inviteOff": "管理员已关闭此制品的共享。您可以移除已邀请的人，但无法邀请新的人。",
+      "inviteEmpty": "没有匹配的用户",
+      "inviteLoading": "正在加载用户…",
+      "inviteClear": "移除所有邀请",
+      "cancel": "取消",
+      "save": "保存"
+    }
+  },
   "memory": {
     "page": {
       "title": "记忆"
@@ -2130,6 +2407,7 @@
       "saving": "正在保存…"
     },
     "scanning": {
+      "referenceHint": "要在发布前扫描此技能，请上传 ZIP 文件，或从 GitHub 或 skills.sh 导入副本。",
       "title": "安全扫描",
       "scan": "扫描威胁",
       "running": "正在扫描…",
@@ -2471,11 +2749,15 @@
         "budgetResetEvery": "每 {{duration}}，下次 ",
         "budgetFallbacks": "预算回退",
         "routerSettings": "路由设置",
+        "modelAliases": "模型别名",
+        "noModelAliases": "尚未配置模型别名",
         "tags": "标签",
         "noTags": "未设置标签",
         "prompts": "提示词",
         "noPrompts": "未设置提示词",
         "allowedRoutes": "允许的路由",
+        "allowedIps": "允许的 IP",
+        "allIpsAllowed": "允许所有 IP",
         "allRoutesAllowed": "允许所有路由",
         "allowedPassThroughRoutes": "允许的透传路由",
         "noPassThroughRoutes": "未指定透传路由",
@@ -2542,10 +2824,14 @@
       "fields": {
         "keyAlias": "密钥别名",
         "models": "模型",
+        "modelAliases": "模型别名",
+        "modelAliasesHint": "将自定义别名映射到实际模型，使用此密钥的请求可以使用别名代替真实模型名称。",
         "modelsDisabled": "此密钥类型不支持模型字段",
         "modelsPlaceholder": "选择模型",
         "keyType": "密钥类型",
         "allowedRoutes": "允许的路由",
+        "allowedIps": "允许的 IP",
+        "allowedIpsPlaceholder": "输入以逗号分隔的 IP 或 CIDR。留空则允许所有 IP",
         "allowedRoutesHint": "密钥允许访问的路由列表，用英文逗号分隔。支持具体路由（如 /chat/completions）或路由模式（如 llm_api_routes、management_routes、/keys/*）。留空允许所有路由。",
         "allowedRoutesPlaceholder": "输入允许的路由，以逗号分隔。特殊值包括 llm_api_routes 和 management_routes，例如 llm_api_routes, /chat/completions, /keys/*。留空表示允许所有路由",
         "maxBudget": "预算上限（USD）",
@@ -3092,6 +3378,10 @@
       "createUser": "创建用户",
       "searchHelp": "通过邮箱或用户 ID 搜索用户"
     },
+    "sendInviteEmail": {
+      "label": "将密钥通过邮件发送给其所有者",
+      "tooltip": "将新密钥发送到所有者的邮箱地址。需要在代理上配置邮件通知，并且该用户已设置邮箱"
+    },
     "agent": {
       "label": "选择智能体",
       "placeholder": "选择智能体",
@@ -3371,7 +3661,8 @@
         }
       },
       "maxSpend": "预算上限（USD）",
-      "addWindow": "+ 添加预算周期"
+      "addWindow": "+ 添加预算周期",
+      "incompleteError": "请为每个预算周期填写预算上限，或删除未填写完整的行。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",
@@ -5762,6 +6053,11 @@
           "description": "对所有用户（包括管理员）隐藏导航栏、用量页面中的 Aria 及其工作区。已打开的仪表板每 30 秒检查一次变更。",
           "managedByConfig": "由部署配置管理。"
         },
+        "disableBlogPosts": {
+          "label": "对所有人隐藏博客文章",
+          "description": "对所有用户（包括管理员）隐藏“最新动态”卡片、“动态”信息流和导航中的博客链接。",
+          "managedByConfig": "由部署配置管理。"
+        },
         "disableModelAdd": {
           "label": "禁止内部用户添加模型"
         },
@@ -5770,6 +6066,9 @@
         },
         "requireAuthForPublicAIHub": {
           "label": "公开 AI 中心需要身份认证"
+        },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "在公开 AI 中心显示智能体中心和 MCP 中心"
         },
         "forwardClientHeaders": {
           "label": "向 LLM API 转发客户端请求头",
@@ -5788,6 +6087,11 @@
           "ariaLabel": "启用聊天页面",
           "label": "启用聊天页面（页面将刷新）",
           "description": "启用后，在 UI 侧边栏显示聊天页面，用户可与 LLM 对话，并通过 OAuth 连接自己的 MCP 服务器凭据。"
+        },
+        "enableNewChat": {
+          "ariaLabel": "使用新版聊天",
+          "label": "使用新版聊天",
+          "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
         },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
@@ -5814,6 +6118,12 @@
         "disableCustomApiKeys": {
           "label": "禁用自定义虚拟密钥值",
           "description": "启用后，用户不能自定义密钥值，所有密钥必须自动生成。"
+        },
+        "uiThemeImageUploads": {
+          "label": "允许上传 UI 主题图片",
+          "description": "允许代理管理员上传 UI 主题的徽标、深色模式徽标和网站图标，而不必指向托管的 URL。上传的图片存储在为日志配置的 S3 存储桶中。",
+          "unavailable": "尚未配置 S3 日志，因此暂时无法上传。",
+          "managedByConfig": "由部署配置管理。"
         }
       },
       "moyai": {
@@ -5831,7 +6141,7 @@
       "selectedCount_other": "已选择 {{count}} 个页面",
       "notSet": "未设置（所有页面可见）",
       "defaultHint": "默认向内部用户显示所有有权访问的页面。选择指定页面可进一步限制可见范围。",
-      "adminOnlyNote": "这里只列出内部用户有权访问的页面。管理员专用页面无法通过此设置向内部用户开放。",
+      "adminOnlyNote": "这里只列出此设置可以为非管理员用户显示或隐藏的页面。“组织”和“内部用户”页面只会对组织管理员显示。其他管理员专用页面无法通过此设置开放。",
       "configure": "配置页面可见性",
       "save": "保存页面可见性设置",
       "reset": "恢复默认（所有页面）"
@@ -7071,6 +7381,7 @@
       "empty": {
         "models": "此访问组尚未分配模型",
         "mcpServers": "此访问组尚未分配 MCP 服务器",
+        "mcpServersBlocked": "此访问组授予的 MCP 服务器均已删除，在添加新的服务器之前不会授予任何 MCP 服务器",
         "agents": "此访问组尚未分配智能体",
         "skills": "此访问组尚未分配技能",
         "vectorStores": "此访问组尚未分配向量存储"
@@ -7318,6 +7629,7 @@
       "storage": {
         "inDb": "DB 中",
         "inConfig": "配置文件中",
+        "default": "默认值",
         "notSet": "未设置"
       },
       "resetField": "重置 {{field}}",
@@ -8384,10 +8696,8 @@
       "step1Title": "选择要在中心公开的 MCP 服务器",
       "selectAll": "全选",
       "description": "选择要在公开中心展示的完整 MCP 服务器列表。取消勾选可从列表中移除服务器，全部取消则清空列表。身份认证和访问权限仍然生效。",
-      "legacyNote": "旧版模式还会展示已启用公网 IP 访问的服务器。如需仅使用公开列表，请在配置中将 public_mcp_hub_strict_whitelist 设为 true。",
       "noServers": "暂无可用 MCP 服务器。",
       "publishServer": "公开 {{name}}",
-      "listedLegacy": "由旧版模式公开",
       "listed": "已公开",
       "statusUnknown": "未知",
       "moreTools": "另有 {{extra}} 个",
@@ -8399,8 +8709,8 @@
       "publicWarning": "任何能打开 <code>/ui/model_hub_table</code> 的人都可以发现已公开的服务器。明确公开的服务器 ID 还允许来自公网 IP 的请求。身份验证和访问权限仍然有效",
       "publicationList": "公开列表中的 MCP 服务器：",
       "noPublished": "没有明确公开的服务器",
-      "savingSummary_one": "保存后，公开列表将替换为 <strong>{{count}}</strong> 个 MCP 服务器。旧版模式可能仍会列出已启用公网 IP 访问的服务器",
-      "savingSummary_other": "保存后，公开列表将替换为 <strong>{{count}}</strong> 个 MCP 服务器。旧版模式可能仍会列出已启用公网 IP 访问的服务器",
+      "savingSummary_one": "保存后，公开列表将替换为 <strong>{{count}}</strong> 个 MCP 服务器",
+      "savingSummary_other": "保存后，公开列表将替换为 <strong>{{count}}</strong> 个 MCP 服务器",
       "noMetadata": "此代理未提供每台 MCP 服务器的明确公开状态。请更新代理以在此管理可见性，或编辑现有配置中的 litellm_settings.public_mcp_servers。",
       "loadingSettings": "正在加载公开设置",
       "cancel": "取消",
@@ -8472,6 +8782,8 @@
       "perMillion": "/M",
       "modelsDescription": "查找定价、上下文和功能。",
       "skillsDescription": "为您的智能体发现可复用的技能。",
+      "agentsDescription": "查找可通过此网关调用的智能体。",
+      "mcpDescription": "查找可通过此网关连接的 MCP 服务器。",
       "filters": "筛选条件",
       "clearFilters": "清除筛选",
       "provider": "提供商",
@@ -8506,7 +8818,15 @@
       "clearAll": "清除全部",
       "loadingSkills": "正在加载技能…",
       "skillCount_one": "{{count}} 个技能",
-      "skillCount_other": "{{count}} 个技能"
+      "skillCount_other": "{{count}} 个技能",
+      "agent": "智能体",
+      "mcpServer": "MCP 服务器",
+      "allSkillTags": "全部技能标签",
+      "allTransports": "全部传输方式",
+      "agentCount_one": "{{count}} 个智能体",
+      "agentCount_other": "{{count}} 个智能体",
+      "mcpServerCount_one": "{{count}} 个 MCP 服务器",
+      "mcpServerCount_other": "{{count}} 个 MCP 服务器"
     },
     "modelHubPage": {
       "loading": "加载中…"
@@ -8741,6 +9061,7 @@
       "connect": "连接客户端"
     },
     "resourcePane": {
+      "ambiguous": "有多个条目名为“{{name}}”。请关闭此对话框并从列表中选择一个。",
       "search": "搜索{{noun}}"
     },
     "agentsPane": {
@@ -8785,6 +9106,7 @@
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
         "memory": "记忆",
+        "artifacts": "制品",
         "mcpServers": "MCP 服务器",
         "skills": "技能中心",
         "guardrails": "护栏",
@@ -8813,6 +9135,7 @@
         "routerSettings": "路由设置",
         "loggingAndAlerts": "日志与告警",
         "adminSettings": "管理设置",
+        "lensSettings": "Lens 设置",
         "costTracking": "成本追踪",
         "uiTheme": "UI 主题",
         "telemetry": "遥测",
@@ -8830,6 +9153,7 @@
       "workflows": "跟踪和查看持久化工作流的运行历史",
       "mcpServers": "配置 Model Context Protocol（MCP）服务器",
       "memory": "查看和管理 /v1/memory 中存储的智能体记忆",
+      "artifacts": "浏览和共享你的智能体通过网关发布的页面",
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
       "searchTools": "配置 RAG 搜索和检索工具",
@@ -8840,6 +9164,7 @@
       "costOptimization": "跟踪并配置节省成本的功能：提示词压缩、缓存和自动路由",
       "logs": "查看请求和响应日志",
       "lens": "查看智能体活动，结合证据分析行为模式",
+      "lensSettings": "选择哪些请求会出现在 Lens 中以及包含哪些内容",
       "guardrailsMonitor": "监控护栏性能并查看日志",
       "users": "管理内部用户账户和权限",
       "teams": "创建和管理用于访问控制的团队",
@@ -9318,7 +9643,8 @@
         "updated": "主题设置更新成功！",
         "updateFailed": "更新主题设置失败，请重试",
         "reset": "主题设置已恢复默认！",
-        "resetFailed": "重置主题设置失败，请重试"
+        "resetFailed": "重置主题设置失败，请重试",
+        "uploaded": "图片已上传。保存更改后生效。"
       },
       "title": "UI 主题",
       "description": "使用自定义标志和网站图标，定制 LiteLLM 管理界面。",
@@ -9335,7 +9661,14 @@
         "hint": "输入自定义网站图标 URL（.ico、.png 或 .svg），留空则使用默认图标"
       },
       "saveButton": "保存更改",
-      "resetButton": "恢复默认设置"
+      "resetButton": "恢复默认设置",
+      "upload": {
+        "button": "上传图片",
+        "uploaded": "已上传的图片",
+        "remove": "移除",
+        "fileInputLabel": "为{{field}}上传图片",
+        "hint": "也可以上传不超过 1 MB 的 PNG、JPEG、GIF、WEBP 或 ICO 文件。"
+      }
     }
   },
   "ui": {
@@ -9994,8 +10327,13 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "无法加载 {{serverName}} 的工具，该服务器将从此消息中排除。",
-      "noServers": "尚未配置 MCP 服务器"
+      "accessDenied": "你没有使用这些工具的权限。请联系网关管理员。",
+      "retry": "重试",
+      "toolsUnavailable": "无法加载这些工具，请重试。",
+      "unreachable": "网关无法连接到 {{serverName}} 以加载工具。请重试。",
+      "noTools": "此集成没有你可用的工具。",
+      "loadFailed": "无法加载集成。",
+      "noServers": "没有你可用的集成。"
     },
     "mcpAppsPanel": {
       "connect": "连接",
@@ -12910,7 +13248,7 @@
       },
       "categoryConfiguration": {
         "title": "拦截主题",
-        "subtitle": "选择要通过关键词和语义分析拦截的主题",
+        "subtitle": "选择要拦截的主题。主题按关键词和短语列表匹配，而非按语义匹配，因此改写或翻译后的内容可能不会被拦截",
         "placeholder": "选择内容分类",
         "noMatches": "没有匹配的分类",
         "add": "添加",
@@ -15082,6 +15420,7 @@
         "copied": "已复制！",
         "errorCode": "错误码：",
         "errorMessage": "消息：",
+        "providerSpecificFields": "提供商详情：",
         "tags": "标签",
         "maskedCount": "已脱敏 {{count}} 项"
       },
@@ -15441,10 +15780,13 @@
       },
       "tools": {
         "fallbackName": "工具 {{index}}",
+        "webSearch": "网页搜索",
         "title": "工具",
         "summary": "已提供 {{provided}} 个，已调用 {{called}} 个",
+        "summaryWithUnattributedSearch": "已提供 {{provided}} 个，确认调用 {{called}} 个 · 已执行网页搜索",
         "called": "已调用",
         "notCalled": "未调用",
+        "unattributedCall": "无法确认调用了哪个工具",
         "description": "描述",
         "formatted": "格式化",
         "parameters": "参数",
@@ -15553,6 +15895,8 @@
       },
       "toolbar": {
         "customRange": "自定义范围",
+        "browserLocal": "浏览器本地时间",
+        "timeZone": "时区",
         "rangeSeparator": "至",
         "export": "导出",
         "exportCapped": "仅导出前 {{count}} 条日志。",
@@ -16219,6 +16563,7 @@
         "claudeCode": "Anthropic 编程智能体",
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
+        "moyai": "智能体工作区与编排",
         "opencode": "开源终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
@@ -16939,7 +17284,7 @@
       "adminOnly": "提供商成本对账仅对代理管理员开放",
       "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
-      "loading": "正在读取提供商账单...",
+      "loading": "正在读取提供商账单，仍在等待 {{providers}}",
       "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
       "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
     },
@@ -16957,6 +17302,7 @@
       "gapOver": "LiteLLM 记录高于账单",
       "gapUnder": "账单高于 LiteLLM 记录",
       "gapNone": "账单与 LiteLLM 记录一致",
+      "loading": "加载中",
       "notConnected": "未连接",
       "through": "截至 {{day}}"
     },
@@ -17495,6 +17841,10 @@
         "softBudget": "预算预警阈值：",
         "budgetReset": "预算重置：",
         "never": "永不",
+        "budgetWindow": {
+          "line": "预算周期（{{duration}}）：${{limit}}",
+          "lineWithSpent": "预算周期（{{duration}}）：${{limit}}，已产生费用 ${{spent}}"
+        },
         "perModelBudget": {
           "line": "单模型预算（{{model}}）：${{limit}} / {{period}}",
           "lineWithSpent": "单模型预算（{{model}}）：${{limit}} / {{period}}，已产生费用 ${{spent}}"
@@ -19678,6 +20028,7 @@
       "baseModelHelp": "您的 Azure 部署实际使用的模型，用于准确跟踪成本。请从<docs>此处</docs>选择名称"
     },
     "handleAddModelSubmit": {
+      "dataplaneChanged": "数据平面已更改，未提交剩余模型。",
       "failedToParseExtraParams": "解析 LiteLLM 额外参数失败：{{error}}",
       "failedToCreateModel": "创建模型失败：{{error}}",
       "failedToAddModel": "添加模型失败：{{error}}"
@@ -20238,6 +20589,7 @@
       },
       "createdBy": {
         "definedInConfig": "配置文件中定义",
+        "enterpriseFeature": "企业版功能",
         "unknown": "未知",
         "unknownDate": "日期未知"
       },
@@ -20306,7 +20658,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "仅代理管理员可修改访问组预算",
-        "slashInName": "名称含斜杠的访问组无法设置预算"
+        "unsafePathSegment": "名称含不安全路径段的访问组无法设置预算"
       },
       "actions": {
         "open": "打开 {{accessGroup}} 的预算操作",
@@ -20784,6 +21136,10 @@
       "streamTimeout": {
         "label": "流式超时时间（秒）",
         "placeholder": "输入流式超时时间"
+      },
+      "keepaliveTimeout": {
+        "label": "长连接保活超时时间（秒）",
+        "placeholder": "输入上游长连接保活超时时间"
       },
       "modelAccessGroups": {
         "label": "模型访问组",
@@ -21318,6 +21674,7 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "maxParallelRequestsDescription": "新用户默认的最大并发请求数",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",
         "teams": "默认团队"
@@ -21508,6 +21865,16 @@
         "lastUpdated": "最近更新时间",
         "maxBudget": "预算上限",
         "budgetReset": "预算重置",
+        "budgetWindows": "预算周期",
+        "budgetWindow": {
+          "line": "${{limit}} / {{duration}}",
+          "lineWithSpent": "${{limit}} / {{duration}}，已产生费用 ${{spent}}"
+        },
+        "perModelBudgets": "单模型预算",
+        "perModelBudget": {
+          "line": "{{model}}：${{limit}} / {{period}}",
+          "lineWithSpent": "{{model}}：${{limit}} / {{period}}，已产生费用 ${{spent}}"
+        },
         "metadata": "元数据",
         "mcpPermissions": "MCP 权限",
         "notSet": "未设置",
@@ -21541,6 +21908,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "请输入不大于 2147483647 的值",
         "rateLimit": "请输入非负整数，留空表示不限制",
         "budgetRequired": "请输入预算或选择不限预算"
       },
@@ -21564,6 +21932,7 @@
         "noChange": "不修改",
         "tpmLimit": "TPM 上限",
         "rpmLimit": "RPM 上限",
+        "maxParallelRequests": "最大并发请求数",
         "rateLimitHint": "适用于此用户拥有的所有密钥，同时仍受团队和密钥的上限约束。",
         "rateLimitPlaceholder": "无限制",
         "modelMaxBudgetHint": "为该用户的各个模型设置费用上限和独立的重置周期，适用于该用户持有的所有密钥。",
@@ -22149,6 +22518,9 @@
     "loadMore": "加载更多"
   },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
+    "stalled": "Lens 尚未完成加载。请重新加载后再试。",
+    "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22159,7 +22531,15 @@
     },
     "unavailable": {
       "title": "无法连接到 Lens",
-      "body": "无法验证 Lens 连接。如果已配置 Lens，请检查服务是否正在运行以及网关是否具有连接凭据，然后重试。"
+      "body": "网关无法连接到 Lens。请重新检查连接或重新打开此页面。"
+    },
+    "signedOut": {
+      "title": "登录已过期",
+      "body": "请重新登录网关，然后打开 Lens。"
+    },
+    "forbidden": {
+      "title": "没有 Lens 访问权限",
+      "body": "你的账户无法在此网关上打开 Lens。请联系代理管理员。"
     },
     "retry": "检查连接",
     "docs": "Lens 文档",

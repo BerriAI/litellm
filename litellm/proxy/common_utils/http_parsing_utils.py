@@ -1,11 +1,24 @@
 import json
 import re
 import sys
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,  # noqa: TID251  # UserAPIKeyAuth.aliases is declared as a bare dict
+    get_args,
+    get_origin,
+)
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
 from starlette._utils import get_route_path
@@ -13,6 +26,7 @@ from starlette.datastructures import FormData
 from starlette.requests import ClientDisconnect, HTTPConnection
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX,
@@ -22,10 +36,11 @@ from litellm.constants import (
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
     OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX,
+    URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
 from litellm.integrations.otel.runtime import phase_event
 from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes, require_attributes
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
@@ -42,6 +57,18 @@ _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequ
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
+    {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
+)
+_FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+_URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
+
+
+InferenceModelKind: TypeAlias = Literal[
+    "completion", "image_generation", "image_edit", "moderation", "speech", "body", "path"
+]
+GroupAliasAtDispatch: TypeAlias = Literal["applied", "ignored"]
+_Handler = TypeVar("_Handler", bound=Callable[..., object])
 
 
 def read_request_path_params(request: Request | None) -> Mapping[str, object] | None:
@@ -77,9 +104,7 @@ def resolve_inference_model(
     cli_model: str | None,
     endpoint_model: object = None,
     *,
-    kind: Literal[
-        "completion", "image_generation", "image_edit", "moderation", "speech", "body", "path"
-    ] = "completion",
+    kind: InferenceModelKind = "completion",
 ) -> object:
     match kind:
         case "image_generation":
@@ -103,6 +128,83 @@ def resolve_inference_model(
         case "completion":
             return settings.get("completion_model") or cli_model or endpoint_model or body_model
     return assert_never(kind)
+
+
+def apply_model_name_aliases(model: object, key: UserAPIKeyAuth) -> object:
+    """``model`` after ``litellm.model_alias_map`` and then the key's ``aliases``, the order dispatch applies them."""
+    global_target: Final = (
+        litellm.model_alias_map[model] if isinstance(model, str) and model in litellm.model_alias_map else model
+    )
+    if not isinstance(global_target, str):
+        return global_target
+    key_aliases: Final = cast(Mapping[str, object] | None, key.aliases)  # cast-ok: aliases is declared as a bare dict
+    return (
+        key_aliases[global_target]
+        if isinstance(key_aliases, Mapping) and global_target in key_aliases
+        else global_target
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _UrlModelDispatch:
+    param: Literal["model", "model_name"]
+    kind: InferenceModelKind
+    group_alias: GroupAliasAtDispatch
+
+
+class ResolvedModelTarget(str):
+    """Model name already resolved past key, team, and global aliases."""
+
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchedUrlModel:
+    name: str
+    group_alias: GroupAliasAtDispatch
+    target: str
+
+
+def dispatches_url_model(
+    param: Literal["model", "model_name"], kind: InferenceModelKind, *, group_alias: GroupAliasAtDispatch
+) -> Callable[[_Handler], _Handler]:
+    """Mark a handler that runs its ``param`` argument as ``resolve_inference_model`` ranks ``kind``,
+    then applies the key's ``model_group_alias`` to it or not, as ``group_alias`` says."""
+
+    def mark(handler: _Handler) -> _Handler:
+        setattr(handler, _URL_MODEL_DISPATCH_MARKER, _UrlModelDispatch(param, kind, group_alias))
+        return handler
+
+    return mark
+
+
+def dispatched_url_model(request: object, body_model: object) -> DispatchedUrlModel | None:
+    """The URL model the dispatched handler runs in place of ``body_model``, or None."""
+    if litellm.check_url_model_against_key_models is False:
+        return None
+    scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
+    dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
+    if not isinstance(dispatch, _UrlModelDispatch):
+        return None
+    in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
+    params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})
+    url_model: Final = params.get(dispatch.param)
+    if not isinstance(url_model, str) or not url_model:
+        return None
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # circular import
+
+    settings: Final = proxy_server.general_settings_view()
+    user_model: Final[object] = getattr(proxy_server, "user_model", None)
+    cli_model: Final = user_model if isinstance(user_model, str) else None
+    with_url_model: Final = resolve_inference_model(body_model, settings, cli_model, url_model, kind=dispatch.kind)
+    without_url_model: Final = resolve_inference_model(body_model, settings, cli_model, kind=dispatch.kind)
+    if with_url_model == without_url_model:
+        return None
+    match scope.get(URL_MODEL_ALIAS_TARGET_SCOPE_KEY):
+        case (str() as aliased, str() as target) if aliased == url_model:
+            return DispatchedUrlModel(url_model, dispatch.group_alias, ResolvedModelTarget(target))
+        case _:
+            return DispatchedUrlModel(url_model, dispatch.group_alias, url_model)
 
 
 def _normalize_media_type(content_type: str) -> str:
@@ -144,6 +246,35 @@ def request_body_kind(content_type: str) -> RequestBodyKind:
     if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
         return "binary"
     return "form" if is_form_content_type(content_type) else "json"
+
+
+def form_labelled_body_error(request: Request, error: Exception) -> Exception:
+    """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
+    ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
+    if request_body_kind(_request_content_type(request)) != "form":
+        return error
+    return ProxyException(
+        message="Send the request body as JSON with the header 'Content-Type: application/json'",
+        type="invalid_request_error",
+        param="content-type",
+        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+    )
+
+
+async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any JSON value
+    """The parsed body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.json()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
+async def read_json_route_body(request: Request) -> bytes:
+    """The raw body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.body()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
 
 
 def is_json_content_type(content_type: str) -> bool:
@@ -235,7 +366,7 @@ _INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJS
 
 
 def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
-    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    """``meteorjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
     after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
     mask: Final = body.translate(_NUMBER_MASK)
     if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
@@ -244,8 +375,8 @@ def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
 
 
 def _decode_json_object(body: bytes) -> Mapping[str, object]:
-    """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
-    decoded: Final = _JSON_REQUEST_BODY.validate_python(orjson.loads(body))
+    """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
     if not _may_hold_an_integer_orjson_rounds(body):
         return decoded
     try:
@@ -258,12 +389,13 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_decode_json_object(body))
-    except (orjson.JSONDecodeError, ValidationError):
+    except (meteorjson.JSONDecodeError, ValidationError):
         pass
     return {}
 
 
 _BODY_SENT_SCOPE_KEY: Final = "litellm_request_sent_body"
+_RAW_BODY_SCOPE_KEY: Final = "litellm_request_raw_body"
 
 
 def _declared_content_length(headers: Mapping[str, str]) -> int | None:
@@ -299,8 +431,20 @@ def _mark_body_received(byte_count: int | None) -> None:
 async def _receive_body(request: Request) -> bytes:
     body: Final = await request.body()
     _record_body_sent(request, len(body) > 0)
+    if hasattr(request, "scope"):
+        request.scope[_RAW_BODY_SCOPE_KEY] = body  # rebind-ok: the ASGI scope is per-request shared state
     _mark_body_received(len(body))
     return body
+
+
+def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
+    raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    try:
+        return _decode_json_object(raw)
+    except (ValueError, ValidationError):
+        return None
 
 
 def route_takes_form_json_part(route: str) -> bool:
@@ -329,6 +473,30 @@ def parse_form_metadata(raw_metadata: str) -> object:
             code=status.HTTP_400_BAD_REQUEST,
         ) from e
     return parsed
+
+
+def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
+    try:
+        return _FORM_FALLBACK_LIST.validate_json(raw_fallbacks)
+    except ValidationError:
+        return raw_fallbacks
+
+
+def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
+        for field, value in form.items()
+    }
+
+
+def _parse_form_field(field: str, value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if field == "metadata":
+        return parse_form_metadata(value)
+    if field in _FORM_FALLBACK_FIELDS:
+        return parse_form_fallbacks(value)
+    return value
 
 
 def _reraise_request_size_error(error: Exception) -> None:
@@ -401,12 +569,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
             form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
-            raw_metadata: Final = form_body.get("metadata")
-            parsed_body = (
-                {**form_body, "metadata": parse_form_metadata(raw_metadata)}
-                if isinstance(raw_metadata, str)
-                else form_body
-            )
+            parsed_body = {field: _parse_form_field(field, value) for field, value in form_body.items()}
         else:
             # Read the request body
             body: Final = await _receive_body(request)
@@ -417,7 +580,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             else:
                 try:
                     parsed_body = dict(_decode_json_object(body))
-                except orjson.JSONDecodeError as e:
+                except meteorjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
                     # Above the configured size, skip the repair and raise the 400 now.
@@ -487,7 +650,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             param="request_body",
             code=status.HTTP_400_BAD_REQUEST,
         ) from e
-    except (json.JSONDecodeError, orjson.JSONDecodeError, ProxyException) as e:
+    except (json.JSONDecodeError, meteorjson.JSONDecodeError, ProxyException) as e:
         # Re-raise ProxyException as-is
         verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
         raise
@@ -628,13 +791,13 @@ def rewrite_request_model(
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
     try:
-        request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
-    except orjson.JSONEncodeError:
+        request._body = meteorjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except meteorjson.JSONEncodeError:
         exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: orjson cannot encode this body
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: meteorjson cannot encode this body
 
 
-def safe_get_request_headers(request: Request | None) -> dict:
+def safe_get_request_headers(request: Request | None) -> dict[str, str]:
     """
     [Non-Blocking] Safely get the request headers.
     Caches the result on request.state to avoid re-creating dict(request.headers) per call.

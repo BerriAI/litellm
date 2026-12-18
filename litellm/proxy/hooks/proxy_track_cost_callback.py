@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -21,8 +22,10 @@ from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
@@ -37,6 +40,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     UsageObservation,
 )
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -93,6 +97,8 @@ from litellm.proxy.utils import (
     GUARDRAIL_ENDPOINT_FAILURE_KEY,
     REJECTED_BEFORE_REQUEST_SETUP,
     REJECTED_BEFORE_REQUEST_SETUP_KEY,
+    STREAM_SUCCESS_BILLS_THE_FAILURE,
+    STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
@@ -217,7 +223,7 @@ def _proxy_stamped_used_client_oauth_token(
     return stamped if isinstance(stamped, bool) else None
 
 
-_PROXY_STAMPED_REQUEST_FIELDS: Final = ("requester_ip_address", "user_agent")
+_PROXY_STAMPED_REQUEST_FIELDS: Final = ("requester_ip_address", "user_agent", "session_id")
 
 
 def _proxy_stamped_request_fields(
@@ -528,6 +534,8 @@ def tracks_failure_spend(
     # The endpoint already wrote its own failure row.
     if request_fields.get(FAILURE_ROW_ALREADY_WRITTEN_KEY) is FAILURE_ROW_ALREADY_WRITTEN:
         return False
+    if request_fields.get(STREAM_SUCCESS_BILLS_THE_FAILURE_KEY) is STREAM_SUCCESS_BILLS_THE_FAILURE:
+        return False
     # Error rows are off and the failure billed nothing.
     if (
         ProxyDBLogger._should_track_errors_in_db() is False  # pyright: ignore[reportPrivateUsage]  # the failure writer's own setting read
@@ -546,22 +554,12 @@ def tracks_failure_spend(
     )
 
 
-def _trusted_actor_chain_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
-    from litellm.types.proxy.agent_identity import ManagedAgentContext
-
-    managed: Final[object] = getattr(user_api_key_dict, "managed_agent_context", None)
-    return (
-        {"agent_actor_chain": ",".join(managed.actor_chain)}
-        if isinstance(managed, ManagedAgentContext) and managed.actor_chain
-        else {}
-    )
-
-
 def _apply_failure_metadata(target: object, updates: Mapping[str, object]) -> None:
     if not isinstance(target, dict):
         return
     fields: Final = cast(dict[object, object], target)  # cast-ok: isinstance(target, dict) verified immediately above
-    fields.pop("agent_actor_chain", None)
+    for key in PROXY_STAMPED_AGENT_METADATA_KEYS:
+        fields.pop(key, None)
     fields.update(updates)
 
 
@@ -575,7 +573,7 @@ def _failure_metadata(
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
-        **_trusted_actor_chain_fields(user_api_key_dict),
+        **LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict),
         "status": "failure",
         "error_information": {
             key: value
@@ -590,7 +588,11 @@ def _failure_spend_request(
 ) -> Mapping[str, object]:
     litellm_metadata: Final = _str_keyed_fields(request_data.get("litellm_metadata"))
     stamped: Final = {
-        **{k: v for k, v in _str_keyed_fields(request_data.get("metadata")).items() if k != "agent_actor_chain"},
+        **{
+            k: v
+            for k, v in _str_keyed_fields(request_data.get("metadata")).items()
+            if k not in PROXY_STAMPED_AGENT_METADATA_KEYS
+        },
         **_routed_metadata_fallback(request_data),
         **_proxy_stamped_request_fields(request_data, request_route),
         **metadata,
@@ -646,29 +648,118 @@ def failure_spend_start_time(request_data: Mapping[str, object]) -> datetime:
     return getattr(request_data.get("litellm_logging_obj"), "start_time", None) or datetime.now()
 
 
+def _priced_failure_spend_rows(
+    request_data: Mapping[str, object],
+    original_exception: Exception,
+    user_api_key_dict: UserAPIKeyAuth,
+    traceback_str: str | None,
+) -> tuple[tuple[float, Mapping[str, object]], ...]:
+    built: Final = _failure_spend_request(
+        request_data,
+        _failure_metadata(user_api_key_dict, original_exception, traceback_str),
+        user_api_key_dict.request_route,
+    )
+    return _failure_spend_rows(
+        built,
+        failure_row_response_cost(request_data),
+        _failure_snapshot_with_guardrails_recorded_after_it(
+            built.get("standard_logging_object"),
+            _str_keyed_fields(built.get("metadata")).get("standard_logging_guardrail_information"),
+        ),
+        _proxy_deployment,
+    )
+
+
 def failure_spend_rows(
     request_data: Mapping[str, object],
     original_exception: Exception,
     user_api_key_dict: UserAPIKeyAuth,
     traceback_str: str | None,
 ) -> tuple[Mapping[str, object], ...]:
-    built: Final = _failure_spend_request(
-        request_data,
-        _failure_metadata(user_api_key_dict, original_exception, traceback_str),
-        user_api_key_dict.request_route,
-    )
     return tuple(
-        row
-        for _, row in _failure_spend_rows(
-            built,
-            failure_row_response_cost(request_data),
-            _failure_snapshot_with_guardrails_recorded_after_it(
-                built.get("standard_logging_object"),
-                _str_keyed_fields(built.get("metadata")).get("standard_logging_guardrail_information"),
-            ),
-            _proxy_deployment,
-        )
+        row for _, row in _priced_failure_spend_rows(request_data, original_exception, user_api_key_dict, traceback_str)
     )
+
+
+def failure_row_served_model_id(row: Mapping[str, object]) -> object:
+    metadata: Final = _str_keyed_fields(_str_keyed_fields(row.get("litellm_params")).get("metadata"))
+    return _str_keyed_fields(metadata.get("model_info")).get("id") or _str_keyed_fields(
+        row.get("standard_logging_object")
+    ).get("model_id")
+
+
+@dataclass(frozen=True, slots=True)
+class ChargedFailureRow:
+    cost: float
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    served_model_id: str | None
+    service_tier: str | None
+    logged: Mapping[str, object]
+
+
+def _logged_token_count(value: object) -> int:
+    return int(value) if isinstance(value, int | float) else 0
+
+
+def _billed_service_tier(served: str | None, logged: Mapping[str, object]) -> str | None:
+    return served or normalize_requested_service_tier(
+        _str_keyed_fields(logged.get("model_parameters")).get("service_tier")
+    )
+
+
+def _logged_served_service_tier(logged: Mapping[str, object]) -> str | None:
+    usage_tier: Final = _str_keyed_fields(_str_keyed_fields(logged.get("metadata")).get("usage_object")).get(
+        "service_tier"
+    )
+    return served_service_tier(logged.get("response"), None) or (
+        usage_tier if isinstance(usage_tier, str) and usage_tier else None
+    )
+
+
+def _charged_failure_row(cost: float, row: Mapping[str, object]) -> ChargedFailureRow:
+    logged: Final = _str_keyed_fields(row.get("standard_logging_object"))
+    served: Final = failure_row_served_model_id(row)
+    served_model_id: Final = served if isinstance(served, str) else None
+    usage: Final = row.get("combined_usage_object")
+    if isinstance(usage, litellm.Usage):
+        return ChargedFailureRow(
+            cost,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            served_model_id,
+            _billed_service_tier(served_service_tier(None, usage), logged),
+            logged,
+        )
+    return ChargedFailureRow(
+        cost,
+        _logged_token_count(logged.get("prompt_tokens")),
+        _logged_token_count(logged.get("completion_tokens")),
+        _logged_token_count(logged.get("total_tokens")),
+        served_model_id,
+        _billed_service_tier(_logged_served_service_tier(logged), logged),
+        logged,
+    )
+
+
+def charged_failure_rows(
+    request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
+) -> tuple[ChargedFailureRow, ...]:
+    logged: Final = _str_keyed_fields(request_data.get("standard_logging_object"))
+    if logged.get("status") == "success":
+        return ()
+    if not _failure_billed_the_provider(request_data) or not tracks_failure_spend(
+        request_data, original_exception, user_api_key_dict, logged.get("cost_finalized") is True
+    ):
+        return ()
+    unshared_request: Final = {**request_data, "metadata": dict(_str_keyed_fields(request_data.get("metadata")))}
+    surcharged: Final = tuple(
+        _failure_row_with_customer_surcharge(cost, row)
+        for cost, row in _priced_failure_spend_rows(unshared_request, original_exception, user_api_key_dict, None)
+    )
+    return tuple(_charged_failure_row(cost, row) for cost, row in surcharged if cost > 0)
 
 
 class _ProxyDBLogger(CustomLogger):
@@ -764,7 +855,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         _metadata["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         _metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
-        _metadata.update(_trusted_actor_chain_fields(user_api_key_dict))
+        _metadata.update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))
         _metadata["status"] = "failure"
         _error_information = StandardLoggingPayloadSetup.get_error_information(
             original_exception=original_exception,

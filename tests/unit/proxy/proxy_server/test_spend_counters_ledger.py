@@ -63,7 +63,7 @@ class _EmptyUserCache:
 
 
 def _reads_on_the_wire(redis: RespRedis) -> list[int]:
-    commands: Final = [command[0].upper() for command in redis.commands if command[0].upper() != "CLIENT"]
+    commands: Final = [command[0].upper() for command in redis.commands]
     return [position for position, name in enumerate(commands) if name == "MGET"]
 
 
@@ -289,7 +289,7 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
         memory: Final = store.snapshot()
 
     assert [
-        command[0] for command in redis.commands if command[0] not in ("CLIENT", "INCRBYFLOAT", "EXPIRE", "DEL")
+        command[0] for command in redis.commands if command[0] not in ("INCRBYFLOAT", "EXPIRE", "DEL")
     ] == ["MGET"], "only the warm-check read runs besides the failed pipeline and the invalidation"
     assert redis.deleted() == set(_PENDING_SPEND_COUNTER_KEYS)
     assert redis.values == {}

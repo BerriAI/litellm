@@ -55,6 +55,119 @@ from litellm.types.router import RetryPolicy
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDeltaToolCall, ModelResponseStream
 
 
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    ("request_input", "missing_role", "expected_roles"),
+    [
+        pytest.param([{"content": "hello"}], "input[0].role", (), id="implicit_message_without_role"),
+        pytest.param(
+            [{"role": "user", "content": "hello"}, {"type": "message", "content": "again"}],
+            "input[1].role",
+            (),
+            id="explicit_message_without_role",
+        ),
+        pytest.param([{"role": None, "content": "hello"}], "input[0].role", (), id="null_role"),
+        pytest.param([{"role": "", "content": "hello"}], "input[0].role", (), id="empty_role"),
+        pytest.param([{"type": None, "content": "hello"}], "input[0].role", (), id="null_type_without_role"),
+        pytest.param({"content": "hello"}, "input.role", (), id="single_message_without_role"),
+        pytest.param({"role": "user", "content": "hello"}, None, ("user",), id="single_message_with_role"),
+        pytest.param("hello", None, ("user",), id="string"),
+        pytest.param(
+            [{"role": "user", "content": "hello"}, {"id": "msg_earlier"}], None, ("user",), id="item_reference"
+        ),
+        pytest.param(
+            [{"type": "message", "role": "system", "content": "hello"}], None, ("system",), id="explicit_role"
+        ),
+        pytest.param([{"role": "user", "content": "hello"}], None, ("user",), id="implicit_type_with_role"),
+        pytest.param(
+            [
+                {"role": "user", "content": "hello"},
+                {"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+            ],
+            None,
+            ("user", "assistant", "tool"),
+            id="tool_result",
+        ),
+    ],
+)
+async def test_responses_chat_bridge_requires_roles_only_for_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    asynchronous: bool,
+    stream: bool,
+    request_input: str | Mapping[str, object] | Sequence[Mapping[str, object]],
+    missing_role: str | None,
+    expected_roles: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "http://provider.example/v1"
+    content: Final = "Provider reply"
+    base: Final = {"id": "chatcmpl-role", "created": 1, "model": "chat-model"}
+    usage: Final = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    if stream:
+        sse_base: Final = {**base, "object": "chat.completion.chunk"}
+        frames: Final = (
+            {
+                **sse_base,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+            },
+            {**sse_base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {**sse_base, "choices": [], "usage": usage},
+        )
+        provider_reply: Final = httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+        )
+    else:
+        provider_reply = httpx.Response(
+            200,
+            json={
+                **base,
+                "object": "chat.completion",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
+                "usage": usage,
+            },
+        )
+    upstream: Final = respx_mock.post(api_base + "/chat/completions").mock(return_value=provider_reply)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": request_input,
+        "stream": stream,
+    }
+
+    if missing_role is not None:
+        with pytest.raises(litellm.BadRequestError) as refused:
+            await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+        assert (refused.value.status_code, refused.value.type, refused.value.param, refused.value.code) == (
+            400,
+            "invalid_request_error",
+            missing_role,
+            "invalid_value",
+        )
+        assert upstream.call_count == 0
+        return
+
+    result: Final = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+    assert upstream.call_count == 1
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert tuple(message["role"] for message in sent["messages"]) == expected_roles
+    if stream:
+        events: Final = [event async for event in result] if asynchronous else list(result)
+        assert "".join(event.delta for event in events if event.type == "response.output_text.delta") == content
+    else:
+        assert result.model_dump()["output"][0]["content"][0]["text"] == content
+
+
 _UPSTREAM_PARAM_CASES: Final = [
     pytest.param("max_tokens", "max_output_tokens", id="renamed_by_the_bridge"),
     pytest.param("max_completion_tokens", "max_output_tokens", id="renamed_twice"),
@@ -158,7 +271,9 @@ def test_bridged_turn_names_no_responses_field_the_caller_did_not_send(
     "responses_api_request, upstream_param, relayed_param",
     [
         pytest.param({"instructions": "Answer in one word"}, "messages.[0].content", "instructions", id="instructions"),
-        pytest.param({"instructions": "Answer in one word"}, "messages.[1].role", "input", id="input_after_instructions"),
+        pytest.param(
+            {"instructions": "Answer in one word"}, "messages.[1].role", "input", id="input_after_instructions"
+        ),
     ],
 )
 def test_bridged_turn_names_a_message_path_by_the_request_field_the_message_came_from(
@@ -484,7 +599,9 @@ async def test_bridged_turn_forwards_a_client_field_named_like_a_bridge_keyword_
     response: Final = (
         await litellm.aresponses(**request, client=async_client)
         if asynchronous
-        else litellm.responses(**request, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(provider))))
+        else litellm.responses(
+            **request, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(provider)))
+        )
     )
 
     assert provider.request_body is not None, "the bridged turn never reached the provider"
@@ -646,7 +763,6 @@ async def test_bridged_follow_up_without_a_replayable_previous_turn_is_refused_b
     assert "`store_prompts_in_spend_logs: true`" in refused.value.message
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("previous_response_id", [123, [_TURN_ONE_ID]], ids=["int", "list"])
@@ -660,6 +776,7 @@ async def test_a_non_string_previous_response_id_is_a_400_before_the_provider_ca
 
     assert provider.request_body is None, "the follow-up reached the provider with an id it cannot look up"
     assert (refused.value.status_code, refused.value.param) == (400, "previous_response_id")
+
 
 @pytest.mark.asyncio
 async def test_refused_follow_ups_do_not_count_toward_the_deployments_failure_rate():
@@ -1094,7 +1211,9 @@ async def test_bridged_turn_logs_the_full_name_of_a_namespace_member_sent_under_
 
     with (
         patch("litellm.completion", fake_completion),  # test-quality-ok: no DI seam; the file stubs this same boundary
-        patch("litellm.acompletion", fake_acompletion),  # test-quality-ok: no DI seam; the file stubs this same boundary
+        patch(
+            "litellm.acompletion", fake_acompletion
+        ),  # test-quality-ok: no DI seam; the file stubs this same boundary
         pytest.raises(_StopForwarding),
     ):
         await forward()
@@ -1294,7 +1413,9 @@ def test_per_chunk_hooks_of_a_sync_bridged_stream_see_the_full_name_of_a_namespa
         tools=[namespace],
         stream=True,
         api_key="sk-ant-fake",
-        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_anthropic_streams_a_call_to_the_first_tool))),
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(_anthropic_streams_a_call_to_the_first_tool))
+        ),
     )
     events: Final = tuple(stream)
 
@@ -1443,9 +1564,7 @@ async def test_a_compaction_trigger_after_a_stored_turn_asks_for_the_summary_aft
         )
 
     assert provider.request_body is not None, "the bridged turn never reached the provider"
-    assert [
-        (message["role"], json.dumps(message["content"])) for message in provider.request_body["messages"]
-    ] == [
+    assert [(message["role"], json.dumps(message["content"])) for message in provider.request_body["messages"]] == [
         ("user", json.dumps([{"type": "text", "text": "My favorite number is 7."}])),
         ("assistant", json.dumps([{"type": "text", "text": "Noted."}])),
         ("user", json.dumps([{"type": "text", "text": SUMMARY_PROMPT}])),

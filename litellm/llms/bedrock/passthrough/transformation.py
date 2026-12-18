@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm._logging import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.passthrough.transformation import (
     BasePassthroughConfig,
@@ -47,6 +48,8 @@ from ..common_utils import (
     BedrockEventStreamDecoderBase,
     BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     served_service_tier,
     strip_bedrock_routing_prefix,
 )
@@ -620,6 +623,16 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
     def logged_request(self, endpoint: str, request_data: Mapping[str, object]) -> LoggedPassthroughRequest | None:
         return _logged_request(endpoint, request_data)
 
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return bedrock_price_region(
+            "converse" if _bedrock_endpoint_action(endpoint) in _BEDROCK_CONVERSE_ACTIONS else "invoke",
+            model,
+            api_base or bedrock_runtime_endpoint(litellm_params),
+            litellm_params,
+        )
+
     def _encode_model_id_for_endpoint(self, model_id: str) -> str:
         """
         Encode model_id (especially ARNs) for use in Bedrock endpoints.
@@ -667,7 +680,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         aws_region_name: Final = self._get_aws_region_name(
             optional_params=optional_params,
             model=model,
-            model_id=model_id,
+            model_id=model_id if isinstance(model_id, str) and contains_bedrock_arn(model_id) else None,
         )
 
         aws_bedrock_runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")

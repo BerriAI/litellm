@@ -1,7 +1,14 @@
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
+import asyncio
+import math
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
 
+import anyio
 import httpx
+
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 
 
 @runtime_checkable
@@ -24,6 +31,107 @@ def close_if_supported(stream: object) -> None:
         stream.close()
 
 
+def close_async_stream(close: Callable[[], Coroutine[object, object, None]]) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(close())
+    else:
+        _ = release_in_background(close())
+
+
+def _completed_cleanly(task: asyncio.Task[None] | None) -> bool:
+    if task is None or not task.done():
+        return False
+    return not task.cancelled() and task.exception() is None
+
+
+class AsyncStreamCloser:
+    def __init__(self) -> None:
+        self._closing: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def aclose(self, close: Callable[[], Coroutine[object, object, None]]) -> None:
+        if self._closed:
+            return
+        existing: Final = self._closing
+        if _completed_cleanly(existing):
+            self._closed = True
+            self._closing = None
+            return
+        closing: Final = existing if existing is not None else release_in_background(close())
+        self._closing = closing
+        await asyncio.shield(closing)
+        self._closed = True
+        self._closing = None
+
+
+class SyncStreamCleanup:
+    _on_close: Callable[[], None] | None = None
+    _on_aclose: Callable[[], Awaitable[None]] | None = None
+
+    def set_sync_close_callback(
+        self, callback: Callable[[], None], *, async_callback: Callable[[], Awaitable[None]] | None = None
+    ) -> None:
+        self._on_close = callback
+        self._on_aclose = async_callback
+
+    def close(self) -> None:
+        callback: Final = self._on_close
+        self._on_close = None
+        if callback is not None:
+            callback()
+
+    async def aclose(self) -> None:
+        if self._on_aclose is None:
+            self.close()
+        else:
+            self._on_close = None
+            await self._on_aclose()
+
+    @contextmanager
+    def close_on_iteration_end(self, close: Callable[[], None]) -> Generator[None, None, None]:
+        try:
+            yield
+        except BaseException:
+            if self._on_close is not None:
+                with suppress(BaseException):
+                    close()
+            raise
+
+
+class AsyncStreamCleanup:
+    _on_aclose: Callable[[], Awaitable[None]] | None = None
+
+    def set_async_stream_close_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        self._on_aclose = callback
+
+    @property
+    def has_callback(self) -> bool:
+        return self._on_aclose is not None
+
+    async def aclose(self) -> None:
+        callback: Final = self._on_aclose
+        self._on_aclose = None
+        if callback is not None:
+            await callback()
+
+    @asynccontextmanager
+    async def close_on_iteration_end(
+        self, close: Callable[[], Awaitable[None]], *, on_cancel: Callable[[], None] | None = None
+    ) -> AsyncGenerator[None, None]:
+        try:
+            yield
+        except BaseException as error:
+            if self._on_aclose is not None:
+                with anyio.CancelScope(shield=True), suppress(BaseException):
+                    if on_cancel is not None and isinstance(error, asyncio.CancelledError):
+                        on_cancel()
+                    else:
+                        await close()
+            raise
+
+
 async def _yield_then_close(chunks: AsyncIterator[bytes], response: httpx.Response) -> AsyncGenerator[bytes, None]:
     try:
         async for chunk in chunks:
@@ -34,6 +142,29 @@ async def _yield_then_close(chunks: AsyncIterator[bytes], response: httpx.Respon
 
 def aiter_bytes_then_close(response: httpx.Response, *, chunk_size: int | None = None) -> AsyncGenerator[bytes, None]:
     return _yield_then_close(response.aiter_bytes(chunk_size=chunk_size), response)
+
+
+_FIRST_OUTPUT_READ: Final[ContextVar[anyio.CancelScope | None]] = ContextVar("first_output_read", default=None)
+
+
+@contextmanager
+def first_output_read(scope: anyio.CancelScope) -> Generator[None, None, None]:
+    token: Final = _FIRST_OUTPUT_READ.set(scope)
+    try:
+        yield
+    finally:
+        _FIRST_OUTPUT_READ.reset(token)
+
+
+def cut_at_first_output_deadline() -> bool:
+    scope: Final = _FIRST_OUTPUT_READ.get()
+    return scope is not None and scope.cancel_called
+
+
+def first_output_arrived() -> None:
+    scope: Final = _FIRST_OUTPUT_READ.get()
+    if scope is not None and not scope.cancel_called:
+        scope.deadline = math.inf
 
 
 def _yield_then_close_sync(chunks: Iterator[bytes], response: httpx.Response) -> Generator[bytes, None, None]:

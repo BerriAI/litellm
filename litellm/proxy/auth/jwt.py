@@ -82,9 +82,17 @@ def _raise_if_denied(outcome: RustAuthOutcome) -> None:
         auth_denial.raise_denial(outcome)
 
 
-async def verify(settings: RustAuthSettings, token: str) -> dict[str, object]:
+async def verify(settings: RustAuthSettings, token: str, *, audience: Sequence[str] | None = None) -> dict[str, object]:
     """`auth_jwt`: the verified claims, or the proxy's error for a token it refuses."""
-    outcome: Final = await _drive(RustAuth.verify_jwt(token, time.time(), settings), token)
+    outcome: Final = await _drive(
+        RustAuth.verify_jwt(
+            token,
+            time.time(),
+            settings,
+            audience=None if audience is None else list(audience),
+        ),
+        token,
+    )
     _raise_if_denied(outcome)
     verified: Final = outcome.claims
     if verified is None:
@@ -125,6 +133,7 @@ async def authorize(
     headers: Mapping[str, str] | None = None,
     model: str | None = None,
     provisioning: bool,
+    audience: Sequence[str] | None = None,
 ) -> JWTAuthBuilderResult:
     """`JWTAuthManager.authorize_jwt`; `provisioning` is what `auth_builder` passes."""
     outcome: Final = await _drive(
@@ -132,6 +141,7 @@ async def authorize(
             core.request(token, route, request_method, headers=headers, model=model),
             settings,
             provisioning=provisioning,
+            audience=None if audience is None else list(audience),
         ),
         token,
         route,

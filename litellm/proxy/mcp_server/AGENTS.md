@@ -45,6 +45,7 @@ litellm/proxy/mcp_server/
   elicitation_handler.py     # MCP elicitation relay flow
   semantic_tool_filter.py    # semantic filtering of available MCP tools
   tool_search.py             # opt-in virtual tools (mcp_tool_search + mcp_tool_call) for large catalogs
+  artifact_tools.py          # gateway-native tools that publish, list and delete artifact pages (litellm/proxy/artifacts)
   guardrail_translation/
     handler.py               # MCP guardrail result translation
   sse_transport.py           # SSE transport implementation

@@ -63,7 +63,7 @@ To qualify for a bounty, reports must include clear reproduction steps, a reprod
 
 ### Release Signing
 
-Every release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/overview/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
+Every release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
 
 ```bash
 cosign verify \

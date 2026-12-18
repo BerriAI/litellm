@@ -42,6 +42,7 @@ from litellm.constants import BATCH_TPD_DESCRIPTOR_SUFFIX, BATCH_TPD_WINDOW_SECO
 from litellm.exceptions import RateLimitErrorCategory
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.token_counter import batch_entry_contains_input_audio_content_blocks
 from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
@@ -147,6 +148,16 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
 
 
 IncrementAmounts: TypeAlias = dict[Literal["requests", "tokens"], int]
+
+
+def _floor_audio_row_tokens(counted: int, entry: Mapping[str, object], raw_line: bytes) -> int:
+    """
+    Keep the size-based estimate an ``input_audio`` row reserved before token_counter could count the block
+    (#38459), since the counter prices audio at a default rate the row's model may exceed.
+    """
+    if batch_entry_contains_input_audio_content_blocks(entry):
+        return max(counted, estimate_batch_entry_tokens(raw_line))
+    return counted
 
 
 class BatchFileUsage(LiteLLMBaseModel):
@@ -1244,10 +1255,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     continue
 
                 try:
-                    if count_row is None or (counted := count_row(decoded_json_object(entry))) is None:
+                    row: Mapping[str, object] = decoded_json_object(entry)
+                    if count_row is None or (counted := count_row(row)) is None:
                         entry_total_tokens = estimate_batch_entry_tokens(raw_line)
                     else:
-                        entry_total_tokens = counted
+                        entry_total_tokens = _floor_audio_row_tokens(counted, row, raw_line)
                 except Exception:
                     entry_total_tokens = estimate_batch_entry_tokens(raw_line)
                 total_tokens += entry_total_tokens

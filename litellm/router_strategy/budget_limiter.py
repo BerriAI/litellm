@@ -22,8 +22,8 @@ import asyncio
 import builtins
 import logging
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from datetime import datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
 from typing import Any, Final, Protocol
@@ -34,7 +34,12 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
-from litellm.caching.redis_cache import RedisCache, RedisPipelineIncrementOperation, log_redis_failure
+from litellm.caching.redis_cache import (
+    RedisCache,
+    RedisCircuitBreakerOpenError,
+    RedisPipelineIncrementOperation,
+    log_redis_failure,
+)
 from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.batch_utils import (
     ChargeOnceJob,
@@ -175,6 +180,7 @@ class RouterBudgetLimiting(CustomLogger):
         self._detached_increment_operations: tuple[RedisPipelineIncrementOperation, ...] | None = None
         self._sync_task: asyncio.Task[None] = asyncio.create_task(self.periodic_sync_in_memory_spend_with_redis())
         self._retired = False
+        self._provider_windows_to_reopen: frozenset[str] = frozenset()
         self._flush_after_retire: asyncio.Task[None] | None = None
         self.provider_budget_config: GenericBudgetConfigType | None = provider_budget_config
         self.deployment_budget_config: Mapping[object, GenericBudgetInfo] | None = None
@@ -677,6 +683,7 @@ class RouterBudgetLimiting(CustomLogger):
                 )
             return
 
+        await self._reopen_provider_budget(start_time_key)
         budget_start: Final = await self._get_or_set_budget_start_time(
             start_time_key=start_time_key,
             current_time=current_time,
@@ -911,7 +918,7 @@ class RouterBudgetLimiting(CustomLogger):
         if ttl_seconds is None:
             return None
 
-        return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
+        return datetime.fromtimestamp(self._clock() + ttl_seconds, tz=timezone.utc).isoformat()
 
     async def _init_provider_budget_in_cache(self, provider: str, budget_config: GenericBudgetInfo):
         """
@@ -987,6 +994,47 @@ class RouterBudgetLimiting(CustomLogger):
                 )
 
             verbose_router_logger.debug("Initalized Provider budget config: %s", self.provider_budget_config)
+
+    def reopen_provider_budgets_from_shared_cache(self) -> None:
+        """
+        Called once Redis is attached to `dual_cache`. A window opened in memory before then would hide the
+        one the other workers share, so drop it and read or open the shared one. A provider whose window
+        cannot be read yet is tried again before its next charge.
+        """
+        self._provider_windows_to_reopen = frozenset(
+            f"provider_budget_start_time:{provider}" for provider in self.provider_budget_config or ()
+        )
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for start_time_key in self._provider_windows_to_reopen:
+            loop.create_task(self._reopen_provider_budget(start_time_key))
+
+    @with_service_target("router_budgets")
+    async def _reopen_provider_budget(self, start_time_key: str) -> None:
+        redis_cache: Final = self.dual_cache.redis_cache
+        if start_time_key not in self._provider_windows_to_reopen or redis_cache is None:
+            return
+        from redis.exceptions import RedisError
+
+        provider: Final = start_time_key.removeprefix("provider_budget_start_time:")
+        try:
+            await redis_cache.async_get_cache(start_time_key, raise_on_error=True)
+        except (RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError, ValueError, SyntaxError) as e:
+            # An unreadable Redis is not an empty one: keep the local window rather than open a new shared one.
+            verbose_router_logger.warning("Provider budget window for %s not read from Redis: %s", provider, e)
+            return
+        budget_config: Final = self._get_budget_config_for_provider(provider)
+        if start_time_key not in self._provider_windows_to_reopen or budget_config is None:
+            return
+        self._provider_windows_to_reopen = self._provider_windows_to_reopen - {start_time_key}
+        await self._open_shared_provider_window(provider, budget_config)
+
+    def _open_shared_provider_window(self, provider: str, budget_config: GenericBudgetInfo) -> Awaitable[None]:
+        self.dual_cache.in_memory_cache.delete_cache(f"provider_budget_start_time:{provider}")
+        self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{budget_config.budget_duration}")
+        return self._init_provider_budget_in_cache(provider=provider, budget_config=budget_config)
 
     def _init_deployment_budgets(
         self,
