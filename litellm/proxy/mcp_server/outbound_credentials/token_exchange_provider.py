@@ -64,6 +64,9 @@ def _oauth_error_fields(response: httpx.Response) -> tuple[str | None, str | Non
 async def _post_exchange_endpoint(
     url: str, form: dict[str, str], client_auth_headers: dict[str, str]
 ) -> dict[str, object] | None:
+    from litellm.litellm_core_utils.url_utils import (  # noqa: PLC0415
+        async_validate_outbound_url,
+    )
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
     )
@@ -75,8 +78,11 @@ async def _post_exchange_endpoint(
     # other failure is a miss (-> None -> upstream_unavailable -> 503), matching v1's fail-closed.
     headers: Final = {"Accept": "application/json", **client_auth_headers}
     try:
+        await async_validate_outbound_url(url)
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore
-        response: Final = await client.post(url, headers=headers, data=form)  # pyright: ignore
+        response: Final = await client.post(  # pyright: ignore
+            url, headers=headers, data=form, follow_redirects=False
+        )
         response.raise_for_status()  # pyright: ignore
         parsed: Final[object] = response.json()  # pyright: ignore
     except httpx.HTTPStatusError as status_err:

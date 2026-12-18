@@ -51,6 +51,8 @@ from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
+OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
+
 
 def generate_mock_mcp_server_db_record(
     server_id: Optional[str] = None,
@@ -3579,13 +3581,15 @@ class TestTemporaryMCPSessionEndpoints:
                 "client_id": "shared-gateway-client",
                 "client_secret": "shared-secret",
                 "token_endpoint_auth_method": "client_secret_basic",
-                "token_url": "https://provider.example/oauth/token",
+                "token_url": f"{OAUTH_TEST_ORIGIN}/oauth/token",
             }
         )
         admin_auth: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
-        fake_http_response: Final = MagicMock()
-        fake_http_response.json.return_value = {"access_token": "tok", "token_type": "Bearer"}
-        fake_http_response.raise_for_status = MagicMock()
+        fake_http_response: Final = httpx.Response(
+            200,
+            json={"access_token": "tok", "token_type": "Bearer"},
+            request=httpx.Request("POST", f"{OAUTH_TEST_ORIGIN}/oauth/token"),
+        )
         fake_http_client: Final = MagicMock()
         fake_http_client.post = AsyncMock(return_value=fake_http_response)
         prisma_client: Final = MagicMock()
@@ -3593,7 +3597,7 @@ class TestTemporaryMCPSessionEndpoints:
         mock_update_server: Final = AsyncMock()
 
         with (
-            patch("litellm.proxy.proxy_server.master_key", "sk-lit4581-test-master-key"),
+            patch("litellm.proxy.proxy_server.master_key", "fake-master-key"),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints._oauth_server_operation",
                 return_value=nullcontext(server),
@@ -12056,9 +12060,9 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
         transport=MCPTransport.http,
         auth_type=MCPAuth.true_passthrough,
         dcr_bridge=True,
-        authorization_url="https://provider.example/authorize",
-        token_url="https://provider.example/token",
-        registration_url="https://provider.example/register",
+        authorization_url=f"{OAUTH_TEST_ORIGIN}/authorize",
+        token_url=f"{OAUTH_TEST_ORIGIN}/token",
+        registration_url=f"{OAUTH_TEST_ORIGIN}/register",
     )
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     mgmt_endpoints._cache_temporary_mcp_server(server, ttl_seconds=60)

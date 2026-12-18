@@ -102,6 +102,9 @@ async def post_client_credentials_grant(
     The httpx edge: litellm's handler raises ``HTTPStatusError`` itself on a 4xx/5xx, and every
     field the caller reads comes out of a validated ``TokenEndpointOutcome``.
     """
+    from litellm.litellm_core_utils.url_utils import (  # noqa: PLC0415  # defer core import to call time
+        async_validate_outbound_url,
+    )
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415  # defer heavy handler import to call time
         get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # handler factory params are coarsely typed
     )
@@ -113,9 +116,10 @@ async def post_client_credentials_grant(
     from litellm.types.llms.custom_http import httpxSpecialProvider  # noqa: PLC0415  # deferred with the handler import
 
     try:
+        await async_validate_outbound_url(url)
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
         response: Final = await client.post(  # pyright: ignore[reportUnknownMemberType]  # handler params are coarsely typed
-            url, headers={"Accept": "application/json", **headers}, data=form
+            url, headers={"Accept": "application/json", **headers}, data=form, follow_redirects=False
         )
     except httpx.HTTPStatusError as status_err:
         status_code: Final = status_err.response.status_code

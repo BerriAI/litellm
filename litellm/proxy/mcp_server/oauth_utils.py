@@ -7,13 +7,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import ip_address
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Final, Literal, NoReturn
 from urllib.parse import ParseResult, parse_qsl, urlencode, urlparse, urlsplit, urlunparse, urlunsplit
 
 from fastapi import HTTPException, Request
 from starlette.types import Scope
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.url_utils import _origin_of, async_validate_outbound_url
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.token_endpoint_auth import (
     TokenEndpointClientAuth,
@@ -27,6 +28,29 @@ from litellm.proxy.middleware.per_request_root_path_middleware import get_reques
 
 if TYPE_CHECKING:
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+
+async def validate_discovered_oauth_endpoint(url: str, approved_origin: tuple[str, str, int] | None) -> None:
+    origin: Final = _origin_of(url)
+    if origin is None or origin != approved_origin:
+        await async_validate_outbound_url(url)
+
+
+async def validate_mcp_oauth_endpoint(
+    url: str, server: "MCPServer | None", kind: Literal["registration", "token"]
+) -> None:
+    if (
+        server is not None
+        and _origin_of(url) is not None
+        and getattr(server, "oauth_endpoints_from_config", False) is True
+    ):
+        configured: Final = (
+            server.configured_registration_url if kind == "registration" else server.configured_token_url
+        )
+        if url == configured:
+            return
+    await validate_discovered_oauth_endpoint(url, getattr(server, "registered_oauth_origin", None))
+
 
 # RFC 6749 §5.1 / OAuth 2.1 draft-15 §4.1.3: token-endpoint responses
 # must not be cached — both success and error bodies may reveal secrets.
