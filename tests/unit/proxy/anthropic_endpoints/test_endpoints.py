@@ -575,9 +575,7 @@ class TestProxyExceptionAnthropicEnvelope:
                 "read_request_body",
                 new=AsyncMock(return_value={"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}]}),
             ),
-            patch.object(
-                proxy_server, "count_request_tokens", new=AsyncMock(side_effect=unavailable)
-            ),
+            patch.object(proxy_server, "count_request_tokens", new=AsyncMock(side_effect=unavailable)),
         ):
             response: Final = await ep.count_tokens(
                 request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -603,6 +601,21 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
+    def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.proxy._types import ProxyException
+
+        request: Final = MagicMock(headers={})
+
+        response: Final = ep._anthropic_error_json_response(
+            ProxyException(message="guardrail rejected", type="guardrail_error", param=None, code=code), request
+        )
+
+        assert response.status_code == 500
+        assert json.loads(response.body)["error"]["type"] == "api_error"
+
     @staticmethod
     def _call_id_error_response(general_settings, provider_specific_fields=None):
         import litellm.proxy.anthropic_endpoints.endpoints as ep
@@ -873,11 +886,11 @@ class TestErrorLogCarriesCallId:
         assert record.litellm_call_id == call_id
         assert call_id in record.getMessage()
 
-
     @pytest.mark.asyncio
     async def test_count_tokens_answers_only_the_callers_call_id_when_the_raised_error_carries_one(self):
-        import litellm.proxy.anthropic_endpoints.endpoints as ep
         from fastapi import HTTPException
+
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
         from litellm.proxy._types import UserAPIKeyAuth
 
         call_id: Final = "count-tokens-call-7836"
@@ -923,7 +936,9 @@ class TestCountTokensCompactedHistory:
             "messages": [
                 {
                     "role": "assistant",
-                    "content": [{"type": "compaction", "content": summary, "signature": "EqQBCkYIBRgCKkBjZ2xhc3M" * 40}],
+                    "content": [
+                        {"type": "compaction", "content": summary, "signature": "EqQBCkYIBRgCKkBjZ2xhc3M" * 40}
+                    ],
                 },
                 follow_up,
             ],
@@ -937,8 +952,12 @@ class TestCountTokensCompactedHistory:
 
         async def count(body):
             with (
-                patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-                patch.object(proxy_server, "llm_router", None),  # test-quality-ok: module global; with no router the count runs on the local tokenizer, the path that raised
+                patch.object(
+                    ep, "read_request_body", new=AsyncMock(return_value=body)
+                ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+                patch.object(
+                    proxy_server, "llm_router", None
+                ),  # test-quality-ok: module global; with no router the count runs on the local tokenizer, the path that raised
             ):
                 return await ep.count_tokens(
                     request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -948,6 +967,7 @@ class TestCountTokensCompactedHistory:
 
         assert counted["input_tokens"] > 0
         assert counted == await count(as_text)
+
 
 def _claude_router() -> Router:
     return Router(
@@ -989,9 +1009,15 @@ async def test_count_tokens_answers_400_for_malformed_tools_without_counting(mod
     body: Final = {"model": model, "messages": [{"role": "user", "content": "hi"}], "tools": tools}
 
     with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts it is never reached
-        patch.object(proxy_server, "llm_router", new=_claude_router()),  # test-quality-ok: module global imported at call time; no injection seam on this route
+        patch.object(
+            ep, "read_request_body", new=AsyncMock(return_value=body)
+        ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+        patch.object(
+            proxy_server, "count_request_tokens", new=counter
+        ),  # test-quality-ok: module global imported at call time; the test asserts it is never reached
+        patch.object(
+            proxy_server, "llm_router", new=_claude_router()
+        ),  # test-quality-ok: module global imported at call time; no injection seam on this route
     ):
         response: Final = await ep.count_tokens(
             request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -1011,12 +1037,22 @@ async def test_count_tokens_counts_malformed_tool_entries_for_a_model_the_router
     request: Final = MagicMock()
     request.headers = {}
     counter: Final = AsyncMock(return_value=_SEVEN_TOKENS)
-    body: Final = {"model": "team-public-name", "messages": [{"role": "user", "content": "hi"}], "tools": _MALFORMED_TOOL_ENTRY}
+    body: Final = {
+        "model": "team-public-name",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": _MALFORMED_TOOL_ENTRY,
+    }
 
     with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts what it receives
-        patch.object(proxy_server, "llm_router", new=_claude_router()),  # test-quality-ok: module global imported at call time; no injection seam on this route
+        patch.object(
+            ep, "read_request_body", new=AsyncMock(return_value=body)
+        ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+        patch.object(
+            proxy_server, "count_request_tokens", new=counter
+        ),  # test-quality-ok: module global imported at call time; the test asserts what it receives
+        patch.object(
+            proxy_server, "llm_router", new=_claude_router()
+        ),  # test-quality-ok: module global imported at call time; no injection seam on this route
     ):
         response: Final = await ep.count_tokens(
             request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -1050,8 +1086,12 @@ async def test_count_tokens_drops_malformed_tools_when_drop_params_is_set(
     body: Final = {"model": "claude-sonnet", "messages": messages, "tools": 5, **dropping}
 
     with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts what it receives
+        patch.object(
+            ep, "read_request_body", new=AsyncMock(return_value=body)
+        ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+        patch.object(
+            proxy_server, "count_request_tokens", new=counter
+        ),  # test-quality-ok: module global imported at call time; the test asserts what it receives
     ):
         response: Final = await ep.count_tokens(
             request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -1077,10 +1117,18 @@ async def test_count_tokens_keeps_claude_code_malformed_tools_when_operator_sets
     body: Final = {"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5}
 
     with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts it is never reached
-        patch.object(proxy_server, "llm_router", new=_claude_router()),  # test-quality-ok: module global imported at call time; no injection seam on this route
-        patch.object(proxy_server, "proxy_config", new=operator_config),  # test-quality-ok: module global imported at call time; no injection seam on this route
+        patch.object(
+            ep, "read_request_body", new=AsyncMock(return_value=body)
+        ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+        patch.object(
+            proxy_server, "count_request_tokens", new=counter
+        ),  # test-quality-ok: module global imported at call time; the test asserts it is never reached
+        patch.object(
+            proxy_server, "llm_router", new=_claude_router()
+        ),  # test-quality-ok: module global imported at call time; no injection seam on this route
+        patch.object(
+            proxy_server, "proxy_config", new=operator_config
+        ),  # test-quality-ok: module global imported at call time; no injection seam on this route
     ):
         response: Final = await ep.count_tokens(
             request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -1118,9 +1166,15 @@ async def test_count_tokens_drops_malformed_tools_the_counted_deployment_drops_e
     body: Final = {"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "tools": 5}
 
     with (
-        patch.object(ep, "read_request_body", new=AsyncMock(return_value=body)),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
-        patch.object(proxy_server, "count_request_tokens", new=counter),  # test-quality-ok: module global imported at call time; the test asserts what it receives
-        patch.object(proxy_server, "llm_router", new=router),  # test-quality-ok: module global imported at call time; no injection seam on this route
+        patch.object(
+            ep, "read_request_body", new=AsyncMock(return_value=body)
+        ),  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+        patch.object(
+            proxy_server, "count_request_tokens", new=counter
+        ),  # test-quality-ok: module global imported at call time; the test asserts what it receives
+        patch.object(
+            proxy_server, "llm_router", new=router
+        ),  # test-quality-ok: module global imported at call time; no injection seam on this route
     ):
         response: Final = await ep.count_tokens(
             request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
@@ -1309,9 +1363,7 @@ def test_count_tokens_returns_the_context_management_the_provider_applied(monkey
     applied: Final = {"original_input_tokens": 640}
     response: Final = _count_on_claude(
         monkeypatch,
-        lambda request: httpx.Response(
-            200, json={"input_tokens": 576, "context_management": applied}, request=request
-        ),
+        lambda request: httpx.Response(200, json={"input_tokens": 576, "context_management": applied}, request=request),
         {},
         {"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
     )
@@ -1785,6 +1837,63 @@ _HIT_TEST_BODY: Final = MappingProxyType(
 
 
 @pytest.mark.asyncio
+async def test_non_streaming_messages_answers_the_provider_request_id_only_when_the_provider_was_called(
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native import handler as native_messages
+
+    def provider_answering_a_request_id(**kwargs: object) -> object:  # kwargs-ok: the handler's full keyword call
+        logging_obj: Final = kwargs["litellm_logging_obj"]
+        assert isinstance(logging_obj, Logging)
+        logging_obj.model_call_details["response_headers"] = {
+            "x-amzn-requestid": "aws-request-1",
+            "x-litellm-call-id": "provider-chosen-call-id",
+        }
+        return cached_proxy.provider(**kwargs)
+
+    monkeypatch.setattr(native_messages, "anthropic_messages_handler", provider_answering_a_request_id)
+
+    fresh_headers, fresh_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-fresh")
+    cached_headers, cached_body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "request-id-cached")
+
+    assert len(cached_proxy.provider.calls) == 1, "the repeat must be served from the response cache"
+    assert isinstance(fresh_body, dict) and fresh_body["content"] == _UPSTREAM_MESSAGE["content"]
+    assert cached_body == fresh_body and "_hidden_params" not in fresh_body
+    assert fresh_headers.get("llm_provider-x-amzn-requestid") == "aws-request-1"
+    assert fresh_headers["x-litellm-call-id"] == "request-id-fresh"
+    assert cached_headers.get("x-litellm-cache-key") in cached_proxy.store.cache_dict
+    assert "llm_provider-x-amzn-requestid" not in cached_headers
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_messages_answers_the_headers_of_the_chat_completion_it_was_bridged_to(
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native import handler as native_messages
+
+    def provider_bridged_to_chat_completions(**kwargs: object) -> object:  # kwargs-ok: the handler's full keyword call
+        logging_obj: Final = kwargs["litellm_logging_obj"]
+        assert isinstance(logging_obj, Logging)
+        chat_completion: Final = litellm.ModelResponse()
+        chat_completion._hidden_params["additional_headers"] = {
+            "llm_provider-x-firerouter-served-model": "served-model-1",
+            "x-litellm-call-id": "provider-chosen-call-id",
+        }
+        logging_obj.record_bridged_model_response(chat_completion)
+        return cached_proxy.provider(**kwargs)
+
+    monkeypatch.setattr(native_messages, "anthropic_messages_handler", provider_bridged_to_chat_completions)
+
+    headers, body = await _answer_messages(cached_proxy, dict(_HIT_TEST_BODY), "bridged-request")
+
+    assert isinstance(body, dict) and "_hidden_params" not in body
+    assert headers.get("llm_provider-x-firerouter-served-model") == "served-model-1"
+    assert headers["x-litellm-call-id"] == "bridged-request"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("caller_cache_key", [None, "caller-chosen-key"], ids=["derived_cache_key", "caller_cache_key"])
 async def test_repeated_messages_request_answers_the_cache_key_it_was_served_from(
@@ -1839,3 +1948,15 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+def test_a_request_rejected_before_setup_logs_the_messages_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    response: Final = admin_proxy_client.post(
+        "/v1/messages", json={"model": 123, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "anthropic_messages")

@@ -12,7 +12,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
@@ -35,6 +35,7 @@ from litellm.integrations.otel.model.destination import OtelDestination
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.rerank import RerankResponse
 from litellm.types.utils import Choices, Message, ModelResponse, StandardCallbackDynamicParams
 
 CHAT_MESSAGE_DICTS: Final = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi back"})
@@ -1326,6 +1327,7 @@ class TestDerivedTraceFields:
         [
             ("single", ["single", "req"]),
             ("h1, h2", ["h1", "h2", "req"]),
+            ("h1,, h2,", ["h1", "h2", "req"]),
             ('["j1", "j2"]', ["j1", "j2", "req"]),
             (["x", 1], ["x", "1", "req"]),
             ("", ["req"]),
@@ -1412,6 +1414,98 @@ class TestDerivedTraceFields:
         assert "langfuse.trace.input" not in attributes
         assert "langfuse.observation.input" not in attributes
         assert attributes["langfuse.trace.output"] == attributes["langfuse.observation.output"]
+
+    def test_rerank_call_carries_its_ranked_results_as_observation_and_trace_output(self) -> None:
+        results: Final = [
+            {"index": 2, "relevance_score": 0.91, "document": {"text": "Paris is the capital of France"}},
+            {"index": 0, "relevance_score": 0.12},
+        ]
+
+        attributes: Final = _emitted(
+            {"call_type": "arerank", "messages": "capital of France?", "litellm_params": {"metadata": {}}},
+            RerankResponse(id="rerank-derived", results=results),
+        )
+
+        assert json.loads(str(attributes["langfuse.observation.output"])) == results
+        assert attributes["langfuse.trace.output"] == attributes["langfuse.observation.output"]
+
+    @pytest.mark.parametrize(
+        ("call_type", "response_obj"),
+        [
+            ("acompletion", _chat_response("東京は晴れです")),
+            (
+                "acompletion",
+                ModelResponse(
+                    id="chatcmpl-tool",
+                    model="gpt-4o",
+                    choices=[
+                        Choices(
+                            finish_reason="tool_calls",
+                            message={
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "get_weather", "arguments": '{"city": "東京は晴れです"}'},
+                                    }
+                                ],
+                            },
+                        )
+                    ],
+                ),
+            ),
+            (
+                "arerank",
+                RerankResponse(
+                    id="rerank-1",
+                    results=[{"index": 0, "relevance_score": 0.9, "document": {"text": "東京は晴れです"}}],
+                ),
+            ),
+            (
+                "aresponses",
+                ResponsesAPIResponse(
+                    id="resp-1",
+                    created_at=1625247600,
+                    output=[
+                        ResponseOutputMessage(
+                            id="msg-1",
+                            type="message",
+                            role="assistant",
+                            status="completed",
+                            content=[ResponseOutputText(annotations=[], text="東京は晴れです", type="output_text")],
+                        )
+                    ],
+                ),
+            ),
+        ],
+        ids=["chat_content", "chat_tool_call", "rerank_results", "responses_output"],
+    )
+    def test_non_ascii_input_and_output_reach_the_span_as_readable_text(
+        self, call_type: str, response_obj: object
+    ) -> None:
+        attributes: Final = _emitted(
+            {
+                "call_type": call_type,
+                "messages": [{"role": "user", "content": "Какая погода в Токио?"}],
+                "litellm_params": {"metadata": {}},
+            },
+            response_obj,
+        )
+
+        assert "Какая погода в Токио?" in str(attributes["langfuse.observation.input"])
+        assert "Какая погода в Токио?" in str(attributes["langfuse.trace.input"])
+        assert "東京は晴れです" in str(attributes["langfuse.observation.output"])
+        assert "東京は晴れです" in str(attributes["langfuse.trace.output"])
+
+    def test_a_lone_surrogate_in_the_reply_still_yields_an_output_that_encodes_as_utf8(self) -> None:
+        attributes: Final = _emitted(CHAT_KWARGS, _chat_response("half an emoji \ud83d 東京"))
+
+        output: Final = str(attributes["langfuse.observation.output"])
+        assert output.encode("utf-8").decode("utf-8") == output
+        assert json.loads(output) == {"role": "assistant", "content": "half an emoji \ud83d 東京"}
+        assert "東京" in output
 
 
 def _proxy_span(parent: Context | None = None) -> Span:

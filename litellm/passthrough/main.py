@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig, PassthroughStreamCollector
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup
 from litellm.passthrough.utils import CommonUtils
 from litellm.utils import client, get_base_model_from_metadata
 
@@ -109,6 +110,7 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         litellm_logging_obj: LiteLLMLoggingObj,
         provider_config: BasePassthroughConfig,
     ) -> None:
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._initialized = False
         self._status_code: int = 0
         self._headers = httpx.Headers()
@@ -206,6 +208,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         return self
 
     async def __anext__(self) -> bytes:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_chunk()
+
+    async def _next_chunk(self) -> bytes:
         if not self._initialized:
             await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
         try:
@@ -222,9 +228,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
             return chunk
 
     async def asend(self, value: bytes) -> bytes:
-        if not self._initialized:
-            await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
-        return await self._iterator.asend(value)
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            if not self._initialized:
+                await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
+            return await self._iterator.asend(value)
 
     async def athrow(
         self,
@@ -232,9 +239,10 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
         val: BaseException | object = None,
         tb: TracebackType | None = None,
     ) -> bytes:
-        if not self._initialized:
-            await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
-        return await self._iterator.athrow(typ, val, tb)  # pyright: ignore[reportCallIssue, reportArgumentType]  # matches one of the athrow overloads
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            if not self._initialized:
+                await self  # pyright: ignore[reportGeneralTypeIssues]  # structural type check misses __await__
+            return await self._iterator.athrow(typ, val, tb)  # pyright: ignore[reportCallIssue, reportArgumentType]  # matches one of the athrow overloads
 
     async def aclose(self) -> None:
         self._start_flush()
@@ -244,6 +252,8 @@ class AsyncPassthroughStreamingResponse(AsyncGenerator[bytes, bytes]):
                 await self._response.aclose()
         except Exception:  # noqa: BLE001, S110 # Safe catch-all for cleanup logic
             pass
+        finally:
+            await self.async_stream_cleanup.aclose()
 
 
 class PassthroughStreamingResponse(Generator[bytes, bytes, None]):

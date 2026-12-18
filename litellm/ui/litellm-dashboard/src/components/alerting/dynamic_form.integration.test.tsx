@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi } from "vitest";
 import DynamicForm from "./dynamic_form";
@@ -10,6 +10,7 @@ interface Setting {
   field_type: string;
   field_value: unknown;
   stored_in_db: boolean | null;
+  source?: string | null;
   premium_field: boolean;
 }
 
@@ -240,5 +241,34 @@ describe("DynamicForm presentation", () => {
     expect(screen.getAllByText("In DB")).toHaveLength(2);
     expect(screen.getByText("In Config")).toBeInTheDocument();
     expect(screen.getByText("Not Set")).toBeInTheDocument();
+  });
+
+  it("labels a value nobody configured by where it comes from instead of In Config", () => {
+    const unconfigured = { field_description: "", stored_in_db: false, premium_field: false };
+    renderForm({
+      settings: [
+        {
+          ...unconfigured,
+          field_name: "budget_alert_ttl",
+          field_type: "Integer",
+          field_value: 86400,
+          source: "default",
+        },
+        {
+          ...unconfigured,
+          field_name: "daily_spend_per_user_threshold",
+          field_type: "Float",
+          field_value: null,
+          source: "unset",
+        },
+        { ...unconfigured, field_name: "outage_alert_ttl", field_type: "Integer", field_value: 120, source: "config" },
+      ],
+    });
+
+    const badgeFor = (fieldName: string) => within(screen.getByRole("row", { name: new RegExp(`^${fieldName}`) }));
+    expect(badgeFor("budget_alert_ttl").getByText("Default")).toBeInTheDocument();
+    expect(badgeFor("daily_spend_per_user_threshold").getByText("Not Set")).toBeInTheDocument();
+    expect(badgeFor("outage_alert_ttl").getByText("In Config")).toBeInTheDocument();
+    expect(screen.getAllByText("In Config")).toHaveLength(1);
   });
 });

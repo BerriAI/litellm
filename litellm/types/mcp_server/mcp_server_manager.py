@@ -209,6 +209,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -244,6 +245,8 @@ class MCPServer(LiteLLMBaseModel):
     configured_authorization_url: str | None = None
     configured_token_url: str | None = None
     configured_registration_url: str | None = None
+    oauth_endpoints_from_config: bool = Field(default=False, frozen=True, exclude=True)
+    admin_trusted_oauth_urls: Mapping[str, str] = Field(default_factory=dict, frozen=True, exclude=True)
     configured_scopes: tuple[str, ...] | None = None
     # How the gateway authenticates to the upstream token endpoint. When
     # "client_secret_basic" the credentials go in an HTTP Basic Authorization
@@ -338,6 +341,10 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    upstream_resource_metadata_url: str | None = Field(default=None, exclude=True)
+    registration_checked: bool = Field(default=False, exclude=True)
+    use_litellm_resource_url: bool = Field(default=False, exclude=True)
+    resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
     accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
     accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
     required_scopes: tuple[str, ...] = Field(default_factory=tuple)
@@ -405,6 +412,11 @@ class MCPServer(LiteLLMBaseModel):
     @property
     def effective_registration_url(self) -> str | None:
         return self.registration_url or self.configured_registration_url
+
+    @property
+    def needs_registration_discovery(self) -> bool:
+        pending: Final = self.upstream_resource_metadata_url is not None and not self.registration_checked
+        return not self.client_id and self.effective_registration_url is None and (self.is_dcr_bridge or pending)
 
     @property
     def has_client_credentials(self) -> bool:
