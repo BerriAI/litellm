@@ -5,12 +5,13 @@ This module provides guardrail translation support for OpenAI's image generation
 The handler processes the 'prompt' parameter for guardrails.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
+from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -18,6 +19,11 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import ImageResponse
+
+
+def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
+    texts: Final = map(convert_content_list_to_str, messages)
+    return [{"role": message["role"], "content": text} for message, text in zip(messages, texts) if text]
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -58,15 +64,17 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         if isinstance(prompt, str):
             messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
             prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
-            text: Final = (
-                get_str_from_messages(messages)  # pyright: ignore[reportArgumentType]  # same untyped hook output the endpoint rebuilds its prompt from
+            guarded_messages: Final[Sequence[Mapping[str, str]]] = (
+                _text_messages(messages)  # pyright: ignore[reportArgumentType]  # same untyped hook output the endpoint rebuilds its prompt from
                 if prompt_is_rebuilt_from_messages
-                else prompt
+                else ()
             )
-            guarded_request: Final = (
-                {**data, "messages": [{"role": "user", "content": text}]} if prompt_is_rebuilt_from_messages else data
+            texts: Final = (
+                [message["content"] for message in guarded_messages] if prompt_is_rebuilt_from_messages else [prompt]
             )
-            inputs: Final = GenericGuardrailAPIInputs(texts=[text])
+            text: Final = "".join(texts)
+            guarded_request: Final = {**data, "messages": guarded_messages} if prompt_is_rebuilt_from_messages else data
+            inputs: Final = GenericGuardrailAPIInputs(texts=texts)
             model: Final = data.get("model")
             if isinstance(model, str) and model:
                 inputs["model"] = model
@@ -77,7 +85,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
+            guardrailed_prompt: Final = "".join(guardrailed_texts) if guardrailed_texts else text
             mirrored_messages: Final = (
                 {"messages": [{"role": "user", "content": guardrailed_prompt}]}
                 if prompt_is_rebuilt_from_messages

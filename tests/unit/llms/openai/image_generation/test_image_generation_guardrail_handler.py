@@ -48,12 +48,17 @@ class TestInputProcessing:
     """Test input processing functionality"""
 
     @pytest.mark.parametrize(
-        "messages",
+        ("messages", "expected"),
         [
-            pytest.param([{"role": "user", "content": "A red kite"}], id="string_content"),
-            pytest.param([{"role": "user", "content": [{"type": "text", "text": "A red kite"}]}], id="one_part"),
+            pytest.param([{"role": "user", "content": "A red kite"}], "A red kite [GUARDRAILED]", id="string_content"),
+            pytest.param(
+                [{"role": "user", "content": [{"type": "text", "text": "A red kite"}]}],
+                "A red kite [GUARDRAILED]",
+                id="one_part",
+            ),
             pytest.param(
                 [{"role": "user", "content": [{"type": "text", "text": "A red "}, {"type": "text", "text": "kite"}]}],
+                "A red kite [GUARDRAILED]",
                 id="split_parts",
             ),
             pytest.param(
@@ -61,6 +66,7 @@ class TestInputProcessing:
                     {"role": "system", "content": [{"type": "text", "text": "A red "}]},
                     {"role": "user", "content": [{"type": "text", "text": "kite"}]},
                 ],
+                "A red  [GUARDRAILED]kite [GUARDRAILED]",
                 id="system_parts_then_user_parts",
             ),
             pytest.param(
@@ -74,9 +80,10 @@ class TestInputProcessing:
                         ],
                     }
                 ],
+                "A red kite [GUARDRAILED]",
                 id="parts_not_typed_text",
             ),
-            pytest.param([Message(role="user", content="A red kite")], id="message_object"),
+            pytest.param([Message(role="user", content="A red kite")], "A red kite [GUARDRAILED]", id="message_object"),
             pytest.param(
                 [
                     {
@@ -85,18 +92,20 @@ class TestInputProcessing:
                         "search_results": [{"content": [{"type": "text", "text": "kite"}]}],
                     }
                 ],
+                "A red kite [GUARDRAILED]",
                 id="search_results_text",
             ),
         ],
     )
     @pytest.mark.asyncio
-    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(self, messages: list[dict[str, object]]) -> None:
+    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(
+        self, messages: list[dict[str, object]], expected: str
+    ) -> None:
         result: Final = await OpenAIImageGenerationHandler().process_input_messages(
             {"prompt": "A kite", "messages": messages},
             MockGuardrail(guardrail_name="test"),
         )
 
-        expected: Final = "A red kite [GUARDRAILED]"
         assert result["prompt"] == expected
         assert result["messages"] == [{"role": "user", "content": expected}]
 
@@ -107,7 +116,7 @@ class TestInputProcessing:
             MockGuardrail(guardrail_name="test"),
         )
 
-        assert result["prompt"] == " [GUARDRAILED]"
+        assert result["prompt"] == ""
 
     @pytest.mark.asyncio
     async def test_process_simple_prompt(self):
@@ -294,3 +303,43 @@ async def test_image_prompt_from_hook_parts_is_masked_by_a_latest_user_message_b
 
     assert result["prompt"] == "Draw a kite for {EMAIL}"
     assert result["messages"] == [{"role": "user", "content": "Draw a kite for {EMAIL}"}]
+
+
+def _bedrock_blocking_skulls_and_masking_emails(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in json.loads(request.content)["content"]]
+    if any("skull" in text for text in texts):
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": "blocked"}],
+                "assessments": [{"topicPolicy": {"topics": [{"name": "skulls", "type": "DENY", "action": "BLOCKED"}]}}],
+            },
+        )
+    return _bedrock_masking_emails(request)
+
+
+@pytest.mark.asyncio
+async def test_hook_system_text_stays_out_of_a_latest_user_message_bedrock_scan() -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_skulls_and_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+    messages: Final = [
+        {"role": "system", "content": "Draw it with a skull motif. "},
+        {"role": "user", "content": [{"type": "text", "text": "A birthday card for jane@example.com"}]},
+    ]
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A card", "messages": messages}, guardrail
+    )
+
+    expected: Final = "Draw it with a skull motif. A birthday card for {EMAIL}"
+    assert result["prompt"] == expected
+    assert result["messages"] == [{"role": "user", "content": expected}]
