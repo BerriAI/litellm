@@ -47,6 +47,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServ
 from litellm.proxy.utils import ProxyLogging
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
@@ -3045,10 +3046,17 @@ class TestTemporaryMCPSessionEndpoints:
         assert call_kwargs["api_key"] == ""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path, body",
+        [("/server-1/authorize", {}), ("/server-1/token", {"grant_type": "authorization_code"})],
+        ids=["authorize", "token"],
+    )
     async def test_mcp_oauth_user_api_key_auth_internal_delegate_bypasses(
         self,
-    ):
-        """Internal-only delegate servers still get anonymous PKCE /authorize bypass."""
+        path: str,
+        body: Mapping[str, str],
+    ) -> None:
+        """Internal-only delegate servers still admit the PKCE /authorize and /token steps without a key."""
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
             _mcp_oauth_user_api_key_auth,
         )
@@ -3060,7 +3068,7 @@ class TestTemporaryMCPSessionEndpoints:
         mock_request.cookies = {}
         mock_request.path_params = {"server_id": "server-1"}
         # Real path so ``endswith("/token")`` is not fooled by MagicMock truthiness.
-        mock_request.url = types.SimpleNamespace(path="/server-1/authorize")
+        mock_request.url = types.SimpleNamespace(path=path)
         internal_server = MagicMock()
         internal_server.auth_type = MCPAuth.oauth2
         internal_server.delegate_auth_to_upstream = True
@@ -3084,7 +3092,7 @@ class TestTemporaryMCPSessionEndpoints:
             ) as auth_builder_mock,
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.read_request_body",
-                AsyncMock(return_value={}),
+                AsyncMock(return_value=body),
             ),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.populate_request_with_path_params",
@@ -3093,7 +3101,7 @@ class TestTemporaryMCPSessionEndpoints:
         ):
             result = await _mcp_oauth_user_api_key_auth(mock_request)
 
-        assert isinstance(result, UserAPIKeyAuth)
+        assert isinstance(result, MCPUnsignedCaller), "the PKCE admission must record that it skipped sign-in"
         auth_builder_mock.assert_not_called()
 
     def test_mcp_oauth_authorize_token_routes_use_browser_auth_dependency(self):
@@ -10635,7 +10643,11 @@ class TestMCPServerResolutionCharacterization:
 
         server_id: Final = "bound_oauth_status"
         binding: Final = MCPOAuthIdentityBinding(
-            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+            mode=mode,
+            issuer="https://idp.example.com",
+            audiences=["litellm"],
+            principal_claim="sub",
+            caller_field="user_id",
         )
         server: Final = MCPServer(
             server_id=server_id,
@@ -12145,3 +12157,30 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
             assert posted["application_type"] == application_type
     finally:
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
+
+
+def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+    def server(server_id: str, alias: str | None, server_name: str | None) -> SimpleNamespace:
+        return SimpleNamespace(server_id=server_id, alias=alias, server_name=server_name, name=server_name)
+
+    manager: Final = mcp_management_endpoints.global_mcp_server_manager
+    monkeypatch.setattr(
+        manager,
+        "registry",
+        {
+            "deleted-id": server("deleted-id", "deleted-alias", "shared-name"),
+            "survivor-id": server("survivor-id", "survivor-alias", "shared-name"),
+            "shadowing-id": server("shadowing-id", "shadowing-alias", "config-name"),
+        },
+    )
+    monkeypatch.setattr(
+        manager, "config_mcp_servers", {"shadowing-id": server("shadowing-id", "config-alias", "config-name")}
+    )
+    only_answered_by: Final = mcp_management_endpoints._identifiers_only_this_server_answers_to
+
+    assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
+    assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)

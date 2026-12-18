@@ -621,12 +621,22 @@ jobs:
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_no_none_string_error_fields.py
           python ./tests/code_coverage_tests/check_no_publicly_known_master_key.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_no_publicly_known_master_key.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_example_pii.py
           python ./tests/code_coverage_tests/check_unbounded_in_lists.py
           python ./tests/code_coverage_tests/memory_test.py
           python ./tests/documentation_tests/test_env_keys.py
           uv tool run --from 'semgrep==1.157.0' semgrep scan --config .github/semgrep/rules --exclude docs/my-website . --error
           uv run --no-project --with 'pytest==9.0.2' pytest tests/code_coverage_tests/test_no_hardcoded_secrets.py -v
           EOF
+
+      - name: Reject real email addresses, phone numbers, and keys added to API examples
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          BASE_SHA=$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)
+          test -n "$BASE_SHA"
+          retry() { "$@" || { sleep 15; "$@"; } || { sleep 30; "$@"; }; }
+          retry git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          uv run --no-sync python ./tests/code_coverage_tests/check_example_pii.py --base="$BASE_SHA"
 
       - name: Run ggshield secret scan
         env:
