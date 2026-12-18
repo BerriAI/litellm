@@ -87,6 +87,7 @@
     "@testing-library/jest-dom": "6.9.1",
     "@testing-library/react": "16.3.2",
     "@testing-library/user-event": "14.6.1",
+    "@types/hast": "3.0.4",
     "@types/node": "20.19.37",
     "@types/react": "19.2.18",
     "@types/react-copy-to-clipboard": "5.0.7",

@@ -671,6 +671,199 @@ async def test_a_gateway_rejection_that_renaming_cannot_fix_is_not_retried(
     assert route.call_count == 1
 
 
+_MUST_START_WITH_THINKING_REJECTION: Final = (
+    "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is"
+    " enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use`"
+    " and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this"
+    " requirement, disable `thinking`."
+)
+_THINKING_ON: Final = {"type": "enabled", "budget_tokens": 1024}
+
+
+def _weather_round(*thinking: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": [
+                *thinking,
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsigned",
+    [
+        pytest.param({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}, id="empty-signature"),
+        pytest.param({"type": "thinking", "thinking": "Look up Paris."}, id="no-signature"),
+    ],
+)
+@pytest.mark.parametrize(
+    "prefill",
+    [
+        pytest.param([], id="ends-on-the-tool-result"),
+        pytest.param([{"role": "assistant", "content": "Paris is"}], id="prefill-continuing-the-tool-turn"),
+    ],
+)
+async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+    monkeypatch: pytest.MonkeyPatch, unsigned: dict[str, object], prefill: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=[*_weather_round(unsigned), *prefill],
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking")) for body in sent] == [
+        ([*_weather_round(), *prefill], _THINKING_ON),
+        ([*_weather_round(), *prefill], None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_leading_thinking_retry_drops_a_clear_thinking_edit_so_thinking_can_go_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    clear_thinking: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_weather_round({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}),
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+            context_management=clear_thinking,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking"), body.get("context_management")) for body in sent] == [
+        (_weather_round(), _THINKING_ON, clear_thinking),
+        (_weather_round(), None, None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param(_weather_round(), id="tool-turn-that-never-had-thinking"),
+        pytest.param(
+            [
+                {"role": "user", "content": "What color is the sky?"},
+                {"role": "assistant", "content": "The color is"},
+            ],
+            id="prefill",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Say hi."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "The user wants a greeting.", "signature": ""},
+                        {"type": "text", "text": "Hi!"},
+                    ],
+                },
+                {"role": "user", "content": "What color is the sky?"},
+                {"role": "assistant", "content": "The color is"},
+            ],
+            id="prefill-after-an-earlier-turn-lost-unsigned-thinking",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me check."},
+                        {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
+                },
+            ],
+            id="text-before-the-unsigned-thinking",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Paris and Rome?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Now Rome.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}],
+                },
+            ],
+            id="unsigned-thinking-only-on-a-later-tool-step",
+        ),
+    ],
+)
+async def test_a_final_turn_that_did_not_open_with_unsigned_thinking_gets_the_providers_400(
+    monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        with pytest.raises(litellm.BadRequestError, match="must start with a thinking block"):
+            await python_messages.anthropic_messages(
+                max_tokens=4096,
+                messages=messages,
+                model="anthropic/claude-opus-4-1",
+                api_base="http://gateway.test",
+                api_key="<API_KEY>",
+                thinking=_THINKING_ON,
+            )
+
+    assert route.call_count == 1
+
+
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl-1",
     "object": "chat.completion",
@@ -2815,8 +3008,16 @@ async def test_native_non_claude_messages_stream_carries_the_verdict_in_the_fina
 
 
 @pytest.mark.asyncio
-async def test_native_messages_response_keeps_the_results_its_backend_returned():
-    backend_results = [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]
+async def test_native_messages_response_keeps_the_verdicts_its_backend_returned():
+    backend_results = [
+        {
+            "type": "dangerous_tool_use",
+            "status": {
+                "type": "available",
+                "tool_uses": {"toolu_curl": {"type": "evaluated", "outcome": "not_flagged"}},
+            },
+        }
+    ]
     response = await _native_messages(
         "deepseek/deepseek-chat",
         _native_upstream(stream=False, model="deepseek-chat", safeguard_results=backend_results),
@@ -2824,6 +3025,21 @@ async def test_native_messages_response_keeps_the_results_its_backend_returned()
     )
 
     assert response["safeguard_results"] == backend_results
+
+
+@pytest.mark.asyncio
+async def test_native_non_claude_backend_that_answers_unsupported_gets_the_classifier_verdict():
+    response = await _native_messages(
+        "deepseek/deepseek-chat",
+        _native_upstream(
+            stream=False,
+            model="deepseek-chat",
+            safeguard_results=[{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}],
+        ),
+        stream=False,
+    )
+
+    assert list(response["safeguard_results"]) == _FLAGGED_CURL
 
 
 @pytest.mark.asyncio
@@ -4545,6 +4761,29 @@ async def test_bridged_message_without_role_answers_400_before_any_provider_call
     assert rejected.message == "litellm.BadRequestError: messages.1.role: Field required"
     assert rejected.body == {"type": "invalid_request_error", "param": "messages.1.role"}
     assert rejected.llm_provider == model.split("/")[0]
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    "messages",
+    [[], [{"role": "user", "content": [{"type": "text", "text": "  "}]}]],
+    ids=["empty_array", "only_blank_text"],
+)
+async def test_chat_bridged_request_without_any_message_content_answers_400_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch, messages: list[object], is_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        "fireworks_ai/accounts/fireworks/models/kimi-k3", messages, is_async=is_async, stream=stream
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.body == {"type": "invalid_request_error", "param": "messages"}
+    assert rejected.llm_provider == "fireworks_ai"
     assert provider_calls == 0
 
 

@@ -171,8 +171,9 @@ class AzureOpenAIConfig(BaseConfig):
         name family needs the rename, including the ``gpt-5-chat*`` models that are excluded from
         the reasoning path by https://github.com/BerriAI/litellm/issues/13781.
         """
+        deployment: Final = model.split("/")[-1]
         return (
-            any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
+            any(marker in deployment for marker in GPT_REASONING_SERIES_MARKERS)
             or is_chat_latest_name(model)
             or "gpt5_series" in model
         )

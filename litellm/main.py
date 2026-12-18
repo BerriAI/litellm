@@ -20,9 +20,10 @@ import random
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -36,6 +37,7 @@ from litellm._uuid import uuid
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
+import anyio
 import dotenv
 import httpx
 import openai
@@ -49,6 +51,7 @@ import litellm
 
 # client must be imported from litellm as it's a decorator used at function definition time
 from litellm import client
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCloser, SupportsAclose, SupportsClose
 from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
@@ -188,6 +191,9 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
 from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.perplexity.responses.transformation import (
+    perplexity_agent_api_tool_params,  # pyright: ignore[reportUnusedImport]  # used in completion(), which basedpyright finds too complex to analyze
+)
 from litellm.llms.vertex_ai.common_utils import (
     VertexAIModelRoute,
     get_vertex_ai_model_route,
@@ -208,7 +214,7 @@ from litellm.types.litellm_params import (
     prompt_template_applied,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
+from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
@@ -218,7 +224,6 @@ from litellm.types.utils import (
     ProviderRoutingHints,
     RawRequestTypedDict,
     StreamingChoices,
-    is_decisions_model_mode,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -306,6 +311,7 @@ from .litellm_core_utils.streaming_chunk_builder_utils import (
 )
 from .llms.anthropic.chat import AnthropicChatCompletion
 from .llms.anthropic.common_utils import is_claude_tool_target
+from .llms.anthropic_google_cloud.common_utils import GOOGLE_CLOUD_DEPLOYMENT_KWARGS
 from .llms.azure.audio_transcriptions import AzureAudioTranscription
 from .llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
 from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
@@ -1173,24 +1179,149 @@ async def _awaited_stream(pending: Awaitable[object]) -> object:
     return await pending
 
 
-async def _async_streaming(
+class _AsyncTextCompletionStream:
+    def __init__(
+        self,
+        response: object,
+        model: object,
+        custom_llm_provider: object,
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        self._response: object | None = response
+        self._startup_task: asyncio.Task[object] | None = None
+        self._resolved: object | None = None
+        self._iterator: AsyncIterator[object] | None = None
+        self._model: Final = model
+        self._custom_llm_provider: Final = custom_llm_provider
+        self._litellm_params: Final = litellm_params
+        self._closer: Final = AsyncStreamCloser()
+        self._closed = False
+
+    def __aiter__(self) -> "_AsyncTextCompletionStream":
+        return self
+
+    async def _resolve_source(self, source: object) -> object:
+        if not asyncio.iscoroutine(source):
+            return source
+        startup: Final[asyncio.Task[object]] = asyncio.create_task(_awaited_stream(source))
+        self._startup_task = startup
+        resolved: Final[object] = await startup
+        if self._startup_task is startup:
+            self._startup_task = None
+        return resolved
+
+    @staticmethod
+    async def _cancel_startup(startup: asyncio.Task[object] | None) -> object | None:
+        if startup is None:
+            return None
+        startup.cancel()
+        with suppress(BaseException):
+            return await startup
+        return None
+
+    @staticmethod
+    def _is_task_cancelling(task: asyncio.Task[object] | None) -> bool:
+        if task is None:
+            return False
+        cancelling: Final[object] = getattr(task, "cancelling", None)
+        return callable(cancelling) and bool(cancelling())
+
+    async def __anext__(self) -> object:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._iterator is None:
+                source: Final = self._response
+                self._response = None
+                print_verbose(f"received response in _async_streaming: {source}")
+                resolved: Final = await self._resolve_source(source)
+                if self._closed:
+                    raise StopAsyncIteration
+                self._resolved = resolved
+                iterator: Final[AsyncIterator[object]] = aiter(
+                    cast("AsyncIterable[object]", resolved)  # cast-ok: untyped provider stream
+                )
+                self._iterator = iterator
+            active_iterator: Final = self._iterator
+            assert active_iterator is not None
+            line: Final[object] = await anext(active_iterator)
+            print_verbose(f"line in async streaming: {line}")
+            return line
+        except StopAsyncIteration:
+            with suppress(Exception):
+                await self.aclose()
+            raise
+        except Exception as e:
+            with suppress(Exception):
+                await self.aclose()
+            raise mapped_stream_exception(
+                e,
+                self._model if isinstance(self._model, str) else "",
+                (
+                    self._custom_llm_provider
+                    if isinstance(self._custom_llm_provider, str) and self._custom_llm_provider
+                    else "openai"
+                ),
+                self._litellm_params,
+            )
+        except asyncio.CancelledError:
+            if self._closed and not self._is_task_cancelling(asyncio.current_task()):
+                raise StopAsyncIteration from None
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+        except BaseException:
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+
+    @staticmethod
+    async def _close_target(target: object) -> None:
+        if target is None:
+            return
+        if isinstance(target, SupportsAclose):
+            await target.aclose()
+            return
+        if isinstance(target, SupportsClose):
+            result: Final[object] = target.close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def aclose(self) -> None:
+        await self._closer.aclose(self._close_targets)
+
+    async def _close_targets(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        startup: Final = self._startup_task
+        self._startup_task = None
+        startup_resolved: Final = await self._cancel_startup(startup)
+        iterator: Final = self._iterator
+        resolved: Final = self._resolved
+        pending: Final = self._response
+        self._iterator = None
+        self._resolved = None
+        self._response = None
+        try:
+            if iterator is not None and iterator is not resolved:
+                await self._close_target(iterator)
+        finally:
+            try:
+                await self._close_target(resolved)
+            finally:
+                try:
+                    if startup_resolved is not None and startup_resolved is not resolved:
+                        await self._close_target(startup_resolved)
+                finally:
+                    if pending is not None and pending is not resolved:
+                        await self._close_target(pending)
+
+
+def _async_streaming(
     response: object, model: object, custom_llm_provider: object, litellm_params: Mapping[str, object]
 ) -> AsyncIterator[object]:
-    try:
-        print_verbose(f"received response in _async_streaming: {response}")
-        resolved: Final = await _awaited_stream(response) if asyncio.iscoroutine(response) else response
-        async for line in (  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # untyped stream
-            resolved
-        ):
-            print_verbose(f"line in async streaming: {line}")
-            yield line
-    except Exception as e:
-        raise mapped_stream_exception(
-            e,
-            model if isinstance(model, str) else "",
-            custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else "openai",
-            litellm_params,
-        )
+    return _AsyncTextCompletionStream(response, model, custom_llm_provider, litellm_params)
 
 
 def _handle_mock_potential_exceptions(
@@ -3013,7 +3144,11 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if JSONProviderRegistry.exists(custom_llm_provider or ""):
         return None
-    return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
+
+
+def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
+    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -3121,36 +3256,31 @@ def _complete_custom_openai(
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
     # Add GitHub Copilot headers (same as /responses endpoint does)
+    use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     if custom_llm_provider == "github_copilot":
         from litellm.llms.github_copilot.authenticator import Authenticator
         from litellm.llms.github_copilot.common_utils import (
             get_copilot_default_headers,
             pin_session_authorization,
+            with_caller_headers,
         )
         from litellm.llms.github_copilot.per_user_auth import (
             require_github_copilot_user_session,
         )
 
         user_session: Final = require_github_copilot_user_session(litellm_params)
-        copilot_headers: Final = get_copilot_default_headers(
-            user_session.token if user_session is not None else Authenticator().get_api_key()
+        copilot_token: Final = user_session.token if user_session is not None else Authenticator().get_api_key()
+        copilot_headers: Final = with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        pin_session_authorization(
+            copilot_headers, copilot_token, user_session.integration_id if user_session is not None else None
         )
-        is_app_session: Final = user_session is not None and user_session.is_app
-        if headers and is_app_session:
-            copilot_headers.update(
-                cast("dict[str, str]", headers)  # cast-ok: HTTP request headers have string names and values
-            )
-        if extra_headers:
-            copilot_headers.update(
-                cast("dict[str, str]", extra_headers)  # cast-ok: extra_headers is a str-valued request dict
-            )
-        if user_session is not None:
-            pin_session_authorization(copilot_headers, user_session.token, user_session.integration_id)
         extra_headers = copilot_headers
-        if is_app_session:
-            headers = dict[str, object](copilot_headers)  # rebind-ok: pin App headers in both transports
+        headers = (  # rebind-ok: both transports send the merged Copilot headers
+            {name: value for name, value in copilot_headers.items() if not isinstance(value, openai.Omit)}
+            if use_base_llm_http_handler
+            else dict(copilot_headers)
+        )
 
-    use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers
     attribution_source: Final = (
         provider_config if provider_config is not None else JSONProviderRegistry.get(custom_llm_provider)
@@ -3460,6 +3590,31 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
             original_response=response,
         )
     return response
+
+
+def _complete_anthropic_google_cloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:  # pyright: ignore[reportUnusedFunction]  # completion()'s dispatch chain calls it, as it does every sibling
+    return base_llm_http_handler.completion(  # pyright: ignore[reportUnknownMemberType]  # the shared handler's signature carries bare dicts
+        model=ctx.model,
+        stream=ctx.stream,
+        messages=ctx.messages,
+        acompletion=ctx.acompletion,
+        api_base=ctx.api_base,
+        model_response=ctx.model_response,
+        optional_params=ctx.optional_params,
+        litellm_params={
+            **ctx.litellm_params,
+            **{key: ctx.request_params[key] for key in GOOGLE_CLOUD_DEPLOYMENT_KWARGS if ctx.request_params.get(key)},
+        },
+        shared_session=ctx.shared_session,
+        custom_llm_provider=ctx.custom_llm_provider,
+        timeout=ctx.timeout,  # pyright: ignore[reportArgumentType]  # completion() resolves a concrete timeout before dispatch
+        headers=ctx.headers,
+        encoding=_get_encoding(),
+        api_key=ctx.api_key,
+        logging_obj=ctx.logging,
+        client=_dispatch_client_http(ctx),
+        provider_config=ctx.provider_config,
+    )
 
 
 def _complete_nlp_cloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4700,6 +4855,7 @@ _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _FORWARDED_HEADERS_ADAPTER: Final = TypeAdapter[Mapping[str, object] | None](Mapping[str, object] | None)
+_PROXY_SERVER_REQUEST_ADAPTER: Final = TypeAdapter(object)
 _PROVIDER_ROUTING_HINTS: Final = TypeAdapter(ProviderRoutingHints)
 _BASE_URL_HINT: Final = TypeAdapter(BaseUrlRoutingHint)
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
@@ -4939,6 +5095,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if converse_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
         response = call_with_unresolved_arn_thinking_hint(
             converse_model, litellm_params.get("base_model"), converse_call
@@ -5004,6 +5161,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if invoke_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
 
     return response
@@ -6347,6 +6505,7 @@ def completion(
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
         api_base=base_url or kwargs.get("api_base"),
         model_info=routed_model_info(cast(object, model_info)),  # cast-ok: untyped kwargs
+        base_model=base_model if isinstance(base_model, str) else None,
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
@@ -6448,6 +6607,7 @@ def completion(
             web_search_options=web_search_options,
             api_base=api_base,
             deployment_model_info=deployment_model_info,
+            model_is_provider_local=True,
         )
         drop_unsupported_reasoning: Final = (
             litellm.drop_params is True or normalize_drop_params(routing_kwargs.get("drop_params")) is True
@@ -6592,7 +6752,11 @@ def completion(
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
         allowed_openai_params: Final[list[str] | None] = (
-            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), "reasoning_effort"]
+            [
+                *allowed_openai_param_names(kwargs.get("allowed_openai_params")),
+                "reasoning_effort",
+                *(perplexity_agent_api_tool_params(model, custom_llm_provider) if bridges_to_responses_api else ()),
+            ]
             if bridges_to_responses_api
             or reasoning_effort_needs_allowing(
                 chat_reasoning.effort,
@@ -6984,6 +7148,7 @@ def completion(
                 encoding=_get_encoding(),
                 stream=dispatch_stream,
                 cache=kwargs.get("cache"),
+                _headroom_request_context=kwargs.get("_headroom_request_context"),
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
@@ -7155,6 +7320,10 @@ def completion(
             response = _complete_anthropic_text(_dispatch_ctx)
         elif custom_llm_provider == "anthropic":
             response = _complete_anthropic(_dispatch_ctx)
+        elif custom_llm_provider == "anthropic_google_cloud":
+            response = _complete_anthropic_google_cloud(  # rebind-ok: dispatch chain binds response per branch  # pyright: ignore[reportUnusedVariable]  # read by the return after the chain, as on every sibling branch
+                _dispatch_ctx
+            )
         elif custom_llm_provider == "nlp_cloud":
             response = _complete_nlp_cloud(_dispatch_ctx)
         elif custom_llm_provider == "aleph_alpha":
@@ -9812,13 +9981,25 @@ def speech(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
 
-        headers = headers or litellm.headers
+        forwarded_stamp: Final = (
+            as_str_mapping(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(proxy_server_request)) or {}
+        ).get("forwarded_client_headers")
+        proxy_forwarded: Final = (
+            ForwardedClientHeaders.model_validate(forwarded_stamp) if forwarded_stamp is not None else None
+        )
+        request_headers: Final = {
+            name: value
+            for name, value in oauth_credential_free_headers(as_str_mapping(headers)).items()
+            if isinstance(value, str) and proxy_forwarded is not None and proxy_forwarded.still_forwarded(name, value)
+        }
 
         response = openai_chat_completions.audio_speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=optional_params,
+            optional_params={**optional_params, "extra_headers": request_headers}
+            if request_headers
+            else optional_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
@@ -9975,7 +10156,7 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -9998,7 +10179,7 @@ def speech(
                 stream=stream_audio,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider == "gradium":
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":
@@ -10233,7 +10414,7 @@ async def ahealth_check(
     """
     from litellm.litellm_core_utils.cached_imports import get_litellm_logging_class
     from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers, default_health_check_mode
-    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS
+    from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS, normalize_legacy_decisions_mode
 
     # Use cached import helper to lazy-load Logging class (only loads when function is called)
     Logging: Final = get_litellm_logging_class()
@@ -10278,6 +10459,7 @@ async def ahealth_check(
         mode = mode or default_health_check_mode(
             requested_model=requested_model, model=model, custom_llm_provider=custom_llm_provider
         )
+        health_mode: Final = normalize_legacy_decisions_mode(mode)
         litellm_logging_obj.model = requested_model
         litellm_logging_obj.call_type = {
             "completion": "atext_completion",
@@ -10295,7 +10477,7 @@ async def ahealth_check(
             "decisions": "asystemone",
             "extraction": "aextraction",
             "batch": ("alist_batches" if custom_llm_provider in LIST_BATCHES_SUPPORTED_PROVIDERS else "acompletion"),
-        }.get("decisions" if is_decisions_model_mode(mode) else mode, "acompletion")
+        }.get(health_mode, "acompletion")
         if "*" in model:
             with without_global_fallbacks():
                 return await HealthCheckHelpers.ahealth_check_wildcard_models(
@@ -10313,10 +10495,9 @@ async def ahealth_check(
             input=input,
         )
 
-        handler_mode: Final = "decisions" if is_decisions_model_mode(mode) else mode
-        if handler_mode in mode_handlers:
+        if health_mode in mode_handlers:
             with without_global_fallbacks():
-                _response: Final = await mode_handlers[handler_mode]()
+                _response: Final = await mode_handlers[health_mode]()
             _response_headers: Final = cast(  # cast-ok: provider headers are stored as a string-keyed mapping
                 Mapping[str, object], (get_hidden_params(_response) or {}).get("headers", {}) or {}
             )
@@ -10396,10 +10577,7 @@ def _provider_token_counter(model: str, custom_llm_provider: str) -> "BaseTokenC
     from litellm.utils import ProviderConfigManager
 
     try:
-        provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
-            model=model, provider=LlmProviders(custom_llm_provider)
-        )
-        return None if provider_model_info is None else provider_model_info.get_token_counter()
+        return ProviderConfigManager.get_provider_token_counter(model=model, provider=LlmProviders(custom_llm_provider))
     except Exception as e:  # noqa: BLE001  # a provider config that cannot load counts with the local estimate
         verbose_logger.debug("No provider token counter for model=%s: %s", model, e)
         return None

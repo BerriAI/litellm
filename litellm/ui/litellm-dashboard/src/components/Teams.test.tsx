@@ -1575,6 +1575,28 @@ describe("Teams - the exact bytes the create call sends", () => {
 
     expect(wireBody(await submit())).not.toHaveProperty("model_max_budget");
   });
+
+  it("sends budget_limits when a budget window is configured in Create Team", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openCreateModal({ premiumUser: true });
+
+    await user.click(screen.getByRole("button", { name: /Add Budget Window/i }));
+    fireEvent.change(screen.getByPlaceholderText("Max Budget"), { target: { value: "25" } });
+
+    const payload = await submit();
+
+    expect(payload.budget_limits).toStrictEqual([{ budget_duration: "24h", max_budget: 25 }]);
+  });
+
+  it("omits budget_limits when a started budget window is left empty or removed", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openCreateModal({ premiumUser: true });
+
+    await user.click(screen.getByRole("button", { name: /Add Budget Window/i }));
+    await user.click(screen.getByRole("button", { name: "✕" }));
+
+    expect(wireBody(await submit())).not.toHaveProperty("budget_limits");
+  });
 });
 
 describe("Teams - the create form keeps the organization and models picks while it is open", () => {

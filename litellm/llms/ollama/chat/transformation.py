@@ -254,6 +254,7 @@ class OllamaChatConfig(BaseConfig):
             "temperature",
             "seed",
             "frequency_penalty",
+            "presence_penalty",
             "stop",
             "tools",
             "tool_choice",
@@ -290,8 +291,8 @@ class OllamaChatConfig(BaseConfig):
                 optional_params["seed"] = value
             if param == "top_p":
                 optional_params["top_p"] = value
-            if param == "frequency_penalty":
-                optional_params["repeat_penalty"] = value
+            if param in {"frequency_penalty", "presence_penalty"}:
+                optional_params[param] = value
             if param == "stop":
                 optional_params["stop"] = value
             if param == "response_format" and isinstance(value, dict) and value.get("type") == "json_object":
@@ -570,6 +571,16 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |
     )
 
 
+def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
+    error: Final = chunk.get("error")
+    if error is not None:
+        raise OllamaError(
+            message=str(error),
+            status_code=500,
+            headers={"Content-Type": "application/json"},
+        )
+
+
 class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
     started_reasoning_content: bool = False
     finished_reasoning_content: bool = False
@@ -586,6 +597,7 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             return False
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+        _raise_error_sent_in_chunk(cast("Mapping[str, object]", chunk))  # cast-ok: a decoded JSON object
         try:
             """
             Expected chunk format:

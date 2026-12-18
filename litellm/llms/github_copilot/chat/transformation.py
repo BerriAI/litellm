@@ -79,6 +79,26 @@ def _system_message_for_copilot(message: AllMessageValues, role: str) -> AllMess
     )
 
 
+def _tool_message_for_copilot(message: AllMessageValues) -> AllMessageValues:
+    (normalized,) = handle_messages_with_text_only_content_lists_as_str((message,))
+    cache_control: Final = _block_cache_control(message) if normalized is not message else None
+    if cache_control is None:
+        return normalized
+    return cast(  # cast-ok: keeps the flattened tool message with the cache marker its text parts carried
+        AllMessageValues, {**normalized, "cache_control": cache_control}
+    )
+
+
+def _message_for_copilot(message: AllMessageValues, system_role: str) -> AllMessageValues:
+    match message.get("role"):
+        case "system":
+            return _system_message_for_copilot(message, system_role)
+        case "tool":
+            return _tool_message_for_copilot(message)
+        case _:
+            return message
+
+
 class GithubCopilotConfig(OpenAIConfig):
     def __init__(
         self,
@@ -133,8 +153,7 @@ class GithubCopilotConfig(OpenAIConfig):
 
         role: Final = "system" if litellm.disable_copilot_system_to_assistant else "assistant"
         return [
-            _system_message_for_copilot(message, role) if message.get("role") == "system" else message
-            for message in tool_reference_parts_as_text_in_tool_messages(messages)
+            _message_for_copilot(message, role) for message in tool_reference_parts_as_text_in_tool_messages(messages)
         ]
 
     def _transform_chat_request_params(

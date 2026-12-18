@@ -31,3 +31,14 @@ def test_generate_team_member_key_duration(
         <= expires
         <= datetime.now(timezone.utc) + timedelta(days=expected_days)
     )
+
+
+def test_clearing_the_team_member_key_duration_stops_limiting_member_keys(scenario: Scenario) -> None:
+    team: Final = scenario.team(team_member_key_duration="30d")
+    member: Final = scenario.member(team)
+
+    scenario.gateway.post("/team/update", {"team_id": team, "team_member_key_duration": ""})
+    key: Final = scenario.gateway.post("/key/generate", {"team_id": team, "user_id": member})
+    scenario.cleanups.callback(scenario.delete_key, string_value(key["key"]))
+
+    assert key["expires"] is None

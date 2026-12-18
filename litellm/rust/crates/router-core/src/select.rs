@@ -369,6 +369,7 @@ impl<H: RouterHost> Call<'_, H> {
         let caller = Caller {
             team_id: request.team_id.as_deref(),
             proxy_admin: request.proxy_admin,
+            key_models: &request.key_models,
             allowed_models: &request.allowed_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
@@ -676,7 +677,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         if !resolution.kind.is_single() {
-            healthy = crate::routing_plugins::narrow(healthy, plugin_models.as_deref())?;
+            healthy =
+                crate::routing_plugins::narrow(healthy, plugin_models.as_deref(), resolution.kind)?;
         }
 
         // `_without_declared_text_only_deployments`: an image request skips the deployments that
