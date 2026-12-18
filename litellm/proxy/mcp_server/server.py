@@ -595,7 +595,7 @@ if MCP_AVAILABLE:
 
     from litellm.proxy.mcp_server import operations
     from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
-    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.contracts import CatalogRead, OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
         _invalidate_byok_cred_cache,
@@ -959,6 +959,7 @@ if MCP_AVAILABLE:
 
     @contextlib.asynccontextmanager
     async def _legacy_operation_context(ctx: ServerRequestContext, *, trace: bool) -> AsyncGenerator[OperationContext]:
+        read: Final = CatalogRead("client") if getattr(ctx, "method", None) == "tools/list" else None
         if ctx.protocol_version != "2026-07-28" and ctx.method in ("tools/list", "prompts/list", "resources/list"):
             await subscriptions.wait_initialized(ctx)
         with contextlib.ExitStack() as cleanup:
@@ -993,6 +994,7 @@ if MCP_AVAILABLE:
                 _mcp_proxy_mode.get(),
                 wire_compat_for(ctx.protocol_version),
                 ctx.protocol_version,
+                catalog_read=read,
                 incoming_bearer_token=(
                     MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth)
                     if isinstance(request, StarletteRequest)
