@@ -130,15 +130,20 @@ DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING: Final = (
 
 # Anthropic error `type` (both the JSON error body and SSE `event: error`
 # payloads use this field) mapped to the HTTP status code it corresponds to.
+# `conflict_error` (409) is left out on purpose. A stream frame of that type
+# stays a 500, because the stream wrapper raises a 409 directly, and a 409
+# frame after a chunk the caller has seen could no longer be retried.
 ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
     {
         "invalid_request_error": 400,
         "authentication_error": 401,
+        "billing_error": 402,
         "permission_error": 403,
         "not_found_error": 404,
+        "request_too_large": 413,
         "rate_limit_error": 429,
         "api_error": 500,
-        "overloaded_error": 503,
+        "overloaded_error": 529,
         "timeout_error": 504,
     }
 )

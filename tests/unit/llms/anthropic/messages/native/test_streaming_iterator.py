@@ -219,11 +219,12 @@ def test_is_message_stop_chunk_ignores_substring_in_payload():
     assert is_message_stop_chunk(delta_frame_with_substring) is False
 
 
+# Statuses are the ones https://platform.claude.com/docs/en/api/errors gives each type (read 2026-12-18).
 def test_parse_anthropic_error_event_from_dict_chunk():
     """Regression for #24004: dict-shaped error chunks parse to
     (type, message, status) so the Router can decide whether to fall back."""
     chunk = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
-    assert parse_anthropic_error_event(chunk) == ("overloaded_error", "Overloaded", 503)
+    assert parse_anthropic_error_event(chunk) == ("overloaded_error", "Overloaded", 529)
     assert is_provider_error_chunk(chunk) is True
 
 
@@ -243,9 +244,10 @@ def test_parse_anthropic_error_event_defaults_status_for_unknown_type():
     assert parse_anthropic_error_event(chunk) == ("some_future_error_type", "?", 500)
 
 
+# overloaded_error's 529 is the status https://platform.claude.com/docs/en/api/errors gives it (read 2026-12-18).
 def test_parse_anthropic_error_event_missing_message_falls_back_to_type():
     chunk = {"type": "error", "error": {"type": "overloaded_error"}}
-    assert parse_anthropic_error_event(chunk) == ("overloaded_error", "overloaded_error", 503)
+    assert parse_anthropic_error_event(chunk) == ("overloaded_error", "overloaded_error", 529)
 
 
 def test_parse_anthropic_error_event_non_string_error_type_returns_none():
@@ -325,12 +327,13 @@ def test_a_deeply_nested_data_line_does_not_hide_the_error_event_after_it(deep_p
     assert is_provider_error_chunk(deep_array_frame) is False
 
 
+# overloaded_error's 529 is the status https://platform.claude.com/docs/en/api/errors gives it (read 2026-12-18).
 def test_parse_anthropic_error_event_from_sse_bytearray():
     sse_chunk: Final = bytearray(
         b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
     )
 
-    assert parse_anthropic_error_event(sse_chunk) == ("overloaded_error", "Overloaded", 503)
+    assert parse_anthropic_error_event(sse_chunk) == ("overloaded_error", "Overloaded", 529)
 
 
 class TestIsAnthropicContentDeltaChunk:
