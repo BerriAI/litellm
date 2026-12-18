@@ -7774,6 +7774,13 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
+def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
+    entry: Final = _first_registered_match(candidates, custom_llm_provider)[1]
+    return entry is not None and any(
+        value is not None and ("cost_per" in field or field == "tiered_pricing") for field, value in entry.items()
+    )
+
+
 def _model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
@@ -8118,7 +8125,13 @@ def _look_up_model_info(
                         e,
                     )
 
-        if not catalog_only and custom_llm_provider == "huggingface":
+        if (
+            not catalog_only
+            and custom_llm_provider == "huggingface"
+            and not _has_registered_price(
+                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            )
+        ):
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return ModelInfoBase(
                 key=model,

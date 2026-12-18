@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Daily Claude Code compatibility-matrix populator.
 #
-# Runs daily as the Render cron job `litellm-compat-matrix` (see
-# README.md for the image it runs in). The flow is:
+# README.md says how it is scheduled. The flow is:
 #
 #   1. Resolve the latest LiteLLM final release tag from the GitHub
 #      Releases API.
@@ -122,8 +121,8 @@ for cmd in git uv gh jq curl; do
 done
 
 # Publishing pushes the branch straight to BerriAI/litellm-docs and opens
-# the PR as mateo-berri, who has write access on the docs repo. On
-# Render the PAT arrives as a secret file under ${CREDENTIALS_DIRECTORY},
+# the PR as mateo-berri, who has write access on the docs repo. A
+# service can hand the PAT over as a secret file under ${CREDENTIALS_DIRECTORY},
 # NOT via an env var: several suite cells let the model-driven claude CLI
 # read arbitrary files as this user, and /proc/<pid>/environ of the
 # script, pytest, and the proxy would hand an env-borne token to any
