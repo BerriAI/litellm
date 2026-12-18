@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.message_field_fault import MessageFieldError, MessageFieldFault
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
     message_field,
@@ -1267,6 +1268,15 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _reject_an_unnamed_tool_result_with_a_non_string_id(messages: Sequence[object], index: int) -> None:
+    message: Final = messages[index]
+    tool_call_id: Final = message_field(message, "tool_call_id")
+    if isinstance(tool_call_id, str | None) or message_field(message, "name"):
+        return
+    fault: Final = MessageFieldFault(index, message_field(message, "role"), ("tool_call_id",), tool_call_id)
+    raise MessageFieldError(fault.counted_in(messages))
+
+
 def _answered_call_indexes(
     tool_results: Iterable[Mapping[str, object]], calling_message: Mapping[str, object] | None
 ) -> Sequence[int | None]:
@@ -1520,6 +1530,7 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
+                _reject_an_unnamed_tool_result_with_a_non_string_id(messages, msg_i)
                 if not tool_call_responses:
                     run_call_indexes = _answered_call_indexes(
                         takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
