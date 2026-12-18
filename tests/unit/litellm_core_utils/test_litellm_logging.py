@@ -2548,6 +2548,106 @@ class TestGetRouterDeploymentModelInfo:
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
+    def test_a_batch_on_a_deployment_with_only_a_base_model_bills_the_base_model(self, logging_obj) -> None:
+        from litellm.batches.batch_utils import batch_cost_and_usage
+
+        base_rates: Final = {"input_cost_per_token": 0.003, "output_cost_per_token": 0.007}
+        served_rates: Final = {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.00002}
+        litellm.register_model(
+            model_cost={
+                "acme-batch-base": {"litellm_provider": "openai", "mode": "chat", **base_rates},
+                "acme-batch-served": {"litellm_provider": "openai", "mode": "chat", **served_rates},
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-base-model-only"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-base",
+                    "litellm_params": {"model": "openai/acme-batch-served", "api_key": "fake-key"},
+                    "model_info": {"id": deployment_id, "base_model": "acme-batch-base"},
+                }
+            ]
+        )
+        logging_obj.litellm_params = {"litellm_metadata": {"model_info": {"id": deployment_id}}}
+        output_line: Final = {
+            "custom_id": "request-1",
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "acme-batch-served",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+                },
+            },
+            "error": None,
+        }
+        try:
+            billed: Final = batch_cost_and_usage(
+                [output_line],
+                "openai",
+                model_name="openai/acme-batch-served",
+                model_info=logging_obj.get_router_deployment_model_info(),
+            )
+            assert billed.cost == pytest.approx(
+                10 * base_rates["input_cost_per_token"] / 2 + 4 * base_rates["output_cost_per_token"] / 2
+            )
+        finally:
+            for key in ("acme-batch-base", "acme-batch-served", deployment_id):
+                litellm.model_cost.pop(key, None)
+
+    def test_a_batch_prices_the_base_model_from_litellm_params_under_the_deployment_provider(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+
+        azure_rate: Final = 0.004
+        litellm.register_model(
+            model_cost={
+                "acme-batch-shared": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001},
+                "azure/acme-batch-shared": {
+                    "litellm_provider": "azure",
+                    "mode": "chat",
+                    "input_cost_per_token": azure_rate,
+                },
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-params-base-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-azure",
+                    "litellm_params": {
+                        "model": "azure/acme-deployment",
+                        "api_key": "fake-key",
+                        "api_base": "https://example.com",
+                        "base_model": "acme-batch-shared",
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = batch_pricing_model_info(
+                model_id=deployment_id, deployment_model="azure/acme-deployment", base_model="acme-batch-shared"
+            )
+            assert priced is not None
+            assert priced["input_cost_per_token"] == azure_rate
+            assert batch_pricing_model_info(model_id=deployment_id, deployment_model="azure/acme-deployment") is None
+            unprefixed: Final = batch_pricing_model_info(
+                model_id=deployment_id,
+                deployment_model="acme-deployment",
+                base_model="acme-batch-shared",
+                custom_llm_provider="azure",
+            )
+            assert unprefixed is not None
+            assert unprefixed["input_cost_per_token"] == azure_rate
+        finally:
+            for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
+                litellm.model_cost.pop(key, None)
+
     def test_returns_none_without_a_deployment_id(self, logging_obj) -> None:
         logging_obj.litellm_params = {"api_base": ""}
         assert logging_obj.get_router_deployment_model_info() is None
