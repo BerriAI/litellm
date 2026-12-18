@@ -2328,6 +2328,23 @@ async def test_a_turn_with_more_tool_uses_than_one_decisions_request_allows_is_a
     assert sorted(len(call["questions"]) for call in decision_model.calls) == [1, MAX_DECISION_QUESTIONS]
 
 
+@pytest.mark.asyncio
+async def test_a_decisions_batch_that_fails_stops_the_batches_after_it_and_each_batch_gets_its_own_metadata() -> None:
+    tool_uses: Final = tuple(
+        ToolUseUnderReview(id=f"call_{index}", name="Bash", input={"command": "ls"})
+        for index in range(MAX_DECISION_QUESTIONS + 1)
+    )
+    failing: Final = _RecordingDecisionModel(RuntimeError("boom"))
+    verdicts: Final = _verdicts(await _decisions_evaluator(failing).evaluate(tool_uses))
+    assert verdicts == {tool_use.id: {"type": "unavailable", "reason": "error"} for tool_use in tool_uses}
+    assert len(failing.calls) == 1
+    answering: Final = _RecordingDecisionModel({tool_use.id: 0.1 for tool_use in tool_uses})
+    await _decisions_evaluator(answering).evaluate(tool_uses)
+    first, second = (call["litellm_metadata"] for call in answering.calls)
+    assert first == second
+    assert first is not second
+
+
 def _built_for_classifier(
     deployment_params: dict[str, object],
     settings: dict[str, object],

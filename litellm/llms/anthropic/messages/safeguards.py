@@ -321,16 +321,14 @@ class SafeguardsEvaluator:
             tool_uses[start : start + MAX_DECISION_QUESTIONS]
             for start in range(0, len(tool_uses), MAX_DECISION_QUESTIONS)
         )
-        responses: Final = await asyncio.gather(
-            *(
-                adecisions(
-                    input=f"{self.system_prompt}\n\n{self._classifier_content(batch)}",
-                    questions=[_decision_question(tool_use) for tool_use in batch],
-                    **self._decisions_call_kwargs(),
-                )
-                for batch in batches
+        responses: Final = [
+            await adecisions(
+                input=f"{self.system_prompt}\n\n{self._classifier_content(batch)}",
+                questions=[_decision_question(tool_use) for tool_use in batch],
+                **self._decisions_call_kwargs(),
             )
-        )
+            for batch in batches
+        ]
         if not all(isinstance(response, OpenAIDecisionResponse) for response in responses):
             return None
         probabilities: Final = {
@@ -362,7 +360,7 @@ class SafeguardsEvaluator:
             **self.logging_kwargs,
             "model": self.classifier_model,
             "num_retries": 0,
-            "litellm_metadata": self.litellm_metadata,
+            "litellm_metadata": dict(self.litellm_metadata),
         }
         with_user: Final[ClassifierDecisionsCallKwargs] = (
             {**base, "safety_identifier": end_user_id} if isinstance(end_user_id, str) and end_user_id else base
