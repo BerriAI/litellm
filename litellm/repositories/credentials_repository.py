@@ -218,10 +218,13 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
                     ORDER BY c.credential_id FOR UPDATE
                 )
                 UPDATE "LiteLLM_CredentialsTable" c
-                SET sandbox_grants = CASE WHEN wanted.id IS NULL THEN c.sandbox_grants - $1::text
-                        ELSE jsonb_set(c.sandbox_grants, ARRAY[$1::text], jsonb_build_object(
+                SET sandbox_grants = CASE
+                        WHEN wanted.id IS NOT NULL THEN jsonb_set(c.sandbox_grants, ARRAY[$1::text], jsonb_build_object(
                             'user_id', $2::text, 'resource', wanted.resource,
-                            'expires_at', now() + interval '24 hours')) END,
+                            'expires_at', now() + interval '24 hours'))
+                        WHEN c.sandbox_grants -> $1::text ->> 'user_id' = $2::text
+                            THEN jsonb_set(c.sandbox_grants, ARRAY[$1::text, 'revoked'], 'true'::jsonb)
+                        ELSE c.sandbox_grants - $1::text END,
                     expires_at = CASE WHEN wanted.id IS NOT NULL AND c.expires_at IS NOT NULL
                         THEN now() + interval '24 hours' ELSE c.expires_at END,
                     updated_at = now()
@@ -237,7 +240,7 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
             return _IDS.validate_python(tuple(row["id"] for row in changed if row["id"] is not None))
 
     async def granted(self, sandbox: str, credential_id: str) -> GrantedCredential | None:
-        row: Final = await self._writer.query_first(
+        rows: Final = await self._writer.query_raw(
             f"""
             SELECT {_TARGET}, c.credential_b64 AS encrypted,
                    u.user_id AS grantee,
@@ -247,13 +250,14 @@ class CredentialsRepository(PrismaTableRepository["prisma_models.LiteLLM_Credent
             LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = c.team_id
             WHERE c.credential_id = $2 AND {_SCOPED} AND {_LIVE}
               AND (c.sandbox_grants -> $1::text ->> 'expires_at')::timestamptz > now()
+              AND (c.sandbox_grants -> $1::text -> 'revoked') IS NULL
               AND (u.metadata -> 'scim_active') IS DISTINCT FROM 'false'::jsonb
               AND (c.user_id = u.user_id OR (t.blocked IS FALSE AND c.team_id = ANY(u.teams)))
             """,
             sandbox,
             credential_id,
         )
-        return GrantedCredential.model_validate(row) if row else None
+        return GrantedCredential.model_validate(rows[0]) if rows else None
 
     async def expire_scoped(self) -> None:
         await self._writer.execute_raw(

@@ -47,7 +47,7 @@ class Exchange(BaseModel):
 
 
 @lru_cache(maxsize=1)
-def verifier(endpoint: str, jwks: str) -> "CredentialVaultCallerAuth":
+def verifier(endpoint: str, jwks: str, ca: str | None) -> "CredentialVaultCallerAuth":
     from opensandbox.resolver_auth import CredentialVaultCallerAuth, canonical_resolver_audience
 
     return CredentialVaultCallerAuth(
@@ -55,7 +55,7 @@ def verifier(endpoint: str, jwks: str) -> "CredentialVaultCallerAuth":
         expected_audience=canonical_resolver_audience(endpoint),
         allowed_pools=(),
         fetch_timeout=0.8,
-        ca_cert=os.getenv("LITELLM_CREDENTIAL_JWKS_CA"),
+        ca_cert=ca,
     )
 
 
@@ -83,7 +83,7 @@ def configured_verifier() -> "CredentialVaultCallerAuth":
     if not endpoint or not jwks:
         raise HTTPException(404, "Unavailable")
     try:
-        return verifier(endpoint, jwks)
+        return verifier(endpoint, jwks, os.getenv("LITELLM_CREDENTIAL_JWKS_CA"))
     except (ValueError, OSError):
         raise HTTPException(503, "Resolver configuration unavailable") from None
 

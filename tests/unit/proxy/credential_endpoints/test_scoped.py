@@ -1,6 +1,7 @@
 import json
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Final
 from unittest.mock import Mock
 
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from opensandbox.resolver_auth import CredentialVaultCallerAuth, VerifyError
 from pydantic import ValidationError
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.credential_endpoints import exchange, scoped
 from litellm.proxy.credential_endpoints.exchange import Destination, Exchange, Outbound, check_destination, router
@@ -74,6 +76,23 @@ def test_exchange_requires_a_configured_verifier_and_matching_sandbox(monkeypatc
     assert http.post("/resolve", json=body).status_code == 403
     verifier.verify_caller.side_effect = VerifyError("missing_credential")
     assert http.post("/resolve", json=body).status_code == 401
+
+
+def test_resolver_refuses_an_oversized_body_before_checking_the_caller() -> None:
+    response: Final = TestClient(proxy_server.app).post("/resolve", content=b" " * (1024 * 1024 + 1))
+    assert response.status_code == 413, response.text
+
+
+def test_a_changed_jwks_ca_path_builds_a_new_verifier(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rotated: Final = tmp_path / "rotated"
+    rotated.mkdir()
+    monkeypatch.setenv("LITELLM_CREDENTIAL_RESOLVER_ENDPOINT", "https://exchange.example.com")
+    monkeypatch.setenv("LITELLM_CREDENTIAL_JWKS", "https://sandbox.example.com/v1/credential-vault")
+    monkeypatch.setenv("LITELLM_CREDENTIAL_JWKS_CA", str(tmp_path))
+    first: Final = exchange.configured_verifier()
+    assert exchange.configured_verifier() is first
+    monkeypatch.setenv("LITELLM_CREDENTIAL_JWKS_CA", str(rotated))
+    assert exchange.configured_verifier() is not first
 
 
 @pytest.mark.parametrize(

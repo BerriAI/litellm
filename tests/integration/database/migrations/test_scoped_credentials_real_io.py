@@ -152,6 +152,10 @@ async def test_shared_credential_grants_survive_concurrent_writes_revocation_and
     assert await store.granted("second", shared)
     await store.grant("first", "alice", {})
     assert await store.granted("first", shared) is None
+    assert await store.grant("first", "bob", {shared: "99"}) == ()
+    assert await store.granted("first", shared) is None
+    assert await store.grant("first", "alice", {shared: "41"}) == (shared,)
+    assert await store.granted("first", shared)
     await db.execute_raw(
         """UPDATE "LiteLLM_CredentialsTable"
            SET sandbox_grants = jsonb_set(sandbox_grants, '{second,expires_at}', to_jsonb(now() - interval '1 hour'))
