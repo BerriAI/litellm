@@ -712,7 +712,24 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
-_ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES: Final = MappingProxyType({"gpt-6-luna": (65_535, None, 1.2)})
+_ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES: Final = MappingProxyType(
+    {
+        "gpt-5.5-pro": (6000, 10_000, 1.2),
+        **dict.fromkeys(
+            (
+                "gpt-5.6",
+                "gpt-6-luna",
+                "gpt-6-sol",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.3-astra",
+            ),
+            (65_535, None, 1.2),
+        ),
+    }
+)
 
 
 def original_detail_image_policy(model: str) -> tuple[int, int | None, float] | None:
@@ -731,7 +748,7 @@ def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int
         return None
     dimensions: Final = _inline_image_dimensions(data)
     if dimensions is None:
-        return None
+        return None if data.startswith("data:") else DEFAULT_IMAGE_TOKEN_COUNT
     return max(
         math.ceil(_image_patch_count(*dimensions, max_dimension, budget) * multiplier)
         for max_dimension, budget, multiplier in policies

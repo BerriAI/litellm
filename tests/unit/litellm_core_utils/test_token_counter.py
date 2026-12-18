@@ -4074,7 +4074,14 @@ def test_resize_image_high_res_keeps_images_within_the_limits(
 
 @pytest.mark.parametrize(
     "model",
-    ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"],
+    [
+        "gpt-4.1-mini",
+        "gpt-4o-mini",
+        "gpt-5",
+        "claude-haiku-4-5",
+        "anthropic/claude-sonnet-4-5",
+        "gemini/gemini-2.5-pro",
+    ],
 )
 @pytest.mark.parametrize(("width", "height", "expected"), [(1000, 700, 1105), (700, 1000, 1105), (769, 100, 765)])
 def test_other_models_keep_their_image_estimate(model: str, width: int, height: int, expected: int) -> None:
@@ -4138,10 +4145,26 @@ def test_original_detail_image_follows_the_model_patch_budget() -> None:
     assert token_counter_new(model="azure/gpt-6-luna", messages=oversized) > at_budget
 
 
-@pytest.mark.parametrize("model", ["gpt-6-luna", "azure/gpt-6-luna"])
-def test_gpt_6_luna_reservation_estimate_sizes_only_an_explicit_original_image(model: str) -> None:
-    image: Final = _png_data_url(3840, 2160)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-5.6",
+        "gpt-6-luna",
+        "azure/gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+    ],
+)
+def test_original_only_models_size_only_an_explicit_original_image(model: str) -> None:
+    """OpenAI billed each of these 36016 input tokens for a 6400x4800 detail original PNG, as it did gpt-5.6-luna, checked 2026-12-18."""
+    image: Final = _png_data_url(6400, 4800)
+    message: Final = _original_detail_message(6400, 4800)
 
+    assert token_counter_new(model=model, messages=message) == token_counter_new(model="gpt-5.6-luna", messages=message)
     assert estimate_image_tokens(model, image, "original") == estimate_image_tokens("gpt-5.6-luna", image, "original")
     assert {estimate_image_tokens(model, image, detail) for detail in ("auto", "high", "low")} == {
         estimate_image_tokens("model-without-image-sizing", image)
@@ -4174,11 +4197,20 @@ def test_original_detail_image_is_found_in_a_pydantic_message_followed_by_others
     assert token_counter_module.contains_original_detail_image([image_turn, *text_turns])
 
 
+def test_gpt_5_5_pro_sizes_an_explicit_original_image_like_gpt_5_5() -> None:
+    """OpenAI billed gpt-5.5 and gpt-5.5-pro the same 11884 input tokens for a 6400x4800 detail original PNG, checked 2026-12-18."""
+    message: Final = _original_detail_message(6400, 4800)
+
+    assert token_counter_new(model="gpt-5.5-pro", messages=message) == token_counter_new(
+        model="gpt-5.5", messages=message
+    )
+
+
 def test_original_detail_does_not_fetch_remote_images() -> None:
     with patch("httpx.Client.get", side_effect=AssertionError("original counting must not fetch URLs")) as get:
         remote: Final = {"url": "https://example.com/image.png", "detail": "original"}
         messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": remote}]}]
-        assert token_counter_new(model="gpt-5.5", messages=messages) < 200
+        assert token_counter_new(model="gpt-5.5", messages=messages) >= litellm.constants.DEFAULT_IMAGE_TOKEN_COUNT
     get.assert_not_called()
 
 
