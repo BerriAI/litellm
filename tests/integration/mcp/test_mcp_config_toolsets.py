@@ -1,14 +1,15 @@
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from typing import Final
 
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, gateway_from_environment, object_value, string_value
-from integration._support.database import scratch_database
+from integration._support.database import scratch_database, write_rows
 from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
 from integration._support.mcp_grants import create_toolset
 from integration._support.process import owned_proxy_process
@@ -33,6 +34,7 @@ class Rig:
     first: McpPeer
     second: McpPeer
     database_peer: McpPeer
+    database: str
     clash_toolset_id: str
     pinned_toolset_id: str
 
@@ -97,7 +99,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         owned: Final = stack.enter_context(
             owned_proxy_process(shared, directory / "rig", overrides, config=config, workers=2)
         )
-        yield Rig(owned.gateway, owned.log, first, second, database_peer, clash_id, pinned_id)
+        yield Rig(owned.gateway, owned.log, first, second, database_peer, database, clash_id, pinned_id)
 
 
 def _caller(rig: Rig, key: str, route: str | None) -> McpCaller:
@@ -276,11 +278,13 @@ def test_a_config_toolset_never_reaches_a_database_server_named_in_its_tools(rig
         assert _tools(_listing(rig, direct, None)) == database_tools, "the database server must be served"
         rig.database_peer.drain()
 
-        for caller in (key, team_key):
-            for route in _routes("dbnames"):
-                listed = _listing(rig, caller, route)
-                assert not set(listed.tools) & set(database_tools), (route, listed.raw)
-                assert not any(_call(rig, caller, route, tool).ok for tool in database_tools), route
+        listings: Final = (
+            (caller, route, _listing(rig, caller, route))
+            for caller, route in product((key, team_key), _routes("dbnames"))
+        )
+        for caller, route, listed in listings:
+            assert not set(listed.tools) & set(database_tools), (route, listed.raw)
+            assert not any(_call(rig, caller, route, tool).ok for tool in database_tools), route
         assert _tools(_listing(rig, team_key, None)) == tuple(
             f"{CONFIG_A}-{tool}" for tool in ("add", "fail", "multiply")
         ), "the team key must keep its direct server grant"
@@ -328,3 +332,36 @@ def test_a_database_toolset_wins_the_id_a_config_toolset_pins(rig: Rig) -> None:
         assert (
             f"config.yaml MCP toolset_id(s) {rig.pinned_toolset_id} are also database toolsets" in rig.log.read_text()
         )
+
+
+@contextmanager
+def _toolset_table_offline(database: str) -> Iterator[None]:
+    write_rows('ALTER TABLE "LiteLLM_MCPToolsetTable" RENAME TO "cfgts_offline"', (), database_url=database)
+    try:
+        yield
+    finally:
+        write_rows('ALTER TABLE "cfgts_offline" RENAME TO "LiteLLM_MCPToolsetTable"', (), database_url=database)
+
+
+def test_a_database_fault_denies_a_team_mixing_config_and_database_toolsets_until_it_recovers(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        database_id: Final = create_toolset(
+            scenario, ((DB_SERVER_ID, "add"),), toolset_name="cfgts_fault_" + uuid.uuid4().hex[:8]
+        )
+        team_key: Final = _team_key(
+            scenario, mcp_servers=[DB_SERVER_ID], mcp_toolsets=[_config_toolset_id(rig, "triage"), database_id]
+        )
+        rig.database_peer.drain()
+
+        with _toolset_table_offline(rig.database):
+            during: Final = _seen(_listing(rig, team_key, None))
+            refused: Final = _call(rig, team_key, None, f"{DB_SERVER_ALIAS}-multiply")
+        recovered: Final = _seen(_listing(rig, team_key, None))
+        still_refused: Final = _call(rig, team_key, None, f"{DB_SERVER_ALIAS}-multiply")
+        served: Final = _call(rig, team_key, None, f"{DB_SERVER_ALIAS}-add")
+
+        assert during[1] == (), during
+        assert not refused.ok and not still_refused.ok, (refused.raw, still_refused.raw)
+        assert recovered == (200, (f"{CONFIG_A}-add", f"{CONFIG_B}-multiply", f"{DB_SERVER_ALIAS}-add")), recovered
+        assert served.ok and served.text == "9", served.raw
+        assert len(tool_calls(rig.database_peer.drain())) == 1

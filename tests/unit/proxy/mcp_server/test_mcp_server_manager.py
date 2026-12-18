@@ -3,6 +3,7 @@ import asyncio
 # Add the parent directory to the path so we can import litellm
 import contextlib
 import functools
+import hashlib
 import importlib
 import itertools
 import json
@@ -72,6 +73,7 @@ from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
 from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, UnloadableEntitlementError
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
@@ -15948,6 +15950,13 @@ class TestConfigToolsets:
         assert toolset.tools == [{"server_id": self._server_id(first, "docs_server"), "tool_name": "search"}]
 
     @pytest.mark.asyncio
+    async def test_derived_id_is_the_first_32_hex_of_the_name_sha256(self, config_only_mcp_manager_factory):
+        name: Final = "on-call triage \u00e9"
+        manager: Final = await self._manager(config_only_mcp_manager_factory, {name: {"tools": {"docs_server": []}}})
+
+        assert list(manager.config_mcp_toolsets) == [hashlib.sha256(name.encode("utf-8")).hexdigest()[:32]]
+
+    @pytest.mark.asyncio
     async def test_pinned_id_is_used_as_written(self, config_only_mcp_manager_factory):
         manager: Final = await self._manager(
             config_only_mcp_manager_factory,
@@ -16153,6 +16162,89 @@ class TestConfigToolsets:
         assert list_toolsets.await_args_list[0].kwargs["toolset_ids"] == ["db-1"]
         list_toolsets.assert_awaited_once()
         assert list(cache.in_memory_cache.cache_dict) == ["toolset_perms:db-1"]
+
+    @staticmethod
+    def _database(find_many: AsyncMock) -> SimpleNamespace:
+        return SimpleNamespace(db=SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=find_many)))
+
+    @staticmethod
+    def _database_row(toolset_id: str, server_id: str, tool: str) -> SimpleNamespace:
+        tools: Final = json.dumps([{"server_id": server_id, "tool_name": tool}])
+        return SimpleNamespace(
+            model_dump=lambda: {"toolset_id": toolset_id, "toolset_name": toolset_id, "tools": tools}
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_database_fault_denies_a_row_mixing_config_and_database_toolsets_until_it_recovers(
+        self, config_only_mcp_manager_factory
+    ):
+        manager: Final = await self._manager(
+            config_only_mcp_manager_factory, {"triage": {"toolset_id": "cfg", "tools": {"docs_server": ["search"]}}}
+        )
+        live_row: Final = self._database_row("db-1", "tickets-1", "open")
+        find_many: Final = AsyncMock(side_effect=[RuntimeError("db down"), RuntimeError("db down"), [live_row]])
+        mixed: Final = LiteLLM_ObjectPermissionTable(object_permission_id="mixed", mcp_toolsets=["cfg", "db-1"])
+        database_only: Final = LiteLLM_ObjectPermissionTable(object_permission_id="db", mcp_toolsets=["db-1"])
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+            patch("litellm.proxy.proxy_server.prisma_client", self._database(find_many)),
+            patch("litellm.proxy.proxy_server.mcp_state_cache", DualCache()),
+        ):
+            with pytest.raises(UnloadableEntitlementError):
+                await MCPRequestHandler._toolset_tool_permissions(mixed)
+            with pytest.raises(UnloadableEntitlementError):
+                await MCPRequestHandler._toolset_tool_permissions(database_only)
+            recovered: Final = await MCPRequestHandler._toolset_tool_permissions(mixed)
+
+        assert recovered == {"tickets-1": ["open"], self._server_id(manager, "docs_server"): ["search"]}
+
+    @pytest.mark.asyncio
+    async def test_a_row_mixing_config_and_database_toolsets_denies_without_a_database(
+        self, config_only_mcp_manager_factory
+    ):
+        manager: Final = await self._manager(
+            config_only_mcp_manager_factory, {"triage": {"toolset_id": "cfg", "tools": {"docs_server": ["search"]}}}
+        )
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+        ):
+            with pytest.raises(UnloadableEntitlementError):
+                await MCPRequestHandler._toolset_tool_permissions(
+                    LiteLLM_ObjectPermissionTable(object_permission_id="mixed", mcp_toolsets=["cfg", "db-1"])
+                )
+            config_only: Final = await MCPRequestHandler._toolset_tool_permissions(
+                LiteLLM_ObjectPermissionTable(object_permission_id="cfg", mcp_toolsets=["cfg"])
+            )
+
+        assert config_only == {self._server_id(manager, "docs_server"): ["search"]}
+
+    @pytest.mark.asyncio
+    async def test_a_deleted_database_toolset_in_a_mixed_row_grants_nothing_and_does_not_deny(
+        self, config_only_mcp_manager_factory
+    ):
+        manager: Final = await self._manager(
+            config_only_mcp_manager_factory, {"triage": {"toolset_id": "cfg", "tools": {"docs_server": ["search"]}}}
+        )
+        docs_id: Final = self._server_id(manager, "docs_server")
+        find_many: Final = AsyncMock(side_effect=[[self._database_row("db-1", "tickets-1", "open")], []])
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+            patch("litellm.proxy.proxy_server.prisma_client", self._database(find_many)),
+            patch("litellm.proxy.proxy_server.mcp_state_cache", DualCache()),
+        ):
+            one_deleted: Final = await MCPRequestHandler._toolset_tool_permissions(
+                LiteLLM_ObjectPermissionTable(object_permission_id="a", mcp_toolsets=["cfg", "db-1", "db-gone"])
+            )
+            all_deleted: Final = await MCPRequestHandler._toolset_tool_permissions(
+                LiteLLM_ObjectPermissionTable(object_permission_id="b", mcp_toolsets=["cfg", "db-gone"])
+            )
+
+        assert one_deleted == {"tickets-1": ["open"], docs_id: ["search"]}
+        assert all_deleted == {docs_id: ["search"]}
 
     @pytest.mark.asyncio
     async def test_a_config_toolset_answers_its_name_before_the_database(self, config_only_mcp_manager_factory):

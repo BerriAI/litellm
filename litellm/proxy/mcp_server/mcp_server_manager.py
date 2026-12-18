@@ -830,8 +830,6 @@ def _config_toolset_entries(tools: Mapping[str, tuple[str, ...]]) -> Iterable[tu
 
 
 def _config_toolset(name: str, entry: MCPToolsetConfig, config_server_ids: Mapping[str, str]) -> MCPToolset:
-    """A ``tools`` key that is not a config.yaml ``mcp_servers`` key keeps its tools on a server id nothing holds, so
-    they grant nothing, like a database toolset naming an unknown server, and the toolset still grants something."""
     return MCPToolset(
         toolset_id=entry.toolset_id or hashlib.sha256(name.encode("utf-8")).hexdigest()[:32],
         toolset_name=name,
@@ -3483,8 +3481,6 @@ class MCPServerManager:
         self.initialize_tool_name_to_mcp_server_name_mapping()
 
     def load_toolsets_from_config(self, mcp_toolsets_config: object) -> None:
-        """Load config.yaml ``mcp_toolsets``. Runs after ``load_servers_from_config``, since a ``tools`` key reaches a
-        server only when it is a config.yaml ``mcp_servers`` key."""
         entries: Final = _CONFIG_TOOLSETS.validate_python(mcp_toolsets_config)
         _reject_server_holding_unmatched_id(self.config_mcp_servers.values())
         config_servers: Final = MappingProxyType(
@@ -3505,9 +3501,6 @@ class MCPServerManager:
         self.config_mcp_toolsets = MappingProxyType({toolset.toolset_id: toolset for toolset in toolsets})
 
     async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
-        """Settle clashes with database toolsets once the database is reachable, the way config.yaml MCP servers do:
-        a database row keeps an id it holds, and the config.yaml toolset keeps its name. A failed read finds no rows,
-        so config.yaml keeps every id until the next restart."""
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 
         database_toolsets: Final = await list_mcp_toolsets(prisma_client)
@@ -4582,9 +4575,6 @@ class MCPServerManager:
         and is not part of any tool's identity, so treating a leading segment as
         one silently renames the tool when a native name happens to begin with
         it (``greyhound_internal_events`` on a server prefixed ``greyhound``).
-
-        Config.yaml toolsets resolve from memory and never reach ``mcp_state_cache``,
-        so the cache holds database rows only, keyed by the database ids.
         """
         config_toolsets: Final = tuple(
             self.config_mcp_toolsets[toolset_id] for toolset_id in toolset_ids if toolset_id in self.config_mcp_toolsets
@@ -4593,6 +4583,8 @@ class MCPServerManager:
             [toolset_id for toolset_id in toolset_ids if toolset_id not in self.config_mcp_toolsets],
             requires_fresh_policy=requires_fresh_policy,
         )
+        if database_permissions is None:
+            return {}
         granted: Final = tuple(
             chain(
                 chain.from_iterable(
@@ -4610,13 +4602,15 @@ class MCPServerManager:
 
     async def _resolve_database_toolset_tool_permissions(
         self, toolset_ids: Sequence[str], *, requires_fresh_policy: bool
-    ) -> Mapping[str, Sequence[str]]:
+    ) -> Mapping[str, Sequence[str]] | None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
         from litellm.repositories.strict_cache_refill import strict_cache_refill
 
-        if not toolset_ids or prisma_client is None:
+        if not toolset_ids:
             return {}
+        if prisma_client is None:
+            return None
 
         strict_refill: Final = requires_fresh_policy or strict_cache_refill()
         cache_key: Final = "toolset_perms:" + ",".join(sorted(toolset_ids))
@@ -4629,7 +4623,9 @@ class MCPServerManager:
             return cached
 
         try:
-            toolsets: Final = await list_mcp_toolsets(prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill)
+            toolsets: Final = await list_mcp_toolsets(
+                prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill, raise_on_fault=True
+            )
             tool_permissions: Final[dict[str, list[str]]] = {}
             for toolset in toolsets:
                 for tool in toolset.tools:
@@ -4646,7 +4642,7 @@ class MCPServerManager:
             if strict_refill:
                 raise
             verbose_logger.warning("Failed to resolve toolset permissions: %s", e)
-            return {}
+            return None
 
     def invalidate_toolset_cache(self, toolset_id: str | None = None) -> None:
         """Evict cached toolset permission entries.
@@ -4693,9 +4689,6 @@ class MCPServerManager:
         ``model_dump(mode="json")`` so that Redis round-trips correctly in multi-worker
         deployments.  On a cache hit we reconstruct the ``MCPToolset`` Pydantic object
         so callers can always use attribute access (e.g. ``toolset.toolset_id``).
-
-        A config.yaml toolset answers its name before the database is asked, the
-        way config.yaml MCP servers answer theirs, and is never cached.
         """
         config_toolset: Final = next(
             (toolset for toolset in self.config_mcp_toolsets.values() if toolset.toolset_name == toolset_name), None

@@ -26,9 +26,6 @@ class MCPToolset(LiteLLMBaseModel):
 
 
 class MCPToolsetConfig(BaseModel):
-    """One ``mcp_toolsets`` entry in config.yaml. ``tools`` maps a config.yaml ``mcp_servers`` key to native tool
-    names on that server."""
-
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     description: str | None = None
