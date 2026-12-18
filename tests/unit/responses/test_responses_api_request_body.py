@@ -325,6 +325,9 @@ async def test_aresponses_forwards_persistent_reasoning_to_a_backend_that_ignore
 _LOOKUP_TOOL: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
 _WEB_SEARCH_TOOL: Final = {"type": "web_search"}
 _DOCS_MCP_TOOL: Final = {"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.com/sse"}
+_TOOL_SEARCH_TOOL: Final = {"type": "tool_search"}
+_DEFERRED_LOOKUP_TOOL: Final = {**_LOOKUP_TOOL, "defer_loading": True}
+_CRM_NAMESPACE_TOOL: Final = {"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_LOOKUP_TOOL]}
 
 
 def _persistent_reasoning_router(
@@ -414,6 +417,18 @@ def _persistent_reasoning_router(
             [_LOOKUP_TOOL, {"type": "clock"}],
             {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "lookup"}]},
         ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_TOOL_SEARCH_TOOL, _DEFERRED_LOOKUP_TOOL], "tool_choice": "required"},
+            [_TOOL_SEARCH_TOOL, _DEFERRED_LOOKUP_TOOL, {"type": "clock"}],
+            "required",
+        ),
+        (
+            {"reasoning_effort": _PERSISTENT_REASONING},
+            {"tools": [_CRM_NAMESPACE_TOOL], "tool_choice": "required"},
+            [_CRM_NAMESPACE_TOOL, {"type": "clock"}],
+            "required",
+        ),
     ],
     ids=[
         "deployment-with-tool-choice",
@@ -425,6 +440,8 @@ def _persistent_reasoning_router(
         "deployment-with-tools-in-extra-body-and-tool-choice",
         "deployment-with-tool-choice-in-extra-body",
         "deployment-with-tool-choice-in-extra-body-and-json-string-parameters",
+        "deployment-with-tool-search-and-a-deferred-tool",
+        "deployment-with-a-namespace",
     ],
 )
 async def test_aresponses_adds_the_clock_only_for_persistent_reasoning_litellm_translated(

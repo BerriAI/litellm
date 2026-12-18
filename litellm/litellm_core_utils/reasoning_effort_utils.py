@@ -213,6 +213,23 @@ def _sent_reasoning(request: Mapping[str, object], drops: ReasoningDrops = _undr
     return next((drops(candidate, source) for candidate, source in candidates if candidate is not None), None)
 
 
+_ALLOWED_TOOLS_HOSTED_TYPES: Final = frozenset(
+    {
+        "apply_patch",
+        "code_interpreter",
+        "computer",
+        "computer_use_preview",
+        "container_web_search",
+        "file_search",
+        "image_generation",
+        "programmatic_tool_calling",
+        "shell",
+        "web_search",
+        "web_search_preview",
+    }
+)
+
+
 def _allowed_tool(tool: object) -> Mapping[str, object] | None:
     fields: Final = as_str_mapping(tool) or {}
     match fields.get("type"), fields.get("name"), fields.get("server_label"):
@@ -220,9 +237,7 @@ def _allowed_tool(tool: object) -> Mapping[str, object] | None:
             return {"type": kind, "name": name}
         case "mcp", _, str() as server_label:
             return {"type": "mcp", "server_label": server_label}
-        case (("function" | "custom" | "mcp"), _, _):
-            return None
-        case str() as kind, _, _:
+        case str() as kind, _, _ if kind in _ALLOWED_TOOLS_HOSTED_TYPES:
             return {"type": kind}
         case _:
             return None
