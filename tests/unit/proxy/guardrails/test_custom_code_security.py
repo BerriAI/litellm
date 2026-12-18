@@ -156,6 +156,57 @@ def test_documented_ssn_example_compiles_and_runs():
     assert blocked["reason"] == "SSN detected"
 
 
+async def test_regex_primitives_accept_letter_flags() -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        '    text = inputs["texts"][0]\n'
+        "    return modify(texts=[\n"
+        '        regex_replace(text, r"litellm", "aigateway", flags="i"),\n'
+        '        str(regex_match(text, r"^routes$", flags="mi")),\n'
+        '        str(regex_match_all(text, r"litellm.+routes", flags="IS")),\n'
+        '        ",".join(regex_find_all(text, r"litellm", flags="i")),\n'
+        '        regex_replace(text, r"litellm", "aigateway", flags=2),\n'
+        '        regex_replace(text, r"litellm", "aigateway", flags=""),\n'
+        "    ])\n"
+    )
+    result: Final = await _compile(code).apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(texts=["LiteLLM\nROUTES"]),
+        request_data={},
+        input_type="request",
+    )
+    assert result.get("texts") == [
+        "aigateway\nROUTES",
+        "True",
+        "True",
+        "LiteLLM",
+        "aigateway\nROUTES",
+        "LiteLLM\nROUTES",
+    ]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'regex_replace(text, r"litellm", "aigateway", flags="iq")',
+        'str(regex_match(text, r"litellm", flags="q"))',
+        'str(regex_match_all(text, r"litellm", flags="q"))',
+        '",".join(regex_find_all(text, r"litellm", flags="q"))',
+    ],
+)
+async def test_regex_primitives_fail_the_guardrail_on_unknown_letter_flags(call: str) -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        '    text = inputs["texts"][0]\n'
+        f"    return modify(texts=[{call}])\n"
+    )
+    with pytest.raises(CustomCodeExecutionError, match="unknown regex flags 'q'"):
+        await _compile(code).apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["litellm"]),
+            request_data={},
+            input_type="request",
+        )
+
+
 @pytest.mark.asyncio
 async def test_async_guardrail_compiles_and_runs():
     code = "async def apply_guardrail(inputs, request_data, input_type):\n    return allow()\n"
