@@ -1140,11 +1140,12 @@ def _store_holding_the_log(monkeypatch) -> _DataLakeOverRest:
 
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
 @pytest.mark.asyncio
-async def test_cold_storage_reads_whose_callers_give_up_on_a_silent_identity_wait_on_one_token_request(
+async def test_cold_storage_reads_give_up_on_a_silent_identity_after_the_sign_in_wait_and_share_one_token_request(
     auth_env_vars, request, monkeypatch
 ):
     request.getfixturevalue(auth_env_vars)
     _store_holding_the_log(monkeypatch)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_SIGN_IN_WAIT_SECONDS", 0.1)
     first_asked: Final = threading.Event()
     identity_answers: Final = threading.Event()
     counting: Final = threading.Lock()
@@ -1161,29 +1162,24 @@ async def test_cold_storage_reads_whose_callers_give_up_on_a_silent_identity_wai
     monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: silent_identity)
     logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: silent_identity)
 
-    async def open_then_give_up() -> object:
+    async def open_while_silent() -> object:
         try:
             return await asyncio.wait_for(
-                logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=0.1
+                logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
             )
         except TimeoutError:
-            return "gave up"
+            return "still waiting after 5 s"
 
-    first_open: Final = await open_then_give_up()
+    first_open: Final = await open_while_silent()
     await asyncio.to_thread(first_asked.wait, 30)
-    later_opens: Final = [await open_then_give_up() for _ in range(4)]
+    later_opens: Final = [await open_while_silent() for _ in range(4)]
     with counting:
         identity_answers.set()
     reopened: Final = await asyncio.wait_for(
         logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
     )
 
-    assert (first_open, later_opens, len(asked_while_silent), reopened) == (
-        "gave up",
-        ["gave up"] * 4,
-        1,
-        _STORED_LOG,
-    )
+    assert (first_open, later_opens, len(asked_while_silent), reopened) == (None, [None] * 4, 1, _STORED_LOG)
 
 
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])

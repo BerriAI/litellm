@@ -61,6 +61,7 @@ def adls_safe_file_name(payload_id: str | None) -> str:
 
 _COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
 _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
+_COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
 
 
 def _alias_folder(alias: object) -> str | None:
@@ -316,7 +317,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         fails or the file cannot be read in time"""
         try:
             if not self.azure_storage_account_key:
-                await self.set_valid_azure_ad_token()
+                await asyncio.wait_for(self.set_valid_azure_ad_token(), timeout=_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
             content: Final = await asyncio.wait_for(
                 self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
