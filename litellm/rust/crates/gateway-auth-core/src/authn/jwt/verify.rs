@@ -19,6 +19,10 @@ use crate::{
 pub const ID_JAG_TYP: &str = "oauth-id-jag+jwt";
 const JWKS_FETCH_ATTEMPTS: u32 = 3;
 const JWKS_UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
+/// One fetch attempt: the gateway's request timeout, and the Python proxy's 5 s connect plus 5 s read. The refresh
+/// marker lives no longer, so a refresh whose later writes are lost keeps peers on the stale copy only while its
+/// fetch could still be running.
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
 const UNREACHABLE_CACHE_KEY_PREFIX: &str = "litellm_jwks_unreachable_";
@@ -551,16 +555,9 @@ async fn held_copy(
     if !refreshing {
         return Ok(Held::Missing { refreshing });
     }
-    let copies = [
-        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now).await?,
-        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?,
-    ];
-    let newest = copies
-        .iter()
-        .flatten()
-        .max_by(|(_, at), (_, other)| at.total_cmp(other));
+    let copies = stale_copies(host, cache_key, ttl, stale_ttl, now).await?;
     let oldest_at = copies.iter().flatten().map(|(_, at)| *at).reduce(f64::min);
-    let (Some((stale, _)), Some(copied_at)) = (newest, oldest_at) else {
+    let (Some((stale, _)), Some(copied_at)) = (newest(&copies), oldest_at) else {
         return Ok(Held::Missing { refreshing });
     };
     let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
@@ -597,7 +594,7 @@ async fn refresh_or_serve_stale(
         return stale_or_unreachable(host, cache_key, ttl, stale_ttl, now, error).await;
     }
     let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
-    let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
+    let refresh_window = self::ttl(ttl).min(JWKS_FETCH_TIMEOUT);
     let marks = stale_ttl > 0.0 && !refreshing;
     let marker = marks.then(|| RefreshMarker {
         host,
@@ -610,7 +607,7 @@ async fn refresh_or_serve_stale(
             .await?;
     }
     let refreshed = refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await;
-    if marks && !matches!(refreshed, Ok(Ok(_))) {
+    if marks {
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
     }
@@ -689,12 +686,30 @@ async fn stale_or_unreachable(
     now: Timestamp,
     error: String,
 ) -> Lookup<Value> {
-    Ok(
-        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now)
-            .await?
-            .map(|(copy, _)| copy)
-            .ok_or(KeyFailure::Unreachable { error }),
-    )
+    let copies = stale_copies(host, cache_key, ttl, stale_ttl, now).await?;
+    Ok(newest(&copies)
+        .map(|(copy, _)| copy.clone())
+        .ok_or(KeyFailure::Unreachable { error }))
+}
+
+async fn stale_copies(
+    host: &impl AuthHost,
+    cache_key: &str,
+    ttl: f64,
+    stale_ttl: f64,
+    now: Timestamp,
+) -> Result<[Option<(Value, f64)>; 2], Error> {
+    Ok([
+        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now).await?,
+        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?,
+    ])
+}
+
+fn newest(copies: &[Option<(Value, f64)>; 2]) -> Option<&(Value, f64)> {
+    copies
+        .iter()
+        .flatten()
+        .max_by(|(_, at), (_, other)| at.total_cmp(other))
 }
 
 #[derive(Clone, Copy)]
@@ -1853,19 +1868,21 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("get {discovery_key}"),
                 format!("shared get litellm_jwks_refreshing_{discovery_key}"),
                 format!("get litellm_jwks_unreachable_{discovery_key}"),
-                format!("set litellm_jwks_refreshing_{discovery_key} 30"),
+                format!("set litellm_jwks_refreshing_{discovery_key} 10"),
                 format!("fetch {DISCOVERY}"),
                 format!("set {discovery_key} 600"),
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
+                format!("set litellm_jwks_refreshing_{discovery_key} 10"),
                 format!("get {keys_key}"),
                 format!("shared get litellm_jwks_refreshing_{keys_key}"),
                 format!("get litellm_jwks_unreachable_{keys_key}"),
-                format!("set litellm_jwks_refreshing_{keys_key} 30"),
+                format!("set litellm_jwks_refreshing_{keys_key} 10"),
                 format!("fetch {JWKS}"),
                 format!("set {keys_key} 600"),
                 format!("set litellm_stale_{keys_key} 4200"),
                 format!("set litellm_stale_written_at_{keys_key} 4200"),
+                format!("set litellm_jwks_refreshing_{keys_key} 10"),
             ]
         );
         let cache = host.json_cache.lock().unwrap();
@@ -1972,7 +1989,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             (
                 expected,
                 vec![format!("fetch {JWKS}")],
-                vec![format!("set {marker} 30"), format!("set {marker} 30")],
+                vec![format!("set {marker} 10"), format!("set {marker} 10")],
                 vec![format!("set {unreachable} 30")]
             )
         );
@@ -2876,18 +2893,18 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             (
                 Err(Error::HostFailed),
                 Vec::new(),
-                vec![format!("set {marker} 30"), format!("set {marker} 30")],
+                vec![format!("set {marker} 10"), format!("set {marker} 10")],
                 Some(json!(false))
             )
         );
     }
 
     #[rstest]
-    #[case::usable_copy_marks_the_refresh(600.0, 3600.0, Some(NOW - 700.0), false, Some(30))]
-    #[case::marker_capped_at_public_key_ttl(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
+    #[case::usable_copy_marks_the_refresh(600.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
+    #[case::marker_capped_at_public_key_ttl(5.0, 3600.0, Some(NOW - 700.0), false, Some(5))]
     #[case::zero_stale_window(600.0, 0.0, Some(NOW - 700.0), true, None)]
     #[case::copy_past_its_window(600.0, 3600.0, Some(NOW - 4201.0), true, None)]
-    #[case::cold_start(600.0, 3600.0, None, false, Some(30))]
+    #[case::cold_start(600.0, 3600.0, None, false, Some(10))]
     #[tokio::test]
     async fn without_a_running_refresh_a_request_refreshes_inline(
         settings: JwtSettings,
@@ -2933,9 +2950,8 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 Ok(()),
                 vec![format!("fetch {JWKS}")],
                 marker_lifetime
-                    .map(|lifetime| format!("set {marker} {lifetime}"))
-                    .into_iter()
-                    .collect::<Vec<_>>()
+                    .map(|lifetime| vec![format!("set {marker} {lifetime}"); 2])
+                    .unwrap_or_default()
             )
         );
     }
