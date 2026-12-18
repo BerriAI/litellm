@@ -61,6 +61,7 @@ _INNERMOST_BRACKETED: Final = re.compile(
         for opening, closing in _BRACKET_PAIRS
     )
 )
+_GLUED_MASK: Final = re.compile(f"{_INNERMOST_BRACKETED.pattern}|[^{re.escape(''.join(_BRACKET_PAIRS))}]+")
 _ONE_SIDED_OPENING_SPACE: Final = re.compile(
     "|".join(
         f"(?<={re.escape(opening)}) +(?=[^{re.escape(''.join(_BRACKET_PAIRS))}]*"
@@ -144,7 +145,7 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
 
 def _word_masks(word: str) -> tuple[str, ...]:
     bare: Final = word.rstrip(_WORD_END_MARKS)
-    masks: Final = tuple(_INNERMOST_BRACKETED.findall(bare))
+    masks: Final = tuple(_GLUED_MASK.findall(bare))
     if not masks or "".join(masks) != bare:
         return (word,)
     return (*masks[:-1], masks[-1] + word[len(bare) :])
@@ -176,7 +177,7 @@ def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int
     names: Final = tuple(index for index in named if _opens_name(words, index))
     if len(names) == len(copies):
         return names
-    if not 1 < len(copies) <= len(named):
+    if not named:
         return ()
     return tuple(named[index * len(named) // len(copies)] for index in range(len(copies)))
 
@@ -184,11 +185,12 @@ def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int
 def _spread_masks(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     joined: Final = _joined(guardrailed)
     copies: Final = _mask_copies(joined)
-    first_named: Final = next((index for index, original in enumerate(originals) if _holds_letters(original)), 0)
-    owners: Final = _spread_owners(copies, originals) or (first_named,)
+    owners: Final = _spread_owners(copies, originals) or (0,)
     if len(owners) == 1:
         return tuple(joined if index == owners[0] else "" for index in range(len(originals)))
-    return tuple(copies[owners.index(index)] if index in owners else "" for index in range(len(originals)))
+    return tuple(
+        " ".join(copy for copy, owner in zip(copies, owners) if owner == index) for index in range(len(originals))
+    )
 
 
 def _with_added(texts: tuple[str, ...], leading: tuple[str, ...], trailing: tuple[str, ...]) -> tuple[str, ...]:
