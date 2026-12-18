@@ -86,13 +86,37 @@ class TestLangsmithLoggerInit:
     async def test_langsmith_fractional_env_sampling_rate_skips_unsampled_requests(self, monkeypatch):
         monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", "0.25")
         logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
-        logger._prepare_log_data = MagicMock(return_value={"id": "run"})
 
         with patch("litellm.integrations.langsmith.random.random", side_effect=[0.9, 0.1]):
-            await logger.async_log_success_event({}, None, None, None)
-            await logger.async_log_success_event({}, None, None, None)
+            for tag in ("unsampled", "sampled"):
+                await logger.async_log_success_event(
+                    {
+                        "litellm_params": {"metadata": {}},
+                        "standard_logging_object": {
+                            "id": tag,
+                            "response": {"choices": [{"message": {"content": "hi"}}]},
+                            "metadata": {},
+                            "startTime": 1.0,
+                            "endTime": 2.0,
+                            "request_tags": [tag],
+                            "error_str": None,
+                            "status": "success",
+                        },
+                    },
+                    None,
+                    None,
+                    None,
+                )
 
-        assert len(logger.log_queue) == 1
+        assert [queued["data"]["tags"] for queued in logger.log_queue] == [["sampled"]]
+
+    @pytest.mark.parametrize("env_value", ["-0.25", "1.5", "nan", "inf", "-inf"])
+    def test_langsmith_sampling_rate_out_of_range_env_var_traces_every_request(self, monkeypatch, env_value):
+        monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", env_value)
+
+        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+
+        assert logger.sampling_rate == 1.0
 
     @patch.dict(os.environ, {}, clear=True)
     def test_langsmith_sampling_rate_default_value(self):

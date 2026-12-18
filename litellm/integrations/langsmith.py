@@ -53,10 +53,13 @@ def _parse_sampling_rate(value: str | None) -> float | None:
     if value is None or not value.strip():
         return None
     try:
-        return float(value)
+        rate: Final = float(value)
+        if 0.0 <= rate <= 1.0:
+            return rate
     except ValueError:
-        verbose_logger.warning("Ignoring invalid LANGSMITH_SAMPLING_RATE=%r, tracing every request", value)
-        return None
+        pass
+    verbose_logger.warning("Ignoring invalid LANGSMITH_SAMPLING_RATE=%r, tracing every request", value)
+    return None
 
 
 class LangsmithLogger(CustomBatchLogger):
