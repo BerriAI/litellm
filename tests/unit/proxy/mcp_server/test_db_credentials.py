@@ -2379,4 +2379,3 @@ async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monke
 
     _, captured = await _run_refresh(monkeypatch, _refresh_server())
     assert captured["follow_redirects"] is False
-
