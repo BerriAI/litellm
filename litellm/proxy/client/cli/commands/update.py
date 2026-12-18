@@ -393,6 +393,7 @@ def update() -> None:
         returncode: Final = subprocess.run(command, env=package_manager_env(os.environ, prefix), check=False).returncode
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
+            ensure_private_dir(state_dir)
             _run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=state_dir)
     finally:
         lock.release()
