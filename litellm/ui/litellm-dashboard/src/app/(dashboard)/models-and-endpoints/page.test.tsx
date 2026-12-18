@@ -154,7 +154,7 @@ describe("ModelsAndEndpointsPage", () => {
     renderPage();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Deployed Models",
-      "Auto-Routers Beta",
+      "Auto-Routers",
       "LLM Credentials",
       "Pass-Through Endpoints",
       "Health Status",
@@ -201,9 +201,7 @@ describe("ModelsAndEndpointsPage", () => {
 
       const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
       expect(tabs[0]).toContain("Deployed Models");
-      expect(tabs[1]).toContain("Auto-Routers");
-      // Badged Beta while the tab settles; BetaBadge renders the label text.
-      expect(tabs[1]).toContain("Beta");
+      expect(tabs[1]).toBe("Auto-Routers");
     });
 
     it("renders its panel when selected", async () => {

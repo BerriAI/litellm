@@ -1454,6 +1454,7 @@ impl<H: RouterHost> Call<'_, H> {
                     crate::resolve::Caller {
                         team_id: request.team_id.as_deref(),
                         proxy_admin: request.proxy_admin,
+                        key_models: &request.key_models,
                         allowed_models: &request.allowed_models,
                         wildcard_request: candidates.wildcard_request.as_deref(),
                         refuse_cross_group_litellm_model: snapshot
