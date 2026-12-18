@@ -105,7 +105,7 @@ export function ModelRuntimePricing({ pricing }: { pricing: RuntimePricing }) {
         <BilledFrom pricing={pricing} />
         {pricing.provider_cost_beats_custom_price && !billsFlatCost(pricing) && (
           <p>
-            {pricing.billed_from === "deployment"
+            {pricing.custom_priced
               ? t("modelRuntimePricing.providerCostBeatsCustomPrice")
               : t("modelRuntimePricing.providerCostBeatsListedPrice")}
           </p>

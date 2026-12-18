@@ -18,6 +18,7 @@ const deploymentPriced: RuntimePricing = {
   pricing_provider: null,
   request_dependent: false,
   provider_cost_beats_custom_price: false,
+  custom_priced: true,
   prices: [
     { field: "cache_read_input_token_cost", value: 0.000000075, source: "cost_map" },
     { field: "input_cost_per_token", value: 0.001, source: "litellm_params" },
@@ -37,6 +38,7 @@ const costMapPriced: RuntimePricing = {
   ...deploymentPriced,
   billed_from: "cost_map",
   cost_map_key: "gpt-4o",
+  custom_priced: false,
   inherits_from: null,
   base_model: "gpt-4o",
   prices: [{ field: "input_cost_per_token", value: 0.0000025, source: "cost_map" }],
@@ -84,6 +86,12 @@ describe("ModelRuntimePricing", () => {
     expect(screen.getByText(/that total is billed instead of these prices/)).toBeInTheDocument();
     expect(screen.queryByText(setting)).not.toBeInTheDocument();
     rerender(<ModelRuntimePricing pricing={{ ...deploymentPriced, provider_cost_beats_custom_price: true }} />);
+    expect(screen.getByText(setting)).toBeInTheDocument();
+    rerender(
+      <ModelRuntimePricing
+        pricing={{ ...costMapPriced, provider_cost_beats_custom_price: true, custom_priced: true }}
+      />,
+    );
     expect(screen.getByText(setting)).toBeInTheDocument();
   });
 

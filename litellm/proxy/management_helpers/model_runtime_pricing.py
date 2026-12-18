@@ -65,6 +65,8 @@ class RuntimePricing(BaseModel):
       the listed prices, which then bill only a response that carries no total. That holds for every row with no
       price of its own, and for a deployment's own price unless custom_pricing_overrides_provider_returned_cost
       is on. False for an image or video model with its own price, whose calls keep the deployment's price
+    - custom_priced: true when the deployment sets a price of its own, which is what
+      custom_pricing_overrides_provider_returned_cost acts on, also when a cost map row still bills its calls
     - prices: every price in the billing row with its value and where it came from. A row with no batch rate
       bills a batch at half its standard rate, listed as the batch field with the standard field's source
     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
@@ -81,6 +83,7 @@ class RuntimePricing(BaseModel):
     pricing_provider: str | None
     request_dependent: bool
     provider_cost_beats_custom_price: bool
+    custom_priced: bool
     prices: tuple[RuntimePrice, ...]
     ptu: RuntimePtu | None
 
@@ -280,6 +283,7 @@ def runtime_pricing(
             router_model_id=model_id,
             call_type=serving_call_type,
         ),
+        custom_priced=custom_pricing,
         prices=prices,
         ptu=_runtime_ptu(model_info),
     )
