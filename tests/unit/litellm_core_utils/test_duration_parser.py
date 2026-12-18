@@ -275,6 +275,30 @@ def test_long_month_spelling_without_a_calendar_schedule_keeps_its_nightly_reset
     assert get_budget_window_start("3months", reset) == datetime(2026, 11, 13, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize("duration", ["5dogs", "5meters", "5wolves", "10mb", "2decades", "30sx", "1mo2", "5d5d"])
+def test_a_word_that_only_starts_with_a_unit_is_not_a_duration(duration: str) -> None:
+    now: Final = datetime(2026, 11, 13, 18, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="duration"):
+        duration_in_seconds(duration)
+    with pytest.raises(ValueError, match="duration"):
+        duration_in_seconds_from(now, duration)
+    reset: Final = get_next_standardized_reset_time(duration, now, "UTC")
+    assert reset == datetime(2026, 11, 14, tzinfo=timezone.utc)
+    assert get_budget_window_start(duration, reset) == datetime(2026, 11, 13, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "spelling,short_form",
+    [("90secs", "90s"), ("15mins", "15m"), ("3hrs", "3h"), ("2wks", "2w"), ("5d ", "5d"), ("7days\n", "7d")],
+)
+def test_plural_abbreviations_and_trailing_whitespace_keep_parsing(spelling: str, short_form: str) -> None:
+    now: Final = datetime(2026, 11, 13, 18, 0, tzinfo=timezone.utc)
+    assert duration_in_seconds(spelling) == duration_in_seconds(short_form)
+    assert get_next_standardized_reset_time(spelling, now, "UTC") == get_next_standardized_reset_time(
+        short_form, now, "UTC"
+    )
+
+
 @pytest.mark.parametrize(
     "zone,reset_at,expected",
     (
