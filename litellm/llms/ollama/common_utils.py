@@ -95,21 +95,6 @@ def reject_input_audio(route: str, messages: Iterable[object], litellm_params: M
 _JPEG_AND_PNG_SIGNATURES: Final = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")
 
 
-def _reencode_as_jpeg(raw_image: bytes, original: str) -> str:
-    try:
-        from PIL import Image
-    except Exception:
-        raise Exception("ollama image conversion failed please run `pip install Pillow`")
-
-    try:
-        picture: Final = Image.open(io.BytesIO(raw_image))
-    except Exception:
-        return original
-    jpeg_image: Final = io.BytesIO()
-    picture.convert("RGB").save(jpeg_image, "JPEG")
-    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
-
-
 def convert_image(image: str) -> str:
     payload: Final = image.split(",")[-1] if image.startswith("data:") else image
     try:
@@ -118,7 +103,17 @@ def convert_image(image: str) -> str:
         return image
     if raw_image.startswith(_JPEG_AND_PNG_SIGNATURES):
         return payload
-    return _reencode_as_jpeg(raw_image, original=image)
+    try:
+        from PIL import Image
+    except ImportError:
+        return payload
+    try:
+        picture: Final = Image.open(io.BytesIO(raw_image))
+    except Exception:
+        return image
+    jpeg_image: Final = io.BytesIO()
+    picture.convert("RGB").save(jpeg_image, "JPEG")
+    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
 _convert_image = convert_image
