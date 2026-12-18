@@ -20,7 +20,7 @@ export type BarChartProps<TDatum extends Record<string, unknown>> = {
   valueFormatter?: (value: number) => string;
   stack?: boolean;
   layout?: "horizontal" | "vertical";
-  yAxisWidth?: number;
+  yAxisWidth?: number | "auto";
   tickGap?: number;
   showLegend?: boolean;
   showXAxis?: boolean;
