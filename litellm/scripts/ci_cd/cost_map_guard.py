@@ -43,7 +43,7 @@ AUTHOR_TYPE_ENV: Final = "COST_MAP_GUARD_AUTHOR_TYPE"
 BOT_AUTHOR_TYPE: Final = "Bot"
 MERGE_CONFLICT_EXIT_CODE: Final = 1
 SPECIAL_ROOT_KEYS: Final = frozenset({"sample_spec", "fallback_generalizations"})
-EVALUATION_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType({})
+DECISIONS_OUTPUT_PRICE_SOURCES: Final[Mapping[str, str]] = MappingProxyType({})
 
 CostMap = dict[str, object]
 _MISSING: Final = object()
@@ -78,22 +78,22 @@ def _parse_object(text: str, path: str) -> CostMap | str:
     return parsed if isinstance(parsed, dict) else f"{path} must be a JSON object at the root"
 
 
-def _evaluation_output_price_failure(
-    key: str, entry: object, evaluation_output_price_sources: Mapping[str, str]
+def _decisions_output_price_failure(
+    key: str, entry: object, decisions_output_price_sources: Mapping[str, str]
 ) -> str | None:
-    if not isinstance(entry, dict) or entry.get("mode") not in ("evaluation", "decisions"):
+    if not isinstance(entry, dict) or entry.get("mode") != "decisions":
         return None
     output_cost: Final = entry.get("output_cost_per_token")
     if (
         not isinstance(output_cost, (int, float))
         or isinstance(output_cost, bool)
         or output_cost <= 0
-        or key in evaluation_output_price_sources
+        or key in decisions_output_price_sources
     ):
         return None
     return (
-        f"{key}: mode evaluation and decisions rows bill input only; output_cost_per_token must be 0 unless the vendor "
-        "prices output tokens for this model (add the source to EVALUATION_OUTPUT_PRICE_SOURCES)"
+        f"{key}: mode decisions rows bill input only; output_cost_per_token must be 0 unless the vendor "
+        "prices output tokens for this model (add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
     )
 
 
@@ -101,7 +101,7 @@ def _file_failures(
     head: Snapshot,
     head_map: CostMap,
     *,
-    evaluation_output_price_sources: Mapping[str, str] = EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
     backup_failure: Final = (
         ()
@@ -114,8 +114,8 @@ def _file_failures(
             failure
             for key, entry in head_map.items()
             if (
-                failure := _evaluation_output_price_failure(
-                    key, entry, evaluation_output_price_sources
+                failure := _decisions_output_price_failure(
+                    key, entry, decisions_output_price_sources
                 )
             )
             is not None
@@ -236,7 +236,7 @@ def guard_failures(
     changed_files: Sequence[str],
     bot: bool,
     *,
-    evaluation_output_price_sources: Mapping[str, str] = EVALUATION_OUTPUT_PRICE_SOURCES,
+    decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
     if not bot and not touches_cost_map(changed_files):
         return ()
@@ -245,7 +245,7 @@ def guard_failures(
         return (head_map,)
     return (
         *_file_failures(
-            head, head_map, evaluation_output_price_sources=evaluation_output_price_sources
+            head, head_map, decisions_output_price_sources=decisions_output_price_sources
         ),
         *_merged_pin_failures(base, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),

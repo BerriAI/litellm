@@ -57,12 +57,14 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_media_source_images,
     instruction_text,
     split_media_for_tpm,
 )
@@ -82,6 +84,7 @@ from litellm.litellm_core_utils.token_counter import (
     split_embedding_input_tokens,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     get_estimated_output_tokens,
@@ -172,7 +175,7 @@ def dynamic_rate_limiter_covers(model_group: str) -> bool:
 
     if llm_router is None:
         return False
-    group: Final = llm_router.registry().group(model_group)
+    group: Final = llm_router.registry().group(model_group, field="cached_info")
     if group is None or (group.tpm is None and group.rpm is None):
         return False
     return any(
@@ -363,10 +366,23 @@ def model_limit_borrowers(user_api_key_dict: UserAPIKeyAuth, model: RateLimitedM
     return tuple(borrower for borrower in candidates if borrower.limits != NO_BORROWING)
 
 
+def _media_model_of(entry: Mapping[str, object]) -> str:
+    from litellm.router_rust.surface.registry import cost_map_backend_model
+    from litellm.types.router import Deployment
+
+    deployment: Final = Deployment.model_validate(entry)
+    return provider_qualified_model(
+        cost_map_backend_model(deployment),
+        deployment.litellm_params.model,
+        deployment.litellm_params.custom_llm_provider,
+    )
+
+
 def _resolve_media_models(router: "Router | None", model: str, team_id: str | None) -> tuple[str, ...]:
     if router is None:
         return (model,)
-    return tuple(dict.fromkeys(router.registry().names(model, kind="litellm_base_models", team_id=team_id))) or (model,)
+    listed: Final = router.registry().deployments(model, team_id=team_id) or ()
+    return tuple(dict.fromkeys(filter(None, map(_media_model_of, listed)))) or (model,)
 
 
 def _media_models(
@@ -1657,6 +1673,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         await self.async_release_request_parallel_slot()
 
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await self.async_release_request_parallel_slot()
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_request_parallel_slot(self) -> None:
         native_state: Final = _native_state(self, get_request_stash())
@@ -2399,6 +2418,7 @@ def estimate_precise_input_tokens(
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
             _embedding_input_type(request),
+            embedding_media_source_images(request, _embedding_input_type(request)),
         )
         if is_embedding_request
         else (None, 0)
@@ -2989,7 +3009,9 @@ def estimate_tokens_and_unpriced_media(
     )
     messages, prompt, raw_input = selected_fields
     original_input: Final = (
-        billable_input_since_newest_compaction(raw_input) if call_type in RESPONSES_API_CALL_TYPES else raw_input
+        without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
+        if call_type in RESPONSES_API_CALL_TYPES
+        else raw_input
     )
 
     media_source: Final = messages if messages is not None else original_input
@@ -3009,6 +3031,7 @@ def estimate_tokens_and_unpriced_media(
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
             _embedding_input_type(estimable_data),
+            embedding_media_source_images(estimable_data, _embedding_input_type(estimable_data)),
         )
         if include_media and is_embedding_call
         else (original_input, 0, False)

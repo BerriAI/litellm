@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.token_cost import (
     calculate_prompt_caching_savings,
     generic_cost_per_token,
     get_token_type_cost_breakdown,

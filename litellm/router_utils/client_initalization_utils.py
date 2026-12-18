@@ -7,12 +7,12 @@ from litellm.types.router import RouterErrors
 
 class MaxParallelRequestsLimit:
     """A deployment's max_parallel_requests slots. A caller arriving while every slot is in use gets a 429 instead
-    of waiting for one to free up."""
+    of waiting for one to free up. Without a limit it only counts the requests in flight."""
 
-    def __init__(self, max_parallel_requests: int, model_id: str, model_group: str) -> None:
-        self.max_parallel_requests: Final = max_parallel_requests
+    def __init__(self, max_parallel_requests: int | None, model_id: str, model_group: str) -> None:
+        self.max_parallel_requests = max_parallel_requests
         self.model_id: Final = model_id
-        self.model_group: Final = model_group
+        self.model_group = model_group
         self.in_flight = 0
 
     def __enter__(self) -> None:
@@ -24,7 +24,7 @@ class MaxParallelRequestsLimit:
         self.release()
 
     def acquire(self) -> None:
-        if self.in_flight >= self.max_parallel_requests:
+        if self.max_parallel_requests is not None and self.in_flight >= self.max_parallel_requests:
             raise RateLimitError(
                 message=(
                     f"{RouterErrors.max_parallel_requests_exceeded.value} Deployment model_group={self.model_group}, "

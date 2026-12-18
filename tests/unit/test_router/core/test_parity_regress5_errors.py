@@ -35,9 +35,9 @@ from tests.unit.test_router.core.scripted_host import (
     server_error,
     timeout,
 )
-from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, install_orjson_stub_if_missing
+from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, install_meteorjson_stub_if_missing
 
-install_orjson_stub_if_missing()
+install_meteorjson_stub_if_missing()
 
 NOTE: Final = "LiteLLM: model group"
 NO_FALLBACK: Final = "\n\nLiteLLM: model group 'a' failed with the error above. No fallback was attempted."
