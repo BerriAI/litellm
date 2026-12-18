@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    resize_image_high_res,
     split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
@@ -4066,21 +4067,37 @@ def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, exp
 
 
 def _high_detail_image_tokens(model: str, width: int, height: int) -> int:
-    image_url = {"url": _png_data_url(width, height), "detail": "high"}
-    with_image = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
+    image_url: Final = {"url": _png_data_url(width, height), "detail": "high"}
+    with_image: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
     return token_counter_new(model=model, messages=with_image) - token_counter_new(
         model=model, messages=[{"role": "user", "content": []}]
     )
 
 
-@pytest.mark.parametrize("model", ["gpt-4o-2024-08-06", "gpt-4.1", "openai/gpt-4o"])
-@pytest.mark.parametrize(("width", "height"), [(1000, 700), (700, 1000), (769, 100)])
-def test_models_billed_at_native_size_do_not_upscale_small_images(model: str, width: int, height: int) -> None:
-    assert _high_detail_image_tokens(model, width, height) < _high_detail_image_tokens(model, 1097, 768)
+@pytest.mark.parametrize("model", ["gpt-4o-2024-08-06", "gpt-4.1", "openai/gpt-4o", "azure/gpt-4o"])
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, 765), (700, 1000, 765), (769, 100, 425), (3000, 700, 765), (2000, 1000, 1105)],
+)
+def test_models_billed_at_native_size_do_not_upscale_small_images(
+    model: str, width: int, height: int, expected: int
+) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
 
 
 @pytest.mark.parametrize(
-    "model", ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"]
+    ("width", "height", "expected"),
+    [(1000, 700, (1000, 700)), (700, 1000, (700, 1000)), (3000, 700, (2000, 466)), (2000, 1000, (1536, 768))],
+)
+def test_resize_image_high_res_keeps_images_within_the_limits(
+    width: int, height: int, expected: tuple[int, int]
+) -> None:
+    assert resize_image_high_res(width=width, height=height) == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"],
 )
 @pytest.mark.parametrize(("width", "height", "expected"), [(1000, 700, 1105), (700, 1000, 1105), (769, 100, 765)])
 def test_other_models_keep_their_image_estimate(model: str, width: int, height: int, expected: int) -> None:

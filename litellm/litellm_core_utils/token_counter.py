@@ -184,7 +184,7 @@ def resize_image_high_res(
     width: int,
     height: int,
     *,
-    upscale_short_side: bool = True,
+    upscale_short_side: bool = False,
 ) -> tuple[int, int]:
     # Maximum dimensions for high res mode
     max_short_side: Final = MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES
