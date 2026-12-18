@@ -71,7 +71,9 @@ class VertexAIDecisionsConfig(GeminiDecisionsConfig):
     @classmethod
     def for_model(cls, model: str) -> Self | None:
         mode: Final = catalog_mode(model, LlmProviders.VERTEX_AI.value)
-        return cls() if mode is None or is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
+        if mode is None:
+            return cls() if not model or "decision" in model.lower() else None
+        return cls() if is_decisions_model_mode(normalize_legacy_decisions_mode(mode)) else None
 
     def systemone_config(self) -> BaseDecisionsConfig:
         return VertexAISystemOneConfig(self._vertex_auth)
