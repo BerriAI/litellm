@@ -127,19 +127,24 @@ class TestExtractRequestToolNames:
         }
         assert extract_request_tool_names("/v1/messages", data) == ["lookup", "deepwiki"]
 
-    def test_generate_content_tools(self):
-        data = {
-            "tools": [
-                {
-                    "functionDeclarations": [
-                        {"name": "schedule_meeting", "description": "x"},
-                    ]
-                },
-            ]
-        }
-        assert extract_request_tool_names("/generate_content", data) == [
-            "schedule_meeting"
-        ]
+    @pytest.mark.parametrize(
+        ("tools", "expected"),
+        [
+            ([{"functionDeclarations": [{"name": "schedule_meeting", "description": "x"}]}], ["schedule_meeting"]),
+            ([{"function_declarations": [{"name": "schedule_meeting", "description": "x"}]}], ["schedule_meeting"]),
+            (
+                [{"functionDeclarations": [{"name": "get_weather"}], "function_declarations": [{"name": "run_sql"}]}],
+                ["get_weather", "run_sql"],
+            ),
+            (
+                [{"functionDeclarations": [{"name": "get_weather"}]}, {"function_declarations": [{"name": "run_sql"}]}],
+                ["get_weather", "run_sql"],
+            ),
+        ],
+        ids=["camel_case", "snake_case", "both_spellings_in_one_tool", "one_spelling_per_tool"],
+    )
+    def test_generate_content_tools(self, tools: list[dict[str, object]], expected: list[str]) -> None:
+        assert extract_request_tool_names("/generate_content", {"tools": tools}) == expected
 
     def test_mcp_call_tool_name(self):
         data = {"name": "my_tool", "arguments": {}}
@@ -162,8 +167,17 @@ class TestExtractRequestToolNames:
             ("/v1/messages", {"tools": 5}),
             ("/generate_content", {"tools": 5}),
             ("/generate_content", {"tools": [{"functionDeclarations": 5}]}),
+            ("/generate_content", {"tools": [{"function_declarations": 5}]}),
         ],
-        ids=["chat_tools", "chat_functions", "responses", "messages", "generate_content", "function_declarations"],
+        ids=[
+            "chat_tools",
+            "chat_functions",
+            "responses",
+            "messages",
+            "generate_content",
+            "function_declarations_camel_case",
+            "function_declarations_snake_case",
+        ],
     )
     def test_malformed_tool_lists_yield_no_names(self, route: str, data: dict[str, object]) -> None:
         assert extract_request_tool_names(route, data) == []
@@ -207,6 +221,20 @@ class TestCheckToolsAllowlist:
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
         assert "get_weather" in str(exc_info.value.message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("declarations_field", ["functionDeclarations", "function_declarations"])
+    async def test_disallowed_generate_content_tool_raises(self, declarations_field: str) -> None:
+        token = _token(metadata={"allowed_tools": ["get_weather"]})
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body={"tools": [{declarations_field: [{"name": "delete_db"}]}]},
+                valid_token=token,
+                team_object=None,
+                route="/v1beta/models/gemini-2.5-flash:generateContent",
+            )
+        assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+        assert "delete_db" in str(exc_info.value.message)
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):

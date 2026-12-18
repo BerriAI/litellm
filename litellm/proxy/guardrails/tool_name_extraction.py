@@ -16,15 +16,17 @@ from litellm.types.utils import CallTypes
 
 # Call types that have no guardrail translation handler; we use standalone extractors
 STANDALONE_EXTRACTORS: Final[dict[str, Callable[[Mapping[str, object]], list[str]]]] = {}
+_GENERATE_CONTENT_DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 
 
 def _extract_generate_content_tool_names(data: Mapping[str, object]) -> list[str]:
-    """Google generateContent: tools[].functionDeclarations[].name"""
+    """Google generateContent: tools[].functionDeclarations[].name, or its snake_case spelling"""
     names: Final[list[str]] = []
     for tool in list_field(data, "tools"):
-        for decl in list_field(tool, "functionDeclarations"):
-            if isinstance(decl, dict) and decl.get("name"):
-                names.append(str(decl["name"]))
+        for key in _GENERATE_CONTENT_DECLARATION_KEYS:
+            for decl in list_field(tool, key):
+                if isinstance(decl, dict) and decl.get("name"):
+                    names.append(str(decl["name"]))
     return names
 
 
