@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.spend_tracking.cost_finalization import finalize_response_cost
@@ -569,7 +570,14 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
         "proxy_server_request": {"headers": {"user-agent": "budget-client"}},
         "metadata": {
             "standard_logging_guardrail_information": [
-                {"guardrail_name": "charged-guardrail", "guardrail_cost": guardrail_cost, "guardrail_status": "success"}
+                {"guardrail_name": "unrecorded", "guardrail_cost": 0.7, "guardrail_status": "success"},
+                proxy_recorded(
+                    {
+                        "guardrail_name": "charged-guardrail",
+                        "guardrail_cost": guardrail_cost,
+                        "guardrail_status": "success",
+                    }
+                )
             ]
         },
         "litellm_logging_obj": logging_obj,
