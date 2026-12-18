@@ -41,9 +41,17 @@ import { exportLogsCsv, LOGS_EXPORT_LIMIT } from "./logsCsvExport";
 import { toast } from "@/lib/toast";
 
 const PAGE_SIZE = DEFAULT_PAGE_SIZE_OPTIONS[0];
-const matchesLogId = (log: LogEntry, logId: string) => log.request_id === logId || log.litellm_call_id === logId;
-const findLogById = (logs: readonly LogEntry[], logId: string): LogEntry | null =>
-  logs.find((log) => log.request_id === logId) ?? logs.find((log) => log.litellm_call_id === logId) ?? null;
+const matchesLogId = (log: LogEntry, logId: string, region: string | null, start: string | null) =>
+  region && start
+    ? log.request_id === logId && log.source_region === region && log.startTime === start
+    : log.request_id === logId || log.litellm_call_id === logId;
+const findLogById = (logs: readonly LogEntry[], logId: string, region: string | null, start: string | null) =>
+  region && start
+    ? logs.find((log) => matchesLogId(log, logId, region, start)) ?? null
+    : logs.find((log) => log.request_id === logId && !log.source_region) ??
+      logs.find((log) => log.request_id === logId) ??
+      logs.find((log) => log.litellm_call_id === logId) ??
+      null;
 
 interface RequestLogsPanelProps {
   accessToken: string;
@@ -71,6 +79,8 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
 
   const {
     logId: urlLogId,
+    logSourceRegion,
+    logStartTime,
     sessionId: urlSessionId,
     openLog,
     openSession,
@@ -147,7 +157,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const { data: selectedKeyInfo } = useQuery(keyInfoQueryOptions);
 
   const urlLogQueryOptions: UseQueryOptions<LogEntry | null> = {
-    queryKey: ["logs", "byId", urlLogId, accessToken],
+    queryKey: ["logs", "byId", urlLogId, logSourceRegion, logStartTime, accessToken],
     queryFn: async () => {
       if (urlLogId === null) return null;
       const window = formatLogsWindow(startTime, endTime, isCustomDate);
@@ -157,11 +167,18 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
         end_date: window.end_date,
         page: 1,
         page_size: 1,
-        params: { request_id: urlLogId },
+        params: {
+          request_id: urlLogId,
+          ...(logSourceRegion && logStartTime
+            ? { log_source_region: logSourceRegion, log_start_time: logStartTime }
+            : {}),
+        },
       });
-      return findLogById(response.data, urlLogId);
+      return findLogById(response.data, urlLogId, logSourceRegion, logStartTime);
     },
-    enabled: urlLogId !== null && !(selectedLog !== null && matchesLogId(selectedLog, urlLogId)),
+    enabled:
+      urlLogId !== null &&
+      !(selectedLog !== null && matchesLogId(selectedLog, urlLogId, logSourceRegion, logStartTime)),
     staleTime: Infinity,
   };
 
@@ -169,9 +186,10 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
 
   const displayLog = useMemo<LogEntry | null>(() => {
     if (urlLogId === null) return null;
-    if (selectedLog !== null && matchesLogId(selectedLog, urlLogId)) return selectedLog;
-    return findLogById(filteredLogs.data, urlLogId) ?? urlLog ?? null;
-  }, [urlLogId, selectedLog, filteredLogs.data, urlLog]);
+    const selected =
+      selectedLog && matchesLogId(selectedLog, urlLogId, logSourceRegion, logStartTime) ? selectedLog : null;
+    return selected ?? findLogById(filteredLogs.data, urlLogId, logSourceRegion, logStartTime) ?? urlLog ?? null;
+  }, [urlLogId, selectedLog, filteredLogs.data, urlLog, logSourceRegion, logStartTime]);
 
   const displaySessionId = useMemo<string | null>(() => {
     if (urlSessionId !== null) return urlSessionId;
@@ -267,7 +285,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
       if (isMultiRequestSession(log) && log.session_id) {
         openSession(log.session_id, log.request_id);
       } else {
-        openLog(log.request_id);
+        openLog(log);
       }
     },
     [openLog, openSession],
@@ -285,7 +303,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleSelectLog = useCallback(
     (log: LogEntry) => {
       setSelectedLog(log);
-      selectLog(log.request_id, displaySessionId);
+      selectLog(log, displaySessionId);
     },
     [selectLog, displaySessionId],
   );
