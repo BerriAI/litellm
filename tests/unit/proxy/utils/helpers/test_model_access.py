@@ -727,6 +727,14 @@ async def test_get_available_models_for_user_lists_no_model_of_another_team_behi
                     "team_public_model_name": "other-team-model",
                 },
             },
+            *(
+                {
+                    "model_name": f"model_name_{team_id}_legacy",
+                    "litellm_params": {"model": "openai/legacy", "mock_response": "pong"},
+                    "model_info": {"access_groups": ["my-tag"], "team_id": team_id},
+                }
+                for team_id in ("team-1", "team-2")
+            ),
         ]
     )
 
@@ -746,7 +754,7 @@ async def test_get_available_models_for_user_lists_no_model_of_another_team_behi
         proxy_logging_obj=proxy_logging_obj,
         user_api_key_cache=user_api_key_cache,
     )
-    assert result == ["tagged-model", "own-team-model"]
+    assert result == ["tagged-model", "model_name_team-1_legacy", "own-team-model"]
 
 
 @pytest.mark.asyncio
