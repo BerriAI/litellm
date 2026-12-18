@@ -314,6 +314,14 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                           />
                         )}
                       </MountedFormField>
+                      <a
+                        href="https://docs.litellm.ai/docs/providers/plugins"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block w-fit -mt-2 mb-4 text-sm text-primary hover:underline"
+                      >
+                        {t("addModel.addModelForm.browseProviderPlugins")}
+                      </a>
                       <NimModelNameField
                         accessToken={accessToken}
                         canDiscover={canCreateCredential}

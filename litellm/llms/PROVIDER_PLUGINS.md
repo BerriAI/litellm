@@ -1,8 +1,6 @@
-# Provider plugin marketplace
+# Provider plugins
 
-[Browse listings by upvotes](https://github.com/BerriAI/litellm/issues?q=is%3Aissue+in%3Atitle+%22Provider+plugin%22+sort%3Areactions-%2B1-desc) · [List a plugin](https://github.com/BerriAI/litellm/issues/new?template=provider_plugin.yml)
-
-Each listing is a GitHub issue. Add a thumbs up or thumbs down to the issue to rate the plugin. To review it, leave a comment with the package and LiteLLM versions, the endpoint you used, and what worked or failed. Edit your comment as versions change
+[Browse the Provider Directory](https://docs.litellm.ai/docs/providers/plugins) to find packages, maintainers, tested versions, supported features and setup instructions. For bugs, contact the package maintainer.
 
 These are community submissions. Verify the maintainer, inspect the source and dependencies, and pin a reviewed release in your deployment lockfile. Plugins run inside LiteLLM with access to prompts, credentials, and the network. Installing a package and enabling a provider are separate steps. LiteLLM never installs code from a listing
 
@@ -88,7 +86,7 @@ Choose a unique lowercase prefix starting with a letter, using letters, digits, 
 
 Export a [CustomLLM](custom_llm.py) instance. Implement the operations you advertise. Chat uses `completion` and `acompletion`, with `streaming` and `astreaming` for streamed responses. The example only supports non-streaming chat. Keep credential lookup, token refresh, and provider-specific behavior inside your package. Use the provider's authorized authentication flow and document any subscription requirements
 
-Test against your supported LiteLLM versions, publish a versioned Python package, and submit the listing above. Keep the title prefix, add the provider name, and update the same listing for new releases. Users can upgrade independently of LiteLLM. To disable the plugin, remove the registration or config entry and restart before uninstalling the package
+Test against your supported LiteLLM versions, publish a versioned Python package, and [submit a directory entry](https://docs.litellm.ai/docs/providers/plugins#submit) by pull request. LiteLLM maintainers review your listing before publication. Update the same entry for new releases. Users can upgrade independently of LiteLLM. To disable the plugin, remove the registration or config entry and restart before uninstalling the package
 
 ## Add Model and spend tracking
 

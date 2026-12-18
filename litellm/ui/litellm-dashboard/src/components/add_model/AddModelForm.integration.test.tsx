@@ -557,6 +557,10 @@ describe("AddModelForm", () => {
     renderWithProviders(<AddModelForm {...props} />);
 
     expect(await screen.findByText("Provider")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Provider Directory/ })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/providers/plugins",
+    );
     expect((await screen.findAllByRole("button", { name: "Test Connect" })).length).toBeGreaterThan(0);
     expect(await screen.findByRole("button", { name: "Add Model" })).toBeInTheDocument();
   });
