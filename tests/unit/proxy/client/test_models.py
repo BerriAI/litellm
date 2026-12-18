@@ -650,6 +650,19 @@ def test_update_sends_model_id_where_the_proxy_reads_it(client, model_info):
     assert parsed.model_info.id == "model-123"
 
 
+def test_update_accepts_an_integer_model_info_id_for_the_same_model(client):
+    request = client.update(
+        model_id="777",
+        model_params={"rpm": 9},
+        model_info={"id": 777},
+        return_request=True,
+    )
+
+    parsed = updateDeployment(**request.json)
+    assert parsed.model_info is not None
+    assert parsed.model_info.id == "777"
+
+
 @responses.activate
 def test_update_mock_response(client):
     """Test update with a mocked successful response"""

@@ -278,7 +278,7 @@ class ModelsManagementClient:
             requests.exceptions.RequestException: If the request fails with any other error
         """
         info_id: Final = (model_info or {}).get("id")
-        if info_id is not None and info_id != model_id:
+        if info_id is not None and str(info_id) != model_id:
             raise ValueError(f"model_info id {info_id!r} does not match model_id {model_id!r}")
 
         url: Final = f"{self._base_url}/model/update"

@@ -19,6 +19,7 @@ from litellm.proxy.client.cli.commands.models import (
     format_iso_datetime_str,
     format_timestamp,
 )
+from litellm.types.router import updateDeployment
 
 
 @pytest.fixture
@@ -473,3 +474,41 @@ def test_models_update_reports_a_non_json_proxy_reply_as_a_failure_not_a_usage_e
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, json.JSONDecodeError)
+
+
+def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_client, cli_runner):
+    mock_client.return_value.models.update.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "update",
+            "model-123",
+            "-p",
+            "temperature=0.7",
+            "-p",
+            "max_tokens=256",
+            "-p",
+            "stream=true",
+            "-p",
+            "api_version=2024",
+            "-p",
+            "rpm=9",
+            "-p",
+            "reasoning_effort=low",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.update.call_args.kwargs["model_params"]
+    stored = updateDeployment(litellm_params=sent, model_info={"id": "model-123"}).litellm_params
+    assert stored is not None
+    assert stored.model_dump(exclude_unset=True) == {
+        "temperature": 0.7,
+        "max_tokens": 256,
+        "stream": True,
+        "api_version": "2024",
+        "rpm": 9,
+        "reasoning_effort": "low",
+    }

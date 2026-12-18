@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.types.router import updateLiteLLMParams
 
 # local imports
 from ... import Client
@@ -339,6 +340,23 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
         rich.print(table)
 
 
+_INTEGER: Final = re.compile(r"-?\d+")
+_DECIMAL: Final = re.compile(r"-?\d+\.\d+")
+
+
+def _undeclared_param_value(key: str, value: str) -> str | int | float | bool:
+    """The proxy converts the params it declares and stores the rest as sent, so those need their JSON type here"""
+    if key in updateLiteLLMParams.model_fields:
+        return value
+    if value in ("true", "false"):
+        return value == "true"
+    if _INTEGER.fullmatch(value):
+        return int(value)
+    if _DECIMAL.fullmatch(value):
+        return float(value)
+    return value
+
+
 @models.command("update")
 @click.argument("model-id")
 @click.option(
@@ -356,8 +374,7 @@ def get_models_info(ctx: click.Context, output_format: Literal["table", "json"],
 @click.pass_context
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
-    # Convert parameters from key=value format to dict
-    model_params: Final = dict(p.split("=", 1) for p in param)
+    model_params: Final = {key: _undeclared_param_value(key, value) for key, value in (p.split("=", 1) for p in param)}
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
     info_id: Final = (model_info or {}).get("id")
