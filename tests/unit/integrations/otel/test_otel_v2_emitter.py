@@ -2,6 +2,7 @@
 legacy dual-emit, hierarchy, error status, and idempotency. Needs the OTel SDK."""
 
 import json
+from typing import Final
 
 import pytest
 
