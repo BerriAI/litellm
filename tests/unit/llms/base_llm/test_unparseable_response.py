@@ -19,11 +19,11 @@ _REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
 _CUT_REPLY: Final = f'{{"choices":[{{"message":{{"content":"My account number is {_REPLY_TEXT} and'.encode()
 
 
-def _reply(status_code: int, content: bytes) -> httpx.Response:
+def _reply(status_code: int, content: bytes, content_type: str = "application/json") -> httpx.Response:
     return httpx.Response(
         status_code,
         content=content,
-        headers={"content-type": "application/json"},
+        headers={"content-type": content_type},
         request=httpx.Request("POST", "https://example.invalid"),
     )
 
@@ -162,7 +162,10 @@ def test_a_2xx_text_page_reporting_a_context_window_overflow_is_still_classified
 
 
 def _mapped_parse_failure(content: bytes) -> Exception:
-    message: Final = unparseable_response_message(_reply(200, content), _json_decode_error(content))
+    return _mapped(unparseable_response_message(_reply(200, content), _json_decode_error(content)))
+
+
+def _mapped(message: str) -> Exception:
     try:
         exception_type(
             model="claude-haiku-5-5",
@@ -196,6 +199,21 @@ def test_a_cut_json_reply_quoting_error_wording_keeps_the_parse_failure_class() 
 
     assert isinstance(mapped, litellm.APIConnectionError)
     assert not isinstance(mapped, litellm.Timeout)
+
+
+def test_a_cut_event_stream_quoting_error_wording_keeps_the_parse_failure_class() -> None:
+    content: Final = (
+        b"event: response.output_text.delta\n"
+        b'data: {"delta":"Rate limit reached. Request timed out. Overloaded. Invalid API Key"}\n\n'
+    )
+    reply: Final = _reply(200, content, "text/event-stream; charset=utf-8")
+    message: Final = unparseable_response_message(reply, "no completed event in the stream")
+
+    mapped: Final = _mapped(message)
+
+    assert isinstance(mapped, litellm.APIConnectionError)
+    assert not isinstance(mapped, litellm.Timeout)
+    assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is False
 
 
 @pytest.mark.parametrize(

@@ -137,9 +137,9 @@ def reply_wording_note(reply: object) -> str:
 def unparseable_response_message(response: ProviderReply, reason: Exception | str) -> str:
     if response.is_error:
         return response.text
-    details: Final = ", ".join((*response.headers.get_list("content-type"), f"{len(response.content)} bytes"))
+    content_types: Final = response.headers.get_list("content-type")
+    details: Final = ", ".join((*content_types, f"{len(response.content)} bytes"))
     reason_text: Final = reason if isinstance(reason, str) else parse_failure_reason(reason)
-    return (
-        f"The provider's {response.status_code} response could not be parsed ({details}): "
-        f"{reason_text}{reply_wording_note(response.text)}"
-    )
+    is_event_stream: Final = any(value.lower().startswith("text/event-stream") for value in content_types)
+    note: Final = "" if is_event_stream else reply_wording_note(response.text)
+    return f"The provider's {response.status_code} response could not be parsed ({details}): {reason_text}{note}"
