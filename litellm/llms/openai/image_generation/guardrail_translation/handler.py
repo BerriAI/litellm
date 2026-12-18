@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -128,6 +129,62 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             Unmodified response (images don't need text guardrails)
         """
         verbose_proxy_logger.debug("OpenAI Image Generation: Output processing not needed for image responses")
+        return response
+
+
+class ImageTo3DGuardrailHandler(BaseTranslation):
+    """Provider options reach the upstream command text, so their strings are scanned and rewritten like the prompt."""
+
+    async def process_input_messages(
+        self,
+        data: dict[str, object],  # mutable-ok: the translation and guardrail interfaces accept a dict
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> Mapping[str, object]:
+        prompt: Final = data.get("prompt")
+        image: Final = data.get("image")
+        model: Final = data.get("model")
+        from litellm.proxy.mcp_server.utils import json_string_leaves, with_json_string_leaves
+
+        options: Final = data.get("extra_body")
+        leaves: Final = json_string_leaves(options)
+        if leaves is None:
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+        prompts: Final = (prompt,) if isinstance(prompt, str) else ()
+        guarded: Final = await guardrail_to_apply.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(
+                texts=[*prompts, *(text for _, text in leaves)],
+                images=[image] if isinstance(image, str) else [],
+                model=model if isinstance(model, str) else None,
+            ),
+            request_data=data,
+            input_type="request",
+            logging_obj=litellm_logging_obj,
+        )
+        texts: Final = guarded.get("texts")
+        images: Final = guarded.get("images")
+        if texts is not None and len(texts) != len(prompts) + len(leaves):
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+        rewritten: Final = (
+            {path: text for (path, _), text in zip(leaves, texts[len(prompts) :], strict=True)}
+            if texts is not None
+            else {}
+        )
+        return {
+            **data,
+            **({"prompt": texts[0]} if texts and prompts else {}),
+            **({"extra_body": with_json_string_leaves(options, rewritten)} if rewritten else {}),
+            **({"image": images[0]} if images and isinstance(image, str) else {}),
+        }
+
+    async def process_output_response(
+        self,
+        response: object,
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
+        request_data: Mapping[str, object] | None = None,
+    ) -> object:
         return response
 
 

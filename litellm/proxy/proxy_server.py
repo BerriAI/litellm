@@ -1028,6 +1028,7 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.generation_3d_endpoints import router as generation_3d_router
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
@@ -23295,6 +23296,7 @@ include_router(app, rerank_router, RouteCategory.INFERENCE)
 include_router(app, ocr_router, RouteCategory.INFERENCE)
 include_router(app, rag_router, RouteCategory.INFERENCE)
 include_router(app, video_router, RouteCategory.INFERENCE)
+include_router(app, generation_3d_router, RouteCategory.INFERENCE)
 include_router(app, container_router, RouteCategory.INFERENCE)
 include_router(app, search_router, RouteCategory.INFERENCE)
 include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)

@@ -3,6 +3,7 @@
 from typing import Final
 
 from litellm.llms.openai.image_generation.guardrail_translation.handler import (
+    ImageTo3DGuardrailHandler,
     OpenAIImageEditHandler,
     OpenAIImageGenerationHandler,
 )
@@ -13,6 +14,7 @@ guardrail_translation_mappings: Final = {
     CallTypes.aimage_generation: OpenAIImageGenerationHandler,
     CallTypes.image_edit: OpenAIImageEditHandler,
     CallTypes.aimage_edit: OpenAIImageEditHandler,
+    CallTypes.acreate_3d_generation: ImageTo3DGuardrailHandler,
 }
 
 __all__ = ["OpenAIImageEditHandler", "OpenAIImageGenerationHandler", "guardrail_translation_mappings"]
