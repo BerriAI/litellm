@@ -148,15 +148,20 @@ def _media_parts_by_role(body: dict[str, JsonValue]) -> list[tuple[JsonValue, di
     return list(chain.from_iterable(_media_parts(turn) for turn in _turns(body)))
 
 
-def test_anthropic_sdk_tool_result_pdf_reaches_azure_as_a_file_part_after_the_tool_turn(gateway: Gateway) -> None:
+@pytest.mark.parametrize(
+    "provider,deployment",
+    (("azure", {"api_version": "2024-10-21"}), ("azure_ai", {})),
+    ids=["azure", "azure_ai"],
+)
+def test_anthropic_sdk_tool_result_pdf_reaches_the_provider_as_a_file_part_after_the_tool_turn(
+    gateway: Gateway, provider: str, deployment: dict[str, JsonValue]
+) -> None:
     marker: Final = uuid.uuid4().hex
     backend: Final = f"gpt-pdf-{marker[:8]}"
     identity: Final = f"chatcmpl-{marker}"
     data: Final = _pdf(f"PELICAN-42 {marker}")
     with wire_server(lambda _: _chat_completion(identity, backend)) as wire, gateway.scenario() as scenario:
-        model: Final = scenario.model(
-            model=f"azure/{backend}", api_base=wire.url, api_key=_API_KEY, api_version="2024-10-21"
-        )
+        model: Final = scenario.model(model=f"{provider}/{backend}", api_base=wire.url, api_key=_API_KEY, **deployment)
         client: Final = anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0)
         message: Final = client.messages.create(
             model=model,
@@ -236,6 +241,8 @@ def test_drop_params_sends_the_tool_result_without_its_pdf_to_a_deployment_decla
         ("tool", tool_use_id),
     ]
     assert _media_parts_by_role(body) == []
+    assert [part.get("type") for part in _PARTS.validate_python(_turns(body)[2]["content"])] == ["text"]
+    assert "PDF" in json.dumps(_turns(body)[2]["content"])
 
 
 @dataclass(frozen=True, slots=True)
