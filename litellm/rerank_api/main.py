@@ -87,23 +87,29 @@ def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, o
     }
 
 
+def _caller_field_names_safe_to_log(request_line: Mapping[str, object]) -> Mapping[str, object]:
+    if "caller_credential_fields" not in request_line:
+        return {}
+    try:
+        return {
+            "caller_credential_fields": _CALLER_TRANSPORT_FIELDS.validate_python(
+                request_line["caller_credential_fields"], strict=True
+            )
+        }
+    except ValidationError:
+        return {}
+
+
 def _request_snapshot_safe_to_log(value: object) -> object:
     snapshot: Final = as_str_mapping(value)
     body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
     if snapshot is None or body is None:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
     request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
-    safe_line: Final = dict(as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {})
-    # The proxy records which fields the caller supplied, without their values.
-    if "caller_credential_fields" in request_line:
-        try:
-            safe_line["caller_credential_fields"] = _CALLER_TRANSPORT_FIELDS.validate_python(
-                request_line["caller_credential_fields"], strict=True
-            )
-        except ValidationError:
-            pass  # Keep the masked copy for anything outside the proxy's field names.
+    safe_line: Final = as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}
     return {
         **safe_line,
+        **_caller_field_names_safe_to_log(request_line),
         "body": {
             name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
             for name, item in _request_fields_safe_to_log(body).items()
