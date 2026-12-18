@@ -556,6 +556,7 @@ from litellm.proxy.auth.model_checks import (
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     fetch_global_spend_with_event_coordination,
+    served_alias_target,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
     user_api_key_auth_live_websocket,
@@ -16295,7 +16296,8 @@ async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, 
     prepared: Final = request_served_model(model, caller, None, llm_router)
     if llm_router is None:
         return prepared
-    return await resolve_per_request_model_group_alias(prepared, settings, caller, llm_router) or prepared
+    served: Final = prepared if prepared == model else await served_alias_target(prepared, caller, llm_router)
+    return await resolve_per_request_model_group_alias(served, settings, caller, llm_router) or served
 
 
 async def route_count(

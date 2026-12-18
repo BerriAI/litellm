@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.bug_report import (
 from litellm.litellm_core_utils.core_helpers import FinishEvidence, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
@@ -65,6 +66,7 @@ from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
+from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth
 from litellm.proxy.common_request_processing import (
     ANTHROPIC_LATE_SSE_FRAMING,
     OPENAI_FIRST_CHUNK_FRAMING,
@@ -20233,3 +20235,147 @@ def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_respon
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", "aresponses")
+
+
+_LATEST_NAME: Final = "anthropic/claude-opus-latest"
+_LATEST_NAME_VERSION: Final = expand_model_latest_alias(_LATEST_NAME)[1]
+
+
+class _ModelSeenByPreCallHooks(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.models: list[object] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        self.models.append(data.get("model"))
+        return data
+
+
+def _alias_caller(
+    monkeypatch: pytest.MonkeyPatch, mapping: str | None, target: str, models: tuple[str, ...]
+) -> ProxyUserAPIKeyAuth:
+    if mapping == "global model_alias_map":
+        monkeypatch.setattr(litellm, "model_alias_map", {"my-chain": target})
+    return ProxyUserAPIKeyAuth(
+        api_key="hashed-key",
+        team_id="team-1",
+        models=list(models),
+        team_model_aliases={"my-chain": target} if mapping == "team model_aliases" else None,
+        aliases={"my-chain": target} if mapping == "key aliases" else {},
+    )
+
+
+async def _authorized_then_served(
+    monkeypatch: pytest.MonkeyPatch, key: ProxyUserAPIKeyAuth, requested: str, google_action: str | None = None
+) -> tuple[object, object, list[object]]:
+    from litellm.proxy import proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": underlying, "api_key": "k"}}
+            for name, underlying in (
+                (_LATEST_NAME, _LATEST_NAME),
+                ("a", _LATEST_NAME_VERSION),
+                ("b", _LATEST_NAME_VERSION),
+                ("c", _LATEST_NAME_VERSION),
+            )
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    hook: Final = _ModelSeenByPreCallHooks()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    body: Final[dict[str, object]] = (
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        if google_action
+        else {"model": requested, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    path: Final = f"/v1beta/models/{requested}:{google_action}" if google_action else "/v1/chat/completions"
+    raw: Final = json.dumps(body).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "path_params": {"model_name": requested} if google_action else {},
+            "parsed_body": (tuple(body), body),
+        },
+        receive,
+    )
+    await normalize_model_for_auth(body, key, request, path)
+    path_model: Final = request.path_params.get("model_name")
+    authorized: Final = path_model if google_action else body["model"]
+    data, _ = await ProxyBaseLLMRequestProcessing(
+        data={**body, "model": body.get("model", path_model)}
+    ).common_processing_pre_call_logic(
+        request=request,
+        general_settings={},
+        user_api_key_dict=key,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=proxy_server.ProxyConfig(),
+        route_type=(
+            "agenerate_content_stream"
+            if google_action == "streamGenerateContent"
+            else "agenerate_content"
+            if google_action
+            else "acompletion"
+        ),
+        model=path_model if google_action else None,
+        llm_router=router,
+    )
+    return authorized, data["model"], hook.models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mapping", "target", "requested", "models", "authorized", "served"),
+    [
+        pytest.param("key aliases", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="key alias to a latest name"),
+        pytest.param(
+            "team model_aliases", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="team alias to a latest name"
+        ),
+        pytest.param(
+            "global model_alias_map", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="global alias to a latest name"
+        ),
+        pytest.param(
+            "global model_alias_map",
+            _LATEST_NAME,
+            "my-chain",
+            ("my-chain", "b"),
+            "my-chain",
+            "b",
+            id="first versioned model the key may call",
+        ),
+        pytest.param("key aliases", "c", "my-chain", (), "my-chain", "c", id="key alias to a versioned model"),
+        pytest.param(None, _LATEST_NAME, _LATEST_NAME, (), "a", "a", id="latest name requested directly"),
+    ],
+)
+async def test_an_alias_to_a_latest_name_is_authorized_on_the_alias_then_served_and_hooked_as_its_versioned_model(
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: str | None,
+    target: str,
+    requested: str,
+    models: tuple[str, ...],
+    authorized: str,
+    served: str,
+) -> None:
+    key: Final = _alias_caller(monkeypatch, mapping, target, models)
+    assert await _authorized_then_served(monkeypatch, key, requested) == (authorized, served, [served])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["generateContent", "streamGenerateContent"])
+async def test_a_google_native_url_naming_a_key_alias_to_a_latest_name_is_served_as_its_versioned_model(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    key: Final = _alias_caller(monkeypatch, "key aliases", _LATEST_NAME, ())
+    assert await _authorized_then_served(monkeypatch, key, "my-chain", action) == ("my-chain", "a", ["a"])

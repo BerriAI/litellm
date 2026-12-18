@@ -22,6 +22,7 @@ from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import BATCH_ENQUEUED_TOKEN_TTL_SECONDS
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_counted_models
 from litellm.proxy.hooks.batch_enqueued_tokens import (
     NO_BATCH_ENQUEUED_TOKEN_POOLS,
     BatchEnqueuedTokenLimits,
@@ -41,6 +42,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     resolve_project_model_batch_enqueued_token_scopes,
 )
 from litellm.proxy.utils import InternalUsageCache
+from litellm.router import Router
 
 
 _NO_KEY_TEAM_OR_POOL_LIMITS: Final = BatchEnqueuedTokenLimits((), NO_BATCH_ENQUEUED_TOKEN_POOLS)
@@ -1023,3 +1025,81 @@ async def test_an_open_circuit_breaker_keeps_reservations_in_memory_without_a_wa
 
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
     assert sum("circuit breaker is open" in record.getMessage() for record in caplog.records) == 3
+
+
+_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+
+
+def _router_for_latest_alias(mapping: str, alias: str, target: str) -> Router | None:
+    match mapping:
+        case "router model_group_alias":
+            return Router(model_list=[_OTHER_MODEL], model_group_alias={alias: "ours"})
+        case "routing group":
+            return Router(
+                model_list=[_OTHER_MODEL],
+                routing_groups=[{"group_name": alias, "models": ["ours"], "routing_strategy": "simple-shuffle"}],
+            )
+        case "the caller's team model" | "another team's team model":
+            team_id: Final = "team-1" if mapping == "the caller's team model" else "team-2"
+            return Router(
+                model_list=[
+                    _OTHER_MODEL,
+                    {
+                        **_OTHER_MODEL,
+                        "model_name": f"ours_{team_id}",
+                        "model_info": {"team_id": team_id, "team_public_model_name": alias},
+                    },
+                ]
+            )
+        case "config model named after it":
+            return Router(model_list=[{**_OTHER_MODEL, "model_name": alias}])
+        case "nothing":
+            return Router(model_list=[_OTHER_MODEL])
+        case "config model on the versioned model":
+            return Router(model_list=[{"model_name": alias, "litellm_params": {"model": f"openai/{target}"}}])
+        case _:
+            return None
+
+
+_MAPPED_ELSEWHERE: Final = (
+    "router model_group_alias",
+    "routing group",
+    "the caller's team model",
+    "config model named after it",
+)
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    _MAPPED_ELSEWHERE + ("nothing", "config model on the versioned model", "another team's team model", "no router"),
+)
+def test_a_latest_name_draws_on_its_cost_map_models_batch_allocations_only_when_nothing_maps_it_elsewhere(
+    mapping: str,
+) -> None:
+    alias, target = next(iter(get_model_latest_aliases()["openai"].items()))
+    router: Final = _router_for_latest_alias(mapping, alias, target)
+    allocation: Final = {"model_batch_enqueued_token_limit": {target: 100}}
+    user: Final = UserAPIKeyAuth(
+        api_key="k", team_id="team-1", project_id="project-1", project_metadata=allocation, team_metadata=allocation
+    )
+    plan: Final = plan_batch_enqueued_tokens(
+        user,
+        _NO_KEY_TEAM_OR_POOL_LIMITS,
+        row_tokens_by_model={alias: 40},
+        row_tokens_by_serving_model={alias: 40},
+        routing_model=alias,
+        batch_tokens=40,
+        model_group_of=str,
+        pool_group_of=str,
+        counted_models=lambda model: latest_alias_counted_models(model, router, user.team_id),
+    )
+    mapped: Final = mapping in _MAPPED_ELSEWHERE
+    assert plan.scopes == (
+        ()
+        if mapped
+        else (
+            BatchEnqueuedTokenScope(key="project_model", value=f"project-1:{target}", limit=100, tokens=40),
+            BatchEnqueuedTokenScope(key="team_model", value=f"team-1:{target}", limit=100, tokens=40),
+        )
+    )
+    assert plan.project_covers_batch is not mapped

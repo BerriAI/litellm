@@ -393,8 +393,10 @@ def _tightest_limit_by_group(limits: Mapping[str, int], model_group_of: Callable
     return MappingProxyType({group: min(limit for g, limit in resolved if g == group) for group, _ in resolved})
 
 
-def _model_groups(model: str, model_group_of: Callable[[str], str]) -> frozenset[str]:
-    names: Final = (*expand_model_latest_alias(model), _DATED_SNAPSHOT_SUFFIX.sub("", model))
+def _model_groups(
+    model: str, model_group_of: Callable[[str], str], counted_models: Callable[[str], tuple[str, ...]]
+) -> frozenset[str]:
+    names: Final = (*counted_models(model), _DATED_SNAPSHOT_SUFFIX.sub("", model))
     return frozenset(model_group_of(candidate) for candidate in names)
 
 
@@ -415,17 +417,25 @@ def _limited_model_charges(
     )
 
 
-def _limits_every_model(limits: Mapping[str, int], models: Iterable[str], model_group_of: Callable[[str], str]) -> bool:
+def _limits_every_model(
+    limits: Mapping[str, int],
+    models: Iterable[str],
+    model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]],
+) -> bool:
     group_limits: Final = _tightest_limit_by_group(limits, model_group_of)
-    return all(not group_limits.keys().isdisjoint(_model_groups(model, model_group_of)) for model in models)
+    return all(
+        not group_limits.keys().isdisjoint(_model_groups(model, model_group_of, counted_models)) for model in models
+    )
 
 
 def project_limits_every_model(
     user_api_key_dict: UserAPIKeyAuth,
     models: Iterable[str],
     model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> bool:
-    return _limits_every_model(_read_project_model_limits(user_api_key_dict), models, model_group_of)
+    return _limits_every_model(_read_project_model_limits(user_api_key_dict), models, model_group_of, counted_models)
 
 
 def resolve_model_batch_enqueued_token_scopes(
@@ -475,6 +485,7 @@ def resolve_project_model_batch_enqueued_token_scopes(
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> tuple[BatchEnqueuedTokenScope, ...]:
     return resolve_model_batch_enqueued_token_scopes(
         "project_model",
@@ -484,7 +495,7 @@ def resolve_project_model_batch_enqueued_token_scopes(
         routing_model=routing_model,
         batch_tokens=batch_tokens,
         model_group_of=model_group_of,
-        groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
+        groups_of=functools.partial(_model_groups, model_group_of=model_group_of, counted_models=counted_models),
     )
 
 
@@ -497,6 +508,7 @@ def plan_batch_enqueued_tokens(
     batch_tokens: int,
     model_group_of: Callable[[str], str],
     pool_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> BatchEnqueuedTokenPlan:
     """The scopes a batch reserves, and which per-minute counters they stand in for.
 
@@ -519,6 +531,7 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=model_group_of,
+                counted_models=counted_models,
             ),
             *resolve_model_batch_enqueued_token_scopes(
                 "team_model",
@@ -528,7 +541,9 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=model_group_of,
-                groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
+                groups_of=functools.partial(
+                    _model_groups, model_group_of=model_group_of, counted_models=counted_models
+                ),
             ),
             *resolve_model_batch_enqueued_token_scopes(
                 "model",
@@ -544,7 +559,7 @@ def plan_batch_enqueued_tokens(
         lifts_all=lifts_all,
         project_covers_batch=not lifts_all
         and bool(project_models)
-        and project_limits_every_model(user_api_key_dict, project_models, model_group_of),
+        and project_limits_every_model(user_api_key_dict, project_models, model_group_of, counted_models),
     )
 
 

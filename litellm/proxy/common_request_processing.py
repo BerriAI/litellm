@@ -1524,6 +1524,19 @@ def saved_router_weights(router_settings: Mapping[str, object]) -> RouterWeights
         return None
 
 
+async def _alias_served_model(
+    unaliased: object, prepared: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None
+) -> object:
+    if not isinstance(prepared, str):
+        return prepared
+    from litellm.proxy.auth.user_api_key_auth import served_alias_target
+
+    target: Final = global_then_key_alias_target(prepared, user_api_key_dict)
+    if llm_router is None or target == unaliased:
+        return target
+    return await served_alias_target(target, user_api_key_dict, llm_router)
+
+
 async def hierarchical_router_settings_updates(
     requested_model: object,
     user_api_key_dict: UserAPIKeyAuth,
@@ -3988,12 +4001,9 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(model, str):
             reject_url_valued_destination("model", model)
 
+        inference_model_kind: Final = "image_edit" if route_type == "aimage_edit" else "completion"
         self.data["model"] = resolve_inference_model(
-            self.data.get("model"),
-            general_settings,
-            user_model,
-            model,
-            kind="image_edit" if route_type == "aimage_edit" else "completion",
+            request_fields.get("model"), general_settings, user_model, model, kind=inference_model_kind
         )
 
         # override with user settings, these are params passed via cli
@@ -4009,9 +4019,13 @@ class ProxyBaseLLMRequestProcessing:
         ### MODEL ALIAS MAPPING ###
         # check if model name in model alias map
         # get the actual model name
-        prepared_model: Final = self.data["model"]
-        if isinstance(prepared_model, str):
-            self.data["model"] = global_then_key_alias_target(prepared_model, user_api_key_dict)
+        prepared_model: Final[object] = self.data["model"]
+        self.data["model"] = await _alias_served_model(
+            resolve_inference_model(requested_model, general_settings, user_model, model, kind=inference_model_kind),
+            prepared_model,
+            user_api_key_dict,
+            llm_router,
+        )
 
         if llm_router is not None and proxy_config is not None:
             self.data.update(
