@@ -195,6 +195,7 @@ async def test_regex_primitives_accept_letter_flags() -> None:
         ('str(regex_match(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
         ('str(regex_match_all(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
         ('",".join(regex_find_all(text, r"litellm", flags="q"))', "unknown regex flags 'q'"),
+        ('regex_replace(text, r"litellm", "aigateway", flags="au")', "regex flags 'a' and 'u' cannot be combined"),
         ('regex_replace(text, r"litellm", "aigateway", flags=None)', "regex flags must be an int or letters"),
     ],
 )

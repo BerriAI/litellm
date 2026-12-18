@@ -120,7 +120,7 @@ _REGEX_FLAG_LETTERS: Final = MappingProxyType(
         "i": re.IGNORECASE,
         "m": re.MULTILINE,
         "s": re.DOTALL,
-        "u": re.UNICODE,
+        "u": re.RegexFlag(0),
         "x": re.VERBOSE,
     }
 )
@@ -135,6 +135,8 @@ def _regex_flags(flags: object) -> int:
     unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
     if unknown:
         raise ValueError(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'agimsux'")
+    if letters >= {"a", "u"}:
+        raise ValueError("regex flags 'a' and 'u' cannot be combined")
     return sum(_REGEX_FLAG_LETTERS[letter] for letter in letters)
 
 
