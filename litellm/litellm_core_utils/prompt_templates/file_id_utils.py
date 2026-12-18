@@ -133,7 +133,7 @@ def update_responses_input_with_model_file_ids(
 ) -> object:
     """
     Updates responses API input with provider-specific file IDs.
-    File IDs are always inside the content array, not as direct input_file items.
+    A content part of any type (input_file, input_image, input_video_reference) can carry a file_id.
 
     For managed files (unified file IDs), uses model_file_id_mapping if provided,
     otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly.
@@ -161,7 +161,7 @@ def update_responses_input_with_model_file_ids(
         if isinstance(content, list):
             updated_content = []
             for content_item in content:
-                if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                if isinstance(content_item, dict) and "file_id" in content_item:
                     file_id = content_item.get("file_id")
                     if isinstance(file_id, str) and file_id:
                         provider_file_id = file_id  # Default to original

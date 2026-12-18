@@ -1485,11 +1485,11 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
+        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and VertexGeminiConfig.is_gemini_3_or_newer(model)
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:
@@ -1606,6 +1606,7 @@ class GeminiMediaSource:
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
     malformed_slices: tuple[str, ...] = ()
+    media_processing: str | None = None
 
 
 def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -1668,6 +1669,11 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
+    processing: Final = fields.get("processing")
+    return processing.upper() if isinstance(processing, str) and processing else None
+
+
 def _gemini_inline_url(source: str, format: str | None) -> str:
     if not format or source.startswith(("data:", "http://", "https://", "gs://")):
         return source
@@ -1687,6 +1693,7 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         inline_in_tool_result=True,
         audio_metadata=as_str_mapping(fields.get("audio_metadata")),
         malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
+        media_processing=_gemini_media_processing(fields),
     )
 
 
@@ -1759,6 +1766,7 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         malformed_slices=_malformed_slices(
             file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
         ),
+        media_processing=_gemini_media_processing(file),
     )
 
 

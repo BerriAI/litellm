@@ -777,6 +777,29 @@ def test_router_model_passthrough_metadata_carries_the_verified_ai_tool_budget_t
     assert metadata["tags"] == ["usecase:a", "LITELLM_AI_TOOL:claude-code:team:platform"]
 
 
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([(b"x-litellm-spend-logs-metadata", b'{"feature": "router-pt"}')], {"feature": "router-pt"}),
+        ([(b"x-litellm-spend-logs-metadata", b"not-json")], None),
+        ([], None),
+    ],
+)
+def test_router_model_passthrough_metadata_reads_spend_logs_metadata_header(
+    headers: list[tuple[bytes, bytes]],
+    expected: dict[str, object] | None,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    request: Final = Request({"type": "http", "method": "POST", "path": "/vllm/v1/completions", "headers": headers})
+
+    metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
+
+    assert metadata.get("spend_logs_metadata") == expected
+    assert get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key")).get("spend_logs_metadata") is None
+
+
 _VERTEX_DEPLOYMENT_PATH: Final = (
     "v1/projects/deployment-project/locations/global/publishers/anthropic/models/claude-sonnet-4-5:rawPredict"
 )

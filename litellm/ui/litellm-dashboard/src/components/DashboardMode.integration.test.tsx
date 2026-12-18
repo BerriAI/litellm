@@ -507,14 +507,15 @@ describe("control plane dashboard mode", () => {
     );
     await signIn("usage");
 
-    await userEvent.click(screen.getByRole("tab", { name: "Provider Cost Reconciliation (Beta)" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Provider Cost Reconciliation Beta" }));
 
     expect(await screen.findByLabelText("First UTC day")).toBeVisible();
-    expect(screen.getByRole("tab", { name: "Provider Cost Reconciliation (Beta)" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Provider Cost Reconciliation Beta" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(screen.getByRole("tab", { name: "Errors" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("tab", { name: /^Prompt Caching.*Beta$/ })).toBeVisible();
     await waitFor(() =>
       expect(fetcher.mock.calls.some(([url]) => url.includes("/dataplanes/east/proxy/spend/capture_rate?"))).toBe(true),
     );
