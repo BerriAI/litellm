@@ -1371,6 +1371,8 @@ async def test_inject_mcp_jwt_signs_for_list_tools_path():
             False, {"guardrails": ["other-guardrail"]}, {}, ("other-guardrail",), False, True, id="other-attached"
         ),
         pytest.param(True, {}, {}, (), True, True, id="on-by-default"),
+        pytest.param(True, {"tags": 5}, {}, (), True, True, id="on-by-default-with-tags-that-are-not-a-list"),
+        pytest.param(False, {"tags": 5}, {}, (), False, True, id="unattached-with-tags-that-are-not-a-list"),
         pytest.param(True, {"disable_global_guardrails": True}, {}, (), False, True, id="key-disables-global-guardrails"),
         pytest.param(
             True, {}, {"opted_out_global_guardrails": ["test-jwt-signer"]}, (), False, True, id="team-opted-out"

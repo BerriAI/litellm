@@ -928,6 +928,16 @@ class MCPJWTSigner(CustomGuardrail):
         return hook_data
 
 
+def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
+    """The caller's key, team, and project tags, or none when a stored ``tags`` value is not a list."""
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    try:
+        return LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
+    except TypeError:
+        return ()
+
+
 async def inject_mcp_jwt_headers_for_upstream(
     user_api_key_dict: UserAPIKeyAuth | None,
     extra_headers: dict[str, str] | None = None,
@@ -964,7 +974,7 @@ async def inject_mcp_jwt_headers_for_upstream(
             "user_api_key_team_metadata": user_api_key_dict.team_metadata,
             "user_api_key_team_id": user_api_key_dict.team_id,
             "tags": [
-                *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
+                *_inherited_tags(user_api_key_dict),
                 *(
                     LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
                         None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
