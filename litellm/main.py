@@ -1541,6 +1541,9 @@ def mock_completion(
         if stream is True:
             model_response = ModelResponseStream()
             count_prompt_tokens: Final = admitted_prompt_token_counter(prompt_tokens)
+            stream_tool_calls: Final = cast(  # cast-ok: mock_tool_calls is typed as a bare list
+                "Sequence[Mapping[str, object]] | None", mock_tool_calls
+            )
             # don't try to access stream object,
             if kwargs.get("acompletion", False) is True:
                 return CustomStreamWrapper(
@@ -1550,7 +1553,7 @@ def mock_completion(
                         model=model,
                         n=n,
                         prompt_tokens=prompt_tokens,
-                        mock_tool_calls=mock_tool_calls,
+                        mock_tool_calls=stream_tool_calls,
                     ),
                     model=model,
                     custom_llm_provider="openai",
@@ -1565,7 +1568,7 @@ def mock_completion(
                     model=model,
                     n=n,
                     prompt_tokens=prompt_tokens,
-                    mock_tool_calls=mock_tool_calls,
+                    mock_tool_calls=stream_tool_calls,
                 ),
                 model=model,
                 custom_llm_provider="openai",
