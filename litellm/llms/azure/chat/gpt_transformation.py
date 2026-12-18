@@ -3,6 +3,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from httpx._models import Headers, Response
+from pydantic import InstanceOf, TypeAdapter
 
 import litellm
 from litellm.integrations.anthropic_cache_control_hook import deployment_prompt_cache_breakpoint_support
@@ -49,6 +50,7 @@ else:
 
 
 _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+_CHAT_PARAMS_BY_REFERENCE: Final = TypeAdapter(InstanceOf[dict[str, object]])
 
 
 def sanitized_tools_update(optional_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -292,6 +294,14 @@ class AzureOpenAIConfig(BaseConfig):
                 optional_params["tools"].extend(value)
             elif param in supported_openai_params:
                 optional_params[param] = value
+        # Azure rejects the pair even when a deployment supports either limit on its own.
+        if "max_completion_tokens" in optional_params and (
+            "max_tokens" in optional_params or "max_tokens" in non_default_params
+        ):
+            litellm.verbose_logger.debug("Azure chat omitted max_tokens because max_completion_tokens is set")
+            _CHAT_PARAMS_BY_REFERENCE.validate_python(optional_params).pop("max_tokens", None)
+            # The allowed-parameter override pass would otherwise restore max_tokens.
+            _CHAT_PARAMS_BY_REFERENCE.validate_python(non_default_params).pop("max_tokens", None)
         return optional_params
 
     def transform_request(
