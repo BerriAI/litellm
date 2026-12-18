@@ -151,6 +151,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    decoded_json_object,
     get_form_data,
     get_request_body,
     is_json_content_type,
@@ -854,7 +855,9 @@ async def gemini_proxy_route(
         is_streaming_request = True
 
     if is_upload:
-        setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
+        upload_body: Final = await request.body()
+        setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, upload_body)
+        safe_set_request_parsed_body(request, decoded_json_object(upload_body) or {})
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(

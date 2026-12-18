@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.constants import REDACTED_HEADER_VALUE
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
@@ -747,6 +748,101 @@ async def test_gemini_upload_route_refuses_a_path_that_leaves_the_upload_path(
 
     assert refused.value.status_code == 400
     assert upstream.call_count == 0
+
+
+def _upload_request_recorder() -> object:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _UploadRequestRecorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hook_bodies: tuple[Mapping[str, object], ...] = ()
+            self.logged_urls: tuple[object, ...] = ()
+
+        async def async_pre_call_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+        ) -> None:
+            self.hook_bodies = (*self.hook_bodies, dict(data))
+
+        async def async_log_success_event(
+            self, kwargs: dict, response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.logged_urls = (*self.logged_urls, kwargs["litellm_params"]["proxy_server_request"]["url"])
+
+    return _UploadRequestRecorder()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "hook_sees"),
+    [
+        (json.dumps({"file": {"display_name": "batch.jsonl"}}).encode(), {"file": {"display_name": "batch.jsonl"}}),
+        (_TWO_LINE_JSONL, {}),
+    ],
+)
+async def test_gemini_upload_shows_hooks_a_json_body_and_forwards_the_exact_bytes(
+    body: bytes,
+    hook_sees: Mapping[str, object],
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=body,
+        headers=((b"content-type", b"application/json"), *_GEMINI_UPLOAD_HEADERS),
+    )
+
+    assert response.status_code == 200
+    assert upstream.calls[0].request.content == body
+    assert [{name: seen.get(name) for name in ("file", "key", "request")} for seen in recorder.hook_bodies] == [
+        {name: hook_sees.get(name) for name in ("file", "key", "request")}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_logs_the_request_url_with_the_callers_key_redacted(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    recorder: Final = _upload_request_recorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [*litellm._async_success_callback, recorder])
+    respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST",
+        "upload/v1beta/files",
+        body=_TWO_LINE_JSONL,
+        query_string=f"upload_id=u1&upload_protocol=resumable&key={_CALLER_KEY}".encode(),
+        headers=((b"content-type", b"application/octet-stream"), (b"x-goog-upload-command", b"upload, finalize")),
+    )
+
+    assert response.status_code == 200
+    logged: Final = tuple(httpx.URL(str(url)) for url in recorder.logged_urls)
+    assert [(url.path, sorted(url.params.multi_items())) for url in logged] == [
+        (
+            "/gemini/upload/v1beta/files",
+            [("key", REDACTED_HEADER_VALUE), ("upload_id", "u1"), ("upload_protocol", "resumable")],
+        )
+    ]
 
 
 @pytest.mark.asyncio
