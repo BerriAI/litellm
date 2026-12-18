@@ -65,3 +65,14 @@ def test_connection_resolution():
         "k2", "https://b"
     )
     assert resolve_emissary_connection(None, None, env={}.get) == EmissaryConnectionError("missing_api_key")
+
+
+def test_env_key_is_sent_only_to_the_env_or_default_base():
+    env = {"EMISSARY_API_KEY": "k", "EMISSARY_API_BASE": "https://staging.example/"}.get
+    missing = EmissaryConnectionError("missing_api_key")
+    assert resolve_emissary_connection(None, "https://b/", env=env) == missing
+    assert resolve_emissary_connection("os.environ/UNSET", "https://b/", env=env) == missing
+    assert resolve_emissary_connection(None, None, env=env) == EmissaryConnection("k", "https://staging.example")
+    assert resolve_emissary_connection(None, " ", env={"EMISSARY_API_KEY": "k"}.get) == EmissaryConnection(
+        "k", "https://api.withemissary.com"
+    )

@@ -554,7 +554,7 @@ class PreRoutingStrategies:
             raise ValueError("Emissary cannot route to itself")
         match resolve_emissary_connection(params.api_key, params.api_base):
             case EmissaryConnectionError():
-                raise ValueError("Emissary router needs an api_key or EMISSARY_API_KEY")
+                raise ValueError("Emissary router needs an api_key, or EMISSARY_API_KEY when it sets no api_base")
             case EmissaryConnection() as connection:
                 http: Final = get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint)
                 client: Final = EmissaryClient(connection, http, config.timeout_ms / 1000)

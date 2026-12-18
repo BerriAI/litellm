@@ -69,9 +69,11 @@ class EmissaryConnectionError:
     reason: Literal["missing_api_key"]
 
 
-def _resolve(value: str | None, fallback_env_name: str, env: Callable[[str], str | None]) -> str | None:
+def _resolve(value: str | None, fallback_env_name: str | None, env: Callable[[str], str | None]) -> str | None:
     resolved: Final = env(value.removeprefix(_ENV_PREFIX)) if value and value.startswith(_ENV_PREFIX) else value
-    return (resolved or env(fallback_env_name) or "").strip() or None
+    if resolved or fallback_env_name is None:
+        return (resolved or "").strip() or None
+    return (env(fallback_env_name) or "").strip() or None
 
 
 def resolve_emissary_connection(
@@ -82,7 +84,8 @@ def resolve_emissary_connection(
     from litellm.secret_managers.main import get_secret_str
 
     read_secret: Final = env if env is not None else get_secret_str
-    key: Final = _resolve(api_key, "EMISSARY_API_KEY", read_secret)
+    base_given: Final = bool(api_base and api_base.strip())
+    key: Final = _resolve(api_key, None if base_given else "EMISSARY_API_KEY", read_secret)
     if key is None:
         return EmissaryConnectionError("missing_api_key")
     base: Final = _resolve(api_base, "EMISSARY_API_BASE", read_secret) or EMISSARY_DEFAULT_API_BASE
