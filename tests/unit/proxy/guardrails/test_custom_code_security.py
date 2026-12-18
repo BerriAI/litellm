@@ -1,9 +1,13 @@
 import asyncio
+import collections
+import datetime
 import http.server
+import json
 import threading
 import time
+from collections.abc import Mapping
 from http.server import ThreadingHTTPServer
-from typing import Final
+from typing import Final, NoReturn
 
 import pytest
 from fastapi import HTTPException
@@ -382,6 +386,368 @@ async def test_custom_code_allow_still_records_success_not_flagged():
 
     entries = request_data["litellm_metadata"]["standard_logging_guardrail_information"]
     assert [e["guardrail_status"] for e in entries] == ["success"]
+
+
+class _OtelSpanLike:
+    def end(self) -> None:
+        raise AssertionError("the sandbox must never reach a live span")
+
+
+class _IntList(list[int]):
+    pass
+
+
+class _StrTuple(tuple[str, ...]):
+    pass
+
+
+class _SubStr(str):
+    def secret(self) -> str:
+        raise AssertionError("the sandbox must never reach a str subclass")
+
+
+class _SubInt(int):
+    pass
+
+
+class _NoneOffsetTzInfo(datetime.tzinfo):
+    def utcoffset(self, dt: datetime.datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime.datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime.datetime | None) -> None:
+        return None
+
+
+class _CustomTzInfo(datetime.tzinfo):
+    def utcoffset(self, dt: datetime.datetime | None) -> datetime.timedelta:
+        return datetime.timedelta(0)
+
+    def tzname(self, dt: datetime.datetime | None) -> str:
+        return "CUSTOM"
+
+    def dst(self, dt: datetime.datetime | None) -> datetime.timedelta:
+        return datetime.timedelta(0)
+
+
+class _HostileDictSubclass(dict[str, object]):
+    def items(self) -> NoReturn:
+        raise AssertionError("subclass items() must not be invoked")
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise AssertionError("subclass __deepcopy__ must not be invoked")
+
+
+class _DescriptorLike:
+    def __get__(self, obj: object, objtype: object = None) -> str:
+        raise AssertionError("descriptor must not reach sandbox")
+
+
+def _nested_dict(depth: int) -> object:
+    return json.loads('{"m":' * depth + '{"leaf": 1}' + "}" * depth)
+
+
+def _non_plain_metadata_values() -> Mapping[str, object]:
+    from pydantic import BaseModel, ConfigDict
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    class _Step(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
+        inner: object = None
+
+    auth: Final = UserAPIKeyAuth(api_key="fake-key")
+    return {
+        "user_api_key_auth": {"user_id": "client-value"},
+        "model_in_list": [_Step(inner=auth)],
+        "model_in_str_model_tuple": [("policy", _Step(inner=auth))],
+        "model_as_dict_value": {"step": _Step(inner=auth)},
+        "model_as_dict_key": {_Step(): 1},
+        "model_wrapping_model": _Step(inner=_Step(inner=auth)),
+        "list_subclass": _IntList([1, 2]),
+        "tuple_subclass": _StrTuple(("a",)),
+        "str_subclass": _SubStr("x"),
+        "str_subclass_dict_key": {_SubStr("k"): 1},
+        "int_subclass": _SubInt(7),
+        "callable_value": lambda: "x",
+        "descriptor_value": _DescriptorLike(),
+        "none_offset_tz_datetime": datetime.datetime(2026, 1, 2, tzinfo=_NoneOffsetTzInfo()),
+        "otel_span": _OtelSpanLike(),
+        "otel_span_in_dict": {"span": _OtelSpanLike()},
+        "non_plain_past_10k_items": [0] * 10_005 + [_OtelSpanLike()],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize("name", list(_non_plain_metadata_values()))
+async def test_custom_code_sandbox_drops_non_plain_metadata_values(name: str, metadata_key: str) -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        f"    return flag('c', metadata={{'reachable': {name!r} in md, 'team': md.get('team')}})\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": "m",
+        metadata_key: {name: _non_plain_metadata_values()[name], "team": "t1"},
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data[metadata_key]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"reachable": False, "team": "t1"}
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_drops_str_subclass_top_level_key_and_non_plain_model() -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    return flag('c', metadata={'keys': list(md.keys()), 'model_is_none': request_data['model'] is None})\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": _OtelSpanLike(),
+        "metadata": {_SubStr("sneaky"): "val", "team": "t1"},
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"keys": ["team"], "model_is_none": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_custom_code_sandbox_keeps_dict_subclasses_with_plain_items_as_plain_dicts(metadata_key: str) -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    sub = md.get('sub')\n"
+        "    hostile = md.get('hostile')\n"
+        "    return flag('c', metadata={"
+        "'val': sub.get('a') if sub else None, "
+        "'hostile_val': hostile.get('k') if hostile else None})\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": "m",
+        metadata_key: {
+            "sub": collections.OrderedDict(a=1, b=[2, 3]),
+            "hostile": _HostileDictSubclass(k="ok"),
+        },
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data[metadata_key]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"val": 1, "hostile_val": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    "auth_value",
+    [
+        pytest.param("live_auth", id="live_user_api_key_auth"),
+        pytest.param({"role": "admin"}, id="caller_supplied_dict"),
+    ],
+)
+async def test_full_request_metadata_opt_out_restores_merged_metadata_but_still_strips_user_api_key_auth(
+    metadata_key: str, auth_value: object
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    auth: Final[object] = UserAPIKeyAuth(api_key="fake-key") if auth_value == "live_auth" else auth_value
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    return flag('c', metadata={'has_auth': 'user_api_key_auth' in md, 'has_span': 'span' in md})\n"
+    )
+    guardrail: Final = CustomCodeGuardrail(custom_code=code, guardrail_name="t", full_request_metadata=True)
+    request_data: Final = {"model": "m", metadata_key: {"user_api_key_auth": auth, "span": _OtelSpanLike()}}
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data[metadata_key]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"has_auth": False, "has_span": True}
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_passes_plain_metadata_values_unchanged() -> None:
+    when: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    plain: Final = {
+        "alias": "a",
+        "count": 3,
+        "ratio": 0.5,
+        "on": True,
+        "missing": None,
+        "tags": ["x", ("y", 2), {"k": [0, 1.5]}],
+        "windows": (),
+    }
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    keys = ['alias', 'count', 'ratio', 'on', 'tags', 'windows']\n"
+        "    cyc = md['cyc']\n"
+        "    cur = md['nested']\n"
+        "    n = 0\n"
+        "    while n < 40:\n"
+        "        cur = cur['m']\n"
+        "        n += 1\n"
+        "    return flag('c', metadata={"
+        "'plain': {k: md[k] for k in keys}, "
+        "'none': md['missing'] is None, "
+        "'leaf': cur['leaf'], "
+        "'cyc_len': len(cyc), "
+        "'cyc_self': cyc[0] is cyc, "
+        "'iso': md['when'].isoformat()})\n"
+    )
+    guardrail: Final = _compile(code)
+    cyc: Final = list[object]()
+    cyc.append(cyc)
+    request_data: Final = {"model": "m", "metadata": {**plain, "nested": _nested_dict(40), "cyc": cyc, "when": when}}
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    expected: Final = {k: v for k, v in plain.items() if k != "missing"}
+    assert entry["guardrail_response"]["metadata"] == {
+        "plain": expected,
+        "none": True,
+        "leaf": 1,
+        "cyc_len": 1,
+        "cyc_self": True,
+        "iso": when.isoformat(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_preserves_pydantic_and_fixed_offset_tz_datetimes() -> None:
+    from pydantic import TypeAdapter
+
+    pydantic_dt: Final = TypeAdapter(datetime.datetime).validate_python("2026-01-02T03:04:05Z")
+    custom_dt: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=_CustomTzInfo())
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    return flag('c', metadata={\n"
+        "        'created': md['user_api_key_created_at'],\n"
+        "        'custom': md['custom_dt'],\n"
+        "    })\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": "m",
+        "metadata": {"user_api_key_created_at": pydantic_dt, "custom_dt": custom_dt},
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    seen: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]["guardrail_response"][
+        "metadata"
+    ]
+    assert seen["created"] == pydantic_dt
+    assert seen["custom"] == custom_dt
+    assert type(seen["created"].tzinfo) is datetime.timezone
+    assert type(seen["custom"].tzinfo) is datetime.timezone
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_preserves_large_and_deep_plain_metadata() -> None:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    cur = md['deep']\n"
+        "    n = 0\n"
+        "    while n < 200:\n"
+        "        cur = cur['m']\n"
+        "        n += 1\n"
+        "    return flag('c', metadata={'docs_len': len(md['retrieved_docs']), 'leaf': cur['leaf']})\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": "m",
+        "metadata": {"retrieved_docs": [f"doc-{i}" for i in range(10_005)], "deep": _nested_dict(200)},
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"docs_len": 10_005, "leaf": 1}
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_writes_to_the_budget_reservation_never_reach_the_proxy() -> None:
+    reservation: Final = {"reserved_cost": 0.5, "entries": [{"counter_key": "k"}], "finalized": False}
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    reservation = request_data['metadata']['user_api_key_budget_reservation']\n"
+        "    seen = reservation['reserved_cost']\n"
+        "    reservation['finalized'] = True\n"
+        "    reservation['entries'].append('x')\n"
+        "    return flag('c', metadata={'seen': seen})\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {"model": "m", "metadata": {"user_api_key_budget_reservation": reservation}}
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"seen": 0.5}
+    assert reservation == {"reserved_cost": 0.5, "entries": [{"counter_key": "k"}], "finalized": False}
+
+
+@pytest.mark.asyncio
+async def test_custom_code_sandbox_unwraps_plain_scalar_enums_and_drops_object_enums() -> None:
+    import enum
+
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class _ObjEnum(enum.Enum):
+        LIVE = object()
+
+    class _IntCode(enum.IntEnum):
+        OK = 200
+
+    prior_info: Final = [
+        {"guardrail_name": "first", "guardrail_mode": GuardrailEventHooks.pre_call, "status_code": _IntCode.OK},
+        {"guardrail_name": "second", "guardrail_mode": [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call]},
+    ]
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    md = request_data['metadata']\n"
+        "    return flag('c', metadata={\n"
+        "        'info': md.get('standard_logging_guardrail_information'),\n"
+        "        'has_obj_enum': 'bad_enum' in md,\n"
+        "    })\n"
+    )
+    guardrail: Final = _compile(code)
+    request_data: Final = {
+        "model": "m",
+        "metadata": {
+            "standard_logging_guardrail_information": prior_info,
+            "bad_enum": _ObjEnum.LIVE,
+        },
+    }
+
+    await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
+
+    entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][-1]
+    seen_metadata: Final = entry["guardrail_response"]["metadata"]
+    assert seen_metadata == {
+        "info": [
+            {"guardrail_name": "first", "guardrail_mode": "pre_call", "status_code": 200},
+            {"guardrail_name": "second", "guardrail_mode": ["pre_call", "post_call"]},
+        ],
+        "has_obj_enum": False,
+    }
+    assert type(seen_metadata["info"][0]["guardrail_mode"]) is str
+    assert type(seen_metadata["info"][0]["status_code"]) is int
+    assert all(type(mode) is str for mode in seen_metadata["info"][1]["guardrail_mode"])
 
 
 def test_typical_sync_guardrail_still_works():
