@@ -43,12 +43,27 @@ class TestHandlerDiscovery:
 class TestInputProcessing:
     """Test input processing functionality"""
 
-    @pytest.mark.parametrize("parts", [("A red kite",), ("A red ", "kite")])
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            pytest.param([{"role": "user", "content": [{"type": "text", "text": "A red kite"}]}], id="one_part"),
+            pytest.param(
+                [{"role": "user", "content": [{"type": "text", "text": "A red "}, {"type": "text", "text": "kite"}]}],
+                id="split_parts",
+            ),
+            pytest.param(
+                [
+                    {"role": "system", "content": [{"type": "text", "text": "A red "}]},
+                    {"role": "user", "content": [{"type": "text", "text": "kite"}]},
+                ],
+                id="system_parts_then_user_parts",
+            ),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(self, parts: tuple[str, ...]) -> None:
-        content: Final = [{"type": "text", "text": part} for part in parts]
+    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(self, messages: list[dict[str, object]]) -> None:
         result: Final = await OpenAIImageGenerationHandler().process_input_messages(
-            {"prompt": "A kite", "messages": [{"role": "user", "content": content}]},
+            {"prompt": "A kite", "messages": messages},
             MockGuardrail(guardrail_name="test"),
         )
 
