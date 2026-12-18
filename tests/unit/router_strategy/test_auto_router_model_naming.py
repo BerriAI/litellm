@@ -548,6 +548,17 @@ def test_emissary_dependencies_never_raise_on_a_malformed_config(config):
     assert strategy_router_dependencies({"model": "auto_router/emissary", "emissary_router_config": config}) == ()
 
 
+@pytest.mark.parametrize(
+    ("models", "expected"),
+    [(None, ()), ("x", ()), ({}, ()), ([{"model_group": "g1"}, 7, {"model_group": "g2"}], ("g1", "g2"))],
+)
+def test_emissary_lenient_dependencies_name_each_model_group(models, expected) -> None:
+    deps = strategy_router_dependencies(
+        {"model": "auto_router/emissary", "emissary_router_config": {"models": models}}
+    )
+    assert tuple(dep.model_name for dep in deps) == expected
+
+
 def test_emissary_write_dependencies_are_the_mapped_groups() -> None:
     assert strategy_router_dependencies(
         {"model": "auto_router/emissary", "emissary_router_config": EMISSARY_VALID}, include_inline_targets=True

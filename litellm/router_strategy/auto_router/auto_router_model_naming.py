@@ -128,10 +128,18 @@ def _pool(value: object, role: StrategyRouterDependencyRole) -> tuple[StrategyRo
 
 _NO_CONFIG: Final[Mapping[str, object]] = MappingProxyType({})
 _SEMANTIC_ROUTE_NAMES: Final = TypeAdapter(tuple[str, ...])
+_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
 def _mapping(value: object) -> Mapping[str, object]:
     return value if isinstance(value, Mapping) else _NO_CONFIG
+
+
+def _entries(value: object) -> tuple[object, ...]:
+    try:
+        return _ENTRIES.validate_python(value)
+    except ValidationError:
+        return ()
 
 
 def _semantic_route_dependencies(
@@ -224,11 +232,11 @@ def strategy_router_dependencies(
         emissary_config: Final = litellm_params.get("emissary_router_config")
         if include_inline_targets:
             return _emissary_write_dependencies(emissary_config)
-        emissary_models: Final = _mapping(emissary_config).get("models")
-        if isinstance(emissary_models, str) or not isinstance(emissary_models, Sequence):
-            return ()
         return tuple(
-            chain.from_iterable(_named(_mapping(mapping).get("model_group"), "tier") for mapping in emissary_models)
+            chain.from_iterable(
+                _named(_mapping(mapping).get("model_group"), "tier")
+                for mapping in _entries(_mapping(emissary_config).get("models"))
+            )
         )
     if kind == "semantic":
         if include_inline_targets and litellm_params.get("auto_router_config_path"):
