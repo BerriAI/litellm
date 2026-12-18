@@ -8270,6 +8270,8 @@ class ProxyConfig:
         """
         decrypted_env_vars: Final = {}
         for k, v in environment_variables.items():
+            if isinstance(k, str) and k.upper() in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV):
+                continue
             if isinstance(k, str) and is_mcp_stdio_flag_key(k):
                 if not self._warned_db_mcp_stdio_flag_ignored:
                     verbose_proxy_logger.warning(

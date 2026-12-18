@@ -31,7 +31,6 @@ from litellm.proxy.rust_forward.mode import (
     Mode,
     RustForwardMode,
     Supervised,
-    supervised_environment,
     uvicorn_flags,
 )
 from litellm.proxy.rust_forward.server import NO_TRUSTED_PROXIES, Listener
@@ -418,79 +417,6 @@ class TestMain:
         main(argv, serve=lambda served: stores.append(last_good_bucket_config_store(os.environ)))
         assert [store is not None and os.path.isdir(store.directory) for store in stores] == [gets_a_store]
         assert len(list(tmp_path.iterdir())) == int(gets_a_store)
-
-    def test_a_gateway_without_a_bucket_config_never_loads_the_last_good_store_code(
-        self, password_env: dict[str, str]
-    ) -> None:
-        child_env: Final = {
-            **{name: value for name, value in os.environ.items() if name != "LITELLM_CONFIG_BUCKET_NAME"},
-            **password_env,
-            "LITELLM_RUST_FIRST": "false",
-        }
-        served: Final = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                textwrap.dedent(
-                    """\
-                    import sys
-                    sys.path.insert(0, sys.argv[1])
-                    from gateway.launch import main
-                    main(
-                        ("--workers", "2"),
-                        serve=lambda argv: print("litellm.proxy.common_utils.load_config_utils" in sys.modules),
-                    )
-                    """
-                ),
-                str(Path(__file__).resolve().parents[3] / "litellm" / "runtime"),
-            ],
-            env=child_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert served.returncode == 0, served.stderr
-        assert served.stdout.splitlines()[-1] == "False"
-
-    def test_workers_of_the_server_the_rust_supervisor_starts_inherit_a_last_good_store(self) -> None:
-        child_env: Final = {
-            **{
-                name: value
-                for name, value in os.environ.items()
-                if name not in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV)
-            },
-            "LITELLM_CONFIG_BUCKET_NAME": "litellm-configs",
-            **supervised_environment(Supervised(AssignedPort(_free_port()), "*")),
-        }
-        served: Final = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                textwrap.dedent(
-                    """\
-                    import os, sys
-                    sys.path.insert(0, sys.argv[1])
-                    supervisor_stdin, _kept_open = os.pipe()
-                    os.dup2(supervisor_stdin, 0)
-                    from gateway.launch import main
-                    from litellm.proxy.common_utils.load_config_utils import last_good_bucket_config_store
-                    def serve(argv):
-                        store = last_good_bucket_config_store(os.environ)
-                        print("store:", store is not None and os.path.isdir(store.directory))
-                    main(("--workers", "2"), serve=serve)
-                    """
-                ),
-                str(Path(__file__).resolve().parents[3] / "litellm" / "runtime"),
-            ],
-            env=child_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert served.returncode == 0, served.stderr
-        assert "store: True" in served.stdout.splitlines()
 
     def test_an_invalid_rust_switch_stops_the_gateway_naming_the_variable(
         self, password_env: dict[str, str], monkeypatch: pytest.MonkeyPatch

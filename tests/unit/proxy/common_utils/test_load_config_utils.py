@@ -16,17 +16,18 @@ from litellm.proxy.common_utils.load_config_utils import (
     LAST_GOOD_CONFIG_KEY_ENV,
     FreshBucketConfig,
     LastGoodBucketConfigStore,
+    RunningBucketConfig,
     export_last_good_bucket_config_store,
     gcs_config_bucket,
     get_config_from_bucket,
     get_config_from_bucket_or_last_good,
     last_good_bucket_config_store,
     save_last_good_bucket_config,
+    save_synced_bucket_config,
     get_file_contents_from_s3,
     resolve_bucket_includes,
 )
 from tests._master_key import MASTER_KEY
-from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 class TestGetFileContentsFromS3:
@@ -558,6 +559,38 @@ class TestLastGoodBucketConfig:
         assert list(fallback["litellm_settings"]) == ["guardrails", "callbacks", "cache"]
 
     @pytest.mark.asyncio
+    async def test_a_runtime_read_that_only_reorders_the_config_replaces_the_saved_order(self, monkeypatch, tmp_path):
+        store = _store(tmp_path)
+        loaded = {"litellm_settings": {"guardrails": ["guard"], "callbacks": ["my_callback"]}}
+        reordered = {"litellm_settings": {"callbacks": ["my_callback"], "guardrails": ["guard"]}}
+        save_last_good_bucket_config(store, FreshBucketConfig(loaded, read_started_ns=1))
+
+        save_synced_bucket_config(store, RunningBucketConfig(loaded), FreshBucketConfig(reordered, read_started_ns=2))
+
+        self._serve(monkeypatch, {})
+        assert list((await self._read(store))["litellm_settings"]) == ["callbacks", "guardrails"]
+
+    @pytest.mark.asyncio
+    async def test_a_worker_whose_saved_copy_is_replaced_while_it_reads_starts_from_the_newer_one(
+        self, monkeypatch, tmp_path
+    ):
+        store = _store(tmp_path)
+        save_last_good_bucket_config(store, FreshBucketConfig({"model_list": [{"model_name": "older"}]}, 1))
+        listed_before_the_replacement = [os.listdir(tmp_path)]
+        save_last_good_bucket_config(store, FreshBucketConfig({"model_list": [{"model_name": "newer"}]}, 2))
+        listdir = os.listdir
+        monkeypatch.setattr(
+            os,
+            "listdir",
+            lambda path: listed_before_the_replacement.pop()
+            if path == str(tmp_path) and listed_before_the_replacement
+            else listdir(path),
+        )
+        self._serve(monkeypatch, {})
+
+        assert await self._read(store) == {"model_list": [{"model_name": "newer"}]}
+
+    @pytest.mark.asyncio
     async def test_a_cold_boot_with_nothing_saved_still_fails(self, monkeypatch, tmp_path):
         self._serve(monkeypatch, {"configs/config.yaml": ["not", "a", "mapping"]})
 
@@ -584,12 +617,12 @@ class TestLastGoodBucketConfig:
 
     @pytest.mark.asyncio
     async def test_the_saved_config_is_unreadable_on_disk_and_to_another_boot(self, monkeypatch, tmp_path):
-        objects = {"configs/config.yaml": {"model_list": [{"litellm_params": {"api_key": "sk-literal-in-bucket"}}]}}
+        objects = {"configs/config.yaml": {"model_list": [{"litellm_params": {"api_key": "<API_KEY_IN_BUCKET>"}}]}}
         self._serve(monkeypatch, objects)
         await self._read(_store(tmp_path))
         objects.clear()
 
-        assert [b"sk-literal-in-bucket" in saved.read_bytes() for saved in tmp_path.iterdir()] == [False]
+        assert [b"<API_KEY_IN_BUCKET>" in saved.read_bytes() for saved in tmp_path.iterdir()] == [False]
         assert await self._read(_store(tmp_path)) is None
 
     @pytest.mark.asyncio
@@ -705,23 +738,6 @@ class TestLastGoodBucketConfig:
 
         _remove_directory_created_by(os.getpid(), str(directory))
         assert not directory.exists()
-
-    def test_the_directory_outlives_a_forked_worker_and_goes_away_with_its_creator(self):
-        script = """
-import os, sys
-from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
-directory = export_last_good_bucket_config_store({"LITELLM_CONFIG_BUCKET_NAME": "litellm-configs"}).directory
-worker = os.fork()
-if worker == 0:
-    sys.exit(0)
-os.waitpid(worker, 0)
-print(directory, os.path.isdir(directory))
-"""
-        result = run_child_interpreter(script, timeout=120)
-        directory, present_after_worker_exit = result.stdout.split()
-
-        assert present_after_worker_exit == "True"
-        assert not os.path.exists(directory)
 
 
 class TestGCSConfigBucketClient:

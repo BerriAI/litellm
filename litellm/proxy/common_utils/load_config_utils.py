@@ -2,6 +2,7 @@ import asyncio
 import atexit
 import contextlib
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -336,18 +337,35 @@ def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBu
             os.unlink(os.path.join(store.directory, older))
 
 
+def _in_key_order(config: Mapping[str, object]) -> str | None:
+    try:
+        return json.dumps(dict(config), default=str)
+    except (TypeError, ValueError):
+        return None
+
+
 def save_synced_bucket_config(
     store: LastGoodBucketConfigStore | None, running: RunningBucketConfig, synced: FreshBucketConfig
 ) -> None:
-    if store is not None and synced.config != running.config:
+    if store is None:
+        return
+    synced_in_key_order: Final = _in_key_order(synced.config)
+    if synced_in_key_order is None or synced_in_key_order != _in_key_order(running.config):
         save_last_good_bucket_config(store, synced)
 
 
-def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+def _newest_saved_config(store: LastGoodBucketConfigStore, attempts_left: int = 3) -> bytes | None:
     saved_files: Final = _saved_config_files(store)
     if not saved_files:
         return None
     decrypted: Final = _read_encrypted(store, saved_files[0])
+    if decrypted is not None or attempts_left <= 1 or os.path.exists(os.path.join(store.directory, saved_files[0])):
+        return decrypted
+    return _newest_saved_config(store, attempts_left - 1)
+
+
+def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+    decrypted: Final = _newest_saved_config(store)
     if decrypted is None:
         return None
     try:

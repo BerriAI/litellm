@@ -59,6 +59,7 @@ from litellm.proxy.proxy_server import (
     validate_deployment_complexity_router_placement,
     validate_deployment_max_agentic_loops,
 )
+from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import evict_config_param
 from litellm.router_api import ApplyResult, RouterSettings
 from litellm.rust_bridge import _rust
@@ -1948,7 +1949,7 @@ def _serve_bucket_config(monkeypatch, tmp_path, objects):
 
 
 def _bucket_model(model_name):
-    return {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-fake"}}
+    return {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}}
 
 
 async def _start_worker():
@@ -2034,6 +2035,43 @@ async def test_environment_variables_saved_in_the_database_cannot_move_the_copy_
     assert await _start_worker() == ["synced-model"]
 
 
+@pytest.mark.parametrize("saved_name", [str.upper, str.lower], ids=["upper-case", "lower-case"])
+def test_environment_variables_saved_in_the_database_cannot_move_where_hosted_modules_are_saved(
+    monkeypatch, tmp_path, saved_name
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    store_names = ("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY")
+    monkeypatch.setenv(store_names[0], str(tmp_path))
+    monkeypatch.setenv(store_names[1], Fernet.generate_key().decode())
+    for name in store_names:
+        monkeypatch.delenv(name.lower(), raising=False)
+    inherited_store = {name: os.environ[name] for name in store_names}
+    ProxyConfig()._apply_db_environment_variables(
+        {saved_name(store_names[0]): str(elsewhere), saved_name(store_names[1]): Fernet.generate_key().decode()},
+        1,
+        dict(os.environ),
+        1,
+    )
+    hosted_module = {"source": "class Hook:\n    pass\n\n\nhook = Hook()\n"}
+
+    def download(bucket_name, object_key, local_file_path):
+        if hosted_module["source"] is None:
+            return False
+        Path(local_file_path).write_text(hosted_module["source"])
+        return True
+
+    monkeypatch.setattr("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3", download)
+    get_instance_fn("s3://litellm-configs/added_hook.hook", config_file_path="config.yaml")
+    hosted_module["source"] = None
+    for name, value in inherited_store.items():
+        monkeypatch.setenv(name, value)
+
+    restored = get_instance_fn("s3://litellm-configs/added_hook.hook", config_file_path="config.yaml")
+
+    assert type(restored).__name__ == "Hook"
+
+
 @pytest.mark.asyncio
 async def test_a_running_worker_reading_the_config_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
     objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
@@ -2057,14 +2095,14 @@ async def test_a_worker_restarted_during_a_bucket_outage_loads_the_credentials_s
     objects.clear()
     restarted_worker = await _started_worker()
     monkeypatch.setattr(litellm, "credential_list", [])
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
 
     await restarted_worker.get_credentials(
-        prisma_client=_fake_prisma_with_encrypted_credential("openai-cred", "sk-from-db")
+        prisma_client=_fake_prisma_with_encrypted_credential("openai-cred", "<API_KEY_FROM_DB>", MASTER_KEY)
     )
 
-    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "sk-from-db"}
+    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "<API_KEY_FROM_DB>"}
 
 
 @pytest.mark.asyncio
@@ -2086,7 +2124,7 @@ async def test_a_worker_restarted_during_a_bucket_outage_registers_the_callbacks
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
     monkeypatch.setattr(litellm, "success_callback", [])
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", restarted_worker)
 
@@ -5064,20 +5102,22 @@ def _stub_add_deployment_collaborators(
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
 
 
-def _encrypted_credential_row(credential_name: str, api_key: str) -> dict[str, object]:
+def _encrypted_credential_row(credential_name: str, api_key: str, master_key: str = "sk-master") -> dict[str, object]:
     from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 
     return {
         "credential_name": credential_name,
-        "credential_values": {"api_key": encrypt_value_helper(api_key, new_encryption_key="sk-master")},
+        "credential_values": {"api_key": encrypt_value_helper(api_key, new_encryption_key=master_key)},
         "credential_info": {"custom_llm_provider": "openai"},
     }
 
 
-def _fake_prisma_with_encrypted_credential(credential_name: str, api_key: str) -> MagicMock:
+def _fake_prisma_with_encrypted_credential(
+    credential_name: str, api_key: str, master_key: str = "sk-master"
+) -> MagicMock:
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
-        return_value=[_encrypted_credential_row(credential_name, api_key)]
+        return_value=[_encrypted_credential_row(credential_name, api_key, master_key)]
     )
     return fake_prisma
 

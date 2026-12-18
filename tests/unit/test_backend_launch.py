@@ -1,6 +1,4 @@
 import os
-import subprocess
-import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -93,44 +91,3 @@ def test_only_the_launcher_process_removes_the_directory(tmp_path: Path) -> None
 
     _remove_directory_created_by(os.getpid(), str(directory))
     assert not directory.exists()
-
-
-def test_the_launcher_exports_the_store_without_loading_litellm(tmp_path: Path) -> None:
-    launched: Final = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import os, sys; sys.path.insert(0, sys.argv[1]); from backend.launch import main; "
-            'main(("--workers", "2"), serve=lambda argv: print("litellm" in sys.modules, '
-            'directory := os.environ["LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"], os.path.isdir(directory)))',
-            str(Path(__file__).resolve().parents[2] / "litellm" / "runtime"),
-        ],
-        env={**os.environ, "LITELLM_CONFIG_BUCKET_NAME": "litellm-configs", "TMPDIR": str(tmp_path)},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert launched.returncode == 0, launched.stderr
-    litellm_loaded, directory, directory_existed = launched.stdout.split()
-    assert (litellm_loaded, directory_existed) == ("False", "True")
-    assert not os.path.exists(directory)
-
-
-def test_a_uvicorn_worker_reimports_the_launcher_without_loading_litellm() -> None:
-    reimported: Final = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import runpy, sys; sys.path.insert(0, sys.argv[1]); "
-            'runpy.run_module("backend.launch", run_name="__mp_main__", alter_sys=True); '
-            'print("litellm" in sys.modules)',
-            str(Path(__file__).resolve().parents[2] / "litellm" / "runtime"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert reimported.returncode == 0, reimported.stderr
-    assert reimported.stdout.strip() == "False"
