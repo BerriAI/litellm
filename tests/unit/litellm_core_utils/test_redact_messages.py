@@ -497,6 +497,46 @@ def test_per_callback_redaction_leaves_shared_request_body_and_hidden_params() -
     assert details["litellm_params"] == original_params
 
 
+def _hidden_web_search_fields() -> dict[str, object]:
+    return {
+        "web_search_calls": [{"id": "ws_1", "type": "web_search_call", "action": {"type": "search", "query": SECRET}}],
+        "server_tool_calls": [
+            {
+                "id": "srvtoolu_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps({"query": SECRET})},
+            }
+        ],
+        "web_search_results": [{"title": SECRET, "url": "https://example.com"}],
+    }
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_the_response_hidden_params() -> None:
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": "answer"}}])
+    response._hidden_params = {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+
+    assert isinstance(redacted, ModelResponse)
+    assert SECRET not in str(redacted._hidden_params), redacted._hidden_params
+    assert redacted._hidden_params["model_id"] == "deployment"
+    assert SECRET in str(response._hidden_params), "the caller's response must keep its fields"
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_its_metadata_hidden_params() -> None:
+    metadata: Final[dict[str, object]] = {
+        "hidden_params": {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+    }
+    details: Final[dict[str, object]] = {"litellm_params": _request_params(metadata)}
+    shared: Final = copy.deepcopy(details)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+
+    assert SECRET not in str(redacted["litellm_params"]["metadata"]["hidden_params"]), redacted
+    assert redacted["litellm_params"]["metadata"]["hidden_params"]["model_id"] == "deployment"
+    assert details == shared, "the spend log and the other callbacks read the shared details"
+
+
 def test_logger_level_redaction_redacts_its_copy_of_the_request_body() -> None:
     params: Final = _request_params({"session_id": "session"})
     original_params: Final = copy.deepcopy(params)
