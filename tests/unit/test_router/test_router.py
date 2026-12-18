@@ -5273,6 +5273,36 @@ async def test_acompletion_counts_an_original_detail_image_against_the_context_w
         )
 
 
+@pytest.mark.asyncio
+async def test_acompletion_counts_an_original_detail_image_with_each_deployments_own_image_policy():
+    ihdr: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (6400).to_bytes(4, "big") * 2
+    image: Final = "data:image/png;base64," + base64.b64encode(ihdr + b"\x08\x06\x00\x00\x00").decode()
+    messages: Final = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image, "detail": "original"}}]}
+    ]
+    budgeted_count: Final = litellm.token_counter(model="gpt-5.5", messages=messages)
+    full_resolution_count: Final = litellm.token_counter(model="gpt-5.6-sol", messages=messages)
+    window: Final = (budgeted_count + full_resolution_count) // 2
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "vision",
+                "litellm_params": {"model": model, "mock_response": model},
+                "model_info": {"max_input_tokens": window},
+            }
+            for model in ("gpt-5.6-sol", "gpt-5.5")
+        ],
+        enable_pre_call_checks=True,
+    )
+
+    served: Final = {
+        (await router.acompletion(model="vision", messages=messages)).choices[0].message.content for _ in range(10)
+    }
+
+    assert budgeted_count < window < full_resolution_count
+    assert served == {"gpt-5.5"}
+
+
 def _embedding_router(max_input_tokens: int) -> litellm.Router:
     return litellm.Router(
         model_list=[

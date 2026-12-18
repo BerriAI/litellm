@@ -705,20 +705,24 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
+def original_detail_image_policy(model: str) -> tuple[int, int | None, float] | None:
+    family: Final = _image_model_family(model)
+    multiplier: Final = None if family is None else _PATCH_IMAGE_MULTIPLIERS.get(family)
+    limits: Final = None if family is None else _patch_image_limits(family, "original")
+    return None if multiplier is None or limits is None else (*limits, multiplier)
+
+
 def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int | None:
+    policies: Final = tuple(policy for policy in map(original_detail_image_policy, models) if policy is not None)
+    if not policies:
+        return None
     dimensions: Final = _auto_image_dimensions(data)
     if dimensions is None:
         return None
-    policies: Final = tuple(
-        (limits, multiplier)
-        for family in map(_image_model_family, models)
-        if family is not None
-        and (multiplier := _PATCH_IMAGE_MULTIPLIERS.get(family)) is not None
-        and (limits := _patch_image_limits(family, "original")) is not None
+    return max(
+        math.ceil(_image_patch_count(*dimensions, max_dimension, budget) * multiplier)
+        for max_dimension, budget, multiplier in policies
     )
-    if not policies:
-        return None
-    return max(math.ceil(_image_patch_count(*dimensions, *limits) * multiplier) for limits, multiplier in policies)
 
 
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:

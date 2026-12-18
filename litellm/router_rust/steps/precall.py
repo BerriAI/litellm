@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_contain_input_audio_content_blocks,
     offload_token_count,
     openai_tokenizer_encoding_name,
+    original_detail_image_policy,
     split_embedding_input_tokens,
     token_counter,
 )
@@ -74,6 +75,7 @@ class _Tokenizer:
 class _TokenCountKey:
     encoding: str
     framing: MessageCountFraming
+    original_detail_image_policy: tuple[int, int | None, float] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +98,7 @@ def _token_count_key(openai_model: str | None) -> _TokenCountKey:
     return _TokenCountKey(
         _STAND_IN_ENCODING if openai_model is None else openai_tokenizer_encoding_name(openai_model),
         message_count_framing(openai_model or ""),
+        None if openai_model is None else original_detail_image_policy(openai_model),
     )
 
 
