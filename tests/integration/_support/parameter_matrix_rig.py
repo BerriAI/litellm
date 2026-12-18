@@ -398,7 +398,7 @@ def _reroutes(group: Group) -> bool:
 def _settings(rig: Rig, group: Group) -> Mapping[str, object]:
     return {
         "api_base": rig.provider.url,
-        "api_key": "sk-matrix",
+        "api_key": "matrix-key",
         **rig.credentials.get(group.provider, {}),
         **({"client": rig.rerouted} if _reroutes(group) else {}),
     }
