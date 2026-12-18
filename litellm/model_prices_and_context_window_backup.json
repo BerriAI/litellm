@@ -34009,7 +34009,14 @@
         "supports_tool_choice": true,
         "supports_url_context": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-2.5-flash-image": {
         "deprecation_date": "2027-03-15",
@@ -34060,7 +34067,14 @@
         "supports_vision": true,
         "supports_web_search": false,
         "tpm": 8000000,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3-pro-image": {
         "cache_read_input_token_cost": 2e-07,
@@ -34108,7 +34122,14 @@
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3-pro-image-preview": {
         "input_cost_per_image": 0.0011,
@@ -34156,7 +34177,14 @@
             "search_context_size_high": 0.014
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-flash-image": {
         "cache_read_input_token_cost": 5e-08,
@@ -34204,7 +34232,14 @@
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-flash-image-preview": {
         "input_cost_per_image": 0.00056,
@@ -34249,7 +34284,14 @@
             "search_context_size_high": 0.014
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-flash-lite-image": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -34297,7 +34339,14 @@
         "supports_response_schema": false,
         "supports_system_messages": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-flash-lite-preview": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -34347,7 +34396,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-flash-lite": {
         "cache_read_input_audio_token_cost": 5e-08,
@@ -34415,7 +34471,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.5-flash-lite": {
         "cache_read_input_token_cost": 3e-08,
@@ -34472,7 +34535,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "deep-research-pro-preview-12-2025": {
         "cache_read_input_token_cost": 2e-07,
@@ -34570,7 +34640,14 @@
         "supports_tool_choice": true,
         "supports_url_context": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-2.5-flash-lite-preview-09-2025": {
         "cache_read_input_token_cost": 1e-08,
@@ -34617,7 +34694,14 @@
         },
         "search_free_requests": {"count": 1500, "period": "day", "shared_group": "gemini-2-flash"},
         "google_maps_grounding_cost_per_query": 0.025,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-2.5-flash-preview-09-2025": {
         "cache_read_input_token_cost": 3e-08,
@@ -34664,7 +34748,14 @@
         },
         "search_free_requests": {"count": 1500, "period": "day", "shared_group": "gemini-2-flash"},
         "google_maps_grounding_cost_per_query": 0.025,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-live-2.5-flash-native-audio": {
         "deprecation_date": "2027-03-31",
@@ -34860,7 +34951,14 @@
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-pro-preview": {
         "cache_read_input_token_cost": 2e-07,
@@ -34922,7 +35020,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.1-pro-preview-customtools": {
         "prompt_cache_min_tokens": 4096,
@@ -34976,7 +35081,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3-pro-preview": {
         "cache_read_input_token_cost": 2e-07,
@@ -35031,7 +35143,14 @@
             "search_context_size_high": 0.014
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3-flash-preview": {
         "cache_read_input_audio_token_cost": 1e-07,
@@ -35092,7 +35211,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.5-flash": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -35153,7 +35279,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.6-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -35222,7 +35355,14 @@
         "google_maps_grounding_cost_per_query": 0.014,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -35291,7 +35431,14 @@
         "google_maps_grounding_cost_per_query": 0.014,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -35353,7 +35500,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"cache_read_input_token_cost_priority":2.7e-07,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"input_cost_per_token_priority":2.7e-06,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"output_cost_per_token_priority":1.35e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.8-flash-cyber": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -35406,7 +35560,14 @@
         "web_search_billing_unit": "per_query",
         "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
         "supports_search_tools_with_functions": true,
-        "supports_native_streaming": true
+        "supports_native_streaming": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.8-live": {
         "gemini_audio_only_live": true,
@@ -35505,7 +35666,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-pro-preview-customtools": {
         "prompt_cache_min_tokens": 4096,
@@ -35566,7 +35734,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-2.5-pro-preview-tts": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -35600,7 +35775,14 @@
             "search_context_size_low": 0.035,
             "search_context_size_medium": 0.035,
             "search_context_size_high": 0.035
-        }
+        },
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-robotics-er-1.5-preview": {
         "cache_read_input_token_cost": 0,
@@ -35635,7 +35817,14 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_url_context": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-robotics-er-2-preview": {
         "cache_read_input_token_cost": 1e-07,
@@ -35690,7 +35879,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"cache_read_input_token_cost_batches":1e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"input_cost_per_token_batches":1e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"output_cost_per_token_batches":5e-06,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-2.5-computer-use-preview-10-2025": {
         "input_cost_per_token": 1.25e-06,
@@ -35713,7 +35909,14 @@
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-embedding-001": {
         "deprecation_source": "https://cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions",
@@ -35900,7 +36103,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-flash-image-preview": {
         "deprecation_date": "2026-06-25",
@@ -35946,7 +36156,14 @@
             "search_context_size_high": 0.014
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-flash-lite-preview": {
         "cache_read_input_audio_token_cost": 5e-08,
@@ -36013,7 +36230,14 @@
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
-        "input_cost_per_audio_token_batches": 2.5e-07
+        "input_cost_per_audio_token_batches": 2.5e-07,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-embedding-2-preview": {
         "deprecation_date": "2026-11-06",
@@ -36183,7 +36407,14 @@
         "output_cost_per_token_flex": 1.25e-06,
         "output_cost_per_token_priority": 4.5e-06,
         "supports_audio_input": true,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-2.5-flash-image": {
         "cache_read_input_token_cost": 3e-08,
@@ -36246,7 +36477,14 @@
             "search_context_size_high": 0.035
         },
         "supports_audio_input": false,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3-pro-image": {
         "input_cost_per_image": 0.0011,
@@ -36295,7 +36533,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/nano-banana-pro-preview": {
         "input_cost_per_image": 0.0011,
@@ -36388,7 +36633,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "tpm": 4000000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-flash-lite-image": {
         "input_cost_per_image": 0.00028,
@@ -36428,7 +36680,14 @@
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_web_search": false,
-        "tpm": 4000000
+        "tpm": 4000000,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/deep-research-pro-preview-12-2025": {
         "supports_reasoning": true,
@@ -36534,7 +36793,14 @@
         "output_cost_per_token_flex": 2e-07,
         "output_cost_per_token_priority": 7.2e-07,
         "supports_audio_input": true,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-flash-latest": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -36595,7 +36861,14 @@
         "supports_audio_input": true,
         "supports_native_streaming": true,
         "supports_video_input": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini/gemini-flash-lite-latest": {
         "cache_read_input_token_cost": 3e-08,
@@ -36655,7 +36928,14 @@
         "supports_audio_input": true,
         "supports_native_streaming": true,
         "supports_video_input": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini/gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2027-01-30",
@@ -36751,7 +37031,14 @@
         "input_cost_per_token_above_200k_tokens_batches": 1.25e-06,
         "input_cost_per_token_above_200k_tokens_flex": 1.25e-06,
         "output_cost_per_token_above_200k_tokens_batches": 7.5e-06,
-        "output_cost_per_token_above_200k_tokens_flex": 7.5e-06
+        "output_cost_per_token_above_200k_tokens_flex": 7.5e-06,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-2.5-computer-use-preview-10-2025": {
         "supports_reasoning": true,
@@ -36784,7 +37071,14 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "tpm": 800000
+        "tpm": 800000,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-flash-lite": {
         "cache_read_input_audio_token_cost": 5e-08,
@@ -36857,7 +37151,14 @@
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
         "input_cost_per_audio_token_batches": 2.5e-07,
-        "input_cost_per_audio_token_priority": 9e-07
+        "input_cost_per_audio_token_priority": 9e-07,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.5-flash-lite": {
         "cache_read_input_token_cost": 3e-08,
@@ -36921,7 +37222,14 @@
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
-        "supports_computer_use": true
+        "supports_computer_use": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3-flash-preview": {
         "cache_read_input_audio_token_cost": 1e-07,
@@ -36992,7 +37300,14 @@
         "output_cost_per_token_flex": 1.5e-06,
         "successor_model": "gemini/gemini-3.6-flash",
         "supports_audio_input": true,
-        "supports_computer_use": true
+        "supports_computer_use": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.5-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37058,7 +37373,14 @@
         "input_cost_per_token_flex": 7.5e-07,
         "output_cost_per_token_flex": 4.5e-06,
         "cache_read_input_token_cost_flex": 8e-08,
-        "successor_model": "gemini/gemini-3.6-flash"
+        "successor_model": "gemini/gemini-3.6-flash",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.6-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37125,7 +37447,14 @@
         "google_maps_grounding_cost_per_query": 0.014,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37193,7 +37522,14 @@
         "successor_model": "gemini/gemini-3.8-flash",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.8-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37261,7 +37597,14 @@
         "supports_computer_use": true,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-omni-flash-preview": {
         "input_cost_per_audio_token": 1.5e-06,
@@ -37296,7 +37639,14 @@
         "tpm": 800000,
         "deprecation_date": "2026-10-22",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-omni-1.2-flash"
+        "successor_model": "gemini/gemini-omni-1.2-flash",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-pro-preview": {
         "prompt_cache_min_tokens": 4096,
@@ -37368,7 +37718,14 @@
         "input_cost_per_token_above_200k_tokens_batches": 2e-06,
         "input_cost_per_token_above_200k_tokens_flex": 2e-06,
         "output_cost_per_token_above_200k_tokens_batches": 9e-06,
-        "output_cost_per_token_above_200k_tokens_flex": 9e-06
+        "output_cost_per_token_above_200k_tokens_flex": 9e-06,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-3.1-pro-preview-customtools": {
         "prompt_cache_min_tokens": 4096,
@@ -37440,7 +37797,14 @@
         "input_cost_per_token_above_200k_tokens_batches": 2e-06,
         "input_cost_per_token_above_200k_tokens_flex": 2e-06,
         "output_cost_per_token_above_200k_tokens_batches": 9e-06,
-        "output_cost_per_token_above_200k_tokens_flex": 9e-06
+        "output_cost_per_token_above_200k_tokens_flex": 9e-06,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3-flash-preview": {
         "cache_read_input_audio_token_cost": 1e-07,
@@ -37502,7 +37866,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-omni-flash-preview": {
         "input_cost_per_audio_token": 1.5e-06,
@@ -37535,7 +37906,14 @@
         "supports_vision": true,
         "successor_model": "vertex_ai/gemini-omni-1.2-flash",
         "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/omni-flash-preview",
-        "deprecation_date": "2026-11-06"
+        "deprecation_date": "2026-11-06",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.5-flash": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -37595,7 +37973,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.6-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37663,7 +38048,14 @@
         "google_maps_grounding_cost_per_query": 0.014,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -37731,7 +38123,14 @@
         "google_maps_grounding_cost_per_query": 0.014,
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.8-flash": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -37792,7 +38191,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"cache_read_input_token_cost_priority":2.7e-07,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"input_cost_per_token_priority":2.7e-06,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"output_cost_per_token_priority":1.35e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-3.8-flash-cyber": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -37845,7 +38251,14 @@
         "web_search_billing_unit": "per_query",
         "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
         "supports_search_tools_with_functions": true,
-        "supports_native_streaming": true
+        "supports_native_streaming": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-2.5-pro-preview-tts": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -37885,7 +38298,14 @@
             "search_context_size_medium": 0.035,
             "search_context_size_high": 0.035
         },
-        "supports_audio_input": false
+        "supports_audio_input": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-exp-1114": {
         "input_cost_per_token": 0,
@@ -37907,7 +38327,14 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "tpm": 4000000
+        "tpm": 4000000,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": false
     },
     "gemini/gemini-exp-1206": {
         "input_cost_per_token": 0,
@@ -37929,7 +38356,14 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "tpm": 4000000
+        "tpm": 4000000,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": false
     },
     "gemini/gemini-gemma-2-27b-it": {
         "input_cost_per_token": 3.5e-07,
@@ -37943,7 +38377,14 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "tpm": 250000,
-        "rpm": 10
+        "rpm": 10,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-gemma-2-9b-it": {
         "input_cost_per_token": 3.5e-07,
@@ -37957,7 +38398,14 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "tpm": 250000,
-        "rpm": 10
+        "rpm": 10,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemma-3-27b-it": {
         "input_cost_per_audio_per_second": 0,
@@ -60974,7 +61422,14 @@
         "supports_vision": true,
         "supports_web_search": false,
         "tpm": 8000000,
-        "supports_image_size": false
+        "supports_image_size": false,
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3-pro-image": {
         "cache_read_input_token_cost": 2e-07,
@@ -61007,7 +61462,14 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
-        "supports_reasoning": false
+        "supports_reasoning": false,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3-pro-image-preview": {
         "input_cost_per_image": 0.0011,
@@ -61036,7 +61498,14 @@
             "/v1/images/edits",
             "/v1/batch"
         ]
-
+,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-flash-image": {
         "cache_read_input_token_cost": 5e-08,
@@ -61070,7 +61539,14 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
-        "supports_reasoning": false
+        "supports_reasoning": false,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-flash-image-preview": {
         "input_cost_per_image": 0.00056,
@@ -61096,7 +61572,14 @@
             "/v1/images/edits",
             "/v1/batch"
         ]
-
+,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-flash-lite-image": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -61145,7 +61628,14 @@
         "supports_response_schema": false,
         "supports_system_messages": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-flash-lite-preview": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -61195,7 +61685,14 @@
         },
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "web_search_billing_unit": "per_query",
-        "google_maps_grounding_cost_per_query": 0.014
+        "google_maps_grounding_cost_per_query": 0.014,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.1-flash-lite": {
         "cache_read_input_audio_token_cost": 5e-08,
@@ -61265,7 +61762,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-3.5-flash-lite": {
         "cache_read_input_token_cost": 3e-08,
@@ -61324,7 +61828,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/deep-research-preview-04-2026": {
         "cache_read_input_token_cost": 2e-07,
@@ -68298,7 +68809,14 @@
         "supports_audio_input": true,
         "supports_native_streaming": true,
         "supports_video_input": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini-flash-lite-latest": {
         "cache_read_input_token_cost": 3e-08,
@@ -68357,7 +68875,14 @@
         "supports_audio_input": true,
         "supports_native_streaming": true,
         "supports_video_input": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini-pro-latest": {
         "cache_read_input_token_cost": 2e-07,
@@ -68426,7 +68951,14 @@
         "input_cost_per_token_flex": 1e-06,
         "output_cost_per_token_above_200k_tokens_batches": 9e-06,
         "output_cost_per_token_above_200k_tokens_flex": 9e-06,
-        "output_cost_per_token_flex": 6e-06
+        "output_cost_per_token_flex": 6e-06,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini/gemini-pro-latest": {
         "cache_read_input_token_cost": 2e-07,
@@ -68496,7 +69028,14 @@
         "input_cost_per_token_flex": 1e-06,
         "output_cost_per_token_above_200k_tokens_batches": 9e-06,
         "output_cost_per_token_above_200k_tokens_flex": 9e-06,
-        "output_cost_per_token_flex": 6e-06
+        "output_cost_per_token_flex": 6e-06,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": false
     },
     "gemini-exp-1206": {
         "cache_read_input_token_cost": 3e-08,
@@ -68541,7 +69080,14 @@
             "search_context_size_low": 0.035,
             "search_context_size_medium": 0.035,
             "search_context_size_high": 0.035
-        }
+        },
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": false
     },
     "vertex_ai/claude-sonnet-5@default": {
         "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/sonnet-5",
@@ -74216,7 +74762,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_token":1e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "mistral/mistral-small-2603": {
         "cache_read_input_token_cost": 1.5e-08,
@@ -77577,7 +78130,14 @@
         "supports_system_messages": true,
         "supports_video_input": true,
         "supports_vision": true,
-        "tpm": 800000
+        "tpm": 800000,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "xai/grok-4.20": {
         "supported_modalities": ["text", "image"],
@@ -82409,7 +82969,14 @@
         "output_cost_per_token": 9e-06,
         "output_cost_per_video_token": 1.75e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
-        "successor_model": "vertex_ai/gemini-omni-1.2-flash"
+        "successor_model": "vertex_ai/gemini-omni-1.2-flash",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-omni-1.1-flash-preview": {
         "input_cost_per_token": 1.5e-06,
@@ -82436,7 +83003,14 @@
         ],
         "supports_reasoning": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemma-4-26b-a4b-it": {
         "cache_read_input_token_cost": 1.5e-08,
@@ -86800,7 +87374,14 @@
         "mode": "chat",
         "output_cost_per_token": 6e-07,
         "output_cost_per_token_batches": 3e-07,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-2.0-flash-lite": {
         "cache_read_input_audio_token_cost": 1.875e-08,
@@ -86817,7 +87398,14 @@
         "mode": "chat",
         "output_cost_per_token": 3e-07,
         "output_cost_per_token_batches": 1.5e-07,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "gemini_supports_function_call_id": false,
+        "gemini_supports_penalty_parameters": true,
+        "gemini_uses_thinking_level": false,
+        "gemini_supports_integer_enums": false,
+        "gemini_requires_thought_signature": false,
+        "gemini_uses_v1alpha_api": false,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/zai-org/glm-5.2-maas": {
         "cache_read_input_token_cost": 1.4e-07,
@@ -90307,7 +90895,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "tpm": 4000000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/nano-banana-latest": {
         "alias_of": "gemini/gemini-nano-banana-3"
@@ -90358,7 +90953,14 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-nano-banana-2.1": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -90407,7 +91009,14 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/nano-banana-latest": {
         "alias_of": "vertex_ai/gemini-nano-banana-3"
@@ -91487,7 +92096,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini-robotics-er-2-preview": {
         "cache_read_input_token_cost": 1e-07,
@@ -91534,7 +92150,14 @@
         "web_search_billing_unit": "per_query",
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":2e-07,"input_cost_per_audio_token":2e-06,"input_cost_per_token":2e-06,"output_cost_per_reasoning_token":1e-05,"output_cost_per_token":1e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
-        ]
+        ],
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-4-argon": {
         "supports_media_in_tool_response": true,
@@ -91598,7 +92221,14 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "tpm": 800000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-argon": {
         "supports_media_in_tool_response": true,
@@ -91659,7 +92289,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-argon-cyber-permissive": {
         "cache_read_input_token_cost": 2e-07,
@@ -91716,7 +92353,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "github_copilot/gemini-4-argon": {
         "cache_read_input_token_cost": 2e-07,
@@ -100513,7 +101157,14 @@
         "supports_url_context": false,
         "supports_video_input": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": false,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "gemini/gemini-omni-1.2-flash": {
         "input_cost_per_image_token": 1.5e-06,
@@ -100545,7 +101196,14 @@
         "supports_reasoning": true,
         "supports_system_messages": false,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "databricks/databricks-kimi-k3-1-pro": {
         "cache_creation_input_token_cost": 1.99997e-06,
@@ -101623,7 +102281,14 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "tpm": 800000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-carbon": {
         "cache_read_input_token_cost": 2e-07,
@@ -101682,7 +102347,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-carbon-cyber-permissive": {
         "cache_read_input_token_cost": 2e-07,
@@ -101740,7 +102412,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "github_copilot/gemini-4-carbon": {
         "cache_read_input_token_cost": 2e-07,
@@ -114608,7 +115287,14 @@
         "supports_search_tools_with_functions": true,
         "supports_xhigh_reasoning_effort": true,
         "tpm": 800000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-hydrogen": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -114669,7 +115355,14 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_xhigh_reasoning_effort": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "together_ai/thinkingmachines/Inkling-2-Small": {
         "cache_read_input_token_cost": 3e-08,
@@ -133974,7 +134667,14 @@
         "supports_search_tools_with_functions": true,
         "supports_xhigh_reasoning_effort": true,
         "tpm": 800000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -134035,7 +134735,14 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_xhigh_reasoning_effort": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "github_copilot/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -134414,7 +135121,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast": {
         "cache_read_input_token_cost": 1.2e-08,
@@ -136875,7 +137589,14 @@
         "supports_vision": true,
         "supports_web_search": true,
         "tpm": 500000.0,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "azure_ai/FW-Kimi-K3.1-Pro": {
         "cache_read_input_token_cost": 2.5e-07,
@@ -137002,7 +137723,14 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-nano-banana-3": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -137057,7 +137785,14 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "web_search_billing_unit": "per_query"
+        "web_search_billing_unit": "per_query",
+        "gemini_supports_function_call_id": true,
+        "gemini_supports_penalty_parameters": false,
+        "gemini_uses_thinking_level": true,
+        "gemini_supports_integer_enums": true,
+        "gemini_requires_thought_signature": true,
+        "gemini_uses_v1alpha_api": true,
+        "gemini_supports_response_json_schema": true
     },
     "vertex_ai/gemini-transcribe-1": {
         "input_cost_per_audio_token": 1.25e-06,
