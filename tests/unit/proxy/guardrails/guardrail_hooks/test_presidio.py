@@ -4107,7 +4107,11 @@ def _chat_request_with_a_history_tool_call(arguments: dict[str, object]) -> dict
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "call", "arguments": json.dumps(arguments)}}
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "call", "arguments": json.dumps(arguments)},
+                    }
                 ],
             },
             {"role": "tool", "tool_call_id": "call_1", "content": "done"},
@@ -4120,7 +4124,10 @@ def _messages_request_with_a_history_tool_call(arguments: dict[str, object]) -> 
     return {
         "messages": [
             {"role": "user", "content": "call my number"},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "call", "input": arguments}],
+            },
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
         ]
     }
@@ -4162,7 +4169,9 @@ async def test_a_tool_call_in_the_request_history_is_masked_wherever_the_request
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", _HISTORY_TOOL_ARGUMENTS)
 async def test_pii_in_a_tool_call_in_the_request_history_is_blocked(endpoint: str):
-    async with _initialized_output_guardrail("pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}) as guardrail:
+    async with _initialized_output_guardrail(
+        "pre_call", None, {PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK}
+    ) as guardrail:
         with pytest.raises(BlockedPiiEntityError):
             await _HISTORY_TOOL_ARGUMENTS[endpoint](guardrail, {"number": _PHONE})
 
@@ -5113,16 +5122,19 @@ async def test_output_parse_pii_streaming_responses_events_passthrough(
 
 
 @pytest.mark.asyncio
-async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
-    mock_user_api_key,
+@pytest.mark.parametrize(
+    ("incomplete", "text", "expected"),
+    [
+        (False, "Reach me at <EMAIL_ADDRESS_1> today.", "Reach me at john@example.com today."),
+        (True, "<EMAIL_ADDRESS_1> <EMAIL_ADDRESS_", "john@example.com john@example.com"),
+    ],
+)
+async def test_output_parse_pii_streaming_responses_terminal_event_unmasked(
+    mock_user_api_key, incomplete: bool, text: str, expected: str
 ):
-    """
-    When output_parse_pii=True, a /v1/responses ``response.completed`` event
-    (a Pydantic ResponseCompletedEvent, as produced in production) must have its
-    output text unmasked in-place before being forwarded to the client.
-    """
     from litellm.types.llms.openai import (
         ResponseCompletedEvent,
+        ResponseIncompleteEvent,
         ResponsesAPIResponse,
         ResponsesAPIStreamEvents,
     )
@@ -5133,8 +5145,11 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         output_parse_pii=True,
     )
 
-    completed_event = ResponseCompletedEvent(
-        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+    event_class = ResponseIncompleteEvent if incomplete else ResponseCompletedEvent
+    terminal_event = event_class(
+        type=(
+            ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE if incomplete else ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+        ),
         response=ResponsesAPIResponse(
             id="resp_1",
             created_at=1,
@@ -5142,12 +5157,12 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
                 GenericResponseOutputItem(
                     type="message",
                     id="msg_1",
-                    status="completed",
+                    status="incomplete" if incomplete else "completed",
                     role="assistant",
                     content=[
                         OutputText(
                             type="output_text",
-                            text="Reach me at <EMAIL_ADDRESS_1> today.",
+                            text=text,
                             annotations=[],
                         )
                     ],
@@ -5160,7 +5175,7 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
     )
 
     async def mock_stream():
-        yield completed_event
+        yield terminal_event
 
     collected = []
     async for chunk in guardrail.async_post_call_streaming_iterator_hook(
@@ -5169,13 +5184,14 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         request_data={
             "metadata": {
                 "pii_tokens": {"<EMAIL_ADDRESS_1>": "john@example.com"},
+                "presidio_reused_tokens": {"<EMAIL_ADDRESS_1>": 2} if incomplete else {},
             }
         },
     ):
         collected.append(chunk)
 
-    assert collected == [completed_event]
-    assert collected[0].response.output[0].content[0].text == "Reach me at john@example.com today."
+    assert collected == [terminal_event]
+    assert collected[0].response.output[0].content[0].text == expected
 
 
 @pytest.mark.asyncio
@@ -5223,14 +5239,19 @@ async def test_mixed_responses_stream_restores_arguments_and_terminal_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interleaved", [None, "response.created", "response.function_call_arguments.delta"])
 async def test_responses_event_after_truncated_chat_text_restores_the_name_not_yet_streamed(
     mock_user_api_key: UserAPIKeyAuth,
+    interleaved: str | None,
 ) -> None:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
     terminal: Final = {"type": "response.completed", "response": {"output": []}}
 
     async def upstream() -> AsyncIterator[object]:
         yield _chat_delta_chunk("<PERSON_2> met <PERSON")
+        if interleaved:
+            yield {"type": interleaved, "delta": "{}"} if interleaved.endswith("delta") else {"type": interleaved}
+            yield _chat_text_chunk(None, "length")
         yield terminal
 
     chunks: Final = [
@@ -5242,7 +5263,76 @@ async def test_responses_event_after_truncated_chat_text_restores_the_name_not_y
         )
     ]
     assert chunks[-1] == terminal
-    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks[:-1]) == "Bob Stone met Alice Brenner"
+    chat: Final = [chunk for chunk in chunks if isinstance(chunk, ModelResponseStream)]
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chat) == "Bob Stone met Alice Brenner"
+    if interleaved:
+        assert chunks[1]["type"] == interleaved
+
+
+@pytest.mark.asyncio
+async def test_interleaved_chat_restores_fragments_without_moving_text_ahead_of_tool_events() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    arguments: Final = {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "{}"}
+    finished: Final = {"type": "response.function_call_arguments.done", "item_id": "fc_1", "arguments": "{}"}
+
+    async def upstream() -> AsyncIterator[object]:
+        yield _chat_delta_chunk("Hello <PER")
+        yield arguments
+        yield _chat_delta_chunk("SON_1>.")
+        yield finished
+        yield _chat_delta_chunk(" Bye.", "stop")
+
+    output: Final = [
+        chunk.choices[0].delta.content if isinstance(chunk, ModelResponseStream) else chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Jane Doe"}}},
+        )
+    ]
+    assert output == ["Hello ", arguments, "Jane Doe.", finished, " Bye."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_responses_unmasking_yields_creation_and_propagates_disconnect(buffered: bool) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True, _callback_role="restore")
+    created: Final = {"type": "response.created", "response": {"id": "resp_1", "output": []}}
+    disconnected: Final = ConnectionError("upstream disconnected")
+
+    async def upstream() -> AsyncIterator[object]:
+        yield created
+        if buffered:
+            yield {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"name": "<PER'}
+        raise disconnected
+
+    stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=upstream(),
+        request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Jane Doe"}}},
+    )
+    assert await anext(stream) == created
+    with pytest.raises(ConnectionError) as raised:
+        await anext(stream)
+    assert raised.value is disconnected
+
+
+@pytest.mark.asyncio
+async def test_reused_placeholder_recovers_in_reply_text_but_not_in_partial_tool_arguments() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True, _callback_role="restore")
+    request: Final = {
+        "metadata": {"pii_tokens": {"<PERSON_1>": "Ann Lee"}, "presidio_reused_tokens": {"<PERSON_1>": 2}}
+    }
+    restored: Final = await guardrail.apply_guardrail(
+        inputs={
+            "texts": ["<PERSON_1> met <PERSON"],
+            "tool_calls": [_function_tool_call("call_1", '{"name":"<PERSON_1>","partial":"<PERSON"}')],
+        },
+        request_data=request,
+        input_type="response",
+    )
+    assert restored["texts"] == ["Ann Lee met Ann Lee"]
+    assert json.loads(restored["tool_calls"][0]["function"]["arguments"]) == {"name": "Ann Lee", "partial": "<PERSON"}
 
 
 def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta: object) -> ModelResponseStream:
@@ -5252,6 +5342,54 @@ def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta
         created=1,
         choices=[StreamingChoices(index=0, delta=Delta(content=text, **delta), finish_reason=finish_reason)],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "reply", "expected"),
+    [
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee\nAnn Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Ann Lee", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Ann Lee"),
+        ("Ann Lee Bob Ray Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Bob Ray"),
+        ("Ann Lee Bob Ray Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Bob Ray"),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1>", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray <PERSON"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON_2", "Ann Lee Bob Ray Bob Ray"),
+        (
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+            "<PERSON_1> <PERSON_2> <PERSON_1> <PERSON",
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+        ),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1> <PERSON", "Ann Lee Ann Lee <PERSON"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cut_off_reused_placeholder_restores_the_repeated_name(
+    names: str, reply: str, expected: str, stream: bool
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    request: Final[dict[str, object]] = {}
+    for message in names.splitlines():
+        guardrail._finalize_presidio_anonymize_numbered_tokens(message, _person_spans(message), request, {})
+    user: Final = UserAPIKeyAuth()
+    if stream:
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            prefix, _, tail = reply.rpartition(" ")
+            yield _chat_text_chunk(prefix + " ")
+            yield _chat_text_chunk(tail, "length")
+
+        chunks: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user, response=upstream(), request_data=request
+        )
+        restored = "".join([chunk.choices[0].delta.content or "" async for chunk in chunks])
+    else:
+        response: Final = ModelResponse(choices=[Choices(message=Message(content=reply), finish_reason="length")])
+        await guardrail.async_post_call_success_hook(data=request, user_api_key_dict=user, response=response)
+        restored = response.choices[0].message.content
+
+    assert restored == expected
 
 
 @pytest.mark.asyncio
@@ -8374,6 +8512,41 @@ async def test_literal_tokens_in_request_or_tool_arguments_are_reserved_and_neve
         assert [json.loads(c["function"]["arguments"]) for c in restored["tool_calls"]] == [
             json.loads(args) for args in tool_arguments
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "field"), [("function_call", "arguments"), ("custom_tool_call", "input")])
+async def test_responses_history_tool_masking_keeps_the_same_prefix_on_later_turns(kind: str, field: str) -> None:
+    history: Final = [
+        {"role": "user", "content": "call Ann Lee"},
+        {"type": kind, "call_id": "call_1", "name": "lookup", field: '{"guest":"Jane Doe"}'},
+        {"type": f"{kind}_output", "call_id": "call_1", "output": "done"},
+    ]
+    first: Final = {"instructions": "ask Alice Jones", "input": copy.deepcopy(history)}
+    later: Final = {
+        "instructions": "ask Alice Jones",
+        "input": [*copy.deepcopy(history), {"role": "user", "content": "call Bob Ray"}],
+    }
+    async with _reversible_presidio_guardrail() as guardrail:
+        await OpenAIResponsesHandler().process_input_messages(first, guardrail)
+        await OpenAIResponsesHandler().process_input_messages(later, guardrail)
+    assert first["instructions"] == "ask <PERSON_1>"
+    assert first["input"][0]["content"] == "call <PERSON_2>"
+    assert json.loads(first["input"][1][field]) == {"guest": "<PERSON_3>"}
+    assert later["input"][: len(history)] == first["input"]
+    assert later["input"][-1]["content"] == "call <PERSON_4>"
+
+
+@pytest.mark.asyncio
+async def test_responses_history_blocks_configured_pii_but_respects_tool_result_only_scope() -> None:
+    call: Final = {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"name":"Jane Doe"}'}
+    async with _reversible_presidio_guardrail(pii_entities_config={PiiEntityType.PERSON: PiiAction.BLOCK}) as guardrail:
+        with pytest.raises(BlockedPiiEntityError):
+            await OpenAIResponsesHandler().process_input_messages({"input": [call]}, guardrail)
+        guardrail.scan_only_tool_results = True
+        request: Final = {"input": [copy.deepcopy(call)]}
+        await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+        assert request["input"] == [call]
 
 
 @pytest.mark.asyncio

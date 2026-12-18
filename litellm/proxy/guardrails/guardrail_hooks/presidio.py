@@ -237,12 +237,47 @@ def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
     }
 
 
-def _last_text_pii_tokens(text: str, pii_tokens: Mapping[str, str], streamed: frozenset[str]) -> Mapping[str, str]:
-    """
-    The placeholders to restore in a choice's last text. A placeholder the choice already streamed in full is left
-    out unless the text holds it again, so an ending cut off by ``max_tokens`` is not restored to its value.
-    """
-    return {token: original for token, original in pii_tokens.items() if token in text or token not in streamed}
+_TokenCounts: TypeAlias = Mapping[str, int]
+_NO_COUNTS: Final[_TokenCounts] = MappingProxyType({})
+
+
+def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
+    """Input occurrence counts for placeholders issued more than once."""
+    counts: Final = metadata.get("presidio_reused_tokens")
+    if not isinstance(counts, Mapping):
+        return _NO_COUNTS
+    return {
+        token: total
+        for token, total in cast("Mapping[object, object]", counts).items()  # cast-ok: checked per entry
+        if isinstance(token, str) and isinstance(total, int) and total > 1
+    }
+
+
+def _placeholder_prefix_overlap(text: str, token: str) -> int:
+    min_overlap: Final = max(1, min(20, len(token) // 2))
+    sizes: Final = range(min(len(text), len(token) - 1), min_overlap - 1, -1)
+    return next((size for size in sizes if token.startswith(text[-size:])), 0)
+
+
+def _cut_off_placeholder(
+    text: str, pii_tokens: Mapping[str, str], reused: _TokenCounts, streamed: _TokenCounts
+) -> tuple[str, str]:
+    """Split off a truncated placeholder before any original values are substituted."""
+    repeats: Final[list[tuple[int, str]]] = []  # mutable-ok: collect matching repeated placeholders
+    for token, original in pii_tokens.items():
+        if (seen := streamed.get(token, 0) + text.count(token)) >= reused.get(token, 1):
+            continue
+        if not (size := _placeholder_prefix_overlap(text, token)):
+            continue
+        # Prefer the first value not yet returned. Only fall back
+        # to a repeated value if the fragment identifies a single repeat.
+        if not seen:
+            return text[:-size], original
+        repeats.append((size, original))
+    if len(repeats) == 1:
+        overlap, value = repeats[0]
+        return text[:-overlap], value
+    return text, ""
 
 
 def _streams_only_text(chunk: ModelResponseStream) -> bool:
@@ -1414,11 +1449,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for token, value in reversed(tuple(_string_pii_tokens(pii_tokens).items()))
             if token not in reserved_tokens and (match := _NUMBERED_TOKEN.fullmatch(token))
         }
+        metadata: Final = cast("Mapping[str, object]", request_data["metadata"])  # cast-ok: hook metadata above
+        reused: Final = dict(_reused_pii_tokens(metadata))
 
         for seq, run in enumerate(runs, start=1):
             original = text[run.start : run.end]
             masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
             if (run.entity_type, original) in holders:
+                existing = holders[run.entity_type, original]
+                reused[existing] = reused.get(existing, 1) + 1
                 continue
             numbered = f"<{run.entity_type}_{seq}>"
             token = (
@@ -1429,6 +1468,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             pii_tokens[token] = original
             holders[run.entity_type, original] = token
 
+        if reused:
+            request_data["metadata"]["presidio_reused_tokens"] = reused
         for run in reversed(runs):
             new_text = new_text[: run.start] + holders[run.entity_type, text[run.start : run.end]] + new_text[run.end :]
         return new_text
@@ -1834,7 +1875,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return response
 
     @staticmethod
-    def _unmask_pii_text(text: str, pii_tokens: Mapping[str, str]) -> str:
+    def _unmask_pii_text(
+        text: str,
+        pii_tokens: Mapping[str, str],
+        reused: _TokenCounts = _NO_COUNTS,
+        streamed: _TokenCounts = _NO_COUNTS,
+    ) -> str:
         """
         Replace PII tokens in *text* with their original values.
 
@@ -1845,19 +1891,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ``min(20, len(token) // 2)`` to reduce the risk of false positives
         when multiple tokens share a common prefix.
         """
+        body, tail = _cut_off_placeholder(text, pii_tokens, reused, streamed)
         for token, original_text in pii_tokens.items():
-            if token in text:
-                text = text.replace(token, original_text)
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
-        return text
+            if token in body:
+                body = body.replace(token, original_text)
+        return body + tail
 
     @staticmethod
     def _is_anthropic_message_response(
@@ -1934,17 +1972,19 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return self._pii_masker(
                 False, self.get_presidio_settings_from_request_data(request_data or {}), request_data
             )
-        metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
-        raw_pii_tokens: Final = cast("object", metadata.get("pii_tokens"))  # cast-ok: untyped request metadata
-        pii_tokens: Final = dict(_string_pii_tokens(raw_pii_tokens))
+        metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
+            "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
+        )
+        pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
+        reused: Final = _reused_pii_tokens(metadata)
         if not pii_tokens:
             verbose_proxy_logger.debug("No pii_tokens found in request_data['metadata'] — nothing to unmask")
 
         async def unmasked_text(text: str) -> str:
-            return self._unmask_pii_text(text, pii_tokens)
+            return self._unmask_pii_text(text, pii_tokens, reused)
 
         async def unmasked_parts(parts: Sequence[_TextPart]) -> tuple[str, ...]:
-            return tuple(self._unmask_pii_text(part.text, pii_tokens) for part in parts)
+            return tuple(self._unmask_pii_text(part.text, pii_tokens, reused) for part in parts)
 
         return _PiiProcessor(unmasked_text, unmasked_parts)
 
@@ -2225,7 +2265,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         return "\n".join(result_lines).encode("utf-8")
 
-    def _unmask_responses_api_completed_chunk(self, chunk: object, pii_tokens: Mapping[str, str]) -> None:
+    def _unmask_responses_api_completed_chunk(
+        self, chunk: object, pii_tokens: Mapping[str, str], reused: _TokenCounts
+    ) -> None:
         """
         Unmask PII tokens in-place for a ``response.completed`` / ``response.incomplete`` Responses API event.
 
@@ -2240,7 +2282,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for content_block in stream_item_items(output_item, "content"):
                 block_text = stream_item_field(content_block, "text")
                 if isinstance(block_text, str):
-                    _write_item_field(content_block, "text", self._unmask_pii_text(block_text, pii_tokens))
+                    _write_item_field(content_block, "text", self._unmask_pii_text(block_text, pii_tokens, reused))
             if stream_item_field(output_item, "type") == "custom_tool_call":
                 tool_input = stream_item_field(output_item, "input")
                 if isinstance(tool_input, str) and tool_input:
@@ -2250,10 +2292,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if isinstance(arguments, str) and arguments:
                 _write_item_field(output_item, "arguments", _unmask_exact_pii_json(arguments, pii_tokens))
 
-    def _unmask_standalone_responses_event(self, event: object, pii_tokens: Mapping[str, str]) -> None:
+    def _unmask_standalone_responses_event(
+        self, event: object, pii_tokens: Mapping[str, str], reused: _TokenCounts
+    ) -> None:
         event_type: Final = stream_item_field(event, "type")
         if event_type in ("response.completed", "response.incomplete"):
-            self._unmask_responses_api_completed_chunk(event, pii_tokens)
+            self._unmask_responses_api_completed_chunk(event, pii_tokens, reused)
         elif event_type == "response.function_call_arguments.delta":
             delta: Final = stream_item_field(event, "delta")
             if isinstance(delta, str):
@@ -2263,37 +2307,45 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     return
                 _write_item_field(event, "delta", _unmask_exact_pii_json(delta, pii_tokens))
 
-    @staticmethod
     async def _restore_chat_in_mixed_stream(
+        self,
         chunks: Sequence[object],
         guardrail: CustomGuardrail,
         request_data: dict[str, object],  # mutable-ok: guardrail handlers share the per-request state dict
         held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, _TokenCounts],
+        pii_tokens: Mapping[str, str],
+        reused: _TokenCounts,
     ) -> tuple[object, ...]:
         from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 
-        chat_chunks: Final = [
-            copy.deepcopy(chunk) for chunk in chunks if isinstance(chunk, ModelResponseStream) and chunk.choices
-        ]
-        if not chat_chunks:
+        source: Final = [chunk for chunk in chunks if isinstance(chunk, ModelResponseStream) and chunk.choices]
+        if not source:
             return tuple(chunks)
 
-        first_choices: Final = {
-            choice.index: choice for choice in chain.from_iterable(chunk.choices for chunk in reversed(chat_chunks))
-        }
-        for index, prefix in held_text.items():
-            if prefix and index in first_choices:
-                delta = first_choices[index].delta
-                delta.content = prefix + (delta.content or "")
-
-        handler: Final = OpenAIChatCompletionsHandler()
-        ended: Final = handler.released_stream_as_ended(chat_chunks)
-        await handler.process_output_streaming_response(
-            responses_so_far=[chunk for chunk in ended if isinstance(chunk, ModelResponseStream)],
-            guardrail_to_apply=guardrail,
-            request_data=request_data,
-            deliver_ended_stream_rewrites=True,
-        )
+        chat_chunks: Final = copy.deepcopy(source)
+        if not all(map(_streams_only_text, chat_chunks)):
+            handler: Final = OpenAIChatCompletionsHandler()
+            ended: Final = handler.released_stream_as_ended(chat_chunks)
+            await handler.process_output_streaming_response(
+                responses_so_far=[chunk for chunk in ended if isinstance(chunk, ModelResponseStream)],
+                guardrail_to_apply=guardrail,
+                request_data=request_data,
+                deliver_ended_stream_rewrites=True,
+            )
+        starts: Final = _placeholder_starts(pii_tokens)
+        pending, counts = held_text, streamed_tokens
+        for original, target in zip(source, chat_chunks, strict=True):
+            text_chunk, pending, counts = self._unmasked_text_chunk(
+                original, pending, counts, pii_tokens, starts, reused
+            )
+            for src, dst in zip(text_chunk.choices, target.choices, strict=True):
+                dst.delta.content = src.delta.content
+        last: Final = {choice.index: choice.delta for choice in chain.from_iterable(c.choices for c in chat_chunks)}
+        for index, suffix in pending.items():
+            if suffix and index in last:
+                tail = self._unmask_pii_text(suffix, pii_tokens, reused, counts.get(index, _NO_COUNTS))
+                last[index].content = (last[index].content or "") + tail
         restored: Final = iter(chat_chunks)
         return tuple(
             next(restored) if isinstance(chunk, ModelResponseStream) and chunk.choices else chunk for chunk in chunks
@@ -2307,6 +2359,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict[str, object],  # mutable-ok: guardrail handlers share the per-request state dict
         pii_tokens: Mapping[str, str],
         held_text: Mapping[int, str],
+        streamed_tokens: Mapping[int, _TokenCounts],
+        reused: _TokenCounts,
     ) -> tuple[object, ...]:
         from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
         from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
@@ -2317,7 +2371,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ]
         guardrail: Final[CustomGuardrail] = self if self.callback_role != "scan" else _PresidioRestoreGuardrail(self)
         chunks: Final = await self._restore_chat_in_mixed_stream(
-            (*chat_prefix, *tail), guardrail, request_data, held_text
+            (*chat_prefix, *tail), guardrail, request_data, held_text, streamed_tokens, pii_tokens, reused
         )
         events: Final = [chunk for chunk in chunks if _is_responses_stream_item(chunk)]
         if len(events) == 1 and stream_item_field(events[0], "type") in (
@@ -2325,7 +2379,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             "response.incomplete",
             "response.function_call_arguments.delta",
         ):
-            self._unmask_standalone_responses_event(events[0], pii_tokens)
+            self._unmask_standalone_responses_event(events[0], pii_tokens, reused)
             return chunks
         rewritten: Final = copy.deepcopy(events)
         try:
@@ -2337,7 +2391,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             )
         except UndeliverableStreamRewrite:
             for event in events:
-                self._unmask_standalone_responses_event(event, pii_tokens)
+                self._unmask_standalone_responses_event(event, pii_tokens, reused)
             return chunks
         restored: Final = iter(rewritten)
         return tuple(next(restored) if _is_responses_stream_item(chunk) else chunk for chunk in chunks)
@@ -2346,22 +2400,22 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         chunk: ModelResponseStream,
         held_text: Mapping[int, str],
-        streamed_tokens: Mapping[int, frozenset[str]],
+        streamed_tokens: Mapping[int, _TokenCounts],
         pii_tokens: Mapping[str, str],
         starts: _PlaceholderStarts,
-    ) -> tuple[ModelResponseStream, Mapping[int, str], Mapping[int, frozenset[str]]]:
+        reused: _TokenCounts,
+    ) -> tuple[ModelResponseStream, Mapping[int, str], Mapping[int, _TokenCounts]]:
         """Restore the chunk's finished placeholders and hold back an ending that may be the start of one."""
         if not any(choice.delta.content or held_text.get(choice.index) for choice in chunk.choices):
             return chunk, held_text, streamed_tokens
         unmasked: Final = chunk.model_copy(deep=True)
         still_held: Final[dict[int, str]] = {}  # mutable-ok: filled per choice of this chunk, then returned read-only
-        now_streamed: Final[dict[int, frozenset[str]]] = {}  # mutable-ok: filled per choice, returned read-only
+        now_streamed: Final[dict[int, _TokenCounts]] = {}  # mutable-ok: filled per choice, returned read-only
         for choice in unmasked.choices:
             text = held_text.get(choice.index, "") + (choice.delta.content or "")
-            streamed = streamed_tokens.get(choice.index, frozenset())
+            streamed = streamed_tokens.get(choice.index, _NO_COUNTS)
             if choice.finish_reason is not None:
-                last_tokens = _last_text_pii_tokens(text, pii_tokens, streamed)
-                choice.delta.content = self._unmask_pii_text(text, dict(last_tokens)) or choice.delta.content
+                choice.delta.content = self._unmask_pii_text(text, pii_tokens, reused, streamed) or choice.delta.content
                 still_held[choice.index] = ""
                 continue
             ready = text[: len(text) - _unfinished_placeholder_length(text, starts)]
@@ -2369,7 +2423,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             choice.delta.content = ready
             if not any(character in ready for character in starts.first_characters):
                 continue
-            now_streamed[choice.index] = streamed | {token for token in pii_tokens if token in ready}
+            now_streamed[choice.index] = {
+                **streamed,
+                **{token: streamed.get(token, 0) + n for token in pii_tokens if (n := ready.count(token))},
+            }
             choice.delta.content = reduce(lambda done, token: done.replace(token, pii_tokens[token]), pii_tokens, ready)
         return unmasked, {**held_text, **still_held}, {**streamed_tokens, **now_streamed}
 
@@ -2377,10 +2434,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         buffered_chunks: Sequence[ModelResponseStream],
         held_text: Mapping[int, str],
-        streamed_tokens: Mapping[int, frozenset[str]],
+        streamed_tokens: Mapping[int, _TokenCounts],
         last_text_chunk: ModelResponseStream | None,
         request_data: dict[str, object],  # mutable-ok: _process_response_for_pii takes the request dict itself
         pii_tokens: Mapping[str, str],
+        reused: _TokenCounts,
     ) -> AsyncGenerator[ModelResponseStream, None]:
         from litellm.llms.base_llm.base_model_iterator import (
             convert_model_response_to_streaming,
@@ -2389,9 +2447,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         from litellm.types.utils import ModelResponse
 
         unmasked_held_text: Final = {
-            index: self._unmask_pii_text(
-                text, dict(_last_text_pii_tokens(text, pii_tokens, streamed_tokens.get(index, frozenset())))
-            )
+            index: self._unmask_pii_text(text, pii_tokens, reused, streamed_tokens.get(index, _NO_COUNTS))
             for index, text in held_text.items()
         }
         if not buffered_chunks:
@@ -2419,12 +2475,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 message.content = held_text[choice.index] + (message.content or "")
         last_text: Final = {
             choice.index: self._unmask_pii_text(
-                choice.message.content,
-                dict(
-                    _last_text_pii_tokens(
-                        choice.message.content, pii_tokens, streamed_tokens.get(choice.index, frozenset())
-                    )
-                ),
+                choice.message.content, pii_tokens, reused, streamed_tokens.get(choice.index, _NO_COUNTS)
             )
             for choice in assembled_model_response.choices
             if isinstance(choice.message.content, str)
@@ -2453,13 +2504,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict,
     ) -> AsyncGenerator[object, None]:
         """Apply PII unmasking to streaming output (output_parse_pii=True path)."""
-        pii_tokens: Final = _metadata_pii_tokens(request_data.get("metadata"))
+        metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
+            "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
+        )
+        pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
         remaining_chunks: list[ModelResponseStream] = []
         events: tuple[object, ...] = ()  # rebind-ok: a Responses event switches the remaining stream to buffered replay
         starts: Final = _placeholder_starts(pii_tokens)
+        reused: Final = _reused_pii_tokens(metadata)
         held_text: Mapping[int, str] = {}  # rebind-ok: each text chunk hands its unfinished placeholder to the next
-        streamed_tokens: Mapping[int, frozenset[str]] = {}  # rebind-ok: grows as each choice streams a placeholder
+        streamed_tokens: Mapping[int, _TokenCounts] = {}  # rebind-ok: counts each choice's streamed placeholders
         last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
         saw_non_chat_chunk = False
         try:
@@ -2473,14 +2528,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     else:
                         last_text_chunk = chunk
                         unmasked_chunk, held_text, streamed_tokens = self._unmasked_text_chunk(
-                            chunk, held_text, streamed_tokens, pii_tokens, starts
+                            chunk, held_text, streamed_tokens, pii_tokens, starts, reused
                         )
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
                     yield self._unmask_sse_bytes_chunk(chunk, pii_tokens) if pii_tokens else chunk
+                elif not remaining_chunks and stream_item_field(chunk, "type") in (
+                    "response.created",
+                    "response.queued",
+                    "response.in_progress",
+                ):
+                    yield chunk
                 elif _is_responses_stream_item(chunk):
                     events = await self._unmask_responses_stream(
-                        remaining_chunks, chunk, stream, request_data, pii_tokens, held_text
+                        remaining_chunks, chunk, stream, request_data, pii_tokens, held_text, streamed_tokens, reused
                     )
                     chat = (event for event in events if isinstance(event, ModelResponseStream))
                     resumed = frozenset(choice.index for choice in chain.from_iterable(item.choices for item in chat))
@@ -2497,16 +2558,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     yield chunk
 
             async for unmasked_chunk in self._unmasked_buffered_chunks(
-                remaining_chunks, held_text, streamed_tokens, last_text_chunk, request_data, pii_tokens
+                remaining_chunks, held_text, streamed_tokens, last_text_chunk, request_data, pii_tokens, reused
             ):
                 yield unmasked_chunk
             for event in events:
                 yield event
 
-        except Exception as e:
-            verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
-            for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
-                yield chunk
+        except Exception:
+            verbose_proxy_logger.error("Error in PII streaming processing")
+            raise
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -2562,11 +2622,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return None
 
     async def apply_exact_unmask(
-        self, inputs: "GenericGuardrailAPIInputs", exact_tokens: Mapping[str, str]
+        self, inputs: "GenericGuardrailAPIInputs", exact_tokens: Mapping[str, str], reused: _TokenCounts
     ) -> "GenericGuardrailAPIInputs":
         texts: Final = inputs.get("texts", [])
         tool_calls: Final = inputs.get("tool_calls") or ()
-        unmasked_texts: Final = [self._unmask_pii_text(text, exact_tokens) for text in texts]
+        unmasked_texts: Final = [self._unmask_pii_text(text, exact_tokens, reused) for text in texts]
         if not tool_calls or not exact_tokens:
             return {**inputs, "texts": unmasked_texts}
         tool_unmasker: Final = _exact_unmask_processor(exact_tokens)
@@ -2595,15 +2655,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         tool_calls: Final = inputs.get("tool_calls") or ()
 
-        metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
-        pii_tokens: Final = metadata.get("pii_tokens", {})
+        metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
+            "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
+        )
+        pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
         if input_type == "response" and (
             self.callback_role == "restore" or (self.callback_role is None and not self.apply_to_output and pii_tokens)
         ):
-            return await self.apply_exact_unmask(inputs, _metadata_pii_tokens(metadata))
+            return await self.apply_exact_unmask(inputs, pii_tokens, _reused_pii_tokens(metadata))
 
-        scans_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        scans_tool_calls: Final = self.scans_request_tool_arguments if input_type == "request" else self.mask_tool_calls
         scanned_arguments: Final = (
             tuple(map(_tool_call_arguments, tool_calls)) if scans_tool_calls and tool_calls else ()
         )
@@ -2637,6 +2699,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
+
+    @property
+    def scans_request_tool_arguments(self) -> bool:
+        return bool(self.pii_entities_config)
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True
@@ -2674,8 +2740,10 @@ class _PresidioRestoreGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> "GenericGuardrailAPIInputs":
-        metadata: Final = request_data.get("metadata") if request_data else None
-        return await self._presidio.apply_exact_unmask(inputs, _metadata_pii_tokens(metadata))
+        metadata: Final = cast("Mapping[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
+        return await self._presidio.apply_exact_unmask(
+            inputs, _metadata_pii_tokens(metadata), _reused_pii_tokens(metadata)
+        )
 
 
 OPTIONAL_PresidioPIIMasking = _OPTIONAL_PresidioPIIMasking

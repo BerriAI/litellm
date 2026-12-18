@@ -96,6 +96,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_call_text_offsets,
     unappliable_request_rewrite,
     with_web_search_call_arguments,
 )
@@ -1441,14 +1442,24 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_tool=skip_tool,
             scan_only=scan_only,
         )
+        scan_arguments: Final = (
+            not scan_only and getattr(guardrail_to_apply, "scans_request_tool_arguments", False) is True
+        )
+        scan_history: Final = scan_arguments or effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply)
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
-            if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply) and not isinstance(input_data, str)
+            if scan_history and not isinstance(input_data, str)
             else ()
         )
         history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
         if history_tool_calls:
             extracted.inputs["tool_calls"] = history_tool_calls
+            if scan_arguments:
+                extracted.inputs["tool_call_text_offsets"] = tool_call_text_offsets(
+                    extracted.task_mappings,
+                    (index for index, _ in history_tool_call_items),
+                    leading_texts=int(extracted.instructions is not None),
+                )
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
             return data
         if scoped_structured_messages:

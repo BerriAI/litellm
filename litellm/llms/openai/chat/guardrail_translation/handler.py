@@ -17,7 +17,6 @@ This pattern can be replicated for other message formats (e.g., Anthropic).
 import json
 import time
 import uuid
-from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
@@ -65,6 +64,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_call_text_offsets,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_speech_style,
@@ -104,13 +104,6 @@ if TYPE_CHECKING:
 _REFUSAL_CONTENT_POSITION: Final = -1
 _JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
-
-
-def _tool_call_text_offsets(
-    text_task_mappings: Sequence[tuple[int, int | None]], tool_call_message_indices: Iterable[int]
-) -> tuple[int, ...]:
-    text_message_indices: Final = tuple(msg_idx for msg_idx, _ in text_task_mappings)
-    return tuple(bisect_right(text_message_indices, msg_idx) for msg_idx in tool_call_message_indices)
 
 
 class OpenAIChatCompletionsHandler(BaseTranslation):
@@ -210,7 +203,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             inputs: Final = (
                 GenericGuardrailAPIInputs(
                     texts=texts_to_check,
-                    tool_call_text_offsets=_tool_call_text_offsets(text_task_mappings, all_tool_call_message_indices),
+                    tool_call_text_offsets=tool_call_text_offsets(text_task_mappings, all_tool_call_message_indices),
                 )
                 if tool_calls_with_server_calls
                 else GenericGuardrailAPIInputs(texts=texts_to_check)

@@ -19,6 +19,7 @@ from litellm.models.performance_alert import (
     AlertMonitoringUpdate,
     AlertThresholdsUpdate,
     ModelDeprecationMonitoringUpdate,
+    PromptCacheMonitoringUpdate,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -85,7 +86,10 @@ async def get_monitoring(user: Auth, repository: AlertMonitoringRepositoryDep) -
 
 @router.patch("/alerts/monitoring", response_model=AlertMonitoring, summary="Enable or disable alert monitoring")
 async def update_monitoring(
-    data: AlertMonitoringUpdate | ModelDeprecationMonitoringUpdate | AlertThresholdsUpdate,
+    data: AlertMonitoringUpdate
+    | ModelDeprecationMonitoringUpdate
+    | PromptCacheMonitoringUpdate
+    | AlertThresholdsUpdate,
     user: Auth,
     repository: AlertMonitoringRepositoryDep,
 ) -> AlertMonitoring:
@@ -99,6 +103,8 @@ async def update_monitoring(
         return await repository.set_thresholds(data.thresholds)
     if isinstance(data, ModelDeprecationMonitoringUpdate):
         return await repository.set_model_deprecations_enabled(data.model_deprecations_enabled)
+    if isinstance(data, PromptCacheMonitoringUpdate):
+        return await repository.set_prompt_cache_alerts_enabled(data.prompt_cache_alerts_enabled)
     if data.enabled and (await repository.monitoring()).disabled_by_config:
         raise HTTPException(status_code=409, detail="Performance monitoring is disabled in proxy settings")
     return await repository.set_enabled(data.enabled)
