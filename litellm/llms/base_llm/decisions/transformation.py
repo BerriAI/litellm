@@ -64,7 +64,7 @@ from litellm.types.decisions import (
     systemone_choice_key,
 )
 from litellm.types.utils import is_decisions_model_mode, normalize_legacy_decisions_mode
-from litellm.utils import get_model_info_helper, supports_pdf_input
+from litellm.utils import get_model_info_helper
 
 _PAYLOAD_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
 _SYSTEMONE_RESPONSE_ADAPTER: Final[TypeAdapter[DecisionsResponse]] = TypeAdapter(DecisionsResponse)
@@ -832,7 +832,7 @@ class BaseDecisionsConfig(ABC):
     def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
         if deployment_flag is not None:
             return deployment_flag
-        return _is_decisions_model(model, custom_llm_provider) and supports_pdf_input(
+        return _is_decisions_model(model, custom_llm_provider) and litellm.supports_pdf_input(
             model=model, custom_llm_provider=custom_llm_provider
         )
 
