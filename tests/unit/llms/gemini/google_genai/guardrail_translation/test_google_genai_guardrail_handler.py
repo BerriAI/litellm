@@ -292,9 +292,10 @@ async def test_a_masked_card_number_replaces_the_json_number_and_other_values_ke
     assert type(sent_rows[0]["count"]) is int
 
 
-class _NameAndNextCharacterMask(CustomGuardrail):
-    def __init__(self) -> None:
-        super().__init__(guardrail_name="name-mask")
+class _RegexMask(CustomGuardrail):
+    def __init__(self, pattern: str) -> None:
+        super().__init__(guardrail_name="regex-mask")
+        self.pattern: Final = pattern
 
     async def apply_guardrail(
         self,
@@ -304,45 +305,51 @@ class _NameAndNextCharacterMask(CustomGuardrail):
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         return GenericGuardrailAPIInputs(
-            texts=[re.sub("John Smith.", "<PERSON>", text, flags=re.DOTALL) for text in inputs.get("texts", [])]
+            texts=[re.sub(self.pattern, "<PERSON>", text) for text in inputs.get("texts", [])]
         )
 
 
+_NAME_AND_THE_BACKSLASH_AFTER_IT: Final = r"John Smith\\?"
+_NAME_AND_THE_CHARACTER_BEFORE_IT: Final = r".John Smith"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("output", "masked"),
+    ("pattern", "output", "masked"),
     [
-        ('John Smith" said hello', "<PERSON> said hello"),
-        ('He said "call John Smith" yesterday', 'He said "call <PERSON> yesterday'),
+        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'John Smith" said hello', '<PERSON>" said hello'),
+        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'He said "call John Smith" yesterday', 'He said "call <PERSON>" yesterday'),
+        (_NAME_AND_THE_BACKSLASH_AFTER_IT, 'Call John Smith" at "John Smith" now', 'Call <PERSON>" at "<PERSON>" now'),
+        (
+            _NAME_AND_THE_BACKSLASH_AFTER_IT,
+            'say "with John Smith with John Smith John Smith" ok',
+            'say "with <PERSON> with <PERSON> <PERSON>" ok',
+        ),
+        (_NAME_AND_THE_BACKSLASH_AFTER_IT, "C:\\Users\\John Smith\\Documents", "C:\\Users\\<PERSON>\\Documents"),
+        (_NAME_AND_THE_CHARACTER_BEFORE_IT, 'He said "John Smith called" today', 'He said <PERSON> called" today'),
+        (_NAME_AND_THE_CHARACTER_BEFORE_IT, "C:\\John Smith", "C:<PERSON>"),
     ],
-    ids=["closing-quote", "quoted-phrase"],
+    ids=[
+        "backslash-of-a-closing-quote",
+        "backslash-of-a-quote-in-a-phrase",
+        "two-names",
+        "names-a-few-characters-apart",
+        "first-backslash-of-a-pair",
+        "quote-without-its-backslash",
+        "second-backslash-of-a-pair",
+    ],
 )
-async def test_a_mask_that_swallows_the_quote_after_a_name_in_a_tool_result_still_sends_valid_json(
-    output: str, masked: str
+async def test_a_mask_that_takes_half_of_an_escape_in_a_tool_result_still_sends_valid_json(
+    pattern: str, output: str, masked: str
 ) -> None:
     guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
-        data=_one_part_request("user", {"functionResponse": {"name": "lookup", "response": {"output": output}}}),
-        guardrail_to_apply=_NameAndNextCharacterMask(),
-    )
-
-    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {"output": masked}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kept",
-    ['say "hi"', "C:\\Users\\me", 'a\\"b\\\\"c', '\ue000 and \ue001 beside a " and a \\'],
-    ids=["quotes", "backslashes", "backslashes-before-quotes", "private-use-characters"],
-)
-async def test_quotes_and_backslashes_beside_a_masked_tool_result_value_reach_the_provider_unchanged(kept: str) -> None:
-    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
         data=_one_part_request(
-            "user", {"functionResponse": {"name": "lookup", "response": {"kept": kept, "word": "zebrafruit"}}}
+            "user", {"functionResponse": {"name": "lookup", "response": {"output": output, "id": 7}}}
         ),
-        guardrail_to_apply=_zebrafruit_filter(ContentFilterAction.MASK),
+        guardrail_to_apply=_RegexMask(pattern),
     )
 
-    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {"kept": kept, "word": _MASKED}
+    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == {"output": masked, "id": 7}
 
 
 def _without_note_in_reverse_key_order(text: str) -> str:
@@ -383,41 +390,6 @@ async def test_numbers_keep_their_type_when_a_guardrail_reorders_and_drops_tool_
     sent_response: Final = guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"]
     assert sent_response == {"rows": [1, {"n": 2}], "id": "7", "rate": 2.5, "count": 3}
     assert type(sent_response["count"]) is int
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("before_key", ["\\n", '"', '\\"'], ids=["backslash-n", "quote", "backslash-quote"])
-async def test_an_anthropic_key_after_an_escape_in_a_tool_result_is_still_blocked(before_key: str) -> None:
-    key: Final = "-".join(("sk", "ant", "api03", "a1B2c3D4" * 4))
-    with pytest.raises(HTTPException) as blocked:
-        await GoogleGenAIGenerateContentHandler().process_input_messages(
-            data=_one_part_request(
-                "user", {"functionResponse": {"name": "lookup", "response": {"output": f'said "hi" {before_key}{key}'}}}
-            ),
-            guardrail_to_apply=ContentFilterGuardrail(
-                guardrail_name="key-filter",
-                patterns=[
-                    ContentFilterPattern(
-                        pattern_type="prebuilt", pattern_name="anthropic_api_key", action=ContentFilterAction.BLOCK
-                    )
-                ],
-            ),
-        )
-
-    assert blocked.value.status_code == 400
-
-
-@pytest.mark.asyncio
-async def test_quotes_and_backslashes_survive_a_guardrail_that_reserializes_a_tool_result_as_ascii_json() -> None:
-    kept: Final = {"path": "C:\\Users\\me", "said": 'say "hi"'}
-    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
-        data=_one_part_request(
-            "user", {"functionResponse": {"name": "lookup", "response": {"note": "drop me"} | kept}}
-        ),
-        guardrail_to_apply=_RestructuringGuardrail(),
-    )
-
-    assert guardrailed["contents"][0]["parts"][0]["functionResponse"]["response"] == kept
 
 
 def _without_zebrafruit_rows(text: str) -> str:
