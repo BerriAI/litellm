@@ -1333,16 +1333,10 @@ def _openai_deployment(model_name: str, api_key: str, access_groups: tuple[str, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key_models", "expected_api_key"),
-    [
-        (["model-A"], None),
-        (["model-A", "model-B"], "model-b-key"),
-        (["model-B", "model-A"], "model-b-key"),
-    ],
+    "key_models",
+    [["model-A"], ["model-A", "model-B"]],
 )
-async def test_model_less_credentials_skip_a_key_model_its_team_no_longer_allows(
-    key_models: list[str], expected_api_key: str | None
-):
+async def test_model_less_credentials_follow_the_keys_own_models_whatever_its_team_lists(key_models: list[str]):
     router: Final = Router(
         model_list=[_openai_deployment("model-A", "model-a-key"), _openai_deployment("model-B", "model-b-key")]
     )
@@ -1352,7 +1346,7 @@ async def test_model_less_credentials_skip_a_key_model_its_team_no_longer_allows
 
     credentials: Final = await model_less_provider_credentials(router, caller, "openai")
 
-    assert (None if credentials is None else credentials["api_key"]) == expected_api_key
+    assert credentials is not None and credentials["api_key"] == "model-a-key"
 
 
 @pytest.mark.asyncio

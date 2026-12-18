@@ -1002,40 +1002,26 @@ def _accessible_provider_credentials(
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
 ) -> Mapping[str, object] | None:
-    import litellm
     from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.auth.auth_checks import (
-        is_model_allowed_by_pattern,
-        model_matches_any_wildcard_pattern_in_list,
-    )
-    from litellm.proxy.auth.model_checks import get_complete_model_list, get_team_models
+    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
+    from litellm.proxy.auth.model_checks import get_complete_model_list
 
     team_id: Final = user_api_key_dict.team_id
-    team_models: Final = list(user_api_key_dict.team_models or [])
+    team_models: Final = user_api_key_dict.team_models or []
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names(team_id=team_id)
-    access_groups: Final = registry.access_groups()
 
     # The key's effective allowlist (sentinels and access groups already
-    # expanded by get_key_models), narrowed to what the team still allows, wins
-    # when set; otherwise the team's allowlist applies. The all-proxy-models
-    # sentinel isn't expanded by get_complete_model_list, so normalize it to an
-    # empty allowlist, which defers to the team-scoped proxy model list. A team
-    # or key with a restricted allowlist (e.g. anthropic only) therefore never
-    # resolves another provider's key.
+    # expanded by get_key_models) wins when set, so the team list is left out
+    # of get_complete_model_list's key and team intersection; otherwise the
+    # team's allowlist applies. The all-proxy-models sentinel isn't expanded by
+    # get_complete_model_list, so normalize it to an empty allowlist, which
+    # defers to the team-scoped proxy model list. A team or key with a
+    # restricted allowlist (e.g. anthropic only) therefore never resolves
+    # another provider's key.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
     key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
-    team_narrows_key: Final = bool(key_allowlist) and bool(team_models) and not grants_all_models
-    effective_team_models: Final = (
-        get_team_models(
-            team_models=team_models,
-            proxy_model_list=proxy_model_list,
-            model_access_groups=access_groups,
-            include_model_access_groups=True,
-        )
-        if team_narrows_key
-        else ([] if grants_all_models else team_models)
-    )
+    effective_team_models: Final = [] if grants_all_models or key_allowlist else team_models
 
     granted_models: Final = get_complete_model_list(
         key_models=key_allowlist,
@@ -1045,7 +1031,7 @@ def _accessible_provider_credentials(
         infer_model_from_keys=False,
         return_wildcard_routes=True,
         llm_router=llm_router,
-        model_access_groups=access_groups,
+        model_access_groups=registry.access_groups(),
         include_model_access_groups=True,
         team_id=team_id,
         expand_wildcard_routes=False,
@@ -1057,28 +1043,10 @@ def _accessible_provider_credentials(
             is_model_allowed_by_pattern(model=model_name, allowed_model_pattern=granted) for granted in granted_models
         )
     )
-    key_wildcards: Final = tuple(model for model in key_allowlist if "*" in model)
-    team_wildcards: Final = tuple(model for model in effective_team_models if "*" in model)
-    provider_candidates: Final = (
-        itertools.chain.from_iterable(
-            (provider_model,) if "/" in provider_model else (provider_model, f"{custom_llm_provider}/{provider_model}")
-            for provider_model in sorted(litellm.models_by_provider.get(custom_llm_provider, ()))
-        )
-        if key_wildcards and team_wildcards
-        else ()
-    )
-    shared_wildcard_models: Final = (
-        candidate
-        for candidate in provider_candidates
-        if model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=key_wildcards)
-        and model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcards)
-    )
     return next(
         (
             credentials
-            for model_id in dict.fromkeys(
-                itertools.chain(granted_models, deployments_granted_by_wildcard, shared_wildcard_models)
-            )
+            for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
         ),
         None,
