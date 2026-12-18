@@ -7,6 +7,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.litellm_core_utils import token_counter
 from litellm.types.llms.openai import AllMessageValues
 
 _MODEL: Final = "gpt-4o"
@@ -108,3 +109,32 @@ def test_projected_cost_still_prices_a_message_whose_image_cannot_be_read(manage
     )
 
     assert projected > text_cost > _CURRENT_COST
+
+
+def test_projected_cost_prices_the_tool_calls_of_a_message_that_also_has_text(manager: litellm.BudgetManager) -> None:
+    question: Final[AllMessageValues] = {"role": "user", "content": "What is the weather in Paris?"}
+    plain: Final[AllMessageValues] = {"role": "assistant", "content": ""}
+    calling: Final[AllMessageValues] = {"role": "assistant", "content": "", "tool_calls": _TOOL_CALLS}
+
+    without_call: Final = manager.projected_cost(model=_MODEL, messages=[question, plain], user="reader")
+    with_call: Final = manager.projected_cost(model=_MODEL, messages=[question, calling], user="reader")
+
+    assert with_call > without_call > _CURRENT_COST
+
+
+def test_projected_cost_prices_a_remote_image_without_downloading_it(
+    manager: litellm.BudgetManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: Final[list[object]] = []
+    monkeypatch.setattr(token_counter, "get_httpx_client", lambda *args, **kwargs: downloads.append(args))
+    text_only: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "text", "text": "Describe the image."}]}
+    ]
+    text_cost: Final = manager.projected_cost(model=_MODEL, messages=text_only, user="reader")
+
+    projected: Final = manager.projected_cost(
+        model=_MODEL, messages=_image_message("https://example.com/image.png"), user="reader"
+    )
+
+    assert projected > text_cost > _CURRENT_COST
+    assert downloads == [], "a projection must not open a connection to the image host"

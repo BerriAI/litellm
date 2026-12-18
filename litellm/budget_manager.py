@@ -23,22 +23,36 @@ from litellm.constants import (
     DAYS_IN_A_YEAR,
     HOURS_IN_A_DAY,
 )
-from litellm.litellm_core_utils.core_helpers import subscript
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, subscript
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import ModelResponse
 
 _BUDGET_SERVER_REPLY: Final = TypeAdapter(object)
 
 
-def _string_content(message: Mapping[str, object]) -> str | None:
-    content: Final[object] = message.get("content")
-    return content if isinstance(content, str) else None
+def _is_plain_text(message: Mapping[str, object]) -> bool:
+    return isinstance(message.get("content"), str) and not (message.get("tool_calls") or message.get("function_call"))
+
+
+def _text(message: Mapping[str, object]) -> str:
+    return str(message.get("content"))
+
+
+def _image_url(block: object) -> object:
+    image: Final = (as_str_mapping(block) or {}).get("image_url")
+    return (as_str_mapping(image) or {"url": image}).get("url")
+
+
+def _has_remote_image(message: Mapping[str, object]) -> bool:
+    urls: Final = map(_image_url, as_object_list(message.get("content")) or ())
+    return any(isinstance(url, str) and url.startswith(("http://", "https://")) for url in urls)
 
 
 def _projected_prompt_tokens(model: str, messages: Sequence[AllMessageValues]) -> int:
-    text: Final = tuple(content for content in map(_string_content, messages) if content is not None)
-    if len(text) == len(messages):
-        return _count_tokens(model, text="".join(text))
+    if all(map(_is_plain_text, messages)):
+        return _count_tokens(model, text="".join(map(_text, messages)))
+    if any(map(_has_remote_image, messages)):
+        return _count_tokens(model, messages=messages, use_default_image_token_count=True)
     try:
         return _count_tokens(model, messages=messages)
     except ValueError:
