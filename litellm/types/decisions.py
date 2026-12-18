@@ -15,7 +15,7 @@ from pydantic import (
     model_validator,
     with_config,
 )
-from typing_extensions import ReadOnly, Required, Self, TypedDict
+from typing_extensions import ReadOnly, Required, Self, TypeAliasType, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
@@ -325,31 +325,27 @@ class BoxAnswer(LiteLLMPydanticObjectBase):
         return {key: value for key, value in serialized.items() if key != "confidence"}
 
 
-def _decision_answer_kind(answer: object) -> str | None:
+def _choice_answer_kind(answer: object) -> str | None:
     if isinstance(answer, MultiChoiceAnswer):
-        return "multiple_choice"
-    if isinstance(answer, NoulAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer):
-        return answer.type
+        return "multiple"
+    if isinstance(answer, ChoiceAnswer):
+        return "single"
     fields: Final = as_str_mapping(answer)
     if fields is None:
         return None
-    kind: Final = fields.get("type")
-    if kind == "choice" and fields.get("multiple") is True:
-        return "multiple_choice"
-    return kind if isinstance(kind, str) else None
+    return "multiple" if fields.get("multiple") is True else "single"
 
+
+SingleOrMultiChoiceAnswer = TypeAliasType(
+    "SingleOrMultiChoiceAnswer",
+    Annotated[
+        Annotated[ChoiceAnswer, Tag("single")] | Annotated[MultiChoiceAnswer, Tag("multiple")],
+        Discriminator(_choice_answer_kind),
+    ],
+)
 
 DecisionAnswer: TypeAlias = Annotated[
-    Annotated[NoulAnswer, Tag("noul")]
-    | Annotated[ChoiceAnswer, Tag("choice")]
-    | Annotated[MultiChoiceAnswer, Tag("multiple_choice")]
-    | Annotated[ScoreAnswer, Tag("score")]
-    | Annotated[BoxAnswer, Tag("box")],
-    Discriminator(
-        _decision_answer_kind,
-        custom_error_type="decision_answer_type",
-        custom_error_message="Input should be a valid dictionary with a type of noul, choice, score or box",
-    ),
+    NoulAnswer | SingleOrMultiChoiceAnswer | ScoreAnswer | BoxAnswer, Field(discriminator="type")
 ]
 
 
@@ -513,7 +509,16 @@ class OpenAIScoreQuestion(LiteLLMPydanticObjectBase):
 class OpenAIBoxQuestion(LiteLLMPydanticObjectBase):
     type: Literal["box"]
     name: Annotated[str | None, Field(description="Echoed in the matching answer")] = None
-    instructions: Annotated[str, Field(description="What to find in the input's image")]
+    instructions: Annotated[
+        str,
+        Field(
+            description=(
+                "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts "
+                "are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question "
+                "can use those names"
+            )
+        ),
+    ]
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

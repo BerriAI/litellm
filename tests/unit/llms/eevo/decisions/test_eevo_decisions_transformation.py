@@ -312,6 +312,26 @@ async def test_an_image_with_characters_outside_base64_is_a_bad_request_that_nev
 
 
 @pytest.mark.asyncio
+async def test_with_drop_params_an_image_with_characters_outside_base64_is_dropped_and_the_rest_reach_eevo(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=({"content_type": "image/png", "base64": "iVBORw0KGgo=\n"}, "data:image/png;base64,iVBO"),
+        api_key="caller-key",
+        drop_params=True,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {"litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBO"}}
+    assert body["state"] == f"{_STATE}\n\nlitellm_image_1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("state", "named_state"),
     (

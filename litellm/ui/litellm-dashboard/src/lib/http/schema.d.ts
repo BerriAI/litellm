@@ -31364,8 +31364,8 @@ export interface components {
              */
             found?: number | null;
             /**
-             * Type
-             * @constant
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
              */
             type: "box";
         } & {
@@ -35960,7 +35960,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -51842,6 +51842,7 @@ export interface components {
             /** Type */
             type: "shell" | string;
         };
+        SingleOrMultiChoiceAnswer: components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"];
         /**
          * Skill
          * @description Represents a skill from the Anthropic Skills API
@@ -66986,7 +66987,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names
                          */
                         instructions: string;
                         /**
@@ -91635,7 +91636,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names
                          */
                         instructions: string;
                         /**

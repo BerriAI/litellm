@@ -1,10 +1,9 @@
+import re
 from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, count, islice, takewhile
 from types import MappingProxyType
 from typing import Final, Literal
-
-from pydantic import ValidationError
 
 from litellm.llms.base_llm.decisions.transformation import image_media_type
 from litellm.types.decisions import (
@@ -19,14 +18,18 @@ from litellm.types.decisions import (
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
-    UnsupportedDecisionsRequest,
 )
 
 IMAGE_ASSET_FORMATS: Final[Mapping[str, Literal["png", "jpg"]]] = MappingProxyType(
     {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg"}
 )
 _URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
+_ASSET_BASE64: Final = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 IMAGE_NAME_PREFIX: Final = "litellm_image_"
+
+
+def fits_an_asset(image: DecisionsImage) -> bool:
+    return not isinstance(image, DecisionsBase64Image) or _ASSET_BASE64.fullmatch(image.base64) is not None
 
 
 def _image_asset(image_url: str) -> DecisionsAsset | None:
@@ -128,15 +131,10 @@ def _state_naming(state: DecisionsJSON, references: Sequence[str]) -> DecisionsJ
     return (*state, named)
 
 
-def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest | UnsupportedDecisionsRequest:
+def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRRequest:
     if not isinstance(request.input, DecisionsIRState):
         return request
-    try:
-        named_images: Final = _named_images(tuple(map(_image_data_url, request.input.images)), request.assets)
-    except ValidationError:
-        return UnsupportedDecisionsRequest(
-            reason="an image in `images` has characters outside the base64 alphabet, such as a line break"
-        )
+    named_images: Final = _named_images(tuple(map(_image_data_url, request.input.images)), request.assets)
     names: Final = tuple(image.name for image in named_images if image is not None)
     if not names:
         return request

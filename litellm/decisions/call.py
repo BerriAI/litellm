@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.decisions.message_assets import fits_an_asset
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
@@ -1011,6 +1012,25 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _checked_image_encoding(call: DecisionsCall) -> DecisionsCall:
+    if not call.provider_config.sends_images_as_assets:
+        return call
+    unfit: Final = sum(1 for image in input_images(call.ir_request.input) if not fits_an_asset(image))
+    if not unfit:
+        return call
+    fitting: Final = with_images_where(call.ir_request.input, fits_an_asset)
+    if _drops_params(call.litellm_params) and not _leaves_no_input(fitting):
+        return replace(call, ir_request=replace(call.ir_request, input=fitting))
+    raise litellm.BadRequestError(
+        message=(
+            f"{call.custom_llm_provider} takes image base64 only in the base64 alphabet, and {unfit} image(s) "
+            "have other characters, such as a line break"
+        ),
+        model=call.requested_model,
+        llm_provider=call.custom_llm_provider,
+    )
+
+
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
     image_count: Final = len(input_images(call.ir_request.input))
@@ -1140,7 +1160,7 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(await _async_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:
@@ -1164,7 +1184,7 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_types(call))
+    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
     inlined: Final = _checked_image_sizes(_checked_image_types(_with_remote_images_inlined(supported)))
     body: Final = _request_body(inlined)
     try:
