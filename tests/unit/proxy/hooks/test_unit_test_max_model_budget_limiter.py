@@ -162,7 +162,7 @@ def test_budget_model_candidates_never_split_a_non_bedrock_dotted_name(model):
     "model",
     ["in", "us", "global", "bedrock/in", "bedrock/converse/ca", "arn:aws:bedrock:ap-south-1:1:inference-profile/in[1m]"],
 )
-def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model):
+def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model: str) -> None:
     for candidate in _budget_model_candidates(model):
         assert candidate in (model, model.split("/")[-1])
 
@@ -179,7 +179,7 @@ def test_a_bare_cross_region_prefix_is_matched_only_as_itself(model):
         ),
     ],
 )
-def test_a_profile_id_budget_governs_its_suffixed_deployments(model, profile_id):
+def test_a_profile_id_budget_governs_its_suffixed_deployments(model: str, profile_id: str) -> None:
     resolved = resolve_model_budget(
         model=model, model_max_budget={profile_id: {"budget_limit": 1.0, "time_period": "1d"}}
     )

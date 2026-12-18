@@ -13601,7 +13601,7 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
     ]
 
 
-def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile():
+def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile() -> None:
     def transform(model: str) -> RequestObject:
         return litellm.AmazonConverseConfig()._transform_request(
             model=model,
