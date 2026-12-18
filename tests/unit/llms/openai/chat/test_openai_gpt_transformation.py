@@ -2014,10 +2014,23 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
             {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
             id="gemini_openai_compatible",
         ),
+        pytest.param(
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_global_openai_compatible",
+        ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_regional_openai_compatible",
+        ),
         pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
+        pytest.param(
+            "https://googleapis.com.gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="google_lookalike_host"
+        ),
     ],
 )
-def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_geminis_openai_compatible_endpoint(
+def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_googles_openai_compatible_endpoints(
     respx_mock: respx.MockRouter, model: str, api_base: str, sent_pdf_part: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
@@ -2034,6 +2047,53 @@ def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_geminis_open
     sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
     assert sent_turn["role"] == "user"
     assert sent_turn["content"][-1] == sent_pdf_part
+
+
+def test_completion_finds_googles_endpoint_through_openai_base_url(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    monkeypatch.setenv("OPENAI_BASE_URL", gemini_base)
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["content"][-1] == {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+
+
+def test_completion_sends_every_inline_file_to_googles_endpoint_as_an_image_url(respx_mock: respx.MockRouter) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    csv_data_url: Final = f"data:text/csv;base64,{base64.b64encode(b'codeword,HERON-4410').decode()}"
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gemini_base,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is the codeword?"},
+                    {"type": "file", "file": {"file_data": csv_data_url, "filename": "codes.csv"}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"] == [
+        {"type": "text", "text": "What is the codeword?"},
+        {"type": "image_url", "image_url": {"url": csv_data_url}},
+    ]
 
 
 class TestToolMessageImageHoisting:

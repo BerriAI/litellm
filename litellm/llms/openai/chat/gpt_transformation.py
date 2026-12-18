@@ -121,12 +121,14 @@ def _pdf_data_url(url: str) -> str:
     return prefetched if prefetched is not None else convert_url_to_base64(url)
 
 
+def _resolved_openai_api_base(api_base: str | None) -> str | None:
+    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+
+
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider != "openai":
         return False
-    resolved_api_base: Final = (
-        api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
-    )
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return True
     hostname: Final = urlparse(resolved_api_base).hostname
@@ -135,11 +137,19 @@ def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: st
     return hostname == "openai.com" or hostname.endswith(".openai.com")
 
 
-GEMINI_OPENAI_COMPATIBLE_HOST: Final = "generativelanguage.googleapis.com"
+GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
+VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
+VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
 
 
-def _targets_gemini_openai_compatible_endpoint(api_base: str | None) -> bool:
-    return api_base is not None and urlparse(api_base).hostname == GEMINI_OPENAI_COMPATIBLE_HOST
+def _targets_google_openai_compatible_endpoint(api_base: str | None) -> bool:
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
+    if not resolved_api_base:
+        return False
+    hostname: Final = urlparse(resolved_api_base).hostname
+    if hostname is None:
+        return False
+    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -842,7 +852,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
         endpoint_messages: Final = (
             list(messages_with_file_parts_as_image_urls(messages))
-            if _targets_gemini_openai_compatible_endpoint(_litellm_params_str(request_litellm_params, "api_base"))
+            if _targets_google_openai_compatible_endpoint(_litellm_params_str(request_litellm_params, "api_base"))
             else messages
         )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
