@@ -1532,6 +1532,41 @@ async def test_a_mid_reply_block_whose_detail_holds_a_datetime_still_ends_with_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_message", "served_message"),
+    [
+        pytest.param({"message": "Keyword banned"}, "Keyword banned", id="with-message"),
+        pytest.param(
+            {},
+            '{"error": {"categories": {"fruit": 0.97}}, "details": {"rule": "no-fruit"}, "findings": [{"span": "kumquat"}]}',
+            id="without-message",
+        ),
+    ],
+)
+async def test_a_mid_reply_block_sends_read_only_mappings_at_any_depth_as_json_objects(
+    error_message: Mapping[str, object], served_message: str
+):
+    served: Final = await _frames_after_a_mid_reply_block(
+        MappingProxyType(
+            {
+                "error": MappingProxyType({**error_message, "categories": MappingProxyType({"fruit": 0.97})}),
+                "details": MappingProxyType({"rule": "no-fruit"}),
+                "findings": (MappingProxyType({"span": "kumquat"}),),
+            }
+        ),
+        _v03_message_result,
+    )
+
+    assert len(served) == 2
+    assert served[1]["error"]["message"] == served_message
+    assert served[1]["error"]["data"] == {
+        "details": {"rule": "no-fruit"},
+        "findings": [{"span": "kumquat"}],
+        "error": {"categories": {"fruit": 0.97}},
+    }
+
+
+@pytest.mark.asyncio
 async def test_task_method_failure_hook_uses_enriched_request_data():
     from litellm.proxy._types import UserAPIKeyAuth
 
