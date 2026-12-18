@@ -45,6 +45,7 @@ _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
 _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
+_LINE_BREAK_BY_UNSPACED: Final = re.compile(f"(?<=[{_UNSPACED_SCRIPTS}])\n|\n(?=[{_UNSPACED_SCRIPTS}])")
 _SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
 _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
 _ALNUM_RUN_OR_MARK: Final = re.compile(r"[^\W_]+|[\W_]")
@@ -141,6 +142,26 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
     return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
+def _mask_copies(piece: str) -> tuple[str, ...]:
+    words: Final = tuple(piece.split())
+    masks: Final = tuple(_INNERMOST_BRACKETED.findall(words[0])) if len(frozenset(words)) == 1 else ()
+    return masks * len(words) if masks and "".join(masks) == words[0] else words
+
+
+def _spread_owners(copies: tuple[str, ...], words: int) -> frozenset[int]:
+    if len(frozenset(copies)) != 1 or not 1 < len(copies) <= words:
+        return frozenset()
+    return frozenset(index * words // len(copies) for index in range(len(copies)))
+
+
+def _spread_masks(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    copies: Final = _mask_copies(_joined(guardrailed))
+    owners: Final = _spread_owners(copies, len(originals))
+    if not owners:
+        return _merged_into_first(originals, guardrailed)
+    return tuple(copies[0] if index in owners else "" for index in range(len(originals)))
+
+
 def _with_added(texts: tuple[str, ...], leading: tuple[str, ...], trailing: tuple[str, ...]) -> tuple[str, ...]:
     if not texts:
         return texts
@@ -173,13 +194,22 @@ def _first_letter(original: str, start: int, end: int) -> int:
     return next((index for index in range(start, end) if original[index].isalnum()), start)
 
 
+def _replaced_pieces(piece: str, first: int, last: int) -> Iterator[tuple[int, str]]:
+    copies: Final = _mask_copies(piece)
+    owners: Final = _spread_owners(copies, last - first + 1)
+    if not owners:
+        return iter(((first, piece),))
+    return ((first + owner, copies[0]) for owner in sorted(owners))
+
+
 def _owned_pieces(
     opcode: tuple[str, int, int, int, int], glued: str, ends: tuple[int, ...], original: str
 ) -> Iterator[tuple[int, str]]:
     tag, glued_start, glued_end, start, end = opcode
     if tag != "equal":
         owner: Final = bisect_right(ends, _first_letter(original, start, end) if end > start else max(start - 1, 0))
-        return iter(((owner, glued[glued_start:glued_end]),))
+        last: Final = bisect_right(ends, end - 1) if end > start else owner
+        return _replaced_pieces(glued[glued_start:glued_end], owner, last)
     return (
         (
             index,
@@ -349,7 +379,7 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     ends: Final = tuple(accumulate(map(len, originals)))
     opcodes: Final = _glued_alignment(glued, original, ends)
     if opcodes is None:
-        return _merged_into_first(originals, guardrailed)
+        return _spread_masks(originals, guardrailed)
     pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends, original) for opcode in opcodes)
     owned: Final = MappingProxyType(
         {index: "".join(piece for _, piece in group) for index, group in groupby(pieces, key=lambda piece: piece[0])}
@@ -1124,6 +1154,14 @@ def _spaced_units(text: str) -> Mapping[str, int]:
     return Counter(f"{_space_before(text[end : unit.start()])}{unit.group()}" for end, unit in zip(ends, units))
 
 
+def _pieces(text: str) -> Mapping[str, int]:
+    return Counter(text.split(" "))
+
+
+def _best_shared(counts: Callable[[str], Mapping[str, int]], text: str, replies: tuple[str, ...]) -> int:
+    return max(_shared(counts(text), counts(reply)) for reply in replies)
+
+
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
     if len(returned_texts) != 1:
         return 0
@@ -1131,13 +1169,15 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     run_overlaps: Final = _overlaps(tuple(map(_runs_and_marks, sent_texts)), _runs_and_marks(returned_texts[0]))
     sent_tokens: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
     token_overlaps: Final = _overlaps(sent_tokens, Counter(returned))
-    replies: Final = (returned_texts[0].replace("\n", " "), *(returned_texts[0],) * (len(sent_texts) - 1))
-    piece_overlaps: Final = tuple(
-        _shared(Counter(text.split(" ")), Counter(reply.split(" "))) for text, reply in zip(sent_texts, replies)
+    readings: Final = (
+        (
+            returned_texts[0].replace("\n", " "),
+            _LINE_BREAK_BY_UNSPACED.sub("", returned_texts[0]).replace("\n", " "),
+        ),
+        *((returned_texts[0],),) * (len(sent_texts) - 1),
     )
-    spacing: Final = tuple(
-        _shared(_spaced_units(text), _spaced_units(reply)) for text, reply in zip(sent_texts, replies)
-    )
+    piece_overlaps: Final = tuple(_best_shared(_pieces, text, replies) for text, replies in zip(sent_texts, readings))
+    spacing: Final = tuple(_best_shared(_spaced_units, text, replies) for text, replies in zip(sent_texts, readings))
     best: Final = max(
         range(len(sent_texts)),
         key=lambda index: (run_overlaps[index], spacing[index], token_overlaps[index], piece_overlaps[index]),

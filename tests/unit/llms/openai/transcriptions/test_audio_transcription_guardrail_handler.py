@@ -3507,10 +3507,26 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
-    async def test_a_reply_that_masks_a_name_on_each_side_of_a_caption_break_keeps_each_mask_in_its_caption(self):
-        captions: Final = (" We met Dana Whitfield.", " Marcus Bell agreed.")
+    @pytest.mark.parametrize(
+        ("text", "captions", "reply"),
+        [
+            (
+                "We met Dana Whitfield. Marcus Bell agreed.",
+                (" We met Dana Whitfield.", " Marcus Bell agreed."),
+                " We met [PERSON].\n [PERSON] agreed.",
+            ),
+            (
+                "Dana Whitfield Dana Whitfield Marcus Bell Thank you both",
+                (" Dana Whitfield", " Dana Whitfield", " Marcus Bell", " Thank you both"),
+                " [PERSON]\n [PERSON]\n [PERSON]\n Thank you both",
+            ),
+        ],
+    )
+    async def test_a_reply_that_masks_a_name_on_each_side_of_a_caption_break_keeps_each_mask_in_its_caption(
+        self, text: str, captions: tuple[str, ...], reply: str
+    ):
         response: Final = TranscriptionResponse(
-            text="We met Dana Whitfield. Marcus Bell agreed.",
+            text=text,
             segments=[
                 {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
                 for index, caption in enumerate(captions)
@@ -3518,16 +3534,25 @@ class TestPIIMaskingScenario:
         )
 
         result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
-            response, self._only_reply(" We met [PERSON].\n [PERSON] agreed.")
+            response, self._only_reply(reply)
         )
 
-        assert [segment["text"] for segment in result.segments] == [" We met [PERSON].", " [PERSON] agreed."]
+        assert [segment["text"] for segment in result.segments] == reply.split("\n")
 
     @pytest.mark.asyncio
-    async def test_a_text_reply_that_puts_each_sentence_on_its_own_line_keeps_those_lines_in_the_text(self):
-        captions: Final = ("The code is AB12CD34 and my pin is 4417.", "Tell Dana.")
+    @pytest.mark.parametrize(
+        ("reply", "mask"),
+        [
+            ("We Met [Person] [Person] Agreed [Person] Agreed [Person] Left Early", "[Person]"),
+            ("We Met [PERSON][PERSON] Agreed [PERSON] Agreed [PERSON] Left Early", "[PERSON]"),
+        ],
+    )
+    async def test_a_one_line_reply_that_drops_the_stops_keeps_each_name_mask_in_its_caption(
+        self, reply: str, mask: str
+    ):
+        captions: Final = (" We met Dana Whitfield.", " Marcus Bell agreed.", " Marcus Bell agreed.", " John Smith left early.")
         response: Final = TranscriptionResponse(
-            text="The code is AB12CD34 and my pin is 4417. Tell Dana.",
+            text="".join(captions).strip(),
             segments=[
                 {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
                 for index, caption in enumerate(captions)
@@ -3535,14 +3560,80 @@ class TestPIIMaskingScenario:
         )
 
         result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
-            response, self._only_reply("The code is AB12CD34 and my pin is 4417.\nTell [PERSON].")
+            response, self._only_reply(reply)
         )
 
-        assert result.text == "The code is AB12CD34 and my pin is 4417.\nTell [PERSON]."
         assert [segment["text"] for segment in result.segments] == [
-            "The code is AB12CD34 and my pin is 4417.",
-            "Tell [PERSON].",
+            f" We Met {mask}",
+            f" {mask} Agreed",
+            f" {mask} Agreed",
+            f" {mask} Left Early",
         ]
+
+    @pytest.mark.asyncio
+    async def test_two_names_masked_side_by_side_in_a_word_list_keep_a_mask_on_each_name(self):
+        spoken: Final = ("the", "first", "speaker", "is", "dana", "whitfield", "marcus", "bell", "will", "follow", "her")
+        response: Final = TranscriptionResponse(
+            text=" ".join(spoken),
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply("the first speaker is [PERSON] [PERSON] will follow her")
+        )
+
+        assert [word["word"] for word in result.words] == [
+            "the",
+            "first",
+            "speaker",
+            "is",
+            "[PERSON]",
+            "",
+            "[PERSON]",
+            "",
+            "will",
+            "follow",
+            "her",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "captions", "reply"),
+        [
+            (
+                "The code is AB12CD34 and my pin is 4417. Tell Dana.",
+                ("The code is AB12CD34 and my pin is 4417.", "Tell Dana."),
+                "The code is AB12CD34 and my pin is 4417.\nTell [PERSON].",
+            ),
+            (
+                "我昨天见到了约翰。他说项目没问题。王明也同意。",
+                ("我昨天见到了约翰。", "他说项目没问题。", "王明也同意。"),
+                "我昨天见到了[PERSON]。\n他说项目没问题。\n[PERSON]也同意。",
+            ),
+            (
+                "我昨天见到了约翰。 他说项目没问题。 王明也同意。",
+                ("我昨天见到了约翰。", "他说项目没问题。", "王明也同意。"),
+                "我昨天见到了[PERSON]。\n他说项目没问题。\n[PERSON]也同意。",
+            ),
+        ],
+    )
+    async def test_a_text_reply_that_puts_each_sentence_on_its_own_line_keeps_those_lines_in_the_text(
+        self, text: str, captions: tuple[str, ...], reply: str
+    ):
+        response: Final = TranscriptionResponse(
+            text=text,
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(reply)
+        )
+
+        assert result.text == reply
+        assert [segment["text"] for segment in result.segments] == reply.split("\n")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
