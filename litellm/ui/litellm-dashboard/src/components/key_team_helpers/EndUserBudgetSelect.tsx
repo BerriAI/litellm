@@ -41,7 +41,7 @@ export const EndUserBudgetSelect: React.FC<EndUserBudgetSelectProps> = ({
   const { data: budgets } = useBudgetOptions(accessToken, canEdit);
   const visibleBudgets = excludeWindowBudgets
     ? (budgets ?? []).filter((budget) => !budget.budget_limits?.length)
-    : (budgets ?? []);
+    : budgets ?? [];
   const options: SearchSelectOption[] = visibleBudgets.map((budget) => ({
     label: budget.budget_id,
     value: budget.budget_id,

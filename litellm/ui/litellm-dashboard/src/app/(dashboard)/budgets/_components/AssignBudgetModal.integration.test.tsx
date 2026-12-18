@@ -150,9 +150,7 @@ describe("AssignBudgetModal", () => {
   it("excludes window budgets from the budget dropdown", async () => {
     const user = userEvent.setup();
 
-    renderWithProviders(
-      <AssignBudgetModal isModalVisible setIsModalVisible={vi.fn()} accessToken="test-token" />,
-    );
+    renderWithProviders(<AssignBudgetModal isModalVisible setIsModalVisible={vi.fn()} accessToken="test-token" />);
 
     await user.click(screen.getByLabelText("Budget"));
     expect(await screen.findByText("cap-1")).toBeInTheDocument();
