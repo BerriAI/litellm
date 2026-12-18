@@ -8633,6 +8633,16 @@ def _cached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
+@VersionCached
+def _cached_model_info_with_batch_rates(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> ModelInfo | FailedLookup[ModelInfo]:
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
+    built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
+    return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
+
+
 def get_model_info(
     model: str,
     custom_llm_provider: str | None = None,
@@ -8714,10 +8724,14 @@ def get_model_info(
             "supported_openai_params": ["temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"]
         }
     """
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
     if api_key is not None:
         built: Final = _build_model_info(model, custom_llm_provider, api_base, api_key)
-        return built.value if isinstance(built, FailedLookup) else built
-    return get_model_info_for_call(model, custom_llm_provider, api_base, None)
+        return with_batch_rates(built.value if isinstance(built, FailedLookup) else built)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_model_info_with_batch_rates(model, custom_llm_provider)
+    return _cached_model_info_with_batch_rates(model, custom_llm_provider, api_base)
 
 
 def get_model_info_for_call(
@@ -8728,7 +8742,12 @@ def get_model_info_for_call(
     return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
-get_model_info.cache_clear = _cached_get_model_info.cache_clear
+def _clear_model_info_caches() -> None:
+    _cached_get_model_info.cache_clear()
+    _cached_model_info_with_batch_rates.cache_clear()
+
+
+get_model_info.cache_clear = _clear_model_info_caches
 get_model_info.cache_info = _cached_get_model_info.cache_info
 
 

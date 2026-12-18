@@ -1,0 +1,77 @@
+"""The batch rates of a row that sets none of its own, as fields of the row"""
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final, NamedTuple
+
+from litellm.cost.shared.rate_keys import get_cost_per_unit
+from litellm.types.utils import ModelInfo
+
+BATCH_DISCOUNT: Final = 0.5
+_SUFFIX: Final = "_batches"
+_INPUT: Final = "input_cost_per_token"
+_OUTPUT: Final = "output_cost_per_token"
+_CACHE_READ: Final = "cache_read_input_token_cost"
+_CACHE_WRITE: Final = "cache_creation_input_token_cost"
+_AUDIO_INPUT: Final = "input_cost_per_audio_token"
+_CACHED_MODALITIES: Final = ("cache_read_input_audio_token_cost", "cache_read_input_image_token_cost")
+_OUTPUT_IMAGE: Final = "output_cost_per_image_token"
+
+
+class DerivedRate(NamedTuple):
+    rate: float
+    discounted_field: str
+
+
+def _rate(row: Mapping[str, object], field: str) -> float | None:
+    return get_cost_per_unit(row, field, None)  # pyright: ignore[reportArgumentType]  # reads a row by key
+
+
+def _discounted(row: Mapping[str, object], fields: tuple[str, ...]) -> Mapping[str, DerivedRate]:
+    return {
+        f"{field}{_SUFFIX}": DerivedRate(rate * BATCH_DISCOUNT, field)
+        for field in fields
+        if row.get(f"{field}{_SUFFIX}") is None and (rate := _rate(row, field)) is not None
+    }
+
+
+def _audio_tiers(row: Mapping[str, object]) -> tuple[str, ...]:
+    if row.get(f"{_AUDIO_INPUT}{_SUFFIX}") is not None:
+        return ()
+    return tuple(field for field in row if field.startswith(f"{_AUDIO_INPUT}_above_") and field.endswith("_tokens"))
+
+
+def _input_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
+    if row.get(f"{_INPUT}{_SUFFIX}") is not None:
+        return _discounted(row, (_AUDIO_INPUT, *_audio_tiers(row)))
+    input_rate: Final = _rate(row, _INPUT)
+    if input_rate is None:
+        return {}
+    batch_input: Final = DerivedRate(input_rate * BATCH_DISCOUNT, _INPUT)
+    return {
+        **(
+            {f"{_AUDIO_INPUT}{_SUFFIX}": batch_input}
+            if _rate(row, _AUDIO_INPUT) is not None and row.get(f"{_AUDIO_INPUT}{_SUFFIX}") is None
+            else {}
+        ),
+        **(
+            {f"{_CACHE_READ}{_SUFFIX}": DerivedRate(0.0, _CACHE_READ)}
+            if _rate(row, _CACHE_READ) is None and row.get(f"{_CACHE_READ}{_SUFFIX}") is None
+            else {}
+        ),
+        **_discounted(row, (_INPUT, _CACHE_READ, _CACHE_WRITE, *_CACHED_MODALITIES)),
+    }
+
+
+def derived_batch_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
+    """Each batch rate ``row`` leaves unset and a batch on it bills, with the standard field it is discounted from.
+    A row with no batch input rate bills every input token kind at the discount, audio at the text rate and a cache
+    read it has no rate for at zero. A row with one keeps its standard cache rates and discounts only audio"""
+    return MappingProxyType({**_input_rates(row), **_discounted(row, (_OUTPUT, _OUTPUT_IMAGE))})
+
+
+def with_batch_rates(model_info: ModelInfo) -> ModelInfo:
+    derived: Final = derived_batch_rates(model_info)
+    if not derived:
+        return model_info
+    return {**model_info, **{field: rate.rate for field, rate in derived.items()}}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
