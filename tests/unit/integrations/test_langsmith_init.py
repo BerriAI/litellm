@@ -24,11 +24,7 @@ def reset_redact_flag():
 
 
 class TestLangsmithLoggerInit:
-    """Test cases for LangSmith logger initialization, particularly sampling rate handling.
-
-    These tests verify that the sampling_rate attribute is set during initialization.
-    Note: The current implementation has some edge cases in the sampling rate logic.
-    """
+    """Sampling rate comes from the constructor when set, otherwise a float env var, otherwise 1.0."""
 
     @patch.dict(os.environ, {"LANGSMITH_SAMPLING_RATE": "1"}, clear=False)
     def test_langsmith_sampling_rate_parameter_respected_with_valid_env(self):
@@ -44,18 +40,25 @@ class TestLangsmithLoggerInit:
             logger.sampling_rate == sampling_rate
         ), f"Expected sampling_rate to be {sampling_rate}, got {logger.sampling_rate}"
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_langsmith_sampling_rate_parameter_respected_without_env(self):
+        logger = LangsmithLogger(
+            langsmith_api_key="test-key",
+            langsmith_project="test-project",
+            langsmith_sampling_rate=0.25,
+        )
+
+        assert logger.sampling_rate == 0.25
+
     @patch.dict(os.environ, {"LANGSMITH_SAMPLING_RATE": "1"}, clear=False)
-    def test_langsmith_sampling_rate_zero_parameter_falls_back_to_env(self):
-        """Test that 0.0 parameter falls back to env var due to falsy value."""
+    def test_langsmith_sampling_rate_zero_parameter_overrides_env(self):
         logger = LangsmithLogger(
             langsmith_api_key="test-key",
             langsmith_project="test-project",
             langsmith_sampling_rate=0.0,
         )
 
-        assert (
-            logger.sampling_rate == 1.0
-        ), f"Expected sampling_rate to fall back to 1.0 from env, got {logger.sampling_rate}"
+        assert logger.sampling_rate == 0.0
 
     @patch.dict(os.environ, {"LANGSMITH_SAMPLING_RATE": "1"}, clear=False)
     def test_langsmith_sampling_rate_from_integer_env_var(self):
@@ -68,16 +71,28 @@ class TestLangsmithLoggerInit:
             logger.sampling_rate == 1.0
         ), f"Expected sampling_rate to be 1.0 from env var, got {logger.sampling_rate}"
 
-    @patch.dict(os.environ, {"LANGSMITH_SAMPLING_RATE": "0.8"}, clear=False)
-    def test_langsmith_sampling_rate_decimal_env_var_ignored(self):
-        """Test that decimal environment variables are ignored due to isdigit() check."""
-        logger = LangsmithLogger(
-            langsmith_api_key="test-key", langsmith_project="test-project"
-        )
+    @pytest.mark.parametrize(
+        ("env_value", "expected"),
+        [("0.25", 0.25), (" 0.8 ", 0.8), ("0.0", 0.0), ("0", 0.0)],
+    )
+    def test_langsmith_sampling_rate_fractional_env_var_respected(self, monkeypatch, env_value, expected):
+        monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", env_value)
 
-        assert (
-            logger.sampling_rate == 1.0
-        ), f"Expected sampling_rate to default to 1.0 (decimal env ignored), got {logger.sampling_rate}"
+        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+
+        assert logger.sampling_rate == expected
+
+    @pytest.mark.asyncio
+    async def test_langsmith_fractional_env_sampling_rate_skips_unsampled_requests(self, monkeypatch):
+        monkeypatch.setenv("LANGSMITH_SAMPLING_RATE", "0.25")
+        logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+        logger._prepare_log_data = MagicMock(return_value={"id": "run"})
+
+        with patch("litellm.integrations.langsmith.random.random", side_effect=[0.9, 0.1]):
+            await logger.async_log_success_event({}, None, None, None)
+            await logger.async_log_success_event({}, None, None, None)
+
+        assert len(logger.log_queue) == 1
 
     @patch.dict(os.environ, {}, clear=True)
     def test_langsmith_sampling_rate_default_value(self):
