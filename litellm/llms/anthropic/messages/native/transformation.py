@@ -9,10 +9,11 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.anthropic_beta_gated_fields import (
+    FALLBACKS,
     log_beta_gated_strips,
+    strip_beta_gated_fallbacks,
     strip_beta_gated_native_request,
     strip_beta_gated_system_messages,
-    unstripped_native_request,
 )
 from litellm.anthropic_beta_headers_manager import (
     get_unsupported_headers,
@@ -932,7 +933,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 supports_per_turn_effort=supports_per_turn_effort(model, self._resolved_provider, litellm_params),
             )
             if self.strips_beta_gated_fields_from_final_headers()
-            else unstripped_native_request(anthropic_messages_optional_request_params, messages)  # pyright: ignore[reportUnknownArgumentType]  # the base signature types these as bare dicts
+            else strip_beta_gated_fallbacks(
+                headers,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+                anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+                messages,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare list
+                drop_params=getattr(litellm_params, "drop_params", None),
+            )
         )
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
         base_model: Final = getattr(litellm_params, "base_model", None)
@@ -954,7 +960,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             **{  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 name: value
                 for name, value in anthropic_messages_optional_request_params.items()  # pyright: ignore[reportUnknownVariableType]  # the base signature types this as a bare dict
-                if name not in dropped_sampling_params
+                if name not in dropped_sampling_params and not (gated.fallbacks_stripped and name == FALLBACKS)
             },
         )
         request: Final = (

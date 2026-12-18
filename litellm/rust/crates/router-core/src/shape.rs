@@ -4,6 +4,8 @@ use crate::host::Attempt;
 pub struct AttemptShape {
     pub fallback_model_group: Option<String>,
     pub is_fallback: bool,
+    pub is_default_fallback: bool,
+    pub is_rerouted: bool,
     pub drops_mock_timeout: bool,
 }
 
@@ -13,6 +15,8 @@ impl AttemptShape {
         Self {
             fallback_model_group: (attempt.fallback_level > 0).then(|| attempt.name.clone()),
             is_fallback,
+            is_default_fallback: attempt.defaulted,
+            is_rerouted: attempt.routed.is_some(),
             drops_mock_timeout: is_fallback
                 && !attempt.deployment.raw_params.contains_key("mock_timeout"),
         }
@@ -48,6 +52,7 @@ mod tests {
             deployment: deployment(json!({"model": "openai/gpt-4o"})),
             name: "backup".to_owned(),
             model_group: "backup".to_owned(),
+            defaulted: false,
             routed: None,
             target_order: None,
             candidate_ids: vec!["d1".to_owned()],

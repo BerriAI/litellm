@@ -35,6 +35,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_gated_fields import FALLBACKS, server_side_fallbacks
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -246,16 +247,20 @@ def _without_unthought_edits(
 
 def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     dropped: Final = handler.additional_drop_paths(request)
+    anthropic_fallbacks: Final = None if FALLBACKS in dropped else server_side_fallbacks(request)
     params: Final = _anthropic_metadata(
         _without_unthought_edits(
-            known_params(
-                _BODY_FIELDS.difference(
-                    dropped,
-                    _dropped_thread(request),
-                    () if _diagnostics_provider(request) is None else ("diagnostics",),
+            {
+                **known_params(
+                    _BODY_FIELDS.difference(
+                        dropped,
+                        _dropped_thread(request),
+                        () if _diagnostics_provider(request) is None else ("diagnostics",),
+                    ),
+                    request,
                 ),
-                request,
-            ),
+                **({FALLBACKS: anthropic_fallbacks} if anthropic_fallbacks is not None else {}),
+            },
             request,
             dropped,
         )

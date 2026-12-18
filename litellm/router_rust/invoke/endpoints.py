@@ -25,6 +25,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
+from litellm.anthropic_beta_gated_fields import split_server_side_fallbacks, without_server_side_fallbacks
 from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -1021,6 +1022,7 @@ def attempt_call(
     group: str,
     requested: str,
     fallback_model_group: str | None = None,
+    other_group: bool = False,
     authenticated: Mapping[str, object] | None = None,
 ) -> AttemptCall:
     """``authenticated`` is the request before a fallback's own params went over it, the only place the
@@ -1036,6 +1038,7 @@ def attempt_call(
         group=group,
         requested=requested,
         fallback_model_group=fallback_model_group,
+        other_group=other_group,
     )
     return dataclasses.replace(call, ignored_cache_controls=ignored) if ignored else call
 
@@ -1049,11 +1052,12 @@ def _attempt_call(
     group: str,
     requested: str,
     fallback_model_group: str | None = None,
+    other_group: bool = False,
 ) -> AttemptCall:
     """The host call for one attempt of ``plan`` against ``deployment``: the request (as the attempt
     helper receives it), shaped for the deployment and merged with its litellm params."""
     shaping: Final = core.shaping
-    kwargs: Final = without(request, *ROUTING_KEYS)
+    kwargs: Final = without(without_server_side_fallbacks(request) if other_group else request, *ROUTING_KEYS)
     named: Final = {name: kwargs.pop(name) for name in plan.named if name in kwargs}
     data: Final = _deployment_params(plan, deployment)
     model_name: Final = str(data.get("model"))
@@ -1649,7 +1653,12 @@ def _generic_silent_snapshot(
         for name, value in supplied_headers.items()
         if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
     }
-    request: Final = without(kwargs, *_GENERIC_MIRROR_PRIMARY_ONLY, *_GENERIC_MIRROR_UPSTREAM_OVERRIDES, "extra_body")
+    request: Final = without(
+        without_server_side_fallbacks(kwargs),
+        *_GENERIC_MIRROR_PRIMARY_ONLY,
+        *_GENERIC_MIRROR_UPSTREAM_OVERRIDES,
+        "extra_body",
+    )
     body: Final = without(extra_body, "stream") if extra_body else {}
     copied: Final = as_dict(
         independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
@@ -2198,12 +2207,13 @@ class RustEndpoints:
         """`_ageneric_api_call_with_fallbacks`."""
         if "model" not in kwargs:
             raise _missing_model()
+        request: Final = split_server_side_fallbacks(kwargs) if plan.host_op == "anthropic_messages" else kwargs
 
         async def passthrough_call(prepared: Mapping[str, object], name: str) -> object:
             sent: Final = without(prepared, *ROUTING_KEYS)
             return await self._direct(plan.host_op, {"model": name, **sent})
 
-        return await self._core.drive(plan, kwargs, passthrough=passthrough_call if passthrough else None)
+        return await self._core.drive(plan, request, passthrough=passthrough_call if passthrough else None)
 
     def _sync_factory(self, name: str, plan: Plan) -> Callable[..., object]:
         is_vector_store: Final = name.startswith("vector_store_")

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Final, cast, get_type_hints
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_gated_fields import FALLBACKS, server_side_fallbacks
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
@@ -483,7 +484,11 @@ class AnthropicMessagesRequestUtils:
             AnthropicMessagesRequestOptionalParams instance with only the valid parameters
         """
         valid_keys: Final = anthropic_messages_optional_param_keys().difference(additional_drop_params)
-        filtered_params: Final = {k: v for k, v in params.items() if k in valid_keys and v is not None}
+        anthropic_fallbacks: Final = None if FALLBACKS in additional_drop_params else server_side_fallbacks(params)
+        filtered_params: Final = {
+            **{k: v for k, v in params.items() if k in valid_keys and v is not None},
+            **({FALLBACKS: anthropic_fallbacks} if anthropic_fallbacks is not None else {}),
+        }
         if model is not None:
             from litellm.llms.anthropic.chat.transformation import AnthropicConfig
             from litellm.llms.anthropic.common_utils import (

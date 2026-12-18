@@ -33,6 +33,7 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm._uuid import uuid
+from litellm.anthropic_beta_gated_fields import SERVER_SIDE_FALLBACKS
 from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
@@ -3589,13 +3590,16 @@ def refresh_proxy_server_request_body_snapshot(
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
+                SERVER_SIDE_FALLBACKS,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
         | _CALLBACK_CREDENTIAL_KEYS
     )
+    anthropic_fallbacks: Final = data.get(SERVER_SIDE_FALLBACKS)
     body: Final = {
-        k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
+        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **({"fallbacks": anthropic_fallbacks} if anthropic_fallbacks is not None else {}),
     }
     proxy_server_request["body"] = body
     if guardrails_applied and isinstance(logging_obj, Logging):

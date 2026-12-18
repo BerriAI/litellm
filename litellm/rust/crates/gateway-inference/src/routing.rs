@@ -650,6 +650,7 @@ mod tests {
             deployment: Arc::new(Deployment::from_spec(spec).unwrap()),
             name: "primary".to_owned(),
             model_group: "primary".to_owned(),
+            defaulted: false,
             routed: None,
             target_order: None,
             candidate_ids: vec!["d1".to_owned()],
