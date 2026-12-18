@@ -1089,6 +1089,19 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
     assert metadata.token_url == expected + "/token"
 
 
+@pytest.fixture
+def inline_endpoint_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake clock advances independently of worker threads. Run validation against the mocked DNS inline."""
+    from litellm.litellm_core_utils.url_utils import validate_outbound_url
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    async def validate(url: str) -> tuple[str, ...]:
+        return validate_outbound_url(url)
+
+    monkeypatch.setattr(mcp_server_manager, "validate_discovered_oauth_endpoint", validate)
+
+
+@pytest.mark.usefixtures("inline_endpoint_validation")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usable_issuer", ["first", "second"])
 @pytest.mark.parametrize("failure", ["slow", "malformed"])
@@ -1160,6 +1173,7 @@ async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
     )
 
 
+@pytest.mark.usefixtures("inline_endpoint_validation")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("issuer_count", "resource_delay"), [(1, 9.64), (2, 9.64), (2, 9.95)])
 async def test_dashboard_issuer_discovery_has_its_own_budget_after_slow_resource_metadata(
