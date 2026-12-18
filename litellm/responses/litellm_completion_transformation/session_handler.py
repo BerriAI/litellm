@@ -48,6 +48,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     instruction_items,
     response_holds_compaction_block,
 )
+from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -78,23 +79,36 @@ class _CarriesArguments(Protocol):
     arguments: object
 
 
-def _normalize_redacted_function_arguments(tool_call: object) -> None:
+def _replayable_arguments(arguments: object, name: object, custom_tool_names: frozenset[str]) -> object:
+    if arguments in ("", None) and name in custom_tool_names:
+        return json.dumps({"content": ""})
+    if arguments in (REDACTED_BY_LITELLM, "", None):
+        return REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    return arguments
+
+
+def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names: frozenset[str]) -> None:
     function: Final = attribute_or_none(tool_call, "function")
     if function is None:
         return
     carrier: Final = require_attributes(function, _CarriesArguments, "arguments")
-    if carrier.arguments in (REDACTED_BY_LITELLM, "", None):
-        carrier.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    carrier.arguments = _replayable_arguments(carrier.arguments, attribute_or_none(function, "name"), custom_tool_names)
 
 
-def _normalize_redacted_tool_call_arguments(message: Message) -> None:
+def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
     """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
-    empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it."""
+    empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it, or to an empty
+    content wrapper for a custom tool, whose bridged schema requires ``content``."""
     for tool_call in message.tool_calls or []:
-        _normalize_redacted_function_arguments(tool_call)
+        _normalize_redacted_function_arguments(tool_call, custom_tool_names)
     function_call: Final = message.function_call
     if function_call is not None and function_call.arguments in (REDACTED_BY_LITELLM, "", None):
         function_call.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+
+
+def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | None) -> frozenset[str]:
+    tools: Final = None if proxy_server_request is None else as_object_list(proxy_server_request.get("tools"))
+    return frozenset(extract_custom_tool_names(tools))
 
 
 _MCP_TOOL_CALL_TYPES: Final = frozenset((CallTypes.list_mcp_tools.value, CallTypes.call_mcp_tool.value))
@@ -906,6 +920,7 @@ class ResponsesSessionHandler:
             declared_tool_names,
             item_cache_control,
             tool_call_provider_fields,
+            _custom_tool_names_declared_in(proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -947,6 +962,7 @@ class ResponsesSessionHandler:
         declared_tool_names: frozenset[str],
         item_cache_control: bool,
         tool_call_provider_fields: bool,
+        custom_tool_names: frozenset[str] = frozenset(),
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -979,7 +995,7 @@ class ResponsesSessionHandler:
             choice.message for choice in model_response.choices if hasattr(choice, "message")
         )
         for message in chat_completion_messages:
-            _normalize_redacted_tool_call_arguments(message)
+            _normalize_redacted_tool_call_arguments(message, custom_tool_names)
         return chat_completion_messages
 
     @staticmethod

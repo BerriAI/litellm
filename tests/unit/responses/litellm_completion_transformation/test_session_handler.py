@@ -793,6 +793,54 @@ def test_stored_tool_call_without_arguments_is_replayed_as_an_empty_json_object(
     assert json.loads(message.tool_calls[0].function.arguments) == {}
 
 
+def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrapper():
+    """The bridged schema of a custom tool requires content, and the cached copy of the same call carries it."""
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_patch",
+                                    "type": "function",
+                                    "function": {"name": "apply_patch", "arguments": ""},
+                                },
+                                {
+                                    "id": "call_list",
+                                    "type": "function",
+                                    "function": {"name": "list_files", "arguments": ""},
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={
+            "input": "patch it",
+            "tools": [
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "function", "name": "list_files", "parameters": {"type": "object", "properties": {}}},
+            ],
+        },
+        chat_completion_message_history=history,
+    )
+
+    replayed: Final = {
+        tool_call.function.name: json.loads(tool_call.function.arguments) for tool_call in history[-1].tool_calls
+    }
+    assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel
