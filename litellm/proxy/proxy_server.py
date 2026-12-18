@@ -14190,6 +14190,19 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
 PLAIN_TEXT_TRANSCRIPTION_FORMATS: Final = frozenset({"text", "srt", "vtt"})
 
 
+def _transcription_failure_headers(
+    litellm_call_id: str | None, data: Mapping[str, object]
+) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
+    logging_obj: Final = data.get("litellm_logging_obj")
+    model_id: Final = ProxyBaseLLMRequestProcessing(data=dict(data)).maybe_get_model_id(
+        logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+    )
+    call_id_headers: Final = litellm_call_id_headers(litellm_call_id)
+    if not isinstance(model_id, str) or not model_id:
+        return call_id_headers
+    return {**(call_id_headers or {}), "x-litellm-model-id": model_id}
+
+
 @router.post(
     "/v1/audio/transcriptions",
     dependencies=[Depends(user_api_key_auth)],
@@ -14386,18 +14399,19 @@ async def audio_transcriptions(
             dispatched_call_type=CallTypes.atranscription.value,
         )
         log_llm_api_exception(e, litellm_call_id)
+        failure_headers: Final = _transcription_failure_headers(litellm_call_id, data)
         if isinstance(e, HTTPException):
             raise route_failure_proxy_exception(
                 e,
                 str(attribute_of(e, "message", e.detail)),
                 status.HTTP_400_BAD_REQUEST,
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=failure_headers,
             )
         raise route_failure_proxy_exception(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=failure_headers,
             openai_code=getattr(e, "code", None),
         )
 

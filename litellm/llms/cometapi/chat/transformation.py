@@ -6,13 +6,16 @@ Documentation: [CometAPI Documentation Link]
 """
 
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
 
+import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
@@ -147,6 +150,16 @@ class CometAPIConfig(OpenAIGPTConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key or litellm.cometapi_key or get_secret_str("COMETAPI_KEY") or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("COMETAPI_API_BASE")
+            or "https://api.cometapi.com/v1",
         )
 
 

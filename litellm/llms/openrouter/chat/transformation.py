@@ -7,16 +7,19 @@ Docs: https://openrouter.ai/docs/parameters
 """
 
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.llms.openrouter import OpenRouterErrorMessage
 from litellm.types.utils import ModelResponse, ModelResponseStream
@@ -296,6 +299,28 @@ class OpenrouterConfig(OpenAIGPTConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("OPENROUTER_API_BASE")
+            or "https://openrouter.ai/api/v1",
+            api_key=target.api_key
+            or litellm.api_key
+            or litellm.openrouter_key
+            or get_secret_str("OPENROUTER_API_KEY")
+            or get_secret_str("OR_API_KEY"),
+            headers={
+                "HTTP-Referer": get_secret_str("OR_SITE_URL") or "https://litellm.ai",
+                "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
+                **(target.headers or litellm.headers or {}),
+            },
+            optional_params=with_class_defaults(
+                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+            ),
         )
 
 
