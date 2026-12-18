@@ -727,6 +727,26 @@ def _model_original_detail_image_tokens(data: str, models: Sequence[str]) -> int
     )
 
 
+def _patch_image_tokens(
+    dimensions: tuple[int, int] | None, max_dimension: int, patch_budget: int | None, multiplier: float
+) -> int:
+    patches: Final = (
+        min(math.ceil(max_dimension / 32) ** 2, patch_budget if patch_budget is not None else _MAX_IMAGE_PATCHES)
+        if dimensions is None
+        else _image_patch_count(*dimensions, max_dimension, patch_budget)
+    )
+    return math.ceil(patches * multiplier)
+
+
+def _original_detail_only_policies(models: Sequence[str], detail: str) -> tuple[tuple[int, int | None, float], ...]:
+    if detail != "original":
+        return ()
+    policies: Final = (
+        _ORIGINAL_DETAIL_ONLY_IMAGE_POLICIES.get(_canonical_openai_image_model(model) or "") for model in models
+    )
+    return tuple(policy for policy in policies if policy is not None)
+
+
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
@@ -755,13 +775,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     limits: Final = _patch_image_limits(family, detail)
     if limits is None or multiplier is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
-    max_dimension, patch_budget = limits
-    patches: Final = (
-        min(math.ceil(max_dimension / 32) ** 2, patch_budget if patch_budget is not None else _MAX_IMAGE_PATCHES)
-        if dimensions is None
-        else _image_patch_count(*dimensions, max_dimension, patch_budget)
-    )
-    return math.ceil(patches * multiplier)
+    return _patch_image_tokens(dimensions, *limits, multiplier)
 
 
 def estimate_image_tokens(
@@ -775,11 +789,17 @@ def estimate_image_tokens(
     families: Final = tuple(
         dict.fromkeys(_image_model_family(candidate) or fallback_family for candidate in models or ("",))
     )
-    if all(family is None for family in families):
+    original_only: Final = _original_detail_only_policies(models, detail)
+    if not original_only and all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
     inline: Final = data.startswith("data:")
-    return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
+    return max(
+        (
+            *(_patch_image_tokens(dimensions, *policy) for policy in original_only),
+            *(_image_policy_tokens(family, dimensions, detail, inline) for family in families),
+        )
+    )
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4

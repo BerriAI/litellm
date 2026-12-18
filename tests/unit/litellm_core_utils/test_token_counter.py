@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import tiktoken
 from PIL import Image
 from tokenizers import Tokenizer
@@ -4089,6 +4089,16 @@ def test_original_detail_image_follows_the_model_patch_budget() -> None:
     assert token_counter_new(model="azure/gpt-6-luna", messages=oversized) > at_budget
 
 
+@pytest.mark.parametrize("model", ["gpt-6-luna", "azure/gpt-6-luna"])
+def test_gpt_6_luna_reservation_estimate_sizes_only_an_explicit_original_image(model: str) -> None:
+    image: Final = _png_data_url(3840, 2160)
+
+    assert estimate_image_tokens(model, image, "original") == estimate_image_tokens("gpt-5.6-luna", image, "original")
+    assert {estimate_image_tokens(model, image, detail) for detail in ("auto", "high", "low")} == {
+        estimate_image_tokens("model-without-image-sizing", image)
+    }
+
+
 def test_original_detail_image_past_the_inline_decode_bound_is_still_sized_from_its_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4104,6 +4114,8 @@ def test_original_detail_image_is_found_in_a_pydantic_message_followed_by_others
     import litellm.litellm_core_utils.token_counter as token_counter_module
 
     class _Turn(BaseModel):
+        model_config = ConfigDict(frozen=True)
+
         role: str
         content: object
 
