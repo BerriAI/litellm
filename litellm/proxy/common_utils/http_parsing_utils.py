@@ -283,6 +283,13 @@ async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any
         raise form_labelled_body_error(request, error) from None
 
 
+async def read_json_route_object(request: Request) -> Mapping[str, object]:
+    """Reject form labels and reuse the JSON object parsed during authorization."""
+    if (error := json_route_form_error(request)) is not None:
+        raise error
+    return _JSON_OBJECT.validate_python(await read_request_body(request))
+
+
 async def read_json_route_body(request: Request) -> bytes:
     """The raw body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
     try:

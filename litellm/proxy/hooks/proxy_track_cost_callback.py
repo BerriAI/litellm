@@ -943,15 +943,18 @@ class _ProxyDBLogger(CustomLogger):
 
         _metadata["used_client_oauth_token"] = _proxy_stamped_used_client_oauth_token(request_fields, request_route)
 
-        fields: Final = _str_keyed_fields(request_data)  # pyright: ignore[reportUnknownArgumentType]  # untyped hook input
+        request_view: Final = cast("Mapping[str, object]", request_data)  # cast-ok: read-only view of the hook input
+        fields: Final = _str_keyed_fields(request_view)
         billable_entries: Final = _billable_guardrail_entries(
             fields,
             include_custom=_bills_all_guardrail_entries_on_failure(),
         )
 
-        existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
+        existing_metadata: Final = cast(  # cast-ok: the hook updates the request metadata dictionary in place
+            "dict[str, object]", request_view.get("metadata") or {}
+        )
         _apply_failure_metadata(
-            cast(object, existing_metadata),  # cast-ok: widens untyped legacy dict to object for helper
+            existing_metadata,
             {
                 **_routed_metadata_fallback(request_fields),
                 **_proxy_stamped_request_fields(request_fields, request_route),
@@ -1003,7 +1006,7 @@ class _ProxyDBLogger(CustomLogger):
 
         # Propagate standard_logging_object and litellm_trace_id from the Logging
         # instance so the failure row carries the same trace_id Langfuse received.
-        _litellm_logging_obj: Final = request_data.get("litellm_logging_obj")
+        _litellm_logging_obj: Final = request_view.get("litellm_logging_obj")
         if _litellm_logging_obj is not None:
             if not request_data.get("standard_logging_object"):
                 request_data["standard_logging_object"] = getattr(_litellm_logging_obj, "model_call_details", {}).get(
@@ -1019,10 +1022,7 @@ class _ProxyDBLogger(CustomLogger):
         # recovered cost onto request_data (the usage rides along in
         # ``combined_usage_object`` for the token columns), so attribute the
         # real partial spend to this failure row instead of zero.
-        recovered_response_cost: Final = failure_row_response_cost(
-            cast("Mapping[str, object]", request_data),  # cast-ok: request dict, read only
-            billable_entries=billable_entries,
-        )
+        recovered_response_cost: Final = failure_row_response_cost(request_view, billable_entries=billable_entries)
 
         failure_snapshot_with_late_guardrails: Final = _failure_spend_snapshot(
             request_data.get("standard_logging_object"),
