@@ -275,18 +275,18 @@ async def test_a_customer_with_no_row_is_created_in_the_latest_period_of_the_tie
 @pytest.mark.parametrize(
     ("rows", "tiers"),
     [
-        (({"k0": "customer", "budget_period_start": None},), (_tier("default", _PERIOD_START),)),
+        (({"k0": "customer", "budget_period_start": None, "uncharged": False},), (_tier("default", _PERIOD_START),)),
         ((), (_tier("default", None),)),
         ((), ()),
     ],
-    ids=["row-without-a-start", "tier-never-reset", "no-tier"],
+    ids=["charged-row-without-a-start", "tier-never-reset", "no-tier"],
 )
 @pytest.mark.asyncio
 async def test_a_late_customer_charge_counts_when_neither_its_row_nor_a_new_rows_tier_records_a_reset(
     rows: tuple[Mapping[str, object], ...], tiers: tuple[Mapping[str, object], ...]
 ) -> None:
-    """A row that exists keeps its own start even without one, since a row moved onto the tier keeps the period its
-    own last reset started, and a row created on a tier that never reset has no closed period."""
+    """A charged row keeps its own start even without one, since a row moved onto the tier keeps the period its own
+    last reset started, and a row created on a tier that never reset has no closed period."""
     transaction: Final = _transaction({"LiteLLM_EndUserTable": rows}, tiers)
     delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
 
@@ -297,6 +297,27 @@ async def test_a_late_customer_charge_counts_when_neither_its_row_nor_a_new_rows
     assert _created_customers(transaction) == []
     assert _spend(charges.current)[_CUSTOMER] == 0.25
     assert closed_customers(charges) == ()
+
+
+@pytest.mark.asyncio
+async def test_a_customer_an_admin_created_that_nothing_has_charged_starts_in_its_tiers_current_period() -> None:
+    """Nothing reset the row, which has no budget of its own, so its first charge is judged like the first charge
+    of a customer its delivery creates."""
+    transaction: Final = _transaction(
+        {"LiteLLM_EndUserTable": ({"k0": "customer", "budget_period_start": None, "uncharged": True},)},
+        (_tier("key-tier", _PERIOD_START),),
+    )
+    delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
+
+    starts: Final = await current_period_starts(transaction, (delivery,), False, None)
+    charges: Final = split_closed_periods((delivery,), starts)
+
+    assert starts[_CUSTOMER] == _PERIOD_START
+    assert _created_customers(transaction) == [
+        [{"user_id": "customer", "budget_period_start": _PERIOD_START.replace(tzinfo=None).isoformat()}]
+    ]
+    assert _spend(charges.current)[_CUSTOMER] == 0
+    assert closed_customers(charges) == ("customer",)
 
 
 

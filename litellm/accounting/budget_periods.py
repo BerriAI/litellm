@@ -32,14 +32,16 @@ def _without_rollover_credit(alias: str) -> str:
     )
 
 
-def _locked_row(table: str, column: str, start: str = "e.budget_period_start") -> _ClockedTable:
+def _locked_row(table: str, column: str, start: str = "e.budget_period_start", extra: str = "") -> _ClockedTable:
     return _ClockedTable(
         table,
         (column,),
-        f'SELECT e.{column} AS k0, {start} AS budget_period_start FROM "{table}" e '
+        f'SELECT e.{column} AS k0, {start} AS budget_period_start{extra} FROM "{table}" e '
         f'WHERE e.{column} = ANY($1::text[]) ORDER BY e.{column} COLLATE "C" FOR NO KEY UPDATE OF e',
     )
 
+
+_UNCHARGED_CUSTOMER: Final = "e.budget_period_start IS NULL AND e.budget_id IS NULL AND e.spend = 0"
 
 _CLOCKED_TABLES: Final = (
     _locked_row("LiteLLM_OrganizationTable", "organization_id"),
@@ -49,7 +51,7 @@ _CLOCKED_TABLES: Final = (
         "user_id",
         f"CASE WHEN {_without_rollover_credit('e')} THEN e.budget_period_start END",
     ),
-    _locked_row("LiteLLM_EndUserTable", "user_id"),
+    _locked_row("LiteLLM_EndUserTable", "user_id", extra=f", {_UNCHARGED_CUSTOMER} AS uncharged"),
     _ClockedTable(
         "LiteLLM_TeamMembership",
         ("team_id", "user_id"),
@@ -85,12 +87,14 @@ LEFT JOIN LATERAL (
 JOIN "LiteLLM_BudgetTable" b ON b.budget_id = COALESCE($3::text, k.metadata->>'end_user_budget_id')
 """
 
-_CREATE_CUSTOMERS_SQL: Final = """
+_CREATE_CUSTOMERS_SQL: Final = f"""
 INSERT INTO "LiteLLM_EndUserTable" AS e (user_id, budget_period_start)
 SELECT created.user_id, created.budget_period_start
 FROM jsonb_to_recordset($1::jsonb) AS created(user_id text, budget_period_start timestamp)
 ORDER BY created.user_id COLLATE "C"
-ON CONFLICT (user_id) DO UPDATE SET budget_period_start = e.budget_period_start
+ON CONFLICT (user_id) DO UPDATE SET budget_period_start = CASE
+    WHEN {_UNCHARGED_CUSTOMER} THEN EXCLUDED.budget_period_start ELSE e.budget_period_start
+END
 RETURNING e.user_id AS k0, e.budget_period_start
 """
 
@@ -123,6 +127,7 @@ class _LockedRow(BaseModel):
     k0: str
     k1: str | None = None
     budget_period_start: datetime | None = None
+    uncharged: bool = False
 
 
 _LOCKED_ROWS: Final = TypeAdapter(tuple[_LockedRow, ...])
@@ -239,7 +244,8 @@ async def _created_customer_rows(
     """A customer's row is created by its first delivered charge, so a tier reset never sees a customer whose first
     charge is still undelivered. That row is created here, starting in the current period of the tier whose resets
     the reset job resets the customer with: the proxy's default customer budget, else the ``end_user_budget_id``
-    tiers of the keys that charged it, each of which resets it, so the latest of their periods. A row that exists
+    tiers of the keys that charged it, each of which resets it, so the latest of their periods. A row an admin
+    created with no budget of its own that nothing has charged or reset yet is started the same way. Any other row
     keeps its own start, even when it has none, since a row moved to another tier keeps the period its own last
     reset started."""
     pairs: Final = _customer_keys(projected, existing)
@@ -278,7 +284,7 @@ async def _table_period_starts(
     if table.table != _END_USER_TABLE:
         return _row_starts(table, rows)
     created: Final = await _created_customer_rows(
-        transaction, projected, frozenset(row.k0 for row in rows), default_customer_budget_id
+        transaction, projected, frozenset(row.k0 for row in rows if not row.uncharged), default_customer_budget_id
     )
     return _row_starts(table, (*rows, *created))
 
