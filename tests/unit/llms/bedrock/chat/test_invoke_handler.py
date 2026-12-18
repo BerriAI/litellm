@@ -3205,25 +3205,27 @@ def test_a_tool_call_whose_arguments_carry_a_type_key_is_not_read_as_a_bedrock_e
     assert json.loads(tool_calls[0].function.arguments) == arguments
 
 
-def _sent_invoke_body(model: str, deployment: Mapping[str, object]) -> object:
+def _sent_body(model: str, answer: bytes, request: Mapping[str, object]) -> object:
     sent: Final[list[object]] = []  # mutable-ok: the scripted upstream records each body it receives
 
-    def answer(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content))
+    def respond(upstream_request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(upstream_request.content))
         return httpx.Response(
-            200, content=_CLAUDE_INVOKE_ANSWER, headers={"content-type": "application/json"}, request=request
+            200, content=answer, headers={"content-type": "application/json"}, request=upstream_request
         )
 
     _ = litellm.completion(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
-        max_tokens=3000,
-        reasoning_effort="low",
-        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
-        **deployment,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **request,
     )
     (body,) = sent
     return body
+
+
+def _sent_invoke_body(model: str, deployment: Mapping[str, object]) -> object:
+    return _sent_body(model, _CLAUDE_INVOKE_ANSWER, {"max_tokens": 3000, "reasoning_effort": "low", **deployment})
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -3245,6 +3247,69 @@ def test_an_arn_with_base_model_sends_the_body_the_base_model_would_send(
     arn_body: Final = _sent_invoke_body(model, {"base_model": f"bedrock/{base_model}"})
 
     assert arn_body == _sent_invoke_body(f"bedrock/invoke/{base_model}", {})
+
+
+_OPENAI_CHAT_TOOL_CALL_ANSWER: Final = json.dumps(
+    {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "devstral",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "save", "arguments": '{"a": 1}'}}
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+).encode()
+
+_LLAMA_INVOKE_ANSWER: Final = json.dumps(
+    {"generation": "hi", "prompt_token_count": 1, "generation_token_count": 1, "stop_reason": "stop"}
+).encode()
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_an_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_calls(_aws_test_credentials: None) -> None:
+    upstream: Final = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=_OPENAI_CHAT_TOOL_CALL_ANSWER, headers={"content-type": "application/json"}, request=request
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+        base_model="mistral.devstral-2-123b",
+        messages=[{"role": "user", "content": "save it"}],
+        tools=[{"type": "function", "function": {"name": "save", "parameters": {"type": "object"}}}],
+        client=HTTPHandler(client=httpx.Client(transport=upstream)),
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    tool_calls: Final = response.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert [(call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [("save", {"a": 1})]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_per_request_roles_shape_the_prompt_of_an_arn_routed_by_base_model(_aws_test_credentials: None) -> None:
+    base_model: Final = "meta.llama3-70b-instruct-v1:0"
+    roles: Final = {"user": {"pre_message": "<<asks>>", "post_message": "<</asks>>"}}
+
+    arn_body: Final = _sent_body(
+        f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}", _LLAMA_INVOKE_ANSWER, {"base_model": base_model, "roles": roles}
+    )
+
+    assert arn_body == _sent_body(f"bedrock/invoke/{base_model}", _LLAMA_INVOKE_ANSWER, {"roles": roles})
+    assert "<<asks>>hi<</asks>>" in json.dumps(arn_body)
 
 
 _CONVERSE_ANSWER: Final = json.dumps(

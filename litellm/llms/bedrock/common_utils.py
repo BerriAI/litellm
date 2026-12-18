@@ -1388,6 +1388,17 @@ def invoke_model_with_base_model_provider(model: str, base_model: object) -> str
     return model if provider is None else f"invoke/{provider}/{model_id}"
 
 
+def with_prompt_template_for_routed_model(
+    litellm_params: dict[str, object],  # mutable-ok: the invoke handler takes litellm_params as a dict it pops from
+    model: str,
+    routed_model: str,
+) -> dict[str, object]:  # mutable-ok: the invoke handler takes litellm_params as a dict it pops from
+    templates: Final = as_str_mapping(litellm_params.get("custom_prompt_dict"))
+    if routed_model == model or templates is None or model not in templates:
+        return litellm_params
+    return {**litellm_params, "custom_prompt_dict": {routed_model: templates[model], **templates}}
+
+
 def strip_bedrock_routing_prefix(model: str) -> str:
     """Strip LiteLLM routing prefixes from model name."""
     for prefix in ["bedrock/", "chat_completions/", "converse/", "invoke/", "openai/", "mantle/", "nova-2/", "nova/"]:

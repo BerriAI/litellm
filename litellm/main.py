@@ -190,6 +190,7 @@ from litellm.llms.bedrock.common_utils import (
     for_bedrock_json_tool_retry,
     invoke_model_with_base_model_provider,
     is_bedrock_service_tier_rejection,
+    with_prompt_template_for_routed_model,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -4772,7 +4773,14 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
-        invoke_model: Final = invoke_model_with_base_model_provider(model, litellm_params.get("base_model"))
+        deployment_base_model: Final = litellm_params.get("base_model")
+        invoke_model: Final = invoke_model_with_base_model_provider(model, deployment_base_model)
+        invoke_litellm_params: Final = with_prompt_template_for_routed_model(litellm_params, model, invoke_model)
+        invoke_config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=invoke_model,
+            provider=LlmProviders.BEDROCK,
+            base_model=deployment_base_model if isinstance(deployment_base_model, str) else None,
+        )
 
         def invoke_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
             return base_llm_http_handler.completion(
@@ -4783,7 +4791,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_base=api_base,
                 model_response=model_response,
                 optional_params=optional_params if fallback is None else dict(fallback.optional_params),
-                litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
+                litellm_params=invoke_litellm_params if fallback is None else dict(fallback.litellm_params),
                 custom_llm_provider="bedrock",
                 timeout=_native_output_attempt_timeout(ctx, fallback),
                 headers=headers,
@@ -4791,20 +4799,21 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_key=api_key,
                 logging_obj=logging,
                 client=client,
+                provider_config=invoke_config,
             )
 
         invoke_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
         invoke_uses_native_output: Final = isinstance(
             provider_config, AmazonAnthropicClaudeConfig
-        ) and provider_config.uses_native_output(invoke_model, invoke_params, litellm_params)
+        ) and provider_config.uses_native_output(invoke_model, invoke_params, invoke_litellm_params)
         response = call_with_native_output_fallback(
             invoke_attempt,
-            partial(_native_output_fallback, ctx, invoke_params, dict(litellm_params))
+            partial(_native_output_fallback, ctx, invoke_params, dict(invoke_litellm_params))
             if invoke_uses_native_output
             else None,
             invoke_model,
             buffered_stream_fallback=(
-                partial(_buffered_stream_fallback, invoke_params, dict(litellm_params))
+                partial(_buffered_stream_fallback, invoke_params, dict(invoke_litellm_params))
                 if invoke_uses_native_output
                 else None
             ),
