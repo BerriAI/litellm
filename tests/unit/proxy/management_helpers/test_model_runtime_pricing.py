@@ -453,7 +453,15 @@ def test_a_bedrock_deployment_lists_the_rates_of_the_inference_profile_it_invoke
 
 
 @pytest.mark.parametrize("mode", [["chat"], {"mode": "chat"}, 5])
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [("openai/acme-chat", {}), ("openai/acme-video", {"output_cost_per_second": 0.25})],
+    ids=["cost-map-chat", "custom-priced-video"],
+)
 def test_a_model_info_mode_that_is_not_a_string_lists_the_row_like_one_without_a_mode(
-    catalog: None, mode: object
+    catalog: None, mode: object, model: str, litellm_params: Mapping[str, object]
 ) -> None:
-    assert _sources(_listed({}, {"id": "rp-odd-mode", "mode": mode})) == _sources(_listed({}, {"id": "rp-no-mode"}))
+    odd: Final = _listed(litellm_params, {"id": "rp-odd-mode", "mode": mode}, model)
+    plain: Final = _listed(litellm_params, {"id": "rp-odd-mode"}, model)
+
+    assert odd["runtime_pricing"] == plain["runtime_pricing"]

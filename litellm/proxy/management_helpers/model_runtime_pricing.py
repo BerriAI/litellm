@@ -119,9 +119,12 @@ _MODE_CALL_TYPES: Final[Mapping[object, str]] = {
 }
 
 
-def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> object:
-    if model_info.get("mode") is not None or not isinstance(model, str):
-        return model_info.get("mode")
+def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> str | None:
+    own_mode: Final = model_info.get("mode")
+    if isinstance(own_mode, str):
+        return own_mode
+    if not isinstance(model, str):
+        return None
     try:
         return get_model_info(model=model, custom_llm_provider=provider if isinstance(provider, str) else None).get(
             "mode"
@@ -230,8 +233,7 @@ def runtime_pricing(
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id
     )
-    served_mode: Final = _served_mode(model, provider, model_info)
-    serving_call_type: Final = _MODE_CALL_TYPES.get(served_mode) if isinstance(served_mode, str) else None
+    serving_call_type: Final = _MODE_CALL_TYPES.get(_served_mode(model, provider, model_info))
     from_deployment: Final = (
         is_deployment_row
         and resolved is not None
