@@ -3114,6 +3114,57 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            b'{"model": "model-a", "api_base": "http://other-host"}',
+            id="mixed-case-form-label",
+        ),
+        pytest.param(
+            "application/json",
+            '{"model": "model-a", "api_base": "http://other-host"}'.encode("utf-16"),
+            id="utf-16-json",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}',
+            id="nan-json-under-x-protobuf",
+        ),
+    ],
+)
+async def test_user_api_key_auth_refuses_api_base_however_the_body_is_labelled_or_encoded(
+    content_type: str, body: bytes
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import ProxyException
+
+    setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/rerank",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+    request._url = URL(url="/v1/rerank")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+    assert "is not allowed in request body" in exc_info.value.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", [{}, {"scope": "litellm_proxy_admin"}])
 @pytest.mark.parametrize(
     "verified, email_verified", [({"email_verified": False}, False), ({"email_verified": "false"}, False), ({}, None)]
