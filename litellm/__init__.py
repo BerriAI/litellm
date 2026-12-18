@@ -1955,6 +1955,9 @@ if TYPE_CHECKING:
     from .llms.gemini.decisions.transformation import (
         GeminiDecisionsConfig as GeminiDecisionsConfig,
     )
+    from .llms.vertex_ai.decisions.transformation import (
+        VertexAIDecisionsConfig as VertexAIDecisionsConfig,
+    )
     from .llms.nace.decisions.transformation import (
         NaceDecisionsConfig as NaceDecisionsConfig,
     )
@@ -2585,6 +2588,7 @@ if TYPE_CHECKING:
     get_response_string: Callable[..., str]
     supports_function_calling: Callable[..., bool]
     supports_web_search: Callable[..., bool]
+    supports_service_tier: Callable[..., bool]
     supports_tool_search: Callable[..., bool]
     supports_url_context: Callable[..., bool]
     supports_continuation: Callable[..., bool]
