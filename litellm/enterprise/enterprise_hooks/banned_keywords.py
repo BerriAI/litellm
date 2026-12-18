@@ -21,6 +21,10 @@ from litellm._logging import verbose_proxy_logger
 from fastapi import HTTPException
 
 
+def _without_blank_keywords(keywords: list[str]) -> list[str]:
+    return [keyword for keyword in keywords if keyword.strip()]
+
+
 class ENTERPRISE_BannedKeywords(CustomLogger):
     enforces_request_content: bool = True
     # Class variables or attributes
@@ -33,13 +37,13 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             )
 
         if isinstance(banned_keywords_list, list):
-            self.banned_keywords_list = banned_keywords_list
+            self.banned_keywords_list = _without_blank_keywords(banned_keywords_list)
 
         if isinstance(banned_keywords_list, str):  # assume it's a filepath
             try:
                 with open(banned_keywords_list, "r") as file:
                     data = file.read()
-                    self.banned_keywords_list = data.split("\n")
+                    self.banned_keywords_list = _without_blank_keywords(data.split("\n"))
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"

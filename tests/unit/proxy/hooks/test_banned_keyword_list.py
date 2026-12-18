@@ -63,6 +63,29 @@ async def test_banned_keywords_check():
         pytest.fail(f"An error occurred - {str(e)}")
 
 
+@pytest.mark.parametrize(
+    "file_contents",
+    ["badword\n", "badword\n\notherword\n", "\nbadword", "badword\n \t\n", ""],
+    ids=["trailing newline", "blank line between keywords", "leading blank line", "whitespace only line", "empty file"],
+)
+@pytest.mark.parametrize("source", ["file", "list"])
+def test_blank_entries_in_the_banned_keywords_do_not_reject_unrelated_text(monkeypatch, tmp_path, file_contents, source):
+    keyword_file = tmp_path / "keywords.txt"
+    keyword_file.write_text(file_contents, encoding="utf-8")
+    monkeypatch.setattr(
+        litellm, "banned_keywords_list", str(keyword_file) if source == "file" else file_contents.split("\n")
+    )
+    hook = ENTERPRISE_BannedKeywords()
+
+    hook.test_violation("innocent text")
+
+    assert hook.banned_keywords_list == [line for line in file_contents.split("\n") if line.strip()]
+    for keyword in hook.banned_keywords_list:
+        with pytest.raises(HTTPException) as blocked:
+            hook.test_violation(f"this has {keyword} in it")
+        assert blocked.value.detail == {"error": f"Keyword banned. Keyword={keyword}"}
+
+
 _REFUSAL = "I'm sorry, but I can't assist with that request."
 
 
