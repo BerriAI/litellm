@@ -1497,3 +1497,92 @@ def test_customer_delete_invalidates_end_user_and_registry_caches(mock_prisma_cl
         "end_user_id:c2",
         "end_user_restricted_registry",
     ]
+
+
+@pytest.mark.asyncio
+async def test_new_customer_writes_model_max_budget_as_one_json_string() -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    import json
+
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    budgets: Final = {"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest(user_id="c1", model_max_budget=budgets),
+                UserAPIKeyAuth(user_id="admin"),
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert isinstance(written["model_max_budget"], str)
+    assert json.loads(written["model_max_budget"])["openai/gpt-4o-mini"]["max_budget"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_new_customer_writes_per_model_rate_limits_as_json_strings() -> None:
+    import json
+
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest(
+                    user_id="c1",
+                    model_tpm_limit={"openai/gpt-4o-mini": 1000},
+                    model_rpm_limit={"openai/gpt-4o-mini": 20},
+                ),
+                UserAPIKeyAuth(user_id="admin"),
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert isinstance(written["model_tpm_limit"], str)
+    assert json.loads(written["model_tpm_limit"]) == {"openai/gpt-4o-mini": 1000}
+    assert isinstance(written["model_rpm_limit"], str)
+    assert json.loads(written["model_rpm_limit"]) == {"openai/gpt-4o-mini": 20}
+
+
+@pytest.mark.asyncio
+async def test_new_customer_with_null_model_max_budget_leaves_it_out_of_the_budget_row() -> None:
+    """An explicit null is not written at all; only a real mapping is turned into JSON text."""
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest(user_id="c1", max_budget=1.0, model_max_budget=None), UserAPIKeyAuth(user_id="admin")
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert "model_max_budget" not in written
+    assert written["max_budget"] == 1.0
+
+
+def test_customer_new_keeps_a_shared_budget(mock_prisma_client, mock_user_api_key_auth):
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    response = client.post(
+        "/customer/new", json={"user_id": "c1", "budget_id": "shared"}, headers={"Authorization": "Bearer k"}
+    )
+    assert response.status_code == 200, response.text
+    assert mock_prisma_client.db.litellm_endusertable.create.await_args.kwargs["data"]["budget_id"] == "shared"

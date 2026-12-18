@@ -8285,7 +8285,7 @@ class TestCliSsoAttributionMetadata:
         get_user_info_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch):
+    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy._types import LiteLLM_UserTable
         from litellm.proxy.management_endpoints import ui_sso
 
@@ -8309,7 +8309,7 @@ class TestCliSsoAttributionMetadata:
             id="test-user-123",
             email="test@example.com",
             team_ids=[],
-            extra_fields={"employment_type": "contractor"},
+            extra_fields={"employment_type": "contract\x00or"},
         )
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
@@ -8320,9 +8320,8 @@ class TestCliSsoAttributionMetadata:
             "session_data": None,
         }
         mock_prisma = MagicMock()
-        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(
-            return_value=MagicMock(metadata={"auth_provider": "generic"})
-        )
+        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + "}" * 110)
+        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
@@ -8368,11 +8367,10 @@ class TestCliSsoAttributionMetadata:
             "acme_employment_type": "contractor"
         }
         mock_prisma.db.litellm_usertable.update_many.assert_awaited_once()
-        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
-            "data"
-        ]
-        assert update_data["metadata"]["acme_employment_type"] == "contractor"
-        assert update_data["metadata"]["auth_provider"] == "generic"
+        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs["data"]
+        metadata: Final = json.loads(update_data["metadata"])
+        assert metadata["acme_employment_type"] == "contractor"
+        assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):

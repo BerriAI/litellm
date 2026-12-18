@@ -69,6 +69,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -655,11 +656,17 @@ def get_logging_payload(
         kwargs = {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        rust_payload: Final = spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return cast(
+            SpendLogsPayload, conform_spend_log_columns(rust_payload, containers_only=True)
+        )  # cast-ok: the conformed copy has the payload's keys
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+    payload: Final = legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+    return cast(
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
+    )  # cast-ok: the conformed copy has the payload's keys
 
 
 def caller_session_for_accounting(kwargs: Mapping[str, object]) -> str | None:
