@@ -4,7 +4,7 @@ from itertools import chain
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from typing_extensions import assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
@@ -45,6 +45,18 @@ class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
     answers: Mapping[str, object]
     usage: _GeminiUsage | None = None
+
+
+class _GeminiBlockedPrompt(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+    prompt_feedback: Mapping[str, object]
+    answers: Mapping[str, object] = Field(default_factory=dict)
+    usage: _GeminiUsage | None = None
+
+
+_GOOGLE_ROUTE_RESPONSE: Final[TypeAdapter[_GeminiResponse | _GeminiBlockedPrompt]] = TypeAdapter(
+    _GeminiResponse | _GeminiBlockedPrompt
+)
 
 
 def _instructions(question: DecisionsIRQuestion, default: str) -> str:
@@ -121,10 +133,18 @@ def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[Mapping[str, ob
     return tuple(_part(part) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
 
 
-def _input_parts(input_: DecisionsIRState | DecisionsIRMessages) -> tuple[Mapping[str, object], ...]:
+def _state_parts(text: str, google_route: bool) -> tuple[Mapping[str, object], ...]:
+    if google_route and not text:
+        return ()
+    return ({"type": "text", "text": text},)
+
+
+def _input_parts(
+    input_: DecisionsIRState | DecisionsIRMessages, google_route: bool
+) -> tuple[Mapping[str, object], ...]:
     match input_:
         case DecisionsIRState():
-            return ({"type": "text", "text": decisions_text(input_.state)},) + tuple(
+            return _state_parts(decisions_text(input_.state), google_route) + tuple(
                 _media(image, "image") for image in input_.images
             )
         case DecisionsIRMessages():
@@ -139,6 +159,7 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
     api_base_env = ("GEMINI_API_BASE",)
     supports_images = True
     inlines_remote_images = True
+    takes_google_requests = True
     max_images = 16
     max_total_image_bytes = 20 * 1024 * 1024
 
@@ -181,10 +202,12 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
+        if request.google_request is not None:
+            return {**request.google_request, "model": model}
         if any(isinstance(question, DecisionsIRBoxQuestion) for question in request.questions):
             return UnsupportedDecisionsRequest("Gemini Decisions does not support box questions")
         parts: Final = (
-            _input_parts(request.input)
+            _input_parts(request.input, request.google_route)
             + tuple(_media(audio, "audio") for audio in request.audio)
             + tuple(_media(video, "video") for video in request.videos)
         )
@@ -198,7 +221,11 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         }
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
-        response: Final = _GeminiResponse.model_validate(payload)
+        response: Final = (
+            _GOOGLE_ROUTE_RESPONSE.validate_python(payload)
+            if request.google_route
+            else _GeminiResponse.model_validate(payload)
+        )
         usage: Final = response.usage
         return parse_systemone_response(
             {

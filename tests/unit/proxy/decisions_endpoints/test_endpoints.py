@@ -30,7 +30,8 @@ from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.decisions_endpoints.endpoints import decisions, router, systemone
+from litellm.decisions.google_format import GoogleDecisionsRequestBody
+from litellm.proxy.decisions_endpoints.endpoints import decisions, google_decisions, router, systemone
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from litellm.proxy.proxy_server import (
@@ -1775,6 +1776,19 @@ def test_with_lazy_routes_disabled_a_config_pass_through_at_v1_decisions_still_w
     assert _serving_endpoint(bare, "/decisions") is decisions
 
 
+def test_the_first_request_at_v1beta_decisions_loads_the_google_decisions_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    bare: Final = FastAPI()
+    attach_lazy_features(bare, (_decisions_feature(),))
+
+    with TestClient(bare, raise_server_exceptions=False) as client:
+        assert client.post("/v1beta/decisions", json={}).status_code != 404
+
+    assert _serving_endpoint(bare, "/v1beta/decisions") is google_decisions
+
+
 @pytest.fixture(scope="module")
 def decisions_openapi() -> dict[str, object]:
     app = FastAPI()
@@ -1799,12 +1813,20 @@ def decisions_openapi() -> dict[str, object]:
             "OpenAIDecisionResponse",
             {"model", "input", "questions"},
         ),
+        (
+            "/v1beta/decisions",
+            TypeAdapter(GoogleDecisionsRequestBody),
+            "GoogleDecisionsResponse",
+            {"model", "input", "questions"},
+        ),
     ),
 )
 def test_swagger_documents_the_request_format_and_response_of_each_decisions_route(
     decisions_openapi: dict[str, object],
     path: str,
-    body_adapter: TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody],
+    body_adapter: TypeAdapter[DecisionsRequestBody]
+    | TypeAdapter[OpenAIDecisionRequestBody]
+    | TypeAdapter[GoogleDecisionsRequestBody],
     response_schema: str,
     required: set[str],
 ) -> None:
@@ -3081,6 +3103,7 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
     [
         ("/v1/decisions", "adecisions"),
         ("/v1/systemone", "asystemone"),
+        ("/v1beta/decisions", "asystemone"),
         ("/v1/extraction", "aextraction"),
     ],
 )
@@ -3170,3 +3193,430 @@ def test_the_spend_row_of_a_routed_request_names_the_session_and_client_the_prox
         "billing-agent/2.0",
         "testclient",
     )
+
+
+_GOOGLE_INPUT: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "text", "text": "A mug arrived with a crack along the handle."},
+    {"type": "image", "data": "AA==", "mime_type": "image/png"},
+    {"type": "text", "text": "The customer asks for a refund."},
+)
+_GOOGLE_STATE: Final = "A mug arrived with a crack along the handle.\n\nThe customer asks for a refund."
+_GOOGLE_QUESTIONS: Final[Mapping[str, object]] = {
+    "damaged": {
+        "type": "noul",
+        "instructions": "Is the item damaged?",
+        "criteria": {"true_description": "Broken", "false_description": "Intact"},
+    },
+    "action": {
+        "type": "choice",
+        "instructions": [{"type": "text", "text": "What should support do?"}],
+        "criteria": {"refund": "Damaged on arrival", "deny": "No damage"},
+    },
+    "severity": {"type": "score", "instructions": "How bad is it?", "criteria": ["None", "Minor", "Severe"]},
+}
+_GOOGLE_CHOICE_QUESTION: Final[Mapping[str, object]] = {
+    "type": "choice",
+    "instructions": "What should support do?",
+    "criteria": {"refund": "Damaged on arrival", "deny": "No damage"},
+}
+_GEMINI_ANSWERS: Final[Mapping[str, object]] = {
+    "damaged": {"type": "noul", "noul": 0.97, "confidence": 0.97},
+    "action": {
+        "type": "choice",
+        "choice": "refund",
+        "confidence": 0.9,
+        "probabilities": {"refund": 0.9, "deny": 0.1},
+    },
+    "severity": {
+        "type": "score",
+        "score": 0.6,
+        "confidence": 0.5,
+        "legend": {"0": "None", "1": "Minor", "2": "Severe"},
+        "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5},
+    },
+}
+_GEMINI_USAGE: Final[Mapping[str, object]] = {
+    "total_input_tokens": 1158,
+    "total_output_tokens": 0,
+    "total_tokens": 1158,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 69}, {"modality": "image", "tokens": 1089}],
+}
+_GEMINI_DECISIONS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+
+def _route_decider_to_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    _route_decider_to(monkeypatch, {"model": "gemini/gemini-decision-2", "api_key": "test-key"})
+
+
+@pytest.mark.parametrize(
+    ("gemini_answer", "input_tokens"),
+    (
+        ({"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}, 1158),
+        (
+            {
+                "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+                "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+            },
+            40,
+        ),
+    ),
+    ids=("answered", "blocked"),
+)
+def test_a_google_genai_request_reaches_a_gemini_deployment_and_returns_googles_answer(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    gemini_answer: Mapping[str, object],
+    input_tokens: int,
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(json=gemini_answer)
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": _GOOGLE_INPUT, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"answers": {}, **gemini_answer}
+    assert upstream.calls[0].request.headers["x-goog-api-key"] == "test-key"
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "gemini-decision-2",
+        "input": list(_GOOGLE_INPUT),
+        "questions": _GOOGLE_QUESTIONS,
+    }
+    expected_cost: Final = input_tokens * float(litellm.model_cost["gemini/gemini-decision-2"]["input_cost_per_token"])
+    assert expected_cost > 0
+    assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected_cost)
+
+
+_PPLX_LEGEND: Final = {"0": "None", "1": "Minor", "2": "Severe"}
+_PPLX_GOOGLE_ANSWER: Final[Mapping[str, object]] = {
+    "model": "pplx-decider-v1-27b",
+    "answers": {
+        "damaged": {"type": "noul", "noul": 0.2},
+        "action": {
+            "type": "choice",
+            "choice": "deny",
+            "confidence": 0.7,
+            "probabilities": {"refund": 0.3, "deny": 0.7},
+        },
+        "severity": {
+            "type": "score",
+            "score": 0.1,
+            "confidence": 0.75,
+            "legend": _PPLX_LEGEND,
+            "probabilities": {"0": 0.8, "1": 0.15, "2": 0.05},
+        },
+    },
+    "usage": {"input_tokens": _INPUT_TOKENS, "output_tokens": _OUTPUT_TOKENS},
+}
+
+
+def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_ways(
+    client: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _GOOGLE_INPUT[2]], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "pplx-decider-v1-27b",
+        "state": _GOOGLE_STATE,
+        "questions": {
+            "damaged": {"type": "noul", "instructions": "Is the item damaged?", "criteria": {"true": "Broken", "false": "Intact"}},
+            "action": _GOOGLE_CHOICE_QUESTION,
+            "severity": _GOOGLE_QUESTIONS["severity"],
+        },
+    }
+    assert response.json() == {
+        "answers": {
+            "damaged": {"type": "noul", "noul": 0.2, "confidence": pytest.approx(0.8)},
+            "action": {
+                "type": "choice",
+                "choice": "deny",
+                "probabilities": {"refund": 0.3, "deny": 0.7},
+                "confidence": 0.7,
+            },
+            "severity": {
+                "type": "score",
+                "score": 0.1,
+                "legend": _PPLX_LEGEND,
+                "probabilities": {"0": 0.8, "1": 0.15, "2": 0.05},
+                "confidence": 0.75,
+            },
+        },
+        "usage": {
+            "total_input_tokens": _INPUT_TOKENS,
+            "total_output_tokens": _OUTPUT_TOKENS,
+            "total_tokens": _INPUT_TOKENS + _OUTPUT_TOKENS,
+        },
+    }
+
+
+_BLOCKS_ONLY_GEMINI_TAKES: Final = pytest.mark.parametrize(
+    ("unsupported_block", "named"),
+    (
+        ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}, "document input"),
+        (
+            {"type": "text", "text": "Photo taken at delivery.", "annotations": [{"type": "url_citation"}]},
+            "text block field `annotations`",
+        ),
+        (
+            {"type": "audio", "uri": "https://example.com/call.mp3", "mime_type": "audio/mpeg"},
+            "audio block without `data`",
+        ),
+    ),
+    ids=("document", "block_field", "audio_uri"),
+)
+
+
+@_BLOCKS_ONLY_GEMINI_TAKES
+def test_a_google_block_other_providers_cannot_take_reaches_gemini_as_sent(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported_block: Mapping[str, object],
+    named: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], unsupported_block], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], unsupported_block]
+
+
+_PDF_BLOCK: Final = {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}
+_EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2])
+_EMAIL_QUESTIONS: Final[Mapping[str, object]] = {
+    **_GOOGLE_QUESTIONS,
+    "action": {**_GOOGLE_CHOICE_QUESTION, "instructions": [{"type": "text", "text": f"Reply to {_EMAIL_STATE}"}]},
+}
+
+
+@pytest.mark.parametrize(
+    ("guardrail_email", "sent"),
+    (
+        (
+            "billing@acme.example",
+            {
+                "input": [{"type": "text", "text": _MASKED_EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2]],
+                "questions": {
+                    **_GOOGLE_QUESTIONS,
+                    "action": {
+                        **_GOOGLE_CHOICE_QUESTION,
+                        "instructions": [{"type": "text", "text": f"Reply to {_MASKED_EMAIL_STATE}"}],
+                    },
+                },
+            },
+        ),
+        ("nobody@example.com", {"input": list(_EMAIL_INPUT), "questions": _EMAIL_QUESTIONS}),
+    ),
+    ids=("masked", "untouched"),
+)
+def test_a_guardrail_masks_the_google_request_gemini_gets_in_place(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail_email: str,
+    sent: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker(guardrail_email)])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": _EMAIL_INPUT, "questions": _EMAIL_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**sent, "model": "gemini-decision-2"}
+
+
+def test_a_guardrail_masks_the_google_request_before_it_is_translated_for_another_provider(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker("billing@acme.example")])
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_EMAIL_INPUT[0], _EMAIL_INPUT[3]], "questions": _EMAIL_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert (sent["state"], sent["questions"]["action"]["instructions"]) == (
+        f"{_MASKED_EMAIL_STATE}\n\n{_GOOGLE_INPUT[2]['text']}",
+        f"Reply to {_MASKED_EMAIL_STATE}",
+    )
+
+
+class _StateRewriter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "state": str(data["state"]).upper()}
+
+
+def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for_a_gemini_only_block(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _PDF_BLOCK], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"].startswith(
+        "litellm.UnsupportedParamsError: A proxy hook changed this request, so the proxy has to translate it for gemini"
+    )
+    assert not upstream.called
+
+
+class _EmailForwarder(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "state": f"{data['state']} Forwarded by billing@acme.example"}
+
+
+def test_a_guardrail_after_a_hook_masks_the_request_the_hook_wrote(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailForwarder(), _RequestEmailMasker("billing@acme.example")])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls[0].request.content.decode()
+    assert "Forwarded by [EMAIL]" in sent
+    assert "billing@acme.example" not in sent
+
+
+def test_a_blocked_gemini_reply_to_a_google_request_a_hook_changed_returns_its_prompt_feedback(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked: Final = {
+        "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+        "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+    }
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json=blocked)
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"answers": {}, **blocked}
+
+
+def test_gemini_gets_more_images_than_the_proxy_caps_a_system_one_request_at_when_they_come_in_googles_format(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    images: Final = [_GOOGLE_INPUT[1]] * 17
+
+    systemone: Final = client.post(
+        "/v1/systemone",
+        json={
+            "model": "decider",
+            "state": _GOOGLE_STATE,
+            "questions": {"damaged": {"type": "noul", "instructions": "Is the item damaged?"}},
+            "images": [{"content_type": "image/png", "base64": "AA=="}] * 17,
+        },
+    )
+    google: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], *images], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert systemone.status_code == 400, systemone.text
+    assert google.status_code == 200, google.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], *images]
+
+
+def test_the_spend_log_stores_the_google_request_text_once(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    (row,) = recorder.rows
+    assert row["proxy_server_request"].count(str(_GOOGLE_INPUT[0]["text"])) == 1
+
+
+@_BLOCKS_ONLY_GEMINI_TAKES
+@pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
+def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_params_drops_it(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported_block: Mapping[str, object],
+    named: str,
+    drop_flag: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], unsupported_block], "questions": _GOOGLE_QUESTIONS}
+
+    rejected: Final = client.post("/v1beta/decisions", json=request)
+
+    assert rejected.status_code == 400, rejected.text
+    assert named in rejected.json()["error"]["message"]
+    assert not upstream.called
+
+    if drop_flag == "deployment":
+        _route_decider_to(
+            monkeypatch, {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key", "drop_params": True}
+        )
+    dropped: Final = client.post(
+        "/v1beta/decisions", json=request if drop_flag == "deployment" else {**request, drop_flag: True}
+    )
+
+    assert dropped.status_code == 200, dropped.text
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    expected_state: Final = "\n\n".join(
+        block["text"] for block in (_GOOGLE_INPUT[0], unsupported_block) if block["type"] == "text"
+    )
+    assert (sent["state"], "audio" in sent, "documents" in sent) == (expected_state, False, False)
