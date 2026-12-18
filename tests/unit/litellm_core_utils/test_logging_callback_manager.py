@@ -92,7 +92,10 @@ async def test_repeated_completions_reuse_an_async_callable_object_callback(monk
         async def __call__(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
             return None
 
-    monkeypatch.setattr(litellm, "callbacks", [Metrics()])
+    metrics: Final = Metrics()
+    monkeypatch.setattr(litellm, "callbacks", [metrics])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "_async_input_callback", [])
 
     replies: Final = [
         (
@@ -108,6 +111,7 @@ async def test_repeated_completions_reuse_an_async_callable_object_callback(monk
     ]
 
     assert replies == ["first", "second", "third"]
+    assert litellm._async_input_callback == [metrics]  # pyright: ignore[reportPrivateUsage]  # no public accessor
 
 
 def test_add_custom_logger(mock_custom_logger):
