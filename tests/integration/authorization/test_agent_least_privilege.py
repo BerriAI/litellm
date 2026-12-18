@@ -1,5 +1,5 @@
 import json
-import os
+import secrets
 import uuid
 from contextlib import ExitStack
 from functools import partial
@@ -400,7 +400,7 @@ def test_agent_access_default_deny_toggles_at_runtime_through_config_api(
 def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
     agent_name: Final = "dashboard-detail-" + uuid.uuid4().hex
     config: Final = _write_access_config(
         tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
@@ -446,7 +446,7 @@ def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
 def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admin_only(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
     agent_name: Final = "dashboard-redaction-" + uuid.uuid4().hex
     secret: Final = "sk-agent-" + uuid.uuid4().hex
     config: Final = _write_access_config(
@@ -483,7 +483,7 @@ def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admi
 def test_agent_access_default_deny_detail_widens_only_the_dashboard_session_not_the_users_keys(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
     agent_name: Final = "detail-widening-" + uuid.uuid4().hex
     config: Final = _write_access_config(
         tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
