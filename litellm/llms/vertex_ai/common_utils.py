@@ -60,6 +60,8 @@ GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
 
 
 GEMINI_FILES_API_URI_PREFIX: Final = "https://generativelanguage.googleapis.com/v1beta/files/"
+
+
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
         key.startswith("gemini_")
