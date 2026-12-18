@@ -48,6 +48,13 @@ PROMPT_FORMAT_BY_CALL_TYPE: Final[Mapping[str, PromptCallType]] = {
     "atranscription": "audio_transcription",
 }
 
+LIST_INPUT_KEY_BY_PROMPT_FORMAT: Final[Mapping[str, str]] = {
+    "text_completion": "prompt",
+    "embedding": "input",
+    "moderation": "input",
+}
+
+
 HEURISTICS_EXECUTOR: Final = ThreadPoolExecutor(
     max_workers=PROMPT_INJECTION_HEURISTICS_MAX_THREADS, thread_name_prefix="prompt-injection-heuristics"
 )
@@ -140,6 +147,12 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             HEURISTICS_EXECUTOR, self.check_user_input_similarity, user_input
         )
 
+    async def any_input_similar_off_loop(self, user_inputs: tuple[str, ...]) -> bool:
+        for user_input in user_inputs:
+            if await self.check_user_input_similarity_off_loop(user_input):
+                return True
+        return False
+
     def check_user_input_similarity(
         self,
         user_input: str,
@@ -185,7 +198,12 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                     f"Call Type - {call_type}, not in accepted list - {sorted(PROMPT_FORMAT_BY_CALL_TYPE)}"
                 )
                 return data
-            formatted_prompt: Final = get_formatted_prompt(data=data, call_type=prompt_format)
+            list_input: Final = data.get(LIST_INPUT_KEY_BY_PROMPT_FORMAT.get(prompt_format, ""))
+            texts: Final = (
+                tuple(item for item in list_input if isinstance(item, str))
+                if isinstance(list_input, list)
+                else (get_formatted_prompt(data=data, call_type=prompt_format),)
+            )
 
             is_prompt_attack = False
 
@@ -198,7 +216,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                 )
                 # 1. check if heuristics check turned on
                 if self.prompt_injection_params.heuristics_check is True or run_default_heuristics:
-                    is_prompt_attack = await self.check_user_input_similarity_off_loop(formatted_prompt)
+                    is_prompt_attack = await self.any_input_similar_off_loop(texts)
                     if is_prompt_attack is True:
                         raise HTTPException(
                             status_code=400,
@@ -208,7 +226,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
                 if self.prompt_injection_params.vector_db_check is True:
                     pass
             else:
-                is_prompt_attack = await self.check_user_input_similarity_off_loop(formatted_prompt)
+                is_prompt_attack = await self.any_input_similar_off_loop(texts)
 
             if is_prompt_attack is True:
                 raise HTTPException(
