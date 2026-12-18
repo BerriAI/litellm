@@ -765,6 +765,7 @@ class CustomStreamWrapper:
         self.stream_options = stream_options or getattr(logging_obj, "stream_options", None)
         self.messages = getattr(logging_obj, "messages", None)
         self.sent_stream_usage = False
+        self.pending_usage_response: _CompleteStreamingResponse = None
         self.send_stream_usage = True if self.check_send_stream_usage(self.stream_options) else False
         self.caller_requested_stream_usage: Final = (
             self.check_send_stream_usage(getattr(logging_obj, "stream_options", None))
@@ -3268,9 +3269,11 @@ class CustomStreamWrapper:
         from litellm.responses.streaming_iterator import spawn_logging_task
 
         if self.sent_last_chunk is True:
-            complete_streaming_response: Final = await self._async_build_complete_streaming_response()
+            retained: Final = self.pending_usage_response
+            self.pending_usage_response = None
+            complete_streaming_response: Final = retained or await self._async_build_complete_streaming_response()
             response: Final = self._new_usage_chunk()
-            if complete_streaming_response is not None:
+            if complete_streaming_response is not None and retained is None:
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
                 )
@@ -3307,6 +3310,10 @@ class CustomStreamWrapper:
 
             if self.sent_stream_usage is False and self.send_stream_usage is True:
                 self.sent_stream_usage = True
+                self.pending_usage_response = complete_streaming_response
+                usage: Final[object] = getattr(response, "usage", None)
+                if isinstance(usage, Usage):
+                    return response.model_copy(update={"usage": usage.model_copy(deep=True)})
                 return response
 
             _deferred_cb: Final = getattr(

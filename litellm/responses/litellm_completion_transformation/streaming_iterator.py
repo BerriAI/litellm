@@ -243,6 +243,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
         # repeated Pydantic attribute access in end-of-stream assembly.
         self.collected_chat_completion_chunks: list[dict[str, object]] = []
+        self._next_chat_chunk: int | None = 0
+        self._chat_response: ModelResponse | None = None
         self.finished: bool = False
         self.litellm_logging_obj = litellm_custom_stream_wrapper.logging_obj
         self.sent_response_created_event: bool = False
@@ -1056,6 +1058,42 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         for key, val in src.items():
             self._accumulated_provider_specific_fields[key] = val
 
+    def _track_chat_response(self, received: ModelResponseStream) -> None:
+        wrapper: Final = self.litellm_custom_stream_wrapper
+        start: Final = self._next_chat_chunk
+        if start is None or not isinstance(wrapper, litellm.CustomStreamWrapper):
+            self._chat_response = None
+            return
+        chunks: Final = wrapper.chunks
+        if wrapper.pending_usage_response is None:
+            if not received.choices:
+                return
+            for index in range(start, len(chunks)):
+                if chunks[index].choices:
+                    self._next_chat_chunk = index + 1 if chunks[index] is received else None
+                    return
+            self._next_chat_chunk = None
+            return
+
+        self._next_chat_chunk = None
+        built: Final = wrapper.pending_usage_response
+        usage: Final = getattr(received, "usage", None)
+        if (
+            not isinstance(built, ModelResponse)
+            or not isinstance(usage, Usage)
+            or usage != getattr(built, "usage", None)
+        ):
+            return
+        if not start or any(chunks[i].choices for i in range(start, len(chunks))):
+            return
+        if self._compaction_summary is not None or self._accumulated_provider_specific_fields:
+            return
+        # Snapshot before the next read hands the original to the logging callbacks.
+        try:
+            self._chat_response = built.model_copy(deep=True)
+        except RuntimeError:
+            self._chat_response = None
+
     def create_litellm_model_response(self) -> ModelResponse | None:
         response: Final = cast(
             ModelResponse | None,
@@ -1386,6 +1424,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         raise StopAsyncIteration
 
     async def _acommon_done_event_logic(self) -> BaseLiteLLMOpenAIResponseObject:
+        if self._chat_response is not None:
+            self.litellm_model_response = self._chat_response
+            self._chat_response = None
         litellm_model_response: Final = self._built_model_response() or await finish_even_if_cancelled(
             asyncify(self._build_model_response)()
         )
@@ -1546,6 +1587,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self.collected_chat_completion_chunks.append(
                             self._snapshot_chunk_for_stream_chunk_builder(received)
                         )
+                        self._track_chat_response(received)
                         self._queue_reasoning_done_events_on_reasoning_end(chunk)
                         self._queue_arrived_web_search_calls(chunk)
                         self._queue_chunk_events(chunk)

@@ -2490,7 +2490,9 @@ def test_disconnect_after_a_held_citation_still_bills_it() -> None:
     assert [annotation.url for annotation in annotations] == ["https://example.com"]
 
 
-def _anthropic_stream_cut_after_message_start(message_start_usage: Usage) -> CustomStreamWrapper:
+def _anthropic_stream_cut_after_message_start(
+    message_start_usage: Usage, *, request_usage: bool = False
+) -> CustomStreamWrapper:
     logging_obj: Final = Logging(
         model="claude-haiku-4-5",
         messages=[{"role": "user", "content": "What is the weather in San Francisco?"}],
@@ -2501,20 +2503,74 @@ def _anthropic_stream_cut_after_message_start(message_start_usage: Usage) -> Cus
         function_id="test",
     )
     logging_obj.update_environment_variables(
-        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+        litellm_params={},
+        optional_params={},
+        model="claude-haiku-4-5",
+        custom_llm_provider="anthropic",
+        stream_options={"include_usage": True} if request_usage else None,
     )
     message_start: Final = ModelResponseStream(
         id=CHAT_COMPLETION_ID, created=1748575031, model="claude-haiku-4-5", choices=[], usage=message_start_usage
     )
     return CustomStreamWrapper(
         completion_stream=ModelResponseListIterator(
-            model_responses=[message_start, _chunk("It is"), _chunk(" foggy"), _chunk(" and cool", finish_reason="stop")]
+            model_responses=[
+                message_start,
+                _chunk("It is"),
+                _chunk(" foggy"),
+                _chunk(" and cool", finish_reason="stop"),
+            ]
         ),
         model="claude-haiku-4-5",
         logging_obj=logging_obj,
         custom_llm_provider="anthropic",
         stream_options={"include_usage": True},
     )
+
+
+@pytest.mark.parametrize("request_usage", [True, False])
+@pytest.mark.asyncio
+async def test_async_bridge_assembles_chat_once_across_the_usage_chunk_and_completed_event(request_usage: bool) -> None:
+    import sys
+    import threading
+    from types import FrameType
+
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    wrapper: Final = _anthropic_stream_cut_after_message_start(
+        Usage(prompt_tokens=4321, completion_tokens=1, total_tokens=4322), request_usage=request_usage
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=wrapper,
+        request_input="What is the weather in San Francisco?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    assemblies: Final[list[int]] = []
+    builder: Final = litellm.stream_chunk_builder.__code__
+
+    def observe(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is builder:
+            assemblies.append(threading.get_ident())
+
+    previous: Final = sys.getprofile()
+    previous_worker: Final = threading.getprofile()
+    sys.setprofile(observe)
+    threading.setprofile(observe)
+    try:
+        events: Final = [event async for event in stream]
+    finally:
+        threading.setprofile(previous_worker)
+        sys.setprofile(previous)
+
+    (completed,) = [event for event in events if isinstance(event, ResponseCompletedEvent)]
+    assert completed is events[-1]
+    assert completed.response.output_text == "It is foggy and cool"
+    assert completed.response.usage is not None
+    assert completed.response.usage.input_tokens == 4321
+    assert len(assemblies) == 1
+    assert assemblies[0] != threading.get_ident()
 
 
 def test_a_cut_stream_bills_the_input_and_cache_tokens_the_provider_reported_before_the_cut() -> None:
