@@ -7,7 +7,15 @@ from .base import GuardrailConfigModel
 
 HEADROOM_REQUEST_CONTEXT_KEY: Final = "_headroom_request_context"
 
-HeadroomCompressionMode: TypeAlias = Literal["lossless", "lossy_inline"]
+HeadroomCompressionMode: TypeAlias = Literal["lossless", "lossy_inline", "ccr"]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadroomGatewayTurn:
+    """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is."""
+
+    turn_id: str
+    round: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +23,7 @@ class HeadroomRequestContext:
     issued_hashes: frozenset[str]
     affinity: str | None
     expires_at: float
+    gateway_turn: HeadroomGatewayTurn | None = None
 
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
@@ -63,7 +72,22 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, "
             "saving far more but able to change answers, with no way for the model to get the original back. With "
             "'lossy_inline' and several Headroom replicas, route each session to one replica by the "
-            "`x-headroom-affinity` header LiteLLM sends."
+            "`x-headroom-affinity` header LiteLLM sends. 'ccr' also summarizes tool output but leaves a marker the "
+            "model can resolve with Headroom's `headroom_retrieve` tool; it needs `gateway_turn_redrive`, and a "
+            "request that cannot be re-driven (the Responses API) is compressed 'lossless' instead."
+        ),
+    )
+    gateway_turn_redrive: bool = Field(
+        default=False,
+        description=(
+            "Off by default. On a gateway turn, let Headroom ask LiteLLM to call the model again before the client "
+            "gets an answer, for example when the model calls `headroom_retrieve` for content Headroom cut. "
+            "LiteLLM sends Headroom the model's answer and runs the next call itself, up to `max_agentic_loops` "
+            "rounds, and the client sees only the final answer. Covers /v1/messages and /v1/chat/completions "
+            "requests that carry a session id; streamed ones only with `compression_mode: ccr`. A streamed "
+            "/v1/messages turn keeps streaming until the model calls a tool, and the rest arrives "
+            "once Headroom is done; a streamed chat completion Headroom may re-drive is answered in one piece. Needs "
+            "headroom-ai 0.46.0 or later."
         ),
     )
 

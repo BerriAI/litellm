@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
@@ -19,6 +21,7 @@ ROW_KEYS: Final = ("messages", "input")
 _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_choice")
 _SENT_KEYS: Final = (*_REWRITABLE_KEYS, "model", "max_tokens", "max_output_tokens", "stream")
 _ANTHROPIC_BETA: Final = "anthropic-beta"
+_OBLIGATION_REDRIVE: Final = "redrive"
 _TOOL_CREDENTIAL_KEYS: Final = ("authorization", "headers")
 _STAT_KEYS: Final = (
     "tokens_before",
@@ -35,6 +38,7 @@ class Rewritten:
     body: Mapping[str, object]
     anthropic_beta: str | None
     stats: Mapping[str, object]
+    redrive_turn_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,13 +138,14 @@ def gateway_payload(
     mode: HeadroomCompressionMode,
     session_id: str | None,
     client_beta: str | None,
+    can_redrive: bool,
 ) -> Mapping[str, object]:
     return {
         **{key: request[key] for key in _SENT_KEYS if key in request},
         **({"model": model} if model else {}),
         "config": {"mode": mode, **({"session_id": session_id} if session_id else {})},
         "gateway": {
-            "can_redrive": False,
+            "can_redrive": can_redrive,
             "can_relay_response": False,
             "request_headers": {_ANTHROPIC_BETA: client_beta} if client_beta else {},
         },
@@ -174,7 +179,56 @@ def read_answer(status_code: int, text: str, answer: object, row_key: str) -> Ga
     rows: Final = body.get(row_key) if body else None
     if body is None or not isinstance(rows, list) or not rows:
         return Unsupported(status_code)
-    return Rewritten(body, _anthropic_beta(fields.get("headers")), compression_stats(fields))
+    return Rewritten(body, _anthropic_beta(fields.get("headers")), compression_stats(fields), _redrive_turn_id(fields))
+
+
+def _redrive_turn_id(answer: Mapping[str, object]) -> str | None:
+    """The turn Headroom will answer on /v1/compress/response, when it may ask for another model call."""
+    turn_id: Final = answer.get("turn_id")
+    obligations: Final = as_object_list(answer.get("obligations")) or ()
+    return turn_id if isinstance(turn_id, str) and turn_id and _OBLIGATION_REDRIVE in obligations else None
+
+
+def response_half_payload(turn_id: str, round_no: int, response: Mapping[str, object]) -> Mapping[str, object]:
+    usage: Final = response.get("usage")
+    return {
+        "turn_id": turn_id,
+        "round": round_no,
+        "status": 200,
+        "response": response,
+        **({"usage": usage} if isinstance(usage, Mapping) and usage else {}),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class RedriveRequest:
+    messages: tuple[Mapping[str, object], ...]
+    tools: tuple[Mapping[str, object], ...] | None
+    round: int
+
+
+_ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _round(answer: Mapping[str, object]) -> int | None:
+    value: Final = answer.get("round")
+    return None if isinstance(value, bool) or not isinstance(value, int) else value
+
+
+def redrive_request(answer: object) -> RedriveRequest | None:
+    """The provider request Headroom asks for next, or None when the turn is done or the request is malformed."""
+    fields: Final = as_str_mapping(answer) or {}
+    request: Final = as_str_mapping(fields.get("request"))
+    round_no: Final = _round(fields)
+    if fields.get("action") != "redrive" or request is None or round_no is None:
+        return None
+    tools: Final = request.get("tools")
+    try:
+        messages: Final = _ROWS.validate_python(request.get("messages"))
+        checked_tools: Final = None if tools is None else _ROWS.validate_python(tools)
+    except ValidationError:
+        return None
+    return RedriveRequest(messages, checked_tools, round_no) if messages else None
 
 
 def request_rewrites(
