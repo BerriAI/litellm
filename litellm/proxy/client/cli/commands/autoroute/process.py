@@ -157,6 +157,24 @@ def _search_reaches_home_dotenv(start_folder: Path) -> bool:
 
 
 _DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
+_SLOW_DOTENV_NOTICE_SECONDS: Final = 3.0
+
+
+def _read_home_dotenv() -> Mapping[str, str | None]:
+    home_dotenv: Final = Path.home() / ".env"
+    notice: Final = threading.Timer(
+        _SLOW_DOTENV_NOTICE_SECONDS,
+        click.echo,
+        args=(
+            f"Still reading {home_dotenv}. If it is a named pipe, start whatever serves it, or press Ctrl-C to stop.",
+        ),
+        kwargs={"err": True},
+    )
+    notice.start()
+    try:
+        return DotEnv(home_dotenv, override=False).dict()
+    finally:
+        notice.cancel()
 
 
 def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
@@ -171,7 +189,7 @@ def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
     return MappingProxyType(
         {
             name: value
-            for name, value in DotEnv(Path.home() / ".env", override=False).dict().items()
+            for name, value in _read_home_dotenv().items()
             if value is not None and not name.startswith("PYTHON")
         }
     )

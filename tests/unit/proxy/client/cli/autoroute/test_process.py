@@ -4,6 +4,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
@@ -44,6 +46,11 @@ def _write_home_dotenv(home, monkeypatch, settings):
     for name in settings:
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+
+
+def _serve_after(pipe: Path, content: str, delay: float) -> None:
+    time.sleep(delay)
+    pipe.write_text(content)
 
 
 def _settings_the_proxy_runs_with(popen_kwargs, monkeypatch):
@@ -274,6 +281,21 @@ class TestLaunchProxy:
         with patch.object(process_module.subprocess, "Popen") as mock_popen:
             launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
 
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need a POSIX system")
+    def test_start_says_it_is_waiting_while_nothing_serves_a_home_dotenv_pipe(self, monkeypatch, home, capfd):
+        monkeypatch.delenv("FROM_HOME_DOTENV", raising=False)
+        monkeypatch.setattr(process_module, "_SLOW_DOTENV_NOTICE_SECONDS", 0.05)
+        os.mkfifo(home / ".env")
+        threading.Thread(target=_serve_after, args=(home / ".env", "FROM_HOME_DOTENV=home\n", 1.0), daemon=True).start()
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        assert f"Still reading {home / '.env'}" in capfd.readouterr().err
         proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
         assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
 
