@@ -7226,6 +7226,8 @@
       "description": "These settings apply to everyone using this gateway.",
       "deprecations": "Model deprecations",
       "deprecationsDescription": "Show retirement alerts and send configured email and Slack reminders.",
+      "promptCache": "Prompt cache alerts",
+      "promptCacheDescription": "Alert when an Anthropic deployment stops reading or writing a prompt cache it used before. Needs Redis, and can take a minute to apply.",
       "adminOnly": "Only gateway admins can change these settings.",
       "notifications": "Opt in to Performance Alerts in email or Slack settings to receive a daily summary of new findings. Email summaries go to gateway admins.",
       "connections": "Manage email and Slack connections",

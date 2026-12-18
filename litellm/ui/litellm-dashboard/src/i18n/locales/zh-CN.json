@@ -6927,6 +6927,8 @@
       "description": "这些设置适用于此网关的所有用户。",
       "deprecations": "模型弃用",
       "deprecationsDescription": "显示停用告警，并发送已配置的邮件和 Slack 提醒。",
+      "promptCache": "提示缓存告警",
+      "promptCacheDescription": "当某个 Anthropic 部署不再读取或写入之前使用过的提示缓存时发出告警。需要 Redis，最多一分钟后生效。",
       "adminOnly": "只有网关管理员可以更改这些设置。",
       "notifications": "在邮件或 Slack 设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
       "connections": "管理邮件和 Slack 连接",

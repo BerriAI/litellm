@@ -614,3 +614,20 @@ async def test_model_deprecation_preference_persists_without_changing_performanc
         assert refreshed.json() == updated.json()
     finally:
         await alerts.config.set_model_deprecations_enabled(before["model_deprecations_enabled"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", (True, False))
+async def test_prompt_cache_alert_switch_persists_without_changing_other_monitoring(
+    gateway: Gateway, enabled: bool
+) -> None:
+    previous: Final = gateway.request("GET", "/alerts/monitoring")
+    assert previous.status_code == 200, previous.text
+    try:
+        updated: Final = gateway.request("PATCH", "/alerts/monitoring", {"prompt_cache_alerts_enabled": enabled})
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == {**previous.json(), "prompt_cache_alerts_enabled": enabled}
+        refreshed: Final = gateway.request("GET", "/alerts/monitoring")
+        assert refreshed.json() == updated.json()
+    finally:
+        write_rows('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', ("prompt_cache_alerts_enabled",))
