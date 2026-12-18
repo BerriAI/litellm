@@ -841,13 +841,13 @@ class Cache:
     def _exact_cache_withheld(self, kwargs: Mapping[str, object]) -> bool:
         return stamped_exact_cache_partition(kwargs) == EXACT_CACHE_NO_PARTITION and not self._is_semantic_cache()
 
-    def _uses_the_derived_key_instead(self, caller_key: object) -> bool:
+    def uses_the_derived_key_instead(self, caller_key: object) -> bool:
         return caller_key == "" and self._is_semantic_cache()
 
     def resolve_cache_key(self, kwargs: Mapping[str, object]) -> object:
         if self._exact_cache_withheld(kwargs):
             return None
-        if "cache_key" not in kwargs or self._uses_the_derived_key_instead(kwargs["cache_key"]):
+        if "cache_key" not in kwargs or self.uses_the_derived_key_instead(kwargs["cache_key"]):
             return self.get_cache_key(**kwargs)
         caller_key: Final = kwargs["cache_key"]
         return caller_key if caller_key is None else self.scoped_cache_key(str(caller_key), kwargs)
@@ -863,7 +863,7 @@ class Cache:
             str: The cache key generated from the arguments, or None if no cache key could be generated.
         """
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
-        if preset_cache_key is not None and not self._uses_the_derived_key_instead(preset_cache_key):
+        if preset_cache_key is not None and not self.uses_the_derived_key_instead(preset_cache_key):
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
             return self.scoped_cache_key(str(preset_cache_key), kwargs)
 

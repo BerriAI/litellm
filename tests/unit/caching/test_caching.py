@@ -679,6 +679,38 @@ async def test_semantic_cache_never_answers_one_model_with_another_models_reply_
     assert await ask("gpt-5.4-mini", "SECOND MODEL") == ("SECOND MODEL", None)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_async", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize("cache_type", _SEMANTIC_CACHE_TYPES)
+async def test_semantic_cache_serves_a_repeat_of_a_clamped_request_with_an_empty_cache_key(
+    monkeypatch: pytest.MonkeyPatch, cache_type: LiteLLMCacheType, call_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", _semantic_cache_over_a_keyed_backend(cache_type))
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model: Final = "gpt-5.6"
+    max_output_tokens: Final = litellm.get_model_info(model)["max_output_tokens"]
+    assert max_output_tokens is not None
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": f"clamped {uuid.uuid4()}"}],
+        "max_tokens": max_output_tokens * 10,
+        "cache_key": "",
+        "metadata": dict(_identity("hash-a", "team-a")),
+        "mock_response": "fresh",
+    }
+
+    async def send() -> ModelResponse:
+        response: Final = await acompletion(**request) if call_async else completion(**request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert isinstance(response, ModelResponse), response
+        return response
+
+    first: Final = await send()
+    repeat: Final = await send()
+
+    assert repeat.id == first.id
+
+
 def test_an_entry_written_before_partitioning_is_not_read_by_a_partitioned_caller() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     cache.add_cache({"answer": "written before the upgrade"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)
