@@ -17,7 +17,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     keyword_arguments,
     provider_reported_body_cost,
-    set_response_cost_in_hidden_params,
+    set_upstream_usage_cost_in_hidden_params,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -101,7 +101,7 @@ def _embedding_response(response_json: object, custom_llm_provider: str | None) 
     response: Final = EmbeddingResponse(
         **_EmbeddingResponseFields(**keyword_arguments(response_json, EmbeddingResponse))
     )
-    set_response_cost_in_hidden_params(response, provider_reported_body_cost(response_json, custom_llm_provider))
+    set_upstream_usage_cost_in_hidden_params(response, provider_reported_body_cost(response_json, custom_llm_provider))
     return response
 
 

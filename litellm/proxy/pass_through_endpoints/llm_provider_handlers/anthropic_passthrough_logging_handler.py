@@ -13,6 +13,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
 from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
 from litellm.litellm_core_utils.core_helpers import (
+    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     json_contains,
@@ -22,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     override_stamped_response_cost,
     response_cost_in_hidden_params,
     set_provider_response_headers_in_hidden_params,
+    set_upstream_usage_cost_in_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
@@ -128,8 +130,12 @@ def _stamp_reported_stream_cost(
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
     costs: Final = (native_messages_reported_cost(event, provider) for event in _message_delta_events(all_chunks))
     reported: Final = next((cost for cost in costs if cost is not None), None)
-    if reported is not None:
+    if reported is None:
+        return
+    if provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         override_stamped_response_cost(response, reported)
+        return
+    set_upstream_usage_cost_in_hidden_params(response, reported)
 
 
 def _is_priced_mantle_call(url_route: str | None, request_body: Mapping[str, object] | None) -> bool:

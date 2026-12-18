@@ -48,7 +48,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 from litellm.litellm_core_utils.core_helpers import (
     provider_reported_body_cost,
     set_provider_response_headers_in_hidden_params,
-    set_response_cost_in_hidden_params,
+    set_upstream_usage_cost_in_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
@@ -1841,7 +1841,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 response_type="image_generation",
             )
             set_provider_response_headers_in_hidden_params(image_response, raw_response.headers)
-            set_response_cost_in_hidden_params(
+            set_upstream_usage_cost_in_hidden_params(
                 image_response,
                 provider_reported_body_cost(
                     _IMAGE_BODY_ADAPTER.validate_python(stringified_response),
@@ -1948,7 +1948,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 response_type="image_generation",
             )
             set_provider_response_headers_in_hidden_params(image_response, raw_response.headers)
-            set_response_cost_in_hidden_params(
+            set_upstream_usage_cost_in_hidden_params(
                 image_response,
                 provider_reported_body_cost(
                     _IMAGE_BODY_ADAPTER.validate_python(response),

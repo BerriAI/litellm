@@ -227,6 +227,8 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
+        if not self._unsent_betas():
+            return request
         return dict(
             strip_beta_gated_request_body(
                 request,

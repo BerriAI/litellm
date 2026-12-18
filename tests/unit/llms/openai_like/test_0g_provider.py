@@ -844,6 +844,64 @@ async def test_0g_image_generation_is_priced_at_the_charge_0g_reports(monkeypatc
     assert returned._hidden_params["response_cost"] == pytest.approx(8800 / 1_000_000)
 
 
+async def _spend_on(recorder: _CostRecorder, surface: str, trace: Mapping[str, object]) -> float | None:
+    if not surface.endswith(("embedding", "image", "image_generation")):
+        return await _spend(recorder, surface.removesuffix("_stream"), surface.endswith("_stream"), trace)
+    calls: Final = len(recorder.costs) + 1
+    with respx.mock() as upstream:
+        if surface.endswith("embedding"):
+            upstream.post(f"{_DEFAULT_API_BASE}/embeddings").respond(200, json={**_EMBEDDING, **_traced(trace)})
+            _ = (
+                litellm.embedding(model=_EMBEDDING_MODEL, input="hi", api_key="k")
+                if surface == "embedding"
+                else await litellm.aembedding(model=_EMBEDDING_MODEL, input="hi", api_key="k")
+            )
+        else:
+            image: Final = {"created": 1_790_000_000, "data": [{"b64_json": "aGk="}], **_traced(trace)}
+            upstream.post(f"{_DEFAULT_API_BASE}/images/generations").respond(200, json=image)
+            _ = (
+                litellm.image_generation(model="0g/z-image-turbo", prompt="a cat", api_key="k")
+                if surface == "image"
+                else await litellm.aimage_generation(model="0g/z-image-turbo", prompt="a cat", api_key="k")
+            )
+    return await _logged_cost(recorder, calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("setting", "value", "factor"),
+    (("cost_margin_config", {"0g": 0.2}, 1.2), ("cost_discount_config", {"0g": 0.1}, 0.9)),
+    ids=("margin", "discount"),
+)
+@pytest.mark.parametrize(
+    "surface",
+    (
+        "chat",
+        "chat_stream",
+        "text_completion",
+        "responses_stream",
+        "messages_through_chat",
+        "messages",
+        "messages_stream",
+        "embedding",
+        "aembedding",
+        "image",
+        "aimage_generation",
+    ),
+)
+async def test_0g_charge_takes_the_operator_discount_and_margin_on_every_surface(
+    monkeypatch: pytest.MonkeyPatch, surface: str, setting: str, value: Mapping[str, float], factor: float
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, setting, value)
+    recorder: Final = _SyncAndAsyncCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    assert await _spend_on(recorder, surface, _trace("8800")) == pytest.approx(8800 / 1_000_000 * factor)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_model_cost_map")
 async def test_0g_speech_and_transcription_spend_comes_from_their_rows(monkeypatch: pytest.MonkeyPatch):

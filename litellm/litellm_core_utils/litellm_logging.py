@@ -183,6 +183,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     set_response_cost_in_hidden_params,
     single_log_line,
+    stamp_native_messages_reported_cost,
     subscript,
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
@@ -3282,7 +3283,6 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_model_name: str | None = None,
         router_model_id: str | None = None,
         ignore_stamped_cost: bool = False,
-        custom_llm_provider: str | None = None,
     ) -> float | None:
         """
         Calculate response cost using result + logging object variables.
@@ -3370,7 +3370,7 @@ class Logging(LiteLLMLoggingBaseClass):
         cost_cache_hit: Final[bool | None] = cast(  # cast-ok: callback metadata is caller-provided
             bool | None, cost_cache_hit_value
         )
-        provider_value: Final = custom_llm_provider or self.model_call_details.get("custom_llm_provider", None)
+        provider_value: Final = self.model_call_details.get("custom_llm_provider", None)
         cost_custom_llm_provider: Final[str | None] = cast(  # cast-ok: callback metadata is caller-provided
             str | None, provider_value
         )
@@ -3515,21 +3515,11 @@ class Logging(LiteLLMLoggingBaseClass):
         return self._price_without_recording(result, cache_hit=False, ignore_stamped_cost=True)
 
     def _price_without_recording(
-        self,
-        result: object,
-        *,
-        cache_hit: bool | None,
-        ignore_stamped_cost: bool,
-        litellm_model_name: str | None = None,
-        custom_llm_provider: str | None = None,
+        self, result: object, *, cache_hit: bool | None, ignore_stamped_cost: bool
     ) -> UncachedPrice:
         with self.pricing_left_unrecorded():
             cost: Final = self.response_cost_calculator(
-                result=result,
-                cache_hit=cache_hit,
-                litellm_model_name=litellm_model_name,
-                ignore_stamped_cost=ignore_stamped_cost,
-                custom_llm_provider=custom_llm_provider,
+                result=result, cache_hit=cache_hit, ignore_stamped_cost=ignore_stamped_cost
             )
             return UncachedPrice(cost=cost, cost_breakdown=self.cost_breakdown)
 
@@ -7365,24 +7355,6 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(response_cost, (int, float)):
             self.model_call_details["response_cost"] = response_cost
 
-    def record_bridged_cost_breakdown(self, response: ModelResponse) -> None:
-        """Prices a bridged chat completion again under the model and provider its own call priced it
-        under, so the :generateContent response sends the parts of the billed cost. The parts are kept
-        only when they add up to the stamped cost, since a price set for that call alone stays on its
-        own logging object."""
-        hidden_params: Final = get_hidden_params(response) or {}
-        priced_model: Final = hidden_params.get("litellm_model_name")
-        priced_provider: Final = hidden_params.get("custom_llm_provider")
-        price: Final = self._price_without_recording(
-            response,
-            cache_hit=False,
-            ignore_stamped_cost=True,
-            litellm_model_name=priced_model if isinstance(priced_model, str) else None,
-            custom_llm_provider=priced_provider if isinstance(priced_provider, str) else None,
-        )
-        if price.cost == hidden_params.get("response_cost"):
-            self.cost_breakdown = price.cost_breakdown
-
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix
 
@@ -7536,16 +7508,15 @@ class Logging(LiteLLMLoggingBaseClass):
                 json_mode=None,
                 speed=self.optional_params.get("speed") if self.optional_params else None,
             )
-        set_response_cost_in_hidden_params(result, reported_cost)
+        stamp_native_messages_reported_cost(result, reported_cost, self.model_call_details.get("custom_llm_provider"))
         return result
 
     def _first_round_row(self, reparsed: ModelResponse, upstream: Response) -> ModelResponse:
         body: Final = _LITELLM_PARAMS.validate_python(upstream.json())
         upstream_id: Final = _provider_response_id(body)
         row: Final = reparsed if upstream_id is None else reparsed.model_copy(update={"id": upstream_id})
-        set_response_cost_in_hidden_params(
-            row, native_messages_reported_cost(body, self.model_call_details.get("custom_llm_provider"))
-        )
+        provider: Final = self.model_call_details.get("custom_llm_provider")
+        stamp_native_messages_reported_cost(row, native_messages_reported_cost(body, provider), provider)
         return row
 
     def _translate_responses_api_response_to_model_response(

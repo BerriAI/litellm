@@ -551,6 +551,32 @@ def test_json_provider_constraints_withhold_rejected_betas_and_drop_display_upda
     assert request["thinking"] == expected_thinking
 
 
+def test_json_provider_without_constraints_sends_beta_gated_fields_untouched_under_drop_params():
+    from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+    from litellm.llms.openai_like.messages.transformation import (
+        JSONProviderAnthropicMessagesConfig,
+    )
+
+    provider_config: Final = JSONProviderAnthropicMessagesConfig(
+        SimpleProviderConfig(
+            slug="exampleprov", data={"base_url": "https://api.example.com/v1", "api_key_env": "EXAMPLE_API_KEY"}
+        )
+    )
+    system_turn: Final = {"role": "system", "clear_at": "end_turn", "content": "stay terse"}
+    fallbacks: Final = [{"model": "some-other-model"}]
+
+    request: Final = provider_config.transform_anthropic_messages_request(
+        model="some-model",
+        messages=[{"role": "user", "content": "hi"}, system_turn],
+        anthropic_messages_optional_request_params={"max_tokens": 16, "fallbacks": fallbacks},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+
+    assert request["messages"][1] == system_turn
+    assert request["fallbacks"] == fallbacks
+
+
 def test_request_strips_ttl_only_where_the_messages_api_defines_cache_control(config):
     """Regression: the sanitizer must only touch ``cache_control`` where the
     Messages API defines it (request, system, tools, content blocks, tool_result

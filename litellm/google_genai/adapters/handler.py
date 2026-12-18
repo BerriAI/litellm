@@ -46,17 +46,17 @@ def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsPar
 def _generate_content_response(
     completion_response: object, adapter_kwargs: Mapping[str, object], *, logged_by_inner_completion: bool = False
 ) -> dict[str, object]:  # mutable-ok: the generateContent body the handlers already return
-    response: Final = cast(ModelResponse, completion_response)  # cast-ok: acompletion returned a non-stream response
     outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
-    bridged_headers: Final = fireworks_provider_headers(response)
+    bridged_headers: Final = fireworks_provider_headers(completion_response)
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.record_bridged_provider_headers(bridged_headers)
         if logged_by_inner_completion:
             outer_logging_obj.record_success_logged_by_inner_completion(
-                get_hidden_params_dict(response).get("response_cost")
+                get_hidden_params_dict(completion_response).get("response_cost")
             )
-            outer_logging_obj.record_bridged_cost_breakdown(response)
-    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(response)
+    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
+        cast(ModelResponse, completion_response)  # cast-ok: acompletion returned a non-stream response
+    )
 
 
 class GenerateContentToCompletionHandler:

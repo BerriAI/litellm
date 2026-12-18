@@ -136546,6 +136546,60 @@
         "source": "https://pc.0g.ai/models",
         "supports_function_calling": true
     },
+    "0g/bytedance/seedream-5.0-lite-mature": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.036576,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/bytedance/seedream-5.0-lite": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.036576,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/bytedance/seedream-5.0-flash-mature": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.018,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/bytedance/seedream-5.0-flash": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.018,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/bytedance/seedream-4.5-mature": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0418,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/bytedance/seedream-4.5": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0418,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "0g/claude-fable-5": {
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
@@ -137737,6 +137791,15 @@
         "supports_function_calling": true,
         "supports_vision": true
     },
+    "0g/minimax-image-01": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.00385,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "0g/minimax-m2.5": {
         "cache_read_input_token_cost": 3.3e-08,
         "input_cost_per_token": 3.3e-07,
@@ -137911,6 +137974,15 @@
         "output_cost_per_token": 2.1875e-07,
         "source": "https://pc.0g.ai/models",
         "supports_function_calling": false
+    },
+    "0g/qwen-image-3.0-pro": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
     },
     "0g/qwen-max": {
         "input_cost_per_token": 3.5e-07,
@@ -138480,6 +138552,15 @@
         "supports_function_calling": true,
         "supports_vision": true
     },
+    "0g/seedream-image-v5.5": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0201,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "0g/step-5-preview": {
         "cache_read_input_token_cost": 1e-07,
         "input_cost_per_token": 2e-06,
@@ -138490,6 +138571,24 @@
         "source": "https://pc.0g.ai/models",
         "supports_function_calling": true,
         "supports_vision": true
+    },
+    "0g/tencent/hy-image-3.5-preview": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.024,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "0g/tencent/hy-image-3.0": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.032,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
     },
     "0g/unlimited-ocr": {
         "cache_read_input_token_cost": 3.33333333333e-08,
@@ -138503,6 +138602,15 @@
         "supports_function_calling": false,
         "supports_vision": true
     },
+    "0g/wan2.7-image-pro": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.075,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "0g/whisper-large-v3": {
         "input_cost_per_second": 0.00013,
         "litellm_provider": "0g",
@@ -138511,6 +138619,15 @@
         "source": "https://pc.0g.ai/models",
         "supported_endpoints": [
             "/v1/audio/transcriptions"
+        ]
+    },
+    "0g/z-image-turbo": {
+        "litellm_provider": "0g",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0088,
+        "source": "https://pc.0g.ai/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
         ]
     },
     "global.zai.glm-5.4": {
