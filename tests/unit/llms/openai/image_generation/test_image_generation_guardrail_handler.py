@@ -2,7 +2,8 @@
 Unit tests for OpenAI Image Generation Guardrail Translation Handler
 """
 
-from typing import List, Optional, Tuple
+from collections.abc import Mapping
+from typing import Final, List, Optional, Tuple
 
 import pytest
 
@@ -41,6 +42,19 @@ class TestHandlerDiscovery:
 
 class TestInputProcessing:
     """Test input processing functionality"""
+
+    @pytest.mark.parametrize("parts", [("A red kite",), ("A red ", "kite")])
+    @pytest.mark.asyncio
+    async def test_image_prompt_keeps_text_parts_from_an_earlier_hook(self, parts: tuple[str, ...]) -> None:
+        content: Final = [{"type": "text", "text": part} for part in parts]
+        result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+            {"prompt": "A kite", "messages": [{"role": "user", "content": content}]},
+            MockGuardrail(guardrail_name="test"),
+        )
+
+        expected: Final = "A red kite [GUARDRAILED]"
+        assert result["prompt"] == expected
+        assert result["messages"] == [{"role": "user", "content": expected}]
 
     @pytest.mark.asyncio
     async def test_process_simple_prompt(self):
@@ -175,3 +189,24 @@ class TestPIIMaskingScenario:
         assert "John Doe" not in result["prompt"]
         assert "[EMAIL_REDACTED]" in result["prompt"]
         assert "[NAME_REDACTED]" in result["prompt"]
+
+
+class _BlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        if any("forbidden" in text for text in inputs["texts"]):
+            raise ValueError("blocked")
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", [CallTypes.image_edit, CallTypes.aimage_edit])
+async def test_image_edit_prompt_is_scanned_even_when_the_caller_sends_benign_messages(call_type: CallTypes) -> None:
+    handler: Final = get_guardrail_translation_mapping(call_type)()
+
+    with pytest.raises(ValueError, match="blocked"):
+        await handler.process_input_messages(
+            {"prompt": "a forbidden scene", "messages": [{"role": "user", "content": "a harmless scene"}]},
+            _BlockingGuardrail(guardrail_name="block-forbidden"),
+        )
