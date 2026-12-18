@@ -149,7 +149,6 @@ def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str 
 
     from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    # Rows without the flag, and models not in the cost map, keep the behavior their name implies.
     is_gemini_3_or_newer: Final = VertexGeminiConfig.is_gemini_3_or_newer(model)
     return not is_gemini_3_or_newer if key == "gemini_supports_penalty_parameters" else is_gemini_3_or_newer
 
