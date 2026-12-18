@@ -4579,9 +4579,12 @@ class MCPServerManager:
         config_toolsets: Final = tuple(
             self.config_mcp_toolsets[toolset_id] for toolset_id in toolset_ids if toolset_id in self.config_mcp_toolsets
         )
+        # A pod without the fail-closed read caches a failed read as {}, which a row that also holds config
+        # toolsets would take as "no database grants" and serve the config grants alone.
         database_permissions: Final = await self._resolve_database_toolset_tool_permissions(
             [toolset_id for toolset_id in toolset_ids if toolset_id not in self.config_mcp_toolsets],
             requires_fresh_policy=requires_fresh_policy,
+            empty_cache_is_miss=bool(config_toolsets),
         )
         if database_permissions is None:
             return {}
@@ -4601,7 +4604,7 @@ class MCPServerManager:
         }
 
     async def _resolve_database_toolset_tool_permissions(
-        self, toolset_ids: Sequence[str], *, requires_fresh_policy: bool
+        self, toolset_ids: Sequence[str], *, requires_fresh_policy: bool, empty_cache_is_miss: bool
     ) -> Mapping[str, Sequence[str]] | None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
@@ -4619,7 +4622,7 @@ class MCPServerManager:
             if strict_refill
             else _TOOLSET_PERMISSIONS.validate_python(await mcp_state_cache.async_get_cache(key=cache_key))
         )
-        if cached is not None:
+        if cached is not None and (cached or not empty_cache_is_miss):
             return cached
 
         try:

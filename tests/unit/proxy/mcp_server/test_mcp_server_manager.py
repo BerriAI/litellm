@@ -16200,6 +16200,33 @@ class TestConfigToolsets:
         assert recovered == {"tickets-1": ["open"], self._server_id(manager, "docs_server"): ["search"]}
 
     @pytest.mark.asyncio
+    async def test_an_empty_database_result_another_pod_cached_does_not_open_a_mixed_row_during_a_fault(
+        self, config_only_mcp_manager_factory
+    ):
+        manager: Final = await self._manager(
+            config_only_mcp_manager_factory, {"triage": {"toolset_id": "cfg", "tools": {"docs_server": ["search"]}}}
+        )
+        find_many: Final = AsyncMock(side_effect=RuntimeError("db down"))
+        cache: Final = DualCache()
+        await cache.async_set_cache(key="toolset_perms:db-1", value={})
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+            patch("litellm.proxy.proxy_server.prisma_client", self._database(find_many)),
+            patch("litellm.proxy.proxy_server.mcp_state_cache", cache),
+        ):
+            with pytest.raises(UnloadableEntitlementError):
+                await MCPRequestHandler._toolset_tool_permissions(
+                    LiteLLM_ObjectPermissionTable(object_permission_id="mixed", mcp_toolsets=["cfg", "db-1"])
+                )
+            with pytest.raises(UnloadableEntitlementError):
+                await MCPRequestHandler._toolset_tool_permissions(
+                    LiteLLM_ObjectPermissionTable(object_permission_id="db", mcp_toolsets=["db-1"])
+                )
+
+        find_many.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_a_row_mixing_config_and_database_toolsets_denies_without_a_database(
         self, config_only_mcp_manager_factory
     ):
