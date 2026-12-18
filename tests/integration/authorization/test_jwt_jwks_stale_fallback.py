@@ -26,6 +26,7 @@ _ROTATED_KEY_ID: Final = "rotated-signing-key"
 _PUBLIC_KEY_TTL_SECONDS: Final = 2
 _REFRESH_WINDOW_TTL_SECONDS: Final = 5
 _DURING_REFRESH_TIMEOUT_SECONDS: Final = 3
+_FETCH_TIMEOUT_SECONDS: Final = 10
 _JWK: Final = TypeAdapter(dict[str, JsonValue])
 
 
@@ -34,8 +35,10 @@ def _proxy_config(
     public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS,
     shared_auth_cache: bool = False,
     public_key_stale_ttl: int = 3600,
+    auth_cache_max_size: int | None = None,
 ) -> Path:
     config: Final = directory / "jwt_jwks_stale_fallback_config.yaml"
+    sized: Final = {} if auth_cache_max_size is None else {"user_api_key_cache_max_size": auth_cache_max_size}
     config.write_text(
         json.dumps(
             {
@@ -46,6 +49,7 @@ def _proxy_config(
                     "database_url": "os.environ/DATABASE_URL",
                     "enable_jwt_auth": True,
                     "litellm_jwtauth": {"public_key_ttl": public_key_ttl, "public_key_stale_ttl": public_key_stale_ttl},
+                    **sized,
                 },
             }
         )
@@ -243,7 +247,7 @@ def _held_idp_respond(private_key: rsa.RSAPrivateKey, idp: _HeldIdp) -> Callable
 
 @contextmanager
 def _peers_sharing_the_auth_cache(
-    tmp_path: Path, respond: Callable[[Request], Reply]
+    tmp_path: Path, respond: Callable[[Request], Reply], public_key_ttl: int = _REFRESH_WINDOW_TTL_SECONDS
 ) -> Iterator[tuple[Gateway, Gateway, Wire, OwnedRedis]]:
     with (
         gateway_from_environment() as base,
@@ -255,7 +259,7 @@ def _peers_sharing_the_auth_cache(
             "REDIS_HOST": redis.host,
             "REDIS_PORT": str(redis.port),
         }
-        config: Final = _proxy_config(tmp_path, _REFRESH_WINDOW_TTL_SECONDS, shared_auth_cache=True)
+        config: Final = _proxy_config(tmp_path, public_key_ttl, shared_auth_cache=True)
         with (
             owned_proxy(base, tmp_path / "first", shared, config=config) as first,
             owned_proxy(base, tmp_path / "peer", shared, config=config) as peer,
@@ -306,6 +310,7 @@ class _RotatingIdp:
     refresh_held: threading.Event
     released: threading.Event
     rotated: threading.Event
+    unavailable: threading.Event
 
 
 def _rotating_idp_respond(
@@ -319,6 +324,8 @@ def _rotating_idp_respond(
         if idp.holding.is_set():
             idp.refresh_held.set()
             _ = idp.released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 5)
+        if idp.unavailable.is_set():
+            return Reply(status=503, body=b'{"error":"unavailable"}')
         return Reply(body=rotated_keys if idp.rotated.is_set() else keys)
 
     return respond
@@ -338,7 +345,7 @@ def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_it_saw_running_is_ver
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(5)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
             first,
@@ -383,7 +390,7 @@ def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_s
 ) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(4)))
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(5)))
     with (
         _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
             first,
@@ -422,6 +429,91 @@ def test_jwt_request_during_a_peers_jwks_refresh_is_denied_for_a_key_the_newer_s
         refreshed, _ = refreshing.result()
 
         assert (refreshed.status_code, during.result().status_code) == (200, 401), during.result().text
+
+
+def test_jwt_request_on_a_peer_once_a_fetch_could_have_ended_uses_the_keys_a_refresh_failed_to_share(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(5)))
+    public_key_ttl: Final = 2 * _FETCH_TIMEOUT_SECONDS
+    respond: Final = _rotating_idp_respond(private_key, rotated_key, idp)
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, respond, public_key_ttl) as (first, peer, jwks, redis),
+        ThreadPoolExecutor(max_workers=1) as pool,
+        Redis(host=redis.host, port=redis.port) as client,
+    ):
+        token: Final = _admin_jwt(private_key)
+        rotated_token: Final = _admin_jwt(rotated_key, _ROTATED_KEY_ID)
+        warm: Final = first.request("GET", "/v1/models", key=token)
+        assert warm.status_code == 200, warm.text
+        fetched: Final = jwks.received.qsize()
+        idp.rotated.set()
+        idp.holding.set()
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = first.request("GET", "/v1/models", key=rotated_token)
+            return response, jwks.received.qsize()
+
+        refreshing: Final = pool.submit(
+            eventually, models_then_fetches, lambda seen: seen[1] > fetched, public_key_ttl * 3
+        )
+        assert idp.refresh_held.wait(timeout=public_key_ttl * 3), "the JWKS was never refetched"
+        held_at: Final = time.monotonic()
+        _ = client.config_set("maxmemory-policy", "noeviction")
+        _ = client.config_set("maxmemory", 1)
+        idp.holding.clear()
+        idp.released.set()
+        refreshed, _ = refreshing.result()
+        _ = client.config_set("maxmemory", 0)
+        time.sleep(max(0.0, held_at + _FETCH_TIMEOUT_SECONDS + 3 - time.monotonic()))
+
+        rotated_out: Final = peer.request("GET", "/v1/models", key=token)
+        current: Final = peer.request("GET", "/v1/models", key=rotated_token)
+
+        assert refreshed.status_code == 200, refreshed.text
+        assert (rotated_out.status_code, current.status_code) == (401, 200), rotated_out.text
+
+
+def test_jwks_outage_on_a_peer_served_the_stale_keys_through_a_rotating_refresh_verifies_the_rotated_keys(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp: Final = _RotatingIdp(*(threading.Event() for _ in range(5)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _rotating_idp_respond(private_key, rotated_key, idp)) as (
+            first,
+            peer,
+            _,
+            redis,
+        ),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        token: Final = _admin_jwt(private_key)
+        rotated_token: Final = _admin_jwt(rotated_key, _ROTATED_KEY_ID)
+        warm: Final = first.request("GET", "/v1/models", key=token)
+        assert warm.status_code == 200, warm.text
+        _until_redis_holds_no_live_jwks(redis)
+        idp.rotated.set()
+        idp.holding.set()
+        refreshing: Final = pool.submit(first.request, "GET", "/v1/models", key=token)
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(peer.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        _ = (refreshing.result(), during.result())
+        _until_redis_holds_no_live_jwks(redis)
+        idp.unavailable.set()
+
+        peer_outage: Final = peer.request("GET", "/v1/models", key=rotated_token)
+        first_outage: Final = first.request("GET", "/v1/models", key=rotated_token)
+
+        assert (peer_outage.status_code, first_outage.status_code) == (200, 200), peer_outage.text
 
 
 def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied(tmp_path: Path) -> None:
@@ -875,3 +967,30 @@ def test_jwks_outage_on_a_peer_serves_its_refreshed_stale_copy_after_redis_loses
         assert (warm.status_code, peer_refresh.status_code) == (200, 200), peer_refresh.text
         assert peer_fetched == fetched + 1
         assert outage.status_code == 200, outage.text
+
+
+def test_jwks_outage_serves_the_stale_keys_when_the_auth_cache_only_has_room_for_the_keys_and_their_copy(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    failing: Final = threading.Event()
+    token: Final = _admin_jwt(private_key)
+    with (
+        gateway_from_environment() as base,
+        wire_server(_idp_respond(private_key, failing, "/jwks", 500)) as jwks,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks"},
+            config=_proxy_config(tmp_path, public_key_stale_ttl=20, auth_cache_max_size=3),
+        ) as gateway,
+    ):
+        warm: Final = gateway.request("GET", "/v1/models", key=token)
+        warmed_at: Final = time.monotonic()
+        failing.set()
+        time.sleep(max(0.0, warmed_at + _PUBLIC_KEY_TTL_SECONDS + 1 - time.monotonic()))
+
+        outage: Final = gateway.request("GET", "/v1/models", key=token)
+        during_backoff: Final = gateway.request("GET", "/v1/models", key=token)
+
+        assert (warm.status_code, outage.status_code, during_backoff.status_code) == (200, 200, 200), outage.text

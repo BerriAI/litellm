@@ -2600,6 +2600,101 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[case::the_shared_copy_is_newer(
+        json!([rsa_jwk("k", RSA_A_N)]),
+        NOW - 700.0,
+        json!([rsa_jwk("k2", RSA_B_N)]),
+        NOW - 100.0
+    )]
+    #[case::the_own_copy_is_newer(
+        json!([rsa_jwk("k2", RSA_B_N)]),
+        NOW - 100.0,
+        json!([rsa_jwk("k", RSA_A_N)]),
+        NOW - 700.0
+    )]
+    #[tokio::test]
+    async fn an_outage_serves_the_newer_of_the_own_and_the_shared_copy(
+        settings: JwtSettings,
+        #[case] own_keys: Value,
+        #[case] own_written_at: f64,
+        #[case] shared_keys: Value,
+        #[case] shared_written_at: f64,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let stale_key = format!("litellm_stale_{keys_key}");
+        let written_at_key = format!("litellm_stale_written_at_{keys_key}");
+        let host = ScriptedHost {
+            shared_cache: HashMap::from([
+                (stale_key.clone(), shared_keys),
+                (written_at_key.clone(), json!(shared_written_at)),
+            ]),
+            ..with_cache(
+                host(&[]),
+                &[
+                    (stale_key, own_keys),
+                    (written_at_key, json!(own_written_at)),
+                    (
+                        format!("litellm_jwks_unreachable_{keys_key}"),
+                        json!("JWT Auth: JWKS endpoint returned status 503"),
+                    ),
+                ],
+            )
+        };
+
+        let replaced = verify(
+            &host,
+            &token(Algorithm::RS256, Signer::RsaA, Some("k"), json!({})),
+            &settings,
+            AT,
+        )
+        .await
+        .map(|_| ());
+        let newest = verify(
+            &host,
+            &token(Algorithm::RS256, Signer::RsaB, Some("k2"), json!({})),
+            &settings,
+            AT,
+        )
+        .await
+        .map(|_| ());
+
+        let no_match: Result<(), Error> = Err(VerifyDenial::Key(KeyFailure::NoMatch {
+            keys: Searched::Urls(vec![JWKS.to_owned()]),
+            kid: Some("k".to_owned()),
+        })
+        .into());
+        assert_eq!(
+            (replaced, newest, fetches(&host)),
+            (no_match, Ok(()), Vec::new())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refresh_clears_its_marker_when_it_succeeds_and_marks_for_one_fetch_timeout_at_most(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let host = with_cache(
+            host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
+            &usable_copy(&keys_key),
+        );
+
+        let refreshed = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        let left = host.json_cache.lock().unwrap().get(&marker).cloned();
+        assert_eq!(
+            (refreshed.map(|_| ()), writes(&host, &marker), left),
+            (
+                Ok(()),
+                vec![format!("set {marker} 10"); 2],
+                Some(json!(false))
+            )
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn a_running_refresh_serves_the_shared_copy_alone_once_the_own_one_is_past_its_window(
         settings: JwtSettings,
