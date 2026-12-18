@@ -29,6 +29,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.proxy_server import app
@@ -3182,7 +3183,7 @@ class TestResponsesWSFirstFrameModelAuth:
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
+            data["litellm_metadata"]["standard_logging_guardrail_information"] = [proxy_recorded({"guardrail_cost": 0.5})]
             if outcome == "blocked":
                 raise blocked
             return {**data, "input": "my email is <EMAIL_ADDRESS>"}
@@ -4390,7 +4391,7 @@ class TestResponsesWSFirstFrameModelAuth:
         clock_jumps = []
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            recorded = [{"guardrail_cost": guardrail_costs[data["input"]]}]
+            recorded = [proxy_recorded({"guardrail_cost": guardrail_costs[data["input"]]})]
             return {
                 **data,
                 "litellm_metadata": {**data["litellm_metadata"], "standard_logging_guardrail_information": recorded},
