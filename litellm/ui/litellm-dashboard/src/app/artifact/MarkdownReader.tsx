@@ -6,6 +6,9 @@ import { useTranslation } from "react-i18next";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import type { ArtifactDomains } from "@/app/(dashboard)/artifacts/api";
+import { allowedDestination } from "@/app/(dashboard)/artifacts/domains";
+import { markdownImageDocument } from "@/app/(dashboard)/artifacts/utils";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { productNames } from "@/i18n/untranslated/productNames";
@@ -17,14 +20,42 @@ import styles from "./reader.module.css";
 
 const passageHighlight = "litellm-artifact-passage";
 
-const components: Components = {
+type Destinations = {
+  policy: ArtifactDomains | null | undefined;
+  requestLink: (href: string) => void;
+};
+
+const components = ({ policy, requestLink }: Destinations): Components => ({
   table: ({ children }) => (
     <div className={styles.tableScroll}>
       <table>{children}</table>
     </div>
   ),
-  img: ({ alt }) => <>{alt}</>,
+  img: ({ src, alt }) => {
+    const domains = policy?.allowed_image_domains;
+    const url = typeof src === "string" && domains && allowedDestination(src, domains);
+    if (!url || !domains) return <>{alt}</>;
+    // Keep image redirects under the same CSP as HTML artifacts, outside the dashboard document.
+    return (
+      <iframe
+        title={alt || url.hostname}
+        sandbox=""
+        referrerPolicy="no-referrer"
+        tabIndex={-1}
+        className="pointer-events-none aspect-video w-full border-0"
+        loading="lazy"
+        srcDoc={markdownImageDocument(url, domains)}
+      />
+    );
+  },
   a: ({ node, href, children, ...props }) => {
+    if (href && policy && allowedDestination(href, policy.allowed_link_domains)) {
+      return (
+        <button className="cursor-pointer text-primary underline" onClick={() => requestLink(href)}>
+          {children}
+        </button>
+      );
+    }
     if (!href?.startsWith("#")) return <>{children}</>;
     const isFootnote =
       node?.properties.dataFootnoteRef !== undefined || node?.properties.dataFootnoteBackref !== undefined;
@@ -34,11 +65,11 @@ const components: Components = {
       </a>
     );
   },
-};
+});
 
-const Document = memo(function Document({ source }: { source: string }) {
+const Document = memo(function Document({ source, ...destinations }: { source: string } & Destinations) {
   return (
-    <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[markdownSections]} components={components}>
+    <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[markdownSections]} components={components(destinations)}>
       {source}
     </Markdown>
   );
@@ -53,7 +84,9 @@ export function MarkdownReader({
   title,
   notice,
   share,
-}: {
+  policy,
+  requestLink,
+}: Destinations & {
   source: string;
   fingerprint: string;
   title: string;
@@ -218,7 +251,7 @@ export function MarkdownReader({
       <main className={styles.reader}>
         <h1 className={styles.fallback}>{title}</h1>
         <article ref={article}>
-          <Document source={source} />
+          <Document source={source} policy={policy} requestLink={requestLink} />
         </article>
       </main>
       {selection && (

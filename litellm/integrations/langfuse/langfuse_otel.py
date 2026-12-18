@@ -22,6 +22,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import ErrorAttributes
 from litellm.integrations.arize import _utils
+from litellm.integrations.langfuse.langfuse import caller_tag_list
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
     LangfuseLLMObsOTELAttributes,
     serialize_langfuse_datetime,
@@ -42,6 +43,7 @@ from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.langfuse_otel import (
     LangfuseSpanAttributes,
 )
+from litellm.types.rerank import RerankResponse
 from litellm.types.utils import StandardCallbackDynamicParams
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -97,17 +99,6 @@ def _preset_cache_key(kwargs: Mapping[str, object]) -> object:
 def _mask_flag(value: object) -> bool:
     parsed: Final = str_to_bool(value) if isinstance(value, str) else None
     return bool(value) if parsed is None else parsed
-
-
-def _caller_tag_list(value: object) -> tuple[str, ...]:
-    parsed: Final = (
-        safe_json_loads(value, default=value) if isinstance(value, str) and value.strip().startswith("[") else value
-    )
-    if isinstance(parsed, list):
-        return tuple(tag if isinstance(tag, str) else json.dumps(tag, default=str) for tag in parsed)
-    if isinstance(parsed, str) and parsed:
-        return tuple(tag.strip() for tag in parsed.split(",")) if "," in parsed else (parsed,)
-    return ()
 
 
 def _parent_of(span: object) -> trace.SpanContext | None:
@@ -408,7 +399,11 @@ class LangfuseOtelLogger(OpenTelemetry):
     def _observation_output(response_obj: _Gettable | None) -> str | None:
         if not response_obj or not hasattr(response_obj, "get"):
             return None
-        return _extract_output_items(response_obj) or _extract_choices_output(response_obj)
+        return (
+            _extract_output_items(response_obj)
+            or _extract_choices_output(response_obj)
+            or _extract_rerank_results(response_obj)
+        )
 
     @staticmethod
     def _trace_tags(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[str, ...]:
@@ -436,7 +431,7 @@ class LangfuseOtelLogger(OpenTelemetry):
 
         expanded: Final = tuple(_default_tag(key) for key in default_tags) if isinstance(default_tags, list) else ()
         candidates: Final = (
-            _caller_tag_list(caller_tags)
+            caller_tag_list(caller_tags)
             + (tuple(tag for tag in request_tags if isinstance(tag, str)) if isinstance(request_tags, list) else ())
             + tuple(tag for tag in expanded if tag is not None)
         )
@@ -842,6 +837,12 @@ def _tool_call_arguments(arguments: object) -> object:
         return _DECODED_JSON.validate_python(json.loads(arguments))
     except json.JSONDecodeError:
         return {}
+
+
+def _extract_rerank_results(response_obj: _Gettable) -> str | None:
+    if not isinstance(response_obj, RerankResponse) or not response_obj.results:
+        return None
+    return safe_dumps(response_obj.results)
 
 
 def _extract_output_items(response_obj: _Gettable) -> str | None:

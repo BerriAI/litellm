@@ -1,9 +1,9 @@
-"""Which deployments accrue PTU flat cost, and what that costs them per token.
+"""Which deployments accrue PTU flat cost, and which of their requests that cost already covers.
 
 Reserved provisioned throughput is billed by the hour whether or not requests are sent, so
-a deployment that accrues flat cost must not also bill per token. The two halves live here
-together because they have to agree: a deployment the rollup declines to charge but the
-router prices at zero serves its traffic for free.
+a request the reservation serves must not also bill per token. The two halves live here
+together because they have to agree: a deployment the rollup declines to charge but whose
+requests skip the per-token cost serves its traffic for free.
 """
 
 import os
@@ -19,7 +19,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing on
 
 from litellm.secret_managers.main import get_secret_bool, secret_manager_would_be_consulted, str_to_bool
 from litellm.types.router import ModelInfo
-from litellm.types.utils import AzureSpillover, CustomPricingLiteLLMParams, MirroredPricingParams
+from litellm.types.utils import AzureSpillover
 
 PTU_COST_ATTRIBUTION_ENV_VAR: Final = "LITELLM_ENABLE_PTU_COST_ATTRIBUTION"
 SECRET_MANAGER_FLAG_REFRESH_SECONDS: Final = 60
@@ -42,34 +42,6 @@ def is_ptu_cost_attribution_enabled() -> bool:
 @lru_cache(maxsize=1)
 def _enabled_in_secret_manager(_refresh_window: int) -> bool:
     return get_secret_bool(PTU_COST_ATTRIBUTION_ENV_VAR, False) is True
-
-
-PTU_ZEROED_PRICING_FIELDS: Final = tuple(f for f in MirroredPricingParams.model_fields if f != "tiered_pricing") + (
-    "cache_creation_input_token_cost_above_1hr",
-    "cache_creation_input_token_cost_above_200k_tokens",
-    "cache_read_input_token_cost_above_200k_tokens",
-    "google_maps_grounding_cost_per_query",
-)
-# tiered_pricing is emptied rather than zeroed: its tiers outrank the zeros written beside
-# them, so a zero here would leave the cost map's tiers billing the traffic the reserved
-# capacity already covers.
-PTU_EMPTIED_PRICING_FIELDS: Final = frozenset(("tiered_pricing",))
-# search_context_cost_per_query holds its rates in a table keyed by context size, and an
-# absent table means the provider's own default rather than free, so it is zeroed in place
-# and written on every PTU deployment rather than only where a table is already stored.
-PTU_ZEROED_TABLE_FIELDS: Final = frozenset(("search_context_cost_per_query",))
-SEARCH_CONTEXT_SIZES: Final = ("search_context_size_low", "search_context_size_medium", "search_context_size_high")
-# Rate fields only. CustomPricingLiteLLMParams also carries settings that are not charges,
-# and zeroing one of those would destroy the deployment's configuration rather than stop a
-# charge.
-CUSTOM_PRICING_FIELDS: Final = frozenset(f for f in CustomPricingLiteLLMParams.model_fields if "cost" in f)
-PTU_ZEROED_PRICING: Final[Mapping[str, float | tuple[()] | Mapping[str, float]]] = MappingProxyType(
-    {
-        **dict.fromkeys(PTU_ZEROED_PRICING_FIELDS, 0.0),
-        **dict.fromkeys(PTU_EMPTIED_PRICING_FIELDS, ()),
-        **dict.fromkeys(PTU_ZEROED_TABLE_FIELDS, MappingProxyType(dict.fromkeys(SEARCH_CONTEXT_SIZES, 0.0))),
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,43 +309,12 @@ def ptu_terms(model_info: Mapping[str, object]) -> PTUTerms | None:
     )
 
 
-def zeroed_ptu_pricing(
-    model_info: Mapping[str, object], declared: Mapping[str, object]
-) -> Mapping[str, float | tuple[()] | Mapping[str, float]] | None:
-    """The pricing a deployment accruing flat cost must carry, else None.
-
-    Both conditions hold or nothing is zeroed. Without the flag no flat cost accrues, so
-    zeroing would leave the deployment serving for free with nothing charged in its place,
-    which is what an SDK user who happens to carry ptu_count would otherwise get. The terms
-    are checked first only because they are a few dict reads, while the flag can resolve
-    through a configured secret manager, and this runs for every deployment registered.
-
-    Any further rate the deployment itself declares is zeroed alongside the standing set,
-    since one left standing bills the traffic the reserved capacity already paid for.
-    """
-    if ptu_terms(model_info) is None:
-        return None
-    if not is_ptu_cost_attribution_enabled():
-        return None
-    return MappingProxyType(
-        {
-            **PTU_ZEROED_PRICING,
-            **dict.fromkeys(
-                CUSTOM_PRICING_FIELDS.intersection(declared)
-                .difference(PTU_ZEROED_TABLE_FIELDS)
-                .difference(PTU_EMPTIED_PRICING_FIELDS),
-                0.0,
-            ),
-        }
-    )
-
-
 def is_spilled_over_ptu_request(
     model_info: Mapping[str, object],
     response_headers: Mapping[str, object] | None,
     additional_headers: Mapping[str, object] | None,
 ) -> bool:
-    """Whether Azure served this request from pay-as-you-go capacity, so the zeroed PTU rates must not apply."""
+    """Whether Azure served this request from pay-as-you-go capacity, so it bills the served model's rates."""
     if ptu_terms(model_info) is None:
         return False
     if not is_ptu_cost_attribution_enabled():

@@ -16,6 +16,8 @@ from typing import Any, Final
 import httpx
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -27,9 +29,28 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_AGENT_API_TOOL_PARAMS: Final = ("tools", "tool_choice", "parallel_tool_calls")
 PERPLEXITY_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = MappingProxyType(
     {**STANDARD_MODE_REASONING_FIELD_VALUES, "context": frozenset({"auto", "current_turn", "all_turns"})}
 )
+
+
+def is_perplexity_agent_api_model(model: str) -> bool:
+    """Agent API ids keep a vendor namespace after litellm's ``perplexity/`` prefix (``perplexity/sonar``,
+    ``openai/gpt-5.2``, ``preset/pro-search``), while chat completions ids are one segment (``sonar``)."""
+    return "/" in model
+
+
+def perplexity_agent_api_tool_params(model: str, custom_llm_provider: str) -> tuple[str, ...]:
+    """The function tool params a chat request may carry once it is routed to the Agent API.
+
+    The capability lookup strips one ``perplexity/`` and can land on a Sonar chat row that shadows the Agent
+    API id (``perplexity/sonar`` for ``perplexity/perplexity/sonar``), so the chat gate reads the wrong row's
+    tool support. Every Agent API model takes function tools, so only the id's own row can turn them off."""
+    if custom_llm_provider != LlmProviders.PERPLEXITY.value or not is_perplexity_agent_api_model(model):
+        return ()
+    own_row: Final = as_str_mapping(model_cost_table.published().get(f"{LlmProviders.PERPLEXITY.value}/{model}"))
+    return () if (own_row or {}).get("supports_function_calling") is False else _AGENT_API_TOOL_PARAMS
 
 
 class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
@@ -97,7 +118,9 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
         """Handle preset/ model prefix: send as {"preset": name} instead of {"model": name}."""
         input = self._ensure_message_type(input)
         if model.startswith("preset/"):
-            input = self._validate_input_param(input, drop_params=drops_params(litellm_params))
+            input = self._validate_input_param(
+                self._drop_bridge_minted_items(input), drop_params=drops_params(litellm_params)
+            )
             data: Final[dict[str, object]] = {
                 "preset": model[len("preset/") :],
                 "input": input,

@@ -4,7 +4,7 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.cost.shared.utils import get_vertex_regional_endpoint_uplift
+from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
 from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
 from litellm.types.router import DeploymentPricing, PriceTier
 
