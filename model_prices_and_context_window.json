@@ -139434,6 +139434,45 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "fal_ai/bytedance/seedance-2.6/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.48816,
+        "output_cost_per_second_1080p": 1.20528,
+        "output_cost_per_second_4k": 1.944,
+        "output_cost_per_second_720p": 0.48816,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/bytedance/seedance-2.6/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.48816,
+        "output_cost_per_second_1080p": 1.20528,
+        "output_cost_per_second_4k": 1.944,
+        "output_cost_per_second_720p": 0.48816,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "runwayml/seedance2_6": {
         "litellm_provider": "runwayml",
         "metadata": {"comment":"Output: 32/72/117 credits per second at 720p/1080p/4K @ $0.01 per credit; input and reference video billed additionally at 16/36/61 credits per input second and the 128 credit minimum per generation are not modeled"},
