@@ -346,6 +346,32 @@ def test_completed_status_usage_prices_through_cost_map(local_model_cost_map: No
     assert cost == pytest.approx(6 * row["output_cost_per_second_480p"])
 
 
+def test_quality_input_prices_at_its_tier(local_model_cost_map: None):
+    model = "pixverse/pixverse-v7"
+    row = litellm.model_cost[f"replicate/{model}"]
+    response = _prediction_response(
+        {"id": "abc", "status": "starting", "model": model, "input": {"duration": 3, "quality": "1080p"}}
+    )
+    usage = ReplicateVideoConfig().transform_video_create_response(model, response, Mock(), "replicate").usage
+    assert usage is not None
+    cost = default_video_cost_calculator(
+        f"replicate/{model}",
+        usage["duration_seconds"],
+        "replicate",
+        video_resolution=usage.get("video_resolution"),
+    )
+    assert row["output_cost_per_second_1080p"] != row["output_cost_per_second"]
+    assert cost == pytest.approx(3 * row["output_cost_per_second_1080p"])
+
+
+def test_resolution_input_wins_over_quality():
+    response = _prediction_response(
+        {"id": "abc", "status": "starting", "input": {"duration": 3, "resolution": "720p", "quality": "high"}}
+    )
+    usage = ReplicateVideoConfig().transform_video_create_response(MODEL, response, Mock(), "replicate").usage
+    assert usage == {"duration_seconds": 3.0, "video_resolution": "720p"}
+
+
 def test_video_cost_uses_tiered_replicate_rows(local_model_cost_map: None):
     rows = {
         model: row
