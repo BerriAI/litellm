@@ -16567,7 +16567,7 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
+        "providerCostReconciliation": "Provider Cost Reconciliation"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
