@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 
 import httpx
 import pytest
+import yaml
 
 import litellm
 from litellm._version import version
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils.bug_report import (
     strip_bug_report_notice,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 
 
 def test_build_bug_report_keeps_only_litellm_frames():
@@ -138,6 +140,8 @@ def test_bug_report_can_be_disabled(monkeypatch: pytest.MonkeyPatch):
             request=httpx.Request(method="POST", url="https://api.openai.com/v1/"),
         ),
         BadRequestError(message="bad input", llm_provider="openai", model="gpt-4"),
+        RouterRateLimitError(model="gpt-4", cooldown_time=5.0, enable_pre_call_checks=False, cooldown_list=[]),
+        RouterRateLimitErrorBasic(model="gpt-4"),
         "not an exception",
     ],
 )
@@ -161,6 +165,22 @@ def test_proxy_known_provider_uses_translation_domain():
     assert report.custom_llm_provider == "openai"
     assert query["domain"] == ["LLM translation: a specific provider's request or response"]
     assert "Endpoint / call: /v1/chat/completions" in query["description"][0]
+
+
+@pytest.mark.parametrize(
+    ("surface", "custom_llm_provider"),
+    [("sdk", None), ("proxy", "openai"), ("proxy", None)],
+)
+def test_prefilled_domain_is_an_option_in_the_bug_report_template(surface: str, custom_llm_provider: str | None):
+    template = Path(litellm.__file__).parents[1] / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+    if not template.exists():
+        pytest.skip("the issue template is not shipped in the installed package")
+    fields = yaml.safe_load(template.read_text())["body"]
+    options = next(field for field in fields if field.get("id") == "domain")["attributes"]["options"]
+    report = build_bug_report(RuntimeError("boom"), surface=surface, custom_llm_provider=custom_llm_provider)
+    query = parse_qs(urlparse(bug_report_issue_url(report)).query)
+
+    assert query["domain"][0] in options
 
 
 def test_strip_bug_report_notice():

@@ -6,10 +6,14 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
+import pytest
+
 from integration._support.client import Gateway, JsonValue, eventually
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
+
+pytestmark: Final = pytest.mark.shares_worker_state
 
 _MODEL: Final = "claude-sonnet-4-5-20250929"
 _KEY: Final = "synthetic-anthropic-key"
@@ -215,7 +219,9 @@ def test_passthrough_basic_completion_spend_row_v1_messages(gateway: Gateway) ->
         assert response.json()["id"] == f"msg_{marker}"
         assert len(_provider_calls(wire)) == 1
         row: Final = _spend_row(f"msg_{marker}")
-        _assert_usage_row(row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"])
+        _assert_usage_row(
+            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"]
+        )
         assert row["end_user"] == f"end-user-{marker}", row
 
 
@@ -244,7 +250,9 @@ def test_passthrough_streaming_spend_row_v1_messages(gateway: Gateway) -> None:
         )
         assert "hello stream" in text
         row: Final = _spend_row(f"msg_{marker}")
-        _assert_usage_row(row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"])
+        _assert_usage_row(
+            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"]
+        )
         assert row["end_user"] == f"end-user-{marker}", row
 
 

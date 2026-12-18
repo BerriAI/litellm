@@ -1,15 +1,17 @@
 #### Search Endpoints #####
 
+from collections.abc import Mapping
 from typing import Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import ORJSONResponse
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
@@ -18,25 +20,25 @@ router: Final = APIRouter()
 @router.post(
     "/v1/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/v1/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def search(
@@ -127,9 +129,12 @@ async def search(
         version,
     )
 
-    # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body)
+    try:
+        data: Final = meteorjson.loads(await request.body())
+        if not isinstance(data, dict):
+            raise TypeError("search request body must be a JSON object")
+    except (RuntimeError, ValueError, TypeError) as error:
+        raise form_labelled_body_error(request, error) from None
 
     # If search_tool_name is provided in URL path, use it (takes precedence over body)
     if search_tool_name is not None:
@@ -153,16 +158,17 @@ async def search(
         data["model"] = data["search_tool_name"]
         search_tool_name_value: Final = data["search_tool_name"]
 
-        if llm_router is not None and hasattr(llm_router, "search_tools"):
+        if llm_router is not None and llm_router.settings().is_set("search_tools"):
+            router_search_tools: Final = llm_router.settings().search_tools
             verbose_proxy_logger.debug(
                 "Search endpoint - Looking for search_tool_name: %s. Available search tools in router: %s. Total search tools: %s",
                 search_tool_name_value,
-                [tool.get("search_tool_name") for tool in llm_router.search_tools],
-                len(llm_router.search_tools),
+                [tool.get("search_tool_name") for tool in router_search_tools],
+                len(router_search_tools),
             )
 
             matching_tools: Final = [
-                tool for tool in llm_router.search_tools if tool.get("search_tool_name") == search_tool_name_value
+                tool for tool in router_search_tools if tool.get("search_tool_name") == search_tool_name_value
             ]
 
             if matching_tools:
@@ -219,13 +225,13 @@ async def search(
 @router.get(
     "/v1/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.get(
     "/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def list_search_tools(
@@ -262,10 +268,10 @@ async def list_search_tools(
     from litellm.proxy.proxy_server import llm_router
 
     try:
-        search_tools_list: Final = []
+        search_tools_list: Final[list[Mapping[str, object]]] = []
 
-        if llm_router is not None and hasattr(llm_router, "search_tools"):
-            for tool in llm_router.search_tools:
+        if llm_router is not None and llm_router.settings().is_set("search_tools"):
+            for tool in llm_router.settings().search_tools:
                 tool_info = {
                     "search_tool_name": tool.get("search_tool_name"),
                     "search_provider": tool.get("litellm_params", {}).get("search_provider"),

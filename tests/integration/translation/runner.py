@@ -34,9 +34,15 @@ def expected_response_for_deployment(
     }
 
 
-def assert_translation(case: TranslationTestCase, gateway: Gateway, provider: SharedProvider) -> dict[str, JsonValue]:
+def assert_translation(
+    case: TranslationTestCase,
+    gateway: Gateway,
+    provider: SharedProvider,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, JsonValue]:
     provider.expect(Reply(status=case.mock_provider_status_code, body=json.dumps(case.mock_provider_response).encode()))
-    response: Final = gateway.request("POST", case.litellm_endpoint, case.litellm_request)
+    response: Final = gateway.request("POST", case.litellm_endpoint, case.litellm_request, headers=headers)
     received: Final = provider.received()
     assert_provider_request(
         received,
@@ -123,8 +129,9 @@ def _join_stream_frames(endpoint: str, frames: tuple[SSEFrame, ...]) -> Mapping[
         case "/v1/chat/completions":
             state: Final = ChatCompletionStreamState()
             for frame in frames:
-                if frame.data != "[DONE]":
-                    state.handle_chunk(ChatCompletionChunk.model_validate(frame.data))
+                if frame.data == "[DONE]" or (isinstance(frame.data, Mapping) and "error" in frame.data):
+                    continue
+                state.handle_chunk(ChatCompletionChunk.model_validate(frame.data))
             return JSON_OBJECT.validate_python(state.get_final_completion().model_dump(mode="json", exclude_none=True))
         case _:
             raise AssertionError(f"no stream accumulator for {endpoint}")

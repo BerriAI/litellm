@@ -105,6 +105,7 @@ def _batch_routes(
     *,
     output_file: bool = True,
     metadata_fails: bool = False,
+    metadata_failure_status: int = 500,
 ) -> RoutedResponse:
     completed: Final[dict[str, JsonValue]] = {
         "id": "batch-$REQUEST_ID",
@@ -138,7 +139,7 @@ def _batch_routes(
                 "status": "processed",
             }
         ),
-        status=500 if metadata_fails else 200,
+        status=metadata_failure_status if metadata_fails else 200,
     )
     return RoutedResponse(
         content_type="application/x-routed",
@@ -355,7 +356,7 @@ def test_fallback_output_file_details_refresh_once_provider_recovers(gateway: Ga
     with gateway.scenario() as scenario:
         batch: Final = _create_batch(
             scenario,
-            _batch_routes(model="gpt-4o-mini", metadata_fails=True),
+            _batch_routes(model="gpt-4o-mini", metadata_fails=True, metadata_failure_status=400),
             unrelated_user=True,
         )
         retrieved: Final = _retrieve_batch(gateway, batch)
@@ -389,7 +390,7 @@ def test_fallback_output_file_details_refresh_once_provider_recovers(gateway: Ga
         assert details["bytes"] == OUTPUT_BYTES, details
         assert (details["filename"], details["purpose"]) == ("output.jsonl", "batch_output"), details
         assert "litellm_details_fallback" not in details, details
-        assert _metadata_hit_count(gateway, batch.scenario) == 1
+        assert _metadata_hit_count(gateway, batch.scenario) - metadata_hits_before_recovery == 1
 
         refreshed_files: Final = _list_files(gateway, batch.owner_key, purpose="batch_output")
         refreshed_output: Final = next((file for file in refreshed_files if file.get("id") == output_id), None)
@@ -647,5 +648,5 @@ def test_repeated_batch_retrieve_does_not_refetch_saved_file_details(gateway: Ga
             None,
         )
         assert output_after == output_before, output_after
-        additional_hits: Final = _metadata_hit_count(gateway, batch.scenario)
+        additional_hits: Final = _metadata_hit_count(gateway, batch.scenario) - hits_before
         assert additional_hits == 0, f"Repeated batch retrieval fetched metadata {additional_hits} more times"

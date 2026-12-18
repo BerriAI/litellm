@@ -1,3 +1,4 @@
+import asyncio
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -300,6 +301,35 @@ class TestNomaV2Configuration:
 
         assert payload["request_data"]["litellm_logging_obj"] is None
 
+    def test_build_scan_payload_survives_logging_write_during_build(self, noma_v2_guardrail):
+        class _DetailsWrittenWhileRead(dict):
+            def items(self):
+                for index, item in enumerate(super().items()):
+                    if index == 0:
+                        self["written_by_logging_thread"] = True
+                    yield item
+
+        class _LoggingObj:
+            def __init__(self) -> None:
+                self.model_call_details = _DetailsWrittenWhileRead(
+                    model="gpt-4.1-mini",
+                    messages=[{"role": "user", "content": "hello"}],
+                    litellm_call_id="call-id-1",
+                )
+
+        payload = noma_v2_guardrail._build_scan_payload(
+            inputs={"texts": ["hello"]},
+            request_data={"litellm_call_id": "call-id-1"},
+            input_type="request",
+            logging_obj=_LoggingObj(),
+            application_id="test-app",
+        )
+
+        assert payload["request_data"]["litellm_logging_obj"] == {
+            "model": "gpt-4.1-mini",
+            "litellm_call_id": "call-id-1",
+        }
+
     @pytest.mark.asyncio
     async def test_call_noma_scan_sanitizes_response_model_dump_object(
         self, noma_v2_guardrail
@@ -533,6 +563,33 @@ class TestNomaV2ActionBehavior:
             )
 
         assert result == inputs
+
+    @pytest.mark.asyncio
+    async def test_a_scan_cancelled_before_noma_answers_is_recorded_as_not_run(self, noma_v2_guardrail):
+        scan_sent = asyncio.Event()
+
+        async def noma_never_answers(payload):
+            scan_sent.set()
+            await asyncio.Event().wait()
+
+        request_data = {"metadata": {}}
+        with patch.object(noma_v2_guardrail, "_call_noma_scan", noma_never_answers):
+            scan = asyncio.ensure_future(
+                noma_v2_guardrail.apply_guardrail(
+                    inputs={"texts": ["hello"]},
+                    request_data=request_data,
+                    input_type="response",
+                )
+            )
+            await scan_sent.wait()
+            scan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scan
+
+        assert [
+            record["guardrail_status"]
+            for record in request_data["metadata"]["standard_logging_guardrail_information"]
+        ] == ["not_run"]
 
     @pytest.mark.asyncio
     async def test_fail_closed_on_technical_scan_failure_when_block_failures_true(self):

@@ -3,12 +3,21 @@
 Test to verify the Google GenAI generate_content handler functionality
 """
 
+import asyncio
+import json
+import time
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
-from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 
 
 def test_stream_response_when_stream_requested_sync():
@@ -275,3 +284,424 @@ async def test_generate_content_adapter_preserves_proxy_server_request():
 
         assert "proxy_server_request" in called_kwargs, "proxy_server_request was dropped from completion_kwargs"
         assert called_kwargs["proxy_server_request"] == dummy_proxy_request
+
+
+_CHAT_SSE = (
+    'data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"144"},"finish_reason":null}]}\n\n'
+    'data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m",'
+    '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    "data: [DONE]\n\n"
+)
+_CHAT_BODY: dict[str, object] = {
+    "id": "c",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "m",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "144"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+}
+
+
+_CHAT_SSE_WITH_USAGE = _CHAT_SSE.replace(
+    "data: [DONE]",
+    'data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],'
+    '"usage":{"prompt_tokens":340,"completion_tokens":1,"total_tokens":341}}\n\n'
+    "data: [DONE]",
+)
+
+_ANTHROPIC_SSE: Final = "".join(
+    f"event: {event}\ndata: {json.dumps(data)}\n\n"
+    for event, data in (
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-4-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 20, "output_tokens": 1},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "144"}},
+        ),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+)
+
+
+class _FailureCallTypes(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.call_types: list[str] = []
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.call_types.append(kwargs["call_type"])
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.call_types.append(kwargs["call_type"])
+
+
+class _SuccessPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model_groups: list[str | None] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.model_groups.append(kwargs["standard_logging_object"]["model_group"])
+
+
+@pytest.fixture
+def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+
+async def _drain(stream: object) -> None:
+    async for _ in stream:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_generate_content_adapter_keeps_provider_error_status(_httpx_transport: None):
+    from litellm.types.router import GenericLiteLLMParams
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "max_tokens must be positive"}})
+        )
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            await GenerateContentToCompletionHandler.async_generate_content_handler(
+                model="hosted_vllm/grok",
+                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+                litellm_params=GenericLiteLLMParams(api_base="http://upstream.test/v1", api_key="k"),
+                config={"maxOutputTokens": -5},
+            )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_generate_content_adapter_logs_router_model_group(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.types.router import GenericLiteLLMParams
+
+    success_payloads = _SuccessPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [success_payloads])
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            litellm_params=GenericLiteLLMParams(api_base="http://upstream.test/v1", api_key="k"),
+            litellm_metadata={"model_group": "grok-group"},
+        )
+    await asyncio.sleep(0.5)
+
+    assert "grok-group" in success_payloads.model_groups
+
+
+@pytest.mark.parametrize(
+    ("stream", "requested_stream_options", "expected_stream_options"),
+    [
+        (True, None, {"include_usage": True}),
+        (True, {"include_usage": True}, {"include_usage": True}),
+        (True, {"include_usage": False}, None),
+        (False, None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_adapter_asks_openai_compatible_upstream_for_stream_usage(
+    _httpx_transport: None,
+    stream: bool,
+    requested_stream_options: dict[str, bool] | None,
+    expected_stream_options: dict[str, bool] | None,
+):
+    from litellm.types.router import GenericLiteLLMParams
+
+    with respx.mock() as upstream:
+        route = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        response = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            litellm_params=GenericLiteLLMParams(api_base="http://upstream.test/v1", api_key="k"),
+            stream=stream,
+            **({} if requested_stream_options is None else {"stream_options": requested_stream_options}),
+        )
+        if stream:
+            await _drain(response)
+
+    assert json.loads(route.calls[0].request.content).get("stream_options") == expected_stream_options
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "upstream_url", "upstream_sse", "prompt_tokens"),
+    [
+        (
+            "hosted_vllm/grok",
+            "http://upstream.test/v1",
+            "http://upstream.test/v1/chat/completions",
+            _CHAT_SSE_WITH_USAGE,
+            340,
+        ),
+        ("anthropic/claude-haiku-4-5", "http://upstream.test", "http://upstream.test/v1/messages", _ANTHROPIC_SSE, 20),
+    ],
+    ids=["openai_compatible", "anthropic"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_adapter_stream_ends_with_upstream_usage(
+    _httpx_transport: None, model: str, api_base: str, upstream_url: str, upstream_sse: str, prompt_tokens: int
+):
+    payloads: Final = await _adapter_stream_payloads(model, api_base, upstream_url, upstream_sse)
+
+    assert payloads[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert payloads[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "upstream_url", "upstream_sse"),
+    [
+        ("hosted_vllm/grok", "http://upstream.test/v1", "http://upstream.test/v1/chat/completions", _CHAT_SSE),
+        ("anthropic/claude-haiku-4-5", "http://upstream.test", "http://upstream.test/v1/messages", _ANTHROPIC_SSE),
+    ],
+    ids=["openai_compatible", "anthropic"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_adapter_stream_without_usage_still_ends_with_stop(
+    _httpx_transport: None, model: str, api_base: str, upstream_url: str, upstream_sse: str
+):
+    payloads: Final = await _adapter_stream_payloads(
+        model, api_base, upstream_url, upstream_sse, stream_options={"include_usage": False}
+    )
+
+    assert [payload["candidates"][0].get("finishReason") for payload in payloads][-1] == "STOP"
+
+
+async def _adapter_stream_payloads(model: str, api_base: str, upstream_url: str, upstream_sse: str, **kwargs: object):
+    from litellm.types.router import GenericLiteLLMParams
+
+    with respx.mock() as upstream:
+        upstream.post(upstream_url).mock(
+            return_value=httpx.Response(200, text=upstream_sse, headers={"content-type": "text/event-stream"})
+        )
+        response = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model=model,
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            litellm_params=GenericLiteLLMParams(api_base=api_base, api_key="k"),
+            stream=True,
+            **kwargs,
+        )
+        events: Final = [chunk async for chunk in response]
+
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in b"".join(events).decode().splitlines()
+        if line.startswith("data: {")
+    ]
+
+
+@pytest.mark.parametrize("entrypoint", ["agenerate_content", "agenerate_content_stream"])
+@pytest.mark.asyncio
+async def test_generate_content_adapter_failure_is_logged_once(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+):
+    failures = _FailureCallTypes()
+    monkeypatch.setattr(litellm, "callbacks", [failures])
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "max_tokens must be positive"}})
+        )
+        with pytest.raises(litellm.BadRequestError):
+            await getattr(litellm.google_genai, entrypoint)(
+                model="hosted_vllm/grok",
+                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+                api_base="http://upstream.test/v1",
+                api_key="k",
+            )
+    await asyncio.sleep(0.5)
+
+    assert failures.call_types == ["acompletion"]
+
+
+def test_sync_generate_content_adapter_failure_is_logged_once(_httpx_transport: None, monkeypatch: pytest.MonkeyPatch):
+    failures = _FailureCallTypes()
+    monkeypatch.setattr(litellm, "callbacks", [failures])
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "max_tokens must be positive"}})
+        )
+        with pytest.raises(litellm.BadRequestError):
+            litellm.google_genai.generate_content(
+                model="hosted_vllm/grok",
+                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+                api_base="http://upstream.test/v1",
+                api_key="k",
+            )
+    time.sleep(0.5)
+
+    assert failures.call_types == ["completion"]
+
+
+def _stream_chunk(content: str | None, finish_reason: str | None, usage: Usage | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(content=content), finish_reason=finish_reason)],
+        **({} if usage is None else {"usage": usage}),
+    )
+
+
+_FINISH_WITHOUT_USAGE: Final = (_stream_chunk("144", None), _stream_chunk(None, "stop"))
+_FINISH_WITH_USAGE: Final = (
+    _stream_chunk("144", None),
+    _stream_chunk(None, "stop", Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21)),
+)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "prompt_tokens"), [(_FINISH_WITHOUT_USAGE, 0), (_FINISH_WITH_USAGE, 20)], ids=["no_usage", "usage"]
+)
+def test_stream_wrapper_iteration_ends_with_one_stop_event(chunks: tuple[ModelResponseStream, ...], prompt_tokens: int):
+    events: Final = list(GoogleGenAIStreamWrapper(completion_stream=iter(chunks)))
+
+    assert [event["candidates"][0].get("finishReason") for event in events] == [None, "STOP"]
+    assert events[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+
+
+@pytest.mark.parametrize(
+    ("chunks", "prompt_tokens"), [(_FINISH_WITHOUT_USAGE, 0), (_FINISH_WITH_USAGE, 20)], ids=["no_usage", "usage"]
+)
+@pytest.mark.asyncio
+async def test_stream_wrapper_async_iteration_ends_with_one_stop_event(
+    chunks: tuple[ModelResponseStream, ...], prompt_tokens: int
+):
+    async def completion_stream():
+        for chunk in chunks:
+            yield chunk
+
+    events: Final = [event async for event in GoogleGenAIStreamWrapper(completion_stream=completion_stream())]
+
+    assert [event["candidates"][0].get("finishReason") for event in events] == [None, "STOP"]
+    assert events[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+
+
+class _ChatStreamWithProviderHeaders:
+    def __init__(self, provider_headers: dict[str, object]) -> None:
+        self._hidden_params = {"additional_headers": provider_headers, "model_id": "chat-deployment"}
+
+    def __aiter__(self) -> "_ChatStreamWithProviderHeaders":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.common_request_processing import _bridged_provider_headers
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    completion: Final = ModelResponse(
+        id="chatcmpl-1",
+        model="test-model",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="hi"))],
+    )
+    completion._hidden_params = {
+        "additional_headers": {"llm_provider-x-firerouter-served-model": "served-model-1"},
+        "model_id": "chat-deployment",
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="test-model",
+        messages=[],
+        stream=False,
+        call_type="agenerate_content",
+        start_time=1234567890,
+        litellm_call_id="test-call-123",
+        function_id="test-function-123",
+    )
+
+    with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
+        result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="test-model",
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert _bridged_provider_headers(result, logging_obj) == {
+        "llm_provider-x-firerouter-served-model": "served-model-1"
+    }
+    assert "_hidden_params" not in result
+
+    completion._hidden_params = {}
+    with patch("litellm.acompletion", new=AsyncMock(return_value=completion)):
+        fallback_result: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="test-model",
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert _bridged_provider_headers(fallback_result, logging_obj) == {}
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_content_bridged_to_chat_completions_carries_the_provider_headers_to_the_proxy():
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
+
+    with patch("litellm.acompletion", new=AsyncMock(return_value=_ChatStreamWithProviderHeaders(provider_headers))):
+        stream: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="test-model",
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            stream=True,
+        )
+
+    assert get_hidden_params_dict(stream) == {"additional_headers": provider_headers}
+    assert [frame async for frame in stream] == []
+
+
+@pytest.mark.asyncio
+async def test_stream_generate_content_bridged_to_another_provider_adds_no_provider_headers():
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+
+    other_provider_stream: Final = _ChatStreamWithProviderHeaders({"llm_provider-x-request-id": "request-1"})
+
+    with patch("litellm.acompletion", new=AsyncMock(return_value=other_provider_stream)):
+        stream: Final = await GenerateContentToCompletionHandler.async_generate_content_handler(
+            model="test-model",
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            litellm_params=litellm.types.router.GenericLiteLLMParams(),
+            stream=True,
+        )
+
+    assert get_hidden_params_dict(stream) == {}
+    assert [frame async for frame in stream] == []

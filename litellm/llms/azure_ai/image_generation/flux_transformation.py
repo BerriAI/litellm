@@ -1,8 +1,9 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.image_generation import GPTImageGenerationConfig
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
 
@@ -52,7 +53,8 @@ class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
             return f"{api_base}?api-version={api_version}"
 
         provider_model_path: Final = AzureFoundryFluxImageGenerationConfig.get_flux2_provider_model_path(model)
-        return f"{api_base}/providers/blackforestlabs/v1/{provider_model_path}?api-version={api_version}"
+        flux_route: Final = f"providers/blackforestlabs/v1/{provider_model_path}"
+        return f"{join_api_base(api_base, flux_route)}?api-version={api_version}"
 
     @staticmethod
     def is_flux2_model(model: str) -> bool:
@@ -72,6 +74,9 @@ class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
     def get_flux2_provider_model_path(model: str) -> str:
         normalized_model: Final = model.lower().replace(".", "-").replace("_", "-")
         return "flux-2-flex" if "flux-2-flex" in normalized_model else "flux-2-pro"
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"] | None:
+        return None if self.is_flux2_model(model) else "b64_json"
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
         if not self.is_flux2_model(model):

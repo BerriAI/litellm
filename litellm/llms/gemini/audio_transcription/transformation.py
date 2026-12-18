@@ -3,12 +3,18 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from httpx import Headers, Response
+from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
+from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
+    SUBTITLE_RESPONSE_FORMATS,
+    synthesize_transcription_segments,
+)
 from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
+    parse_google_duration_seconds,
     process_audio_file,
 )
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
@@ -35,6 +41,7 @@ from litellm.types.utils import (
 
 INTERACTIONS_API_REVISION: Final = "2026-05-20"
 WORD_INFO_ANNOTATION_TYPE: Final = "word_info"
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
@@ -59,7 +66,7 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:  # mutable-ok: BaseAudioTranscriptionConfig signature
+    ) -> dict[str, object]:  # mutable-ok: BaseAudioTranscriptionConfig signature
         supported_params: Final = frozenset(self.get_supported_openai_params(model))
         accepted: Final = tuple((k, v) for k, v in non_default_params.items() if k in supported_params)
         return dict((*optional_params.items(), *accepted))
@@ -68,7 +75,7 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | Headers,  # mutable-ok: base signature and BaseLLMException take dict | Headers
+        headers: dict[str, object] | Headers,  # mutable-ok: base signature and BaseLLMException take dict | Headers
     ) -> BaseLLMException:
         return GeminiError(status_code=status_code, message=error_message, headers=headers)
 
@@ -81,7 +88,7 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:  # mutable-ok: BaseAudioTranscriptionConfig signature
+    ) -> dict[str, str]:  # mutable-ok: BaseAudioTranscriptionConfig signature
         resolved_api_key: Final = GeminiModelInfo.get_api_key(api_key)
         if not resolved_api_key:
             raise GeminiError(
@@ -104,8 +111,7 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        resolved_api_base: Final = GeminiModelInfo.get_api_base(api_base)
-        return f"{resolved_api_base}/v1beta/interactions"
+        return join_api_base(GeminiModelInfo.get_api_base(api_base), "v1beta/interactions")
 
     def transform_audio_transcription_request(
         self,
@@ -132,17 +138,17 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         raw_response: Response,
     ) -> TranscriptionResponse:
         try:
-            response_json: Final = raw_response.json()
+            response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except ValueError:
             raise GeminiError(
                 status_code=raw_response.status_code,
-                message=f"Received non-JSON response from Gemini Interactions API: {raw_response.text}",
+                message="Received non-JSON response from Gemini Interactions API",
             )
         parsed: Final = GeminiTranscriptionInteractionResponse.model_validate(response_json)
         if parsed.status != "completed":
             raise GeminiError(
                 status_code=raw_response.status_code,
-                message=f"Gemini transcription interaction did not complete (status={parsed.status}): {raw_response.text}",
+                message=f"Gemini transcription interaction did not complete (status={parsed.status})",
             )
         text_contents: Final = tuple(
             content
@@ -181,6 +187,21 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
         return response
 
+    def transform_audio_transcription_response_for_request(
+        self,
+        model: str,
+        raw_response: Response,
+        optional_params: Mapping[str, object],
+    ) -> TranscriptionResponse:
+        response: Final = self.transform_audio_transcription_response(raw_response=raw_response)
+        timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+        if not _wants_segments(timestamp_granularities):
+            return response
+        response["segments"] = list(synthesize_transcription_segments(response.get("words")))
+        if not _wants_words(timestamp_granularities, optional_params.get("response_format")) and "words" in response:
+            delattr(response, "words")
+        return response
+
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}
 _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
@@ -188,6 +209,12 @@ _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
         "type": "verbatim",
         "timestamp_granularities": ("word",),
         "diarization_mode": "speaker",
+    },
+}
+_SEGMENT_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
+    "mode": {
+        "type": "verbatim",
+        "timestamp_granularities": ("word",),
     },
 }
 
@@ -220,11 +247,22 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
     return language_config
 
 
+def _wants_words(timestamp_granularities: object, response_format: object) -> bool:
+    return (isinstance(timestamp_granularities, list) and "word" in timestamp_granularities) or (
+        isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS
+    )
+
+
+def _wants_segments(timestamp_granularities: object) -> bool:
+    return isinstance(timestamp_granularities, list) and "segment" in timestamp_granularities
+
+
 def _timestamp_config(timestamp_granularities: object, response_format: object) -> GeminiTranscriptionConfig:
-    wants_word_timestamps: Final = (
-        isinstance(timestamp_granularities, list) and "word" in timestamp_granularities
-    ) or (isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS)
-    return _WORD_TIMESTAMP_CONFIG if wants_word_timestamps else _EMPTY_TRANSCRIPTION_CONFIG
+    if _wants_words(timestamp_granularities, response_format):
+        return _WORD_TIMESTAMP_CONFIG
+    if _wants_segments(timestamp_granularities):
+        return _SEGMENT_TIMESTAMP_CONFIG
+    return _EMPTY_TRANSCRIPTION_CONFIG
 
 
 def _build_transcription_config(optional_params: Mapping[str, object]) -> GeminiTranscriptionConfig:
@@ -240,17 +278,8 @@ def _annotation_to_word(annotation: GeminiTranscriptionWordAnnotation) -> Mappin
         return None
     entries: Final = (
         ("word", annotation.text),
-        ("start", _parse_offset_seconds(annotation.start_offset)),
-        ("end", _parse_offset_seconds(annotation.end_offset)),
+        ("start", parse_google_duration_seconds(annotation.start_offset)),
+        ("end", parse_google_duration_seconds(annotation.end_offset)),
         ("speaker", annotation.speaker),
     )
     return {key: value for key, value in entries if value is not None}
-
-
-def _parse_offset_seconds(offset: str | None) -> float | None:
-    if offset is None or not offset.endswith("s"):
-        return None
-    try:
-        return float(offset[:-1])
-    except ValueError:
-        return None

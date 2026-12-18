@@ -2,10 +2,13 @@
 
 import asyncio
 import contextlib
+import gc
 import io
+import itertools
+import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from types import SimpleNamespace
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
@@ -19,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -35,9 +39,7 @@ from litellm.llms.openai.chat.guardrail_translation.handler import (
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
 )
-from litellm.proxy._experimental.mcp_server.guardrail_translation.handler import (
-    MCPGuardrailTranslationHandler,
-)
+from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail import (
     unified_guardrail as unified_module,
@@ -45,8 +47,13 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail import (
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
 )
+from litellm.proxy.mcp_server.guardrail_translation.handler import (
+    MCPGuardrailTranslationHandler,
+)
+from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
@@ -937,9 +944,12 @@ class _StreamingTextGuardrail(CustomGuardrail):
     exercise the streaming underflow guard.
     """
 
-    def __init__(self, *, holdback_schedule=None, shrink_to=None, shrink_after=0, sampling_rate=1):
+    def __init__(
+        self, *, holdback_schedule=None, shrink_to=None, shrink_after=0, sampling_rate=1, hold_tool_calls=False
+    ):
         super().__init__(guardrail_name="streaming-text-guardrail")
         self.streaming_transform_mode = "incremental_diff"
+        self.streaming_hold_tool_calls = hold_tool_calls
         self.streaming_sampling_rate = sampling_rate
         self.streaming_end_of_stream_only = False
         self.guardrail_config = {}
@@ -1008,6 +1018,20 @@ def _delta_text(item):
     return item.choices[0].delta.content or ""
 
 
+def _refusal_stream(*pieces: str) -> list[ModelResponseStream]:
+    return [
+        _stream_chunk(""),
+        *(ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=piece))]) for piece in pieces),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    ]
+
+
+def _streamed_refusal(out: list[object]) -> str:
+    return "".join(
+        getattr(item.choices[0].delta, "refusal", None) or "" for item in out if getattr(item, "choices", None)
+    )
+
+
 class TestStreamingTransform:
     """Streaming text-transformation (incremental_diff) path on the OpenAI chat
     completions streaming surface."""
@@ -1054,6 +1078,49 @@ class TestStreamingTransform:
         assert "hello" not in streamed
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("hold_tool_calls", [False, True])
+    @pytest.mark.parametrize("first_chunk_is_tool_call", [False, True])
+    async def test_incremental_diff_keeps_the_vllm_prompt_fields_on_the_first_chunk_it_sends(
+        self, first_chunk_is_tool_call: bool, hold_tool_calls: bool
+    ):
+        """vLLM puts its prompt fields on the first raw chunk only, and incremental_diff withholds that chunk"""
+        prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": "<|im_start|>user\nSay hi."}
+        tool_call_chunk: Final = ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content=None,
+                        tool_calls=[
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ],
+                    ),
+                )
+            ],
+        )
+        first_chunk: Final = tool_call_chunk if first_chunk_is_tool_call else _stream_chunk("hello ")
+        chunks: Final = [
+            first_chunk.model_copy(update=prompt_fields),
+            tool_call_chunk,
+            _stream_chunk("world"),
+            _stream_chunk("", finish_reason="stop"),
+        ]
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _StreamingTextGuardrail(hold_tool_calls=hold_tool_calls), chunks
+        )
+        sent: Final = [json.loads(item.model_dump_json()) for item in out]
+
+        assert {field: sent[0].get(field) for field in prompt_fields} == prompt_fields
+        assert not any(set(prompt_fields) & set(later) for later in sent[1:])
+        assert "".join(_delta_text(item) for item in out).endswith("WORLD")
+
+    @pytest.mark.asyncio
     async def test_incremental_diff_holdback_boundary(self):
         """Holdback=5 on the first sample withholds the trailing chars until the
         next round; the final concatenation matches with no loss or duplication."""
@@ -1088,7 +1155,8 @@ class TestStreamingTransform:
         frame = out[-1]
         assert isinstance(frame, bytes)
         payload = _json.loads(frame.decode()[len("data: ") :])
-        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["provider_specific_fields"]["error"] == "stream_transform_underflow"
+        assert payload["error"]["message"] == payload["error"]["provider_specific_fields"]["message"]
         assert payload["error"]["code"] == "400"
 
     @pytest.mark.asyncio
@@ -1108,6 +1176,44 @@ class TestStreamingTransform:
         assert out, "expected at least one synthetic chunk"
         assert out[-1].choices[0].finish_reason == "stop"
         assert "".join(_delta_text(i) for i in out) == "HELLO WORLD"
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_delivers_a_guardrailed_refusal_and_its_finish_reason(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _StreamingTextGuardrail(), _refusal_stream("I'm sorry, ", "I can't help.")
+        )
+
+        assert _streamed_refusal(out) == "I'M SORRY, I CAN'T HELP."
+        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["stop"]
+        assert out[-1].choices[0].finish_reason == "stop"
+        assert [served.refusal for served in served_stream_output_texts(out) or ()] == ["I'M SORRY, I CAN'T HELP."]
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_blocked_refusal_never_reaches_the_client(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _MarkerBlockingStreamingTextGuardrail(), _refusal_stream("I'm sorry, BLOCKME")
+        )
+
+        assert out
+        assert "BLOCKME" not in _streamed_refusal(out)
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_finishes_a_refused_choice_beside_an_answered_one(self):
+        chunks: Final = [
+            _stream_chunk("hi", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I can't help."))]),
+            _stream_chunk("", finish_reason="stop", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        refused_choice: Final = [
+            (getattr(choice.delta, "refusal", None), choice.finish_reason) for choice in choices if choice.index == 1
+        ]
+        assert refused_choice == [("I CAN'T HELP.", None), (None, "stop")]
+        assert [choice.finish_reason for choice in choices if choice.index == 0 and choice.finish_reason] == ["stop"]
 
     @pytest.mark.asyncio
     async def test_end_of_stream_only_emits_single_final_chunk(self):
@@ -1167,7 +1273,119 @@ class TestStreamingTransform:
         payload = emitted[0]
         assert isinstance(payload, dict)
         assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["data"] == {}
         assert payload["id"] == "req-1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("detail", "message", "data"),
+        [
+            pytest.param(
+                {"error": {"message": "Prompt blocked by policy", "category": "policy"}, "guardrail_name": "g"},
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-with-message",
+            ),
+            pytest.param(
+                {
+                    "error": {
+                        "error": False,
+                        "errors": [],
+                        "message": "Prompt blocked by policy",
+                        "category": "policy",
+                    },
+                    "guardrail_name": "g",
+                },
+                "Prompt blocked by policy",
+                {"guardrail_name": "g", "error": {"error": False, "errors": [], "category": "policy"}},
+                id="nested-object-with-its-own-error-flag",
+            ),
+            pytest.param(
+                {"error": {"error": "profile not found", "message": "Blocked"}},
+                "Blocked",
+                {"error": {"error": "profile not found"}},
+                id="nested-object-with-its-own-error-text",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g", "error": {"guardrail_name": "inner"}},
+                id="both-values-kept-on-a-key-clash",
+            ),
+            pytest.param(
+                {"error": {"message": "Blocked"}, "guardrail_name": "g"},
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="nested-object-with-only-a-message",
+            ),
+            pytest.param(
+                {"error": {"category": "policy"}, "guardrail_name": "g"},
+                '{"error": {"category": "policy"}, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": {"category": "policy"}},
+                id="nested-object-without-message",
+            ),
+            pytest.param(
+                {"error": 7, "guardrail_name": "g"},
+                '{"error": 7, "guardrail_name": "g"}',
+                {"guardrail_name": "g", "error": 7},
+                id="non-string-error",
+            ),
+            pytest.param(
+                {"error": 429, "message": "Too many requests", "guardrail_name": "g"},
+                "Too many requests",
+                {"guardrail_name": "g", "error": 429},
+                id="non-string-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": ["pii", "toxicity"], "message": "Blocked"},
+                "Blocked",
+                {"error": ["pii", "toxicity"]},
+                id="list-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": "content_policy_violation", "message": "Blocked by policy", "guardrail_name": "g"},
+                "content_policy_violation",
+                {"guardrail_name": "g"},
+                id="string-error-kind-stays-the-message",
+            ),
+            pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
+            pytest.param(
+                MappingProxyType({"error": "Blocked", "guardrail_name": "g"}),
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="read-only-mapping",
+            ),
+            pytest.param(
+                MappingProxyType({"error": MappingProxyType({"message": "Blocked", "category": "policy"})}),
+                "Blocked",
+                {"error": {"category": "policy"}},
+                id="read-only-nested-object",
+            ),
+        ],
+    )
+    async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
+        self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
+    ):
+        """JSON-RPC requires a string `message`. A string `error` stays the message as before. A nested error
+        object gives its own message, and its other fields, its own `error` included, stay together under
+        `data.error` beside the top-level ones, so a shared field name loses neither value. Any other `error`
+        value stays in `data.error`, and a shape without a string message falls back to the detail as JSON
+        text."""
+        exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
+
+        emitted: Final = [
+            item
+            async for item in UnifiedLLMGuardrails().emit_streaming_http_error(
+                exc,
+                call_type=CallTypes.asend_message.value,
+                responses_so_far=[{"id": "req-1"}],
+                request_data={},
+            )
+        ]
+
+        assert emitted == [
+            {"jsonrpc": "2.0", "id": "req-1", "error": {"code": -32000, "message": message, "data": data}}
+        ]
 
     def test_final_chunk_preserves_per_choice_finish_reason(self):
         """The final flush must carry each choice's own finish_reason, not
@@ -1284,6 +1502,38 @@ class TestStreamingTransform:
         # The tool call is delivered raw but still inspected by the guardrail at
         # end of stream (it can block), matching block_only.
         assert guardrail.received_tool_calls
+
+    @pytest.mark.asyncio
+    async def test_claude_server_tool_call_chunks_keep_their_provider_fields(self):
+        server_fields: Final = {
+            "server_tool_calls": [
+                {
+                    "id": "srvtoolu_01",
+                    "type": "function",
+                    "function": {"name": "web_fetch", "arguments": '{"url": "https://example.com/"}'},
+                }
+            ],
+            "web_search_calls": {
+                "srvtoolu_01": build_web_search_call(
+                    "srvtoolu_01", {"url": "https://example.com/"}, None, tool_name="web_fetch"
+                ).model_dump()
+            },
+        }
+        server_chunk: Final = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content=None, provider_specific_fields=server_fields))],
+        )
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(),
+            _StreamingTextGuardrail(),
+            [server_chunk, _stream_chunk("done", finish_reason="stop")],
+        )
+
+        delivered: Final = [
+            getattr(item.choices[0].delta, "provider_specific_fields", None) for item in out if item.choices
+        ]
+        assert server_fields in delivered
+        assert "".join(_delta_text(item) for item in out) == "DONE"
 
     @pytest.mark.asyncio
     async def test_per_choice_finish_reason_when_choices_finish_in_different_chunks(self):
@@ -2021,6 +2271,28 @@ class TestStreamingHttpErrorFrames:
     @pytest.fixture(autouse=True)
     def _use_real_mappings(self, monkeypatch):
         _patch_translation_mappings(monkeypatch, load_guardrail_translation_mappings())
+
+    @pytest.mark.asyncio
+    async def test_v1_a2a_stream_route_scans_response_chunks(self):
+        guardrail: Final = RecordingGuardrail()
+        guardrail.streaming_sampling_rate = 1
+        chunk: Final = {
+            "jsonrpc": "2.0",
+            "id": "stream-1",
+            "result": {
+                "kind": "task",
+                "artifacts": [{"parts": [{"kind": "text", "text": "streamed text"}]}],
+            },
+        }
+
+        await _drive_stream(
+            UnifiedLLMGuardrails(),
+            guardrail,
+            [chunk],
+            request_route="/v1/a2a/my-agent/message/stream",
+        )
+
+        assert guardrail.apply_calls[0]["inputs"]["texts"] == ["streamed text"]
 
     @pytest.mark.asyncio
     async def test_chat_eos_block_emits_data_error_frame(self):
@@ -2963,6 +3235,229 @@ class TestStreamingScanDedup:
         assert out == chunks
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
 
+    @pytest.mark.asyncio
+    async def test_end_of_stream_only_stream_work_grows_linearly_with_stream_length(self):
+        short_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(200)
+        long_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(400)
+
+        assert long_stream_reads <= 2.5 * short_stream_reads
+
+
+_CHOICES_READS: Final = itertools.count()
+
+
+class _ChoicesReadCountingChunk(ModelResponseStream):
+    def __getattribute__(self, name: str) -> object:
+        if name == "choices":
+            next(_CHOICES_READS)
+        return super().__getattribute__(name)
+
+
+async def _choices_reads_for_end_of_stream_only_stream(length: int) -> int:
+    chunks: Final = [
+        _ChoicesReadCountingChunk(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content="x", role="assistant"),
+                    finish_reason="stop" if position == length - 1 else None,
+                )
+            ]
+        )
+        for position in range(length)
+    ]
+    guardrail: Final = _ScanCountingGuardrail(end_of_stream_only=True)
+    reads_before: Final = next(_CHOICES_READS)
+
+    out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+    reads_after: Final = next(_CHOICES_READS)
+    assert out == chunks
+    assert [scan["texts"] for scan in guardrail.scans] == [["x" * length]]
+    return reads_after - reads_before - 1
+
+
+class _BackgroundScanGuardrail(_MarkerBlockingScanGuardrail):
+    """Background-scanned guardrail whose scans hold until released, then block BLOCKME and rewrite other text"""
+
+    def __init__(self) -> None:
+        super().__init__(sampling_rate=2)
+        self.streaming_scan_in_background = True
+        self.released = anyio.Event()
+        self.scanned = anyio.Event()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        **kwargs: object,
+    ) -> GenericGuardrailAPIInputs:
+        try:
+            await self.released.wait()
+            recorded = await super().apply_guardrail(inputs, request_data, input_type, **kwargs)
+        finally:
+            self.scanned.set()
+        return {**recorded, "texts": ["REWRITTEN" for _ in recorded.get("texts") or []]}
+
+
+class TestStreamingBackgroundScan:
+    """streaming_scan_in_background: the stream keeps flowing while a sampled scan runs, and a
+    failed scan ends it before the next chunk. LIT-9338."""
+
+    @pytest.fixture(autouse=True)
+    def _use_real_mappings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_translation_mappings(monkeypatch, load_guardrail_translation_mappings())
+
+    @staticmethod
+    def _hook(guardrail: CustomGuardrail, upstream: AsyncIterator[ModelResponseStream]) -> AsyncGenerator[object, None]:
+        return UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+            response=upstream,
+            request_data={"guardrail_to_apply": guardrail, "model": "gpt-4", "metadata": {}},
+        )
+
+    @classmethod
+    def _guarded_stream(cls, guardrail: CustomGuardrail, *texts: str) -> AsyncGenerator[object, None]:
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            for text in texts:
+                yield _stream_chunk(text)
+            yield _stream_chunk("", finish_reason="stop")
+
+        return cls._hook(guardrail, upstream())
+
+    @staticmethod
+    async def _receive(stream: AsyncGenerator[object, None], count: int) -> list[object]:
+        with anyio.fail_after(5):
+            return [await stream.__anext__() for _ in range(count)]
+
+    @staticmethod
+    def _block_frames(items: list[object]) -> bytes:
+        assert not any(isinstance(item, ModelResponseStream) for item in items), items
+        return b"".join(item for item in items if isinstance(item, bytes))
+
+    @pytest.mark.asyncio
+    async def test_chunks_stream_while_the_scan_runs_and_its_rewrite_never_reaches_them(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        stream: Final = self._guarded_stream(guardrail, "a", "b", "c", "d")
+
+        sent: Final = await self._receive(stream, 4)
+        assert guardrail.scans == ()
+        guardrail.released.set()
+        rest: Final = [item async for item in stream]
+
+        assert [_delta_text(item) for item in (*sent, *rest)] == ["a", "b", "c", "d", ""]
+        assert [scan["texts"] for scan in guardrail.scans] == [["ab"], ["abcd"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_a_block_ends_the_stream_before_the_next_chunk(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        stream: Final = self._guarded_stream(guardrail, "a", "BLOCKME", "c", "d", "e")
+
+        sent: Final = await self._receive(stream, 3)
+        guardrail.released.set()
+        await guardrail.scanned.wait()
+        rest: Final = [item async for item in stream]
+
+        assert [_delta_text(item) for item in sent] == ["a", "BLOCKME", "c"]
+        assert b"blocked" in self._block_frames(rest)
+        assert [scan["texts"] for scan in guardrail.scans] == [["aBLOCKME"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_a_block_that_lands_after_the_last_text_replaces_the_finish(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        stream: Final = self._guarded_stream(guardrail, "a", "BLOCKME", "c", "d", "e", "f")
+
+        sent: Final = await self._receive(stream, 6)
+        guardrail.released.set()
+        rest: Final = [item async for item in stream]
+
+        assert [_delta_text(item) for item in sent] == ["a", "BLOCKME", "c", "d", "e", "f"]
+        assert b"blocked" in self._block_frames(rest)
+        assert [scan["texts"] for scan in guardrail.scans] == [["aBLOCKME"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_a_block_from_a_scan_that_covered_all_the_text_still_ends_the_stream(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        guardrail.released.set()
+
+        out: Final = [item async for item in self._guarded_stream(guardrail, "a", "BLOCKME")]
+
+        assert [_delta_text(item) for item in out if isinstance(item, ModelResponseStream)] == ["a", "BLOCKME"]
+        assert b"blocked" in b"".join(item for item in out if isinstance(item, bytes))
+        assert [scan["texts"] for scan in guardrail.scans] == [["aBLOCKME"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_an_upstream_error_cancels_the_running_scan(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            yield _stream_chunk("a")
+            yield _stream_chunk("b")
+            await anyio.wait_all_tasks_blocked()
+            raise RuntimeError("upstream dropped")
+
+        with anyio.fail_after(5), pytest.raises(RuntimeError, match="upstream dropped"):
+            _ = [item async for item in self._hook(guardrail, upstream())]
+        assert guardrail.scanned.is_set(), "the scan was still running when the upstream error surfaced"
+        guardrail.released.set()
+        await anyio.wait_all_tasks_blocked()
+
+        assert guardrail.scans == ()
+
+    @pytest.mark.asyncio
+    async def test_an_upstream_error_after_a_failed_scan_reports_only_the_upstream_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        guardrail.released.set()
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            yield _stream_chunk("a")
+            yield _stream_chunk("BLOCKME")
+            await guardrail.scanned.wait()
+            await anyio.wait_all_tasks_blocked()
+            raise RuntimeError("upstream dropped")
+
+        with pytest.raises(RuntimeError, match="upstream dropped"):
+            _ = [item async for item in self._hook(guardrail, upstream())]
+        gc.collect()
+
+        assert "never retrieved" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_closing_mid_scan_waits_for_it_then_scans_what_was_sent(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        stream: Final = self._guarded_stream(guardrail, "a", "b", "c", "d")
+
+        await self._receive(stream, 3)
+        guardrail.released.set()
+        await stream.aclose()
+
+        assert [scan["texts"] for scan in guardrail.scans] == [["ab"], ["abc"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_closing_after_a_background_block_does_not_scan_again(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        stream: Final = self._guarded_stream(guardrail, "a", "BLOCKME", "c", "d")
+
+        await self._receive(stream, 3)
+        guardrail.released.set()
+        await stream.aclose()
+
+        assert [scan["texts"] for scan in guardrail.scans] == [["aBLOCKME"]], guardrail.scans
+
+    @pytest.mark.asyncio
+    async def test_buffered_release_on_scan_ignores_the_flag(self) -> None:
+        guardrail: Final = _BackgroundScanGuardrail()
+        guardrail.streaming_buffer_until_moderated = True
+        guardrail.streaming_buffer_release_on_scan = True
+        guardrail.released.set()
+
+        out: Final = [item async for item in self._guarded_stream(guardrail, "BLOCKME", "b", "c", "d")]
+
+        assert b"blocked" in self._block_frames(out)
+
 
 class TestTranslationMappingsAreReadLive:
     """The hooks must read the handler map on every call, never memoize it on the module.
@@ -3014,6 +3509,39 @@ class TestTranslationMappingsAreReadLive:
         ]
 
 
+@pytest.mark.parametrize("hook", ["async_pre_call_hook", "async_moderation_hook"])
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.asyncio
+async def test_input_guardrails_preserve_routing_tags_and_existing_metadata(
+    monkeypatch: pytest.MonkeyPatch, hook: str, metadata_key: str
+) -> None:
+    _patch_translation_mappings(monkeypatch, {CallTypes.acompletion: OpenAIChatCompletionsHandler})
+    guardrail: Final = RecordingGuardrail()
+    metadata: Final = {"tags": ["region-b"], "inherited_tags": [], "user_api_key_user_id": "request-user"}
+    data: Final = {
+        "guardrail_to_apply": guardrail,
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hello"}],
+        metadata_key: metadata,
+    }
+    user_api_key_dict: Final = UserAPIKeyAuth(user_id="auth-user", user_email="auth@example.com")
+
+    if hook == "async_pre_call_hook":
+        await UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=DualCache(), data=data, call_type=CallTypes.acompletion.value
+        )
+    else:
+        await UnifiedLLMGuardrails().async_moderation_hook(
+            data=data, user_api_key_dict=user_api_key_dict, call_type=CallTypes.acompletion.value
+        )
+
+    assert len(guardrail.apply_calls) == 1
+    assert guardrail.apply_calls[0]["inputs"]["texts"] == ["hello"]
+    assert get_tags_from_request_kwargs(data) == ["region-b"]
+    assert data[metadata_key] is metadata
+    assert metadata["user_api_key_user_id"] == "request-user"
+
+
 class AttachmentScanningGuardrail(RecordingGuardrail):
     """Records the raw request it is handed for an attachment scan."""
 
@@ -3053,3 +3581,52 @@ async def test_pre_call_hook_skips_attachment_scan_when_guardrail_has_none():
     )
 
     assert len(guardrail.apply_calls) == 1
+
+
+@pytest.mark.parametrize("hook", ["async_pre_call_hook", "async_moderation_hook"])
+@pytest.mark.asyncio
+async def test_pass_through_guardrail_text_is_the_client_body_without_the_injected_key_metadata(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    _patch_translation_mappings(monkeypatch, {CallTypes.pass_through: PassThroughEndpointHandler})
+    guardrail: Final = RecordingGuardrail()
+    body: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "Say hi in one word"}],
+        "guardrails": ["recording-guardrail"],
+    }
+    data: Final = {**body, "guardrail_to_apply": guardrail}
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        token="hashed-key", user_email="someone@example.com", team_id="team-1", user_role="proxy_admin"
+    )
+
+    if hook == "async_pre_call_hook":
+        await UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=DualCache(), data=data, call_type=CallTypes.pass_through.value
+        )
+    else:
+        await UnifiedLLMGuardrails().async_moderation_hook(
+            data=data, user_api_key_dict=user_api_key_dict, call_type=CallTypes.pass_through.value
+        )
+
+    texts: Final = [call["inputs"]["texts"] for call in guardrail.apply_calls]
+    assert [[json.loads(text) for text in call_texts] for call_texts in texts] == [[body]], texts
+    assert data["litellm_metadata"]["user_api_key_user_email"] == "someone@example.com", data["litellm_metadata"]
+
+
+@pytest.mark.asyncio
+async def test_moderation_hook_lets_responses_compact_through_without_a_translation() -> None:
+    handler: Final = UnifiedLLMGuardrails()
+    guardrail: Final = RecordingGuardrail()
+    data: Final = {
+        "guardrail_to_apply": guardrail,
+        "model": "gpt-5.4-mini",
+        "input": [{"role": "user", "content": "Remember the number 42."}],
+    }
+
+    result: Final = await handler.async_moderation_hook(
+        data=data, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), call_type="acompact_responses"
+    )
+
+    assert result is data
+    assert guardrail.apply_calls == []
