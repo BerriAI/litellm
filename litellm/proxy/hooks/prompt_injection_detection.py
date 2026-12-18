@@ -8,6 +8,7 @@
 
 
 import asyncio
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Final, Literal
@@ -23,12 +24,29 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import lens_calls_owned_by
+from litellm.litellm_core_utils.llm_response_utils.get_formatted_prompt import PromptCallType
 from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_injection_detection_default_pt,
 )
 from litellm.proxy._types import LiteLLMPromptInjectionParams, UserAPIKeyAuth
 from litellm.router import Router
+from litellm.types.utils import CallTypesLiteral
 from litellm.utils import get_formatted_prompt
+
+PROMPT_FORMAT_BY_CALL_TYPE: Final[Mapping[str, PromptCallType]] = {
+    "completion": "completion",
+    "acompletion": "acompletion",
+    "text_completion": "text_completion",
+    "atext_completion": "text_completion",
+    "embedding": "embedding",
+    "aembedding": "embedding",
+    "image_generation": "image_generation",
+    "aimage_generation": "image_generation",
+    "moderation": "moderation",
+    "amoderation": "moderation",
+    "transcription": "audio_transcription",
+    "atranscription": "audio_transcription",
+}
 
 HEURISTICS_EXECUTOR: Final = ThreadPoolExecutor(
     max_workers=PROMPT_INJECTION_HEURISTICS_MAX_THREADS, thread_name_prefix="prompt-injection-heuristics"
@@ -153,7 +171,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
         data: dict[str, object],
-        call_type: str,  # "completion", "embeddings", "image_generation", "moderation"
+        call_type: str,
     ) -> dict[str, object] | str | None:
         try:
             """
@@ -161,20 +179,13 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             - check if user id part of blocked list
             """
             self.print_verbose("Inside Prompt Injection Detection Pre-Call Hook")
-            if call_type not in [
-                "acompletion",
-                "completion",
-                "text_completion",
-                "embeddings",
-                "image_generation",
-                "moderation",
-                "audio_transcription",
-            ]:
+            prompt_format: Final = PROMPT_FORMAT_BY_CALL_TYPE.get(call_type)
+            if prompt_format is None:
                 self.print_verbose(
-                    f"Call Type - {call_type}, not in accepted list - ['completion','embeddings','image_generation','moderation','audio_transcription']"
+                    f"Call Type - {call_type}, not in accepted list - {sorted(PROMPT_FORMAT_BY_CALL_TYPE)}"
                 )
                 return data
-            formatted_prompt: Final = get_formatted_prompt(data=data, call_type=call_type)
+            formatted_prompt: Final = get_formatted_prompt(data=data, call_type=prompt_format)
 
             is_prompt_attack = False
 
@@ -231,21 +242,17 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
         self,
         data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        call_type: Literal[
-            "acompletion",
-            "completion",
-            "embeddings",
-            "image_generation",
-            "moderation",
-            "audio_transcription",
-        ],
+        call_type: CallTypesLiteral,
     ) -> bool | None:
         self.print_verbose(f"IN ASYNC MODERATION HOOK - self.prompt_injection_params = {self.prompt_injection_params}")
 
         if self.prompt_injection_params is None:
             return None
 
-        formatted_prompt: Final = get_formatted_prompt(data=data, call_type=call_type)
+        prompt_format: Final = PROMPT_FORMAT_BY_CALL_TYPE.get(call_type)
+        if prompt_format is None:
+            return None
+        formatted_prompt: Final = get_formatted_prompt(data=data, call_type=prompt_format)
         if not formatted_prompt:
             return None
         is_prompt_attack = False

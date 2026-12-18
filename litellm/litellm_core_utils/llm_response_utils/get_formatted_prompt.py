@@ -1,18 +1,17 @@
-from typing import Literal
+from typing import Literal, TypeAlias
+
+PromptCallType: TypeAlias = Literal[
+    "acompletion",
+    "completion",
+    "embedding",
+    "image_generation",
+    "audio_transcription",
+    "moderation",
+    "text_completion",
+]
 
 
-def get_formatted_prompt(
-    data: dict,
-    call_type: Literal[
-        "acompletion",
-        "completion",
-        "embedding",
-        "image_generation",
-        "audio_transcription",
-        "moderation",
-        "text_completion",
-    ],
-) -> str:
+def get_formatted_prompt(data: dict, call_type: PromptCallType) -> str:
     """
     Extracts the prompt from the input data based on the call type.
 
@@ -35,13 +34,19 @@ def get_formatted_prompt(
                         function_arguments = tool_call["function"]["arguments"]
                         prompt += function_arguments
     elif call_type == "text_completion":
-        prompt = data["prompt"]
+        if isinstance(data["prompt"], str):
+            prompt = data["prompt"]
+        elif isinstance(data["prompt"], list):
+            for m in data["prompt"]:
+                if isinstance(m, str):
+                    prompt += m
     elif call_type == "embedding" or call_type == "moderation":
         if isinstance(data["input"], str):
             prompt = data["input"]
         elif isinstance(data["input"], list):
             for m in data["input"]:
-                prompt += m
+                if isinstance(m, str):
+                    prompt += m
     elif call_type == "image_generation":
         prompt = data["prompt"]
     elif call_type == "audio_transcription":
