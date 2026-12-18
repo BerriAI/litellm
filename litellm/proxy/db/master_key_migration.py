@@ -54,7 +54,6 @@ _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_MCPServerTable", "server_id", "env", legacy_mcp_format="secret_map"),
     _SecretColumn("LiteLLM_MCPServerOAuthClient", "server_id", "credentials"),
     _SecretColumn("LiteLLM_MCPUserCredentials", "id", "credential_b64", is_json=False, legacy_mcp_format="credential"),
-    _SecretColumn("LiteLLM_ScopedCredentials", "id", "credential_b64", is_json=False),
     _SecretColumn("LiteLLM_UserProviderCredentials", "id", "credential_b64", is_json=False),
     _SecretColumn("LiteLLM_MCPUserEnvVars", "id", "values_b64", is_json=False),
     _SecretColumn("LiteLLM_SSOIdentityAssertion", "user_id", "assertion_b64", is_json=False),

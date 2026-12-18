@@ -65,20 +65,34 @@ class CredentialsRepository:
             }
         )
 
+    @staticmethod
+    def _is_global(record: DbRecord) -> bool:
+        data: Final = record_to_dict(record)
+        return data.get("user_id") is None and data.get("team_id") is None
+
     async def find_all(self) -> Sequence["prisma_models.LiteLLM_CredentialsTable"]:
-        return await self.table.find_many()
+        records: Final = await self.table.find_many(where={"user_id": None, "team_id": None})
+        return [record for record in records if self._is_global(record)]
 
     async def create(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_CredentialsTable":
         return await self.table.create(data=data)
 
     async def find_by_name(self, credential_name: str) -> CredentialItem | None:
         record: Final = await self.table.find_unique(where={"credential_name": credential_name})
+        if record is None or not self._is_global(record):
+            return None
         return self._to_model(record)
 
     async def update_by_name(
         self, credential_name: str, data: Mapping[str, object]
     ) -> "prisma_models.LiteLLM_CredentialsTable | None":
+        record: Final = await self.table.find_unique(where={"credential_name": credential_name})
+        if record is None or not self._is_global(record):
+            return None
         return await self.table.update(where={"credential_name": credential_name}, data=data)
 
     async def delete_by_name(self, credential_name: str) -> "prisma_models.LiteLLM_CredentialsTable | None":
+        record: Final = await self.table.find_unique(where={"credential_name": credential_name})
+        if record is None or not self._is_global(record):
+            return None
         return await self.table.delete(where={"credential_name": credential_name})

@@ -91,7 +91,7 @@ def encrypt(value: SecretStr) -> str:
     return encrypt_value_helper(secret)
 
 
-@router.get("/scoped-credentials", include_in_schema=False)
+@router.get("/credentials/scoped", include_in_schema=False)
 async def list_scoped_credentials(
     caller: _Member, store: _Store, session_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None
 ) -> Mapping[str, object]:
@@ -115,7 +115,7 @@ async def list_scoped_credentials(
     }
 
 
-@router.post("/scoped-credentials", include_in_schema=False)
+@router.post("/credentials/scoped", include_in_schema=False)
 async def create_scoped_credential(body: NewCredential, caller: _Member, store: _Store) -> Mapping[str, str]:
     target: Final = registered_targets().get(body.target)
     if target is None:
@@ -130,7 +130,7 @@ async def create_scoped_credential(body: NewCredential, caller: _Member, store: 
     return {"id": created}
 
 
-@router.patch("/scoped-credentials/{credential_id}", include_in_schema=False)
+@router.patch("/credentials/scoped/{credential_id}", include_in_schema=False)
 async def rotate_scoped_credential(
     credential_id: _CredentialId, body: Value, caller: _Member, store: _Store
 ) -> Mapping[str, str]:
@@ -140,7 +140,7 @@ async def rotate_scoped_credential(
     return {"id": credential_id}
 
 
-@router.delete("/scoped-credentials/{credential_id}", include_in_schema=False)
+@router.delete("/credentials/scoped/{credential_id}", include_in_schema=False)
 async def delete_scoped_credential(credential_id: _CredentialId, caller: _Member, store: _Store) -> Mapping[str, str]:
     if not await store.delete(credential_id, caller.user, caller.managed):
         raise HTTPException(404, "Credential not found")
@@ -148,7 +148,7 @@ async def delete_scoped_credential(credential_id: _CredentialId, caller: _Member
     return {"id": credential_id}
 
 
-@router.put("/scoped-credentials/sandboxes/{sandbox_id}", include_in_schema=False)
+@router.put("/credentials/scoped/sandboxes/{sandbox_id}", include_in_schema=False)
 async def grant_sandbox(
     sandbox_id: Annotated[str, Path(pattern=r"^[a-z0-9-]{1,128}$")], body: SandboxGrants, caller: _Member, store: _Store
 ) -> Mapping[str, object]:

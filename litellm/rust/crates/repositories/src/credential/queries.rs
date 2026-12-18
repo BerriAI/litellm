@@ -56,12 +56,17 @@ mod tests {
         let result = sqlx::query(
             r#"
             INSERT INTO "LiteLLM_CredentialsTable" (
-                credential_id, credential_name, credential_values, credential_info, created_by, updated_by
+                credential_id, credential_name, credential_values, credential_info, user_id, team_id,
+                created_by, updated_by
             )
             VALUES ('credential-1', 'openai-shared', '{"api_key": "encrypted-key"}',
-                    '{"custom_llm_provider": "openai"}', 'admin', 'admin'),
+                    '{"custom_llm_provider": "openai"}', NULL, NULL, 'admin', 'admin'),
                    ('credential-2', 'azure-shared', '{"api_key": "encrypted-azure", "api_base": "encrypted-base"}',
-                    NULL, 'admin', 'admin')
+                    NULL, NULL, NULL, 'admin', 'admin'),
+                   ('credential-3', 'scoped/credential-3', '{"value": "encrypted-user"}',
+                    '{"kind": "exchange", "target": "orders"}', 'bob', NULL, 'bob', 'bob'),
+                   ('credential-4', 'scoped/credential-4', '{"value": "encrypted-team"}',
+                    '{"kind": "exchange", "target": "orders"}', NULL, 'red', 'alice', 'alice')
             "#,
         )
         .execute(&mut **tx)

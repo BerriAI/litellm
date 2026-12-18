@@ -59,17 +59,17 @@ class Postgres:
 
     async def execute_raw(self, query: str, *args: object) -> int:
         statement: Final = " ".join(query.split())
-        if statement.startswith('INSERT INTO "LiteLLM_ScopedCredentials"'):
+        if statement.startswith('INSERT INTO "LiteLLM_CredentialsTable"'):
             credential, name, target, policy, encrypted, user, team, session = args
             owner: Final = {"user_id": user if team is None else None, "team_id": team, "session_id": session}
             row: Final = {"id": credential, "name": name, "target": target, "policy": policy, "encrypted": encrypted}
             self.rows[credential] = {**row, **owner, "expires": "2030-01-01" if session else None}
             return 1
-        if statement.startswith('UPDATE "LiteLLM_ScopedCredentials" SET credential_b64'):
+        if statement.startswith('UPDATE "LiteLLM_CredentialsTable" SET credential_values'):
             if self.owned(*args[:3]):
                 self.rows[args[0]]["encrypted"] = args[3]
             return int(self.owned(*args[:3]))
-        if statement.startswith('DELETE FROM "LiteLLM_ScopedCredentials" WHERE id'):
+        if statement.startswith('DELETE FROM "LiteLLM_CredentialsTable" WHERE credential_id'):
             return int(self.owned(*args) and bool(self.rows.pop(args[0])))
         sandbox, user, credentials, resources = args
         for key in [key for key, held in self.grants.items() if (key[0], held["user_id"]) == (sandbox, user)]:
@@ -116,12 +116,12 @@ class Gateway:
 
     def save(self, headers: Mapping[str, str], **fields: str) -> str:
         body: Final = {"name": "Orders", "target": "orders", "value": _SAVED, **fields}
-        response: Final = self.http.post("/scoped-credentials", json=body, headers=headers)
+        response: Final = self.http.post("/credentials/scoped", json=body, headers=headers)
         assert response.status_code == 200, response.text
         return response.json()["id"]
 
     def listed(self, headers: Mapping[str, str], query: str = "") -> list[tuple[str, bool]]:
-        body: Final = self.http.get(f"/scoped-credentials{query}", headers=headers).json()
+        body: Final = self.http.get(f"/credentials/scoped{query}", headers=headers).json()
         return [(item["id"], item["manage"]) for item in body["credentials"]]
 
     def grant(
@@ -134,7 +134,7 @@ class Gateway:
     ) -> list[object]:
         wanted: Final = [{"id": credential, "resource": resource} for credential in credentials]
         body: Final = {"session_id": session, "credentials": wanted}
-        response: Final = self.http.put(f"/scoped-credentials/sandboxes/{sandbox}", json=body, headers=headers)
+        response: Final = self.http.put(f"/credentials/scoped/sandboxes/{sandbox}", json=body, headers=headers)
         assert response.status_code == 200, response.text
         return response.json()["rules"]
 
@@ -192,7 +192,7 @@ def test_resolve_is_absent_until_the_sandbox_key_service_is_configured(
     assert gateway.http.post("/resolve", content="{}", headers=caller).status_code == 400
     monkeypatch.delenv("LITELLM_CREDENTIAL_JWKS")
     assert gateway.resolve("box", saved) == (404, None)
-    assert gateway.http.get("/scoped-credentials", headers=_BOB).json()["resolver"] is None
+    assert gateway.http.get("/credentials/scoped", headers=_BOB).json()["resolver"] is None
 
 
 def test_team_credential_is_used_by_teammates_and_managed_only_by_its_admin(gateway: Gateway) -> None:
@@ -200,13 +200,13 @@ def test_team_credential_is_used_by_teammates_and_managed_only_by_its_admin(gate
     assert gateway.listed(_BOB) == [(shared, False)]
     assert gateway.listed(_ADMIN) == [(shared, True)]
     assert gateway.listed(_CAROL) == []
-    assert gateway.http.delete(f"/scoped-credentials/{shared}", headers=_BOB).status_code == 404
+    assert gateway.http.delete(f"/credentials/scoped/{shared}", headers=_BOB).status_code == 404
     assert gateway.grant(_CAROL, "box", shared) == []
     gateway.grant(_BOB, "box", shared)
     gateway.grant(_ADMIN, "box", shared)
     gateway.grant(_ADMIN, "box")
     assert gateway.resolve("box", shared)[0] == 200
-    assert gateway.http.delete(f"/scoped-credentials/{shared}", headers=_ADMIN).status_code == 200
+    assert gateway.http.delete(f"/credentials/scoped/{shared}", headers=_ADMIN).status_code == 200
     assert gateway.resolve("box", shared) == (403, None)
     assert gateway.listed(_BOB) == []
 
@@ -231,8 +231,8 @@ def test_team_credential_needs_an_admin_on_that_team_and_is_never_session_only(
     gateway: Gateway, headers: Mapping[str, str], fields: Mapping[str, str]
 ) -> None:
     body: Final = {"name": "Orders", "target": "orders", "value": _SAVED, **fields}
-    assert gateway.http.post("/scoped-credentials", json=body, headers=headers).status_code == 403
-    assert gateway.http.post("/scoped-credentials", json={**body, "team_id": ""}, headers=headers).status_code == 422
+    assert gateway.http.post("/credentials/scoped", json=body, headers=headers).status_code == 403
+    assert gateway.http.post("/credentials/scoped", json={**body, "team_id": ""}, headers=headers).status_code == 422
     assert gateway.database.rows == {}
 
 
@@ -270,7 +270,7 @@ def test_only_the_owner_rotates_and_the_sandbox_gets_the_new_value(gateway: Gate
     saved: Final = gateway.save(_BOB)
     gateway.grant(_BOB, "box", saved)
     rotated: Final = "rotated-value"
-    path: Final = f"/scoped-credentials/{saved}"
+    path: Final = f"/credentials/scoped/{saved}"
     assert gateway.http.patch(path, json={"value": rotated}, headers=_CAROL).status_code == 404
     assert gateway.http.patch(path, json={"value": "two\nlines"}, headers=_BOB).status_code == 400
     assert gateway.http.patch(path, json={"value": rotated}, headers=_BOB).status_code == 200
@@ -278,9 +278,9 @@ def test_only_the_owner_rotates_and_the_sandbox_gets_the_new_value(gateway: Gate
 
 
 def test_user_without_a_gateway_account_is_refused(gateway: Gateway) -> None:
-    assert gateway.http.get("/scoped-credentials", headers={"x-user": "stranger"}).status_code == 403
-    assert gateway.http.get("/scoped-credentials", headers={"x-user": "outage"}).status_code == 503
-    forged: Final = "/scoped-credentials/sandboxes/Box%0Aforged"
+    assert gateway.http.get("/credentials/scoped", headers={"x-user": "stranger"}).status_code == 403
+    assert gateway.http.get("/credentials/scoped", headers={"x-user": "outage"}).status_code == 503
+    forged: Final = "/credentials/scoped/sandboxes/Box%0Aforged"
     assert gateway.http.put(forged, json={"credentials": []}, headers=_BOB).status_code == 422
 
 
@@ -288,13 +288,15 @@ def test_user_without_a_gateway_account_is_refused(gateway: Gateway) -> None:
 @pytest.mark.parametrize(
     ("method", "route", "allowed"),
     [
-        ("GET", "/scoped-credentials", True),
-        ("POST", "/scoped-credentials", True),
-        ("PATCH", f"/scoped-credentials/{_MISSING}", True),
-        ("DELETE", f"/scoped-credentials/{_MISSING}", True),
-        ("PUT", "/scoped-credentials/sandboxes/box", True),
-        ("DELETE", "/scoped-credentials", False),
+        ("GET", "/credentials/scoped", True),
+        ("POST", "/credentials/scoped", True),
+        ("PATCH", f"/credentials/scoped/{_MISSING}", True),
+        ("DELETE", f"/credentials/scoped/{_MISSING}", True),
+        ("PUT", "/credentials/scoped/sandboxes/box", True),
+        ("DELETE", "/credentials/scoped", False),
         ("GET", "/credentials", False),
+        ("PATCH", "/credentials/global-key", False),
+        ("DELETE", "/credentials/global-key", False),
     ],
 )
 def test_every_signed_in_role_reaches_its_own_credentials_and_nothing_else(

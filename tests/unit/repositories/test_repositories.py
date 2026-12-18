@@ -1557,6 +1557,39 @@ class TestCredentialsRepository:
         records = await repo.find_all()
         assert len(records) == 2
 
+    @pytest.mark.asyncio
+    async def test_scoped_credentials_are_isolated_from_global_reads_and_writes(self, repo):
+        repo._prisma_client.db.litellm_credentialstable._records["global-key"] = {
+            "credential_id": "cred-global",
+            "credential_name": "global-key",
+            "credential_values": {"api_key": "a"},
+            "credential_info": {},
+            "user_id": None,
+            "team_id": None,
+        }
+        repo._prisma_client.db.litellm_credentialstable._records["scoped/user-1"] = {
+            "credential_id": "user-1",
+            "credential_name": "scoped/user-1",
+            "credential_values": {"value": "b"},
+            "credential_info": {"kind": "exchange"},
+            "user_id": "bob",
+            "team_id": None,
+        }
+        repo._prisma_client.db.litellm_credentialstable._records["scoped/team-1"] = {
+            "credential_id": "team-1",
+            "credential_name": "scoped/team-1",
+            "credential_values": {"value": "c"},
+            "credential_info": {"kind": "exchange"},
+            "user_id": None,
+            "team_id": "red",
+        }
+        assert [r.credential_name for r in await repo.find_all()] == ["global-key"]
+        assert await repo.find_by_name("scoped/user-1") is None
+        assert await repo.find_by_name("scoped/team-1") is None
+        assert await repo.update_by_name("scoped/user-1", {"display_name": "hijacked"}) is None
+        assert await repo.delete_by_name("scoped/team-1") is None
+        assert "scoped/team-1" in repo._prisma_client.db.litellm_credentialstable._records
+
     def test_prisma_client_none_raises(self):
         repo = CredentialsRepository(None)
         with pytest.raises(RuntimeError, match="No DB Connected"):

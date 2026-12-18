@@ -238,25 +238,6 @@ model LiteLLM_CustomerBudgetIncreaseRequest {
   @@index([customer_member_id])
 }
 
-model LiteLLM_ScopedCredentials {
-  id             String @id
-  name           String
-  target         String
-  policy         String
-  credential_b64 String
-  user_id        String?
-  team_id        String?
-  session_id     String?
-  expires_at     DateTime? @client.Timestamptz(3)
-  created_at     DateTime @default(now()) @client.Timestamptz(3)
-  grants         Json @default("{}")
-
-  @@index([user_id])
-  @@index([team_id])
-  @@index([expires_at])
-  @@index([grants], type: Gin)
-}
-
 // Models on proxy
 model LiteLLM_CredentialsTable {
   credential_id String @id @default(uuid())
@@ -264,10 +245,17 @@ model LiteLLM_CredentialsTable {
   display_name String?
   credential_values Json
   credential_info Json? 
+  user_id String?
+  team_id String?
+  expires_at DateTime? @client.Timestamptz(3)
   created_at    DateTime               @default(now()) @map("created_at")
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+
+  @@index([user_id])
+  @@index([team_id])
+  @@index([expires_at])
 }
 
 // Models on proxy

@@ -87,11 +87,11 @@ _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_with
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
 _SCOPED_CREDENTIAL_ROUTES: Final = (
-    ("GET", "/scoped-credentials"),
-    ("POST", "/scoped-credentials"),
-    ("PATCH", "/scoped-credentials/{credential_id}"),
-    ("DELETE", "/scoped-credentials/{credential_id}"),
-    ("PUT", "/scoped-credentials/sandboxes/{sandbox_id}"),
+    ("GET", "/credentials/scoped"),
+    ("POST", "/credentials/scoped"),
+    ("PATCH", "/credentials/scoped/{credential_id}"),
+    ("DELETE", "/credentials/scoped/{credential_id}"),
+    ("PUT", "/credentials/scoped/sandboxes/{sandbox_id}"),
 )
 _METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
     "skill_hub_catalog_routes": (
