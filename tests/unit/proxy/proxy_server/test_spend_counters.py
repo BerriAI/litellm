@@ -1363,6 +1363,31 @@ async def test_ensure_spend_counter_initialized_cold_seeds_from_source_cache(
     assert spend.redis == {"spend:user:u": 7.0}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_budget", "seeded"),
+    [(1.0, {"spend:tag:t1": 50.0}), (None, {"spend:tag:t1": 0.003})],
+    ids=["budgeted_tag_seeds_from_the_tag_row", "unbudgeted_tag_reads_no_tag_row"],
+)
+async def test_ensure_spend_counter_initialized_reads_the_tag_row_only_for_a_cold_budgeted_tag(
+    monkeypatch: pytest.MonkeyPatch, max_budget: float | None, seeded: dict[str, float]
+) -> None:
+    spend: Final = _spend_counters(monkeypatch)
+    cached_tag: Final = LiteLLM_TagTable(
+        tag_name="t1",
+        spend=0.003,
+        litellm_budget_table=None if max_budget is None else {"max_budget": max_budget},
+    )
+    monkeypatch.setattr(ps, "user_api_key_cache", _make_user_api_key_cache(get_value=cached_tag))
+    prisma: Final = _make_prisma_with_tag_row(spend=50.0)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    await ps.ensure_spend_counter_initialized(counter_key="spend:tag:t1", source_cache_key=AuthObject.tag("t1"))
+
+    assert spend.redis == seeded
+    assert prisma.db.litellm_tagtable.find_unique.await_count == (0 if max_budget is None else 1)
+
+
 class _SharedAuthRoundTrip(FakeAuthCache):
     """The shared auth cache's Redis with a ``GET`` whose reply takes a round trip; ``in_flight`` runs before it lands."""
 

@@ -3971,6 +3971,8 @@ async def ensure_spend_counter_initialized(
             spend_counter_store=spend_counter_store,
             counter_key=counter_key,
             require_cache_warm=True,
+            budgeted_tag=counter_key.startswith("spend:tag:")
+            and await _cached_tag_has_budget(source_cache_key=source_cache_key),
         )
         if db_spend is None:
             # DB unavailable - fall back to in-process cache (may be stale).
@@ -3980,6 +3982,15 @@ async def ensure_spend_counter_initialized(
 
 
 _ensure_spend_counter_initialized: Final = ensure_spend_counter_initialized
+
+
+async def _cached_tag_has_budget(source_cache_key: AuthObject | Sequence[AuthObject]) -> bool:
+    source_cache_keys: Final = (source_cache_key,) if isinstance(source_cache_key, AuthObject) else source_cache_key
+    for cache_key in source_cache_keys:
+        tag = await user_api_key_cache.async_get_cache(key=cache_key, model_type=LiteLLM_TagTable)
+        if tag is not None and (budget := tag.litellm_budget_table) is not None:
+            return budget.max_budget is not None or budget.soft_budget is not None
+    return False
 
 
 async def _get_source_cache_base_spend(

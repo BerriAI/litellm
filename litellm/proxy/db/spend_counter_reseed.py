@@ -138,8 +138,8 @@ class SpendCounterReseed:
     a counter sits below that cached spend: a worker that did not run the budget
     reset still caches the pre-reset end-user object, and LiteLLM_EndUserTable
     is the row the reset zeroed.
-    tag_from_db is the one tag read, used only when a budget check finds the
-    tag's counter cold: a worker's cached tag misses spend other workers recorded.
+    tag_from_db is the one tag read, used only when the counter of a tag that has a
+    budget is cold: a worker's cached tag misses spend other workers recorded.
     """
 
     _locks: ClassVar["OrderedDict[str, asyncio.Lock]"] = OrderedDict()
@@ -313,14 +313,17 @@ class SpendCounterReseed:
         return float(row.spend or 0.0)
 
     @staticmethod
+    async def _tag_row(prisma_client: "PrismaClient", tag_name: str) -> object | None:
+        async with db_lookup_gate.current():
+            return await TagRepository(prisma_client).table.find_unique(where={"tag_name": tag_name})
+
+    @staticmethod
     async def tag_from_db(prisma_client: Optional["PrismaClient"], counter_key: str) -> float | None:
         if prisma_client is None or not counter_key.startswith(_TAG_COUNTER_PREFIX):
             return None
         try:
             row: Final = await bounded_db_lookup(
-                TagRepository(prisma_client).table.find_unique(
-                    where={"tag_name": counter_key[len(_TAG_COUNTER_PREFIX) :]}
-                ),
+                SpendCounterReseed._tag_row(prisma_client, counter_key[len(_TAG_COUNTER_PREFIX) :]),
                 name="tag_spend",
             )
         except Exception:  # noqa: BLE001  # a failed read falls back to the cached spend, like from_db
@@ -328,7 +331,7 @@ class SpendCounterReseed:
             return None
         if row is None:
             return None
-        return float(row.spend or 0.0)
+        return float(getattr(row, "spend", 0.0) or 0.0)
 
     @staticmethod
     def _is_key_or_team_window_counter(counter_key: str) -> bool:
