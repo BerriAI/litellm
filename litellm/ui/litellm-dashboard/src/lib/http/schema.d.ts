@@ -6508,6 +6508,7 @@ export interface paths {
         /**
          * Get Ui Settings
          * @description Get UI-specific configuration flags.
+         *     Without a configured database, answers from config.yaml and the defaults.
          */
         get: operations["get_ui_settings_get_ui_settings_get"];
         put?: never;
@@ -15460,6 +15461,7 @@ export interface paths {
          *
          *     Fetches the docs RSS feed with a 1-hour in-process cache.
          *     Falls back to the bundled local backup on any failure.
+         *     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
          */
         get: operations["get_litellm_blog_posts_public_litellm_blog_posts_get"];
         put?: never;
@@ -17311,6 +17313,40 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/skill-hub/refresh-schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Refresh Schedule
+         * @description Read the schedule that refreshes cached skills from their remote Git sources.
+         */
+        get: operations["get_refresh_schedule_skill_hub_refresh_schedule_get"];
+        put?: never;
+        /**
+         * Set Refresh Schedule
+         * @description Refresh every cached skill from its stored remote Git source on an interval.
+         *
+         *     Each run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,
+         *     and without credentials when the host has none, so a skill whose source needs a token the proxy was not
+         *     given is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+         *     source cannot change what is served without a review. A new version is published only when the source
+         *     content changed.
+         */
+        post: operations["set_refresh_schedule_skill_hub_refresh_schedule_post"];
+        /**
+         * Cancel Refresh Schedule
+         * @description Stop refreshing cached skills on an interval.
+         */
+        delete: operations["cancel_refresh_schedule_skill_hub_refresh_schedule_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -21175,7 +21211,7 @@ export interface paths {
          *         user_email: Optional[str]
          *             Filter users by partial email match
          *         search: Optional[str]
-         *             Combined search: matches users whose user_id or user_email contains the value (case-insensitive)
+         *             Combined search: matches users whose user_id, user_email, or user_alias contains the value (case-insensitive)
          *         team: Optional[str]
          *             Filter users by team id. Will match if user has this team in their teams array.
          *         page: int
@@ -23164,6 +23200,30 @@ export interface paths {
         get: operations["get_mcp_access_groups_v1_mcp_access_groups_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Hosted Connector Catalog
+         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
+         */
+        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
+        put?: never;
+        /**
+         * Setup Hosted Connector
+         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
+         */
+        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -34494,6 +34554,13 @@ export interface components {
              * @description Lets a non-admin change max_budget or budget_limits on a key they created and still own via /key/update. 'disabled' (default) requires an admin for any budget change. 'lower_only' lets the owner add or lower limits. 'ceiling' also lets the owner raise or remove limits when they could create that key with the new budget via /key/generate.
              */
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
+            /**
+             * Skill Hub Refresh Tokens
+             * @description Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.
+             */
+            skill_hub_refresh_tokens?: {
+                [key: string]: string;
+            } | null;
             /** @description Opt-in external scanner for manual admin review of skill submissions */
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
             /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
@@ -38072,6 +38139,97 @@ export interface components {
              */
             vault_token?: string | null;
         };
+        /** HostedConnector */
+        HostedConnector: {
+            /** Description */
+            description: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "connected" | "connect" | "external" | "unavailable";
+            /** Transport */
+            transport: string;
+        };
+        /** HostedConnectorCatalog */
+        HostedConnectorCatalog: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request" | "none";
+            /** Mcps */
+            mcps: components["schemas"]["HostedConnector"][];
+            /** Pending */
+            pending: string[];
+            /** Teams */
+            teams: components["schemas"]["HostedConnectorTeam"][];
+        };
+        /** HostedConnectorReceipt */
+        HostedConnectorReceipt: {
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "created" | "pending" | "sharing_failed";
+        };
+        /** HostedConnectorSetup */
+        HostedConnectorSetup: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "configure" | "request";
+            /**
+             * Audience
+             * @default personal
+             * @enum {string}
+             */
+            audience: "personal" | "teams" | "organization";
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "pylon" | "linear";
+            /**
+             * Read Only
+             * @default true
+             */
+            read_only: boolean;
+            /**
+             * Region
+             * @default us
+             * @enum {string}
+             */
+            region: "us" | "eu";
+            /**
+             * Request Id
+             * @description Use a fresh UUID for each shared account and reuse it for retries.
+             */
+            request_id?: string;
+            /**
+             * Teams
+             * @default []
+             */
+            teams: string[];
+            /** Token */
+            token?: string | null;
+        };
+        /** HostedConnectorTeam */
+        HostedConnectorTeam: {
+            /** Id */
+            id: string;
+            /** In Organization */
+            in_organization: boolean;
+            /** Name */
+            name: string;
+        };
         /** Hyperparameters */
         Hyperparameters: {
             /** Batch Size */
@@ -40691,6 +40849,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -41666,6 +41826,13 @@ export interface components {
              */
             client_secret?: string | null;
             /**
+             * Compression Mode
+             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.
+             * @default lossless
+             * @enum {string}
+             */
+            compression_mode: "lossless" | "lossy_inline";
+            /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
              * @default 0.5
@@ -41822,6 +41989,12 @@ export interface components {
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans
              */
             gateway_name?: string | null;
+            /**
+             * Gateway Turn
+             * @description Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @default false
+             */
+            gateway_turn: boolean;
             /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.
@@ -51901,6 +52074,70 @@ export interface components {
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
+        /** SkillHubRefreshResult */
+        SkillHubRefreshResult: {
+            /**
+             * Refreshed
+             * @description Skills that got a new version
+             * @default []
+             */
+            refreshed: string[];
+            /**
+             * Skipped
+             * @description Skills that could not be refreshed
+             * @default []
+             */
+            skipped: components["schemas"]["SkillHubRefreshSkip"][];
+            /**
+             * Unchanged
+             * @description Skills whose source had not changed
+             * @default []
+             */
+            unchanged: string[];
+        };
+        /** SkillHubRefreshSchedule */
+        SkillHubRefreshSchedule: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes, or null when no refresh is scheduled
+             */
+            interval_hours: number | null;
+            /** @description What the most recent finished scheduled refresh did with each cached skill */
+            last_result: components["schemas"]["SkillHubRefreshResult"] | null;
+            /**
+             * Last Run
+             * @description When the most recent scheduled refresh started
+             */
+            last_run: string | null;
+            /**
+             * Next Run
+             * @description When the next scheduled refresh is due
+             */
+            next_run: string | null;
+            /**
+             * Scheduled
+             * @description Whether cached skills are refreshed from their sources on an interval
+             */
+            scheduled: boolean;
+        };
+        /** SkillHubRefreshScheduleRequest */
+        SkillHubRefreshScheduleRequest: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes of the cached skills
+             */
+            interval_hours: number;
+        };
+        /** SkillHubRefreshSkip */
+        SkillHubRefreshSkip: {
+            /** Name */
+            name: string;
+            /**
+             * Reason
+             * @description Why the skill was not refreshed
+             */
+            reason: string;
+        };
         /** SkillHubRegistration */
         SkillHubRegistration: {
             author?: components["schemas"]["PluginAuthor"] | null;
@@ -58177,15 +58414,6 @@ export interface components {
              */
             type?: "approximate";
         };
-        /** updateDeployment */
-        updateDeployment: {
-            /** Blocked */
-            blocked?: boolean | null;
-            litellm_params?: components["schemas"]["updateLiteLLMParams"] | null;
-            model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
-            /** Model Name */
-            model_name?: string | null;
-        };
         /** updateLiteLLMParams */
         updateLiteLLMParams: {
             /** Adaptive Router Config */
@@ -58850,6 +59078,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -61316,6 +61546,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path?: never;
@@ -77173,7 +77404,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["updateDeployment"];
+                "application/json": components["schemas"]["PatchModelRequest"];
             };
         };
         responses: {
@@ -83954,6 +84185,79 @@ export interface operations {
             };
         };
     };
+    get_refresh_schedule_skill_hub_refresh_schedule_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
+    set_refresh_schedule_skill_hub_refresh_schedule_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillHubRefreshScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_refresh_schedule_skill_hub_refresh_schedule_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
     list_skills_skill_hub_skills_get: {
         parameters: {
             query?: {
@@ -89641,7 +89945,7 @@ export interface operations {
                 sso_user_ids?: string | null;
                 /** @description Filter users by partial email match */
                 user_email?: string | null;
-                /** @description Combined search: matches users whose 'user_id' or 'user_email' contains the value (case-insensitive). */
+                /** @description Combined search: matches users whose 'user_id', 'user_email', or 'user_alias' contains the value (case-insensitive). */
                 search?: string | null;
                 /** @description Filter users by team id */
                 team?: string | null;
@@ -93013,6 +93317,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    hosted_connector_catalog_v1_mcp_connectors_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorCatalog"];
+                };
+            };
+        };
+    };
+    setup_hosted_connector_v1_mcp_connectors_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostedConnectorSetup"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -99754,6 +100111,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path: {

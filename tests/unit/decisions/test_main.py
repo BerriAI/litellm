@@ -5467,8 +5467,9 @@ async def test_clips_to_a_group_whose_only_taker_is_cooling_down_are_refused_rat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", tuple(_MEDIA_SURFACES))
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing_who_takes_clips(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, surface: str
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, surface: str, flag: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     respx_mock.post("https://openrouter.ai/api/alpha/decisions").respond(json=_RESPONSE)
@@ -5478,7 +5479,7 @@ async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing
             _group_member("g", unlisted, "drops", 1, {}, drop_params=True),
             _group_member("g", unlisted, "takes", 0, {"supports_audio_input": True}),
         ],
-        default_litellm_params={"drop_params": False},
+        default_litellm_params={flag: False},
     )
     call: Final = getattr(router, surface)
 
@@ -5490,7 +5491,7 @@ async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing
     assert respx_mock.calls.last.request.headers["authorization"] == "Bearer takes"
     assert json.loads(respx_mock.calls.last.request.content)["audio"] == list(_AUDIO_CLIPS)
 
-    await send(drop_params=True)
+    await send(**{flag: True})
     assert respx_mock.calls.last.request.headers["authorization"] == "Bearer drops"
     assert "audio" not in json.loads(respx_mock.calls.last.request.content)
 
