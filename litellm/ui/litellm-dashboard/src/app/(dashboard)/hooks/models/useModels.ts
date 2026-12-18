@@ -137,7 +137,6 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     created_at?: string | null;
     updated_at?: string | null;
     team_id?: string | null;
-    access_groups?: string[] | null;
     created_by?: string | null;
     access_groups?: string[] | null;
   } | null;
