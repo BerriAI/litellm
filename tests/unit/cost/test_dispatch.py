@@ -17164,3 +17164,26 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     )
 
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
+
+
+async def test_router_huggingface_rerank_bills_the_deployment_query_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_query_price: Final = 0.001
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rerank",
+                "litellm_params": {
+                    "model": "huggingface/tei-reranker",
+                    "api_base": "http://tei.test",
+                    "input_cost_per_query": per_query_price,
+                },
+            }
+        ]
+    )
+
+    with respx.mock() as tei:
+        tei.post(host="tei.test").mock(return_value=httpx.Response(200, json=[{"index": 0, "score": 0.9}]))
+        response: Final = await router.arerank(model="rerank", query="capital of France", documents=["Paris"])
+
+    assert response._hidden_params["response_cost"] == pytest.approx(per_query_price)
