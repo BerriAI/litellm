@@ -626,6 +626,29 @@ describe("AddModelForm", () => {
       expect(props.mountedValues()).not.toHaveProperty("anthropic_federation_rule_id");
     });
 
+    it("attaches the credential under the trimmed name the proxy stores", async () => {
+      const user = userEvent.setup();
+      const props = await renderAsRole("proxy_admin", Providers.Anthropic);
+
+      await user.click(screen.getByRole("button", { name: "Use workload identity federation" }));
+      await screen.findByRole("combobox", { name: /^Authentication:/ });
+      fill("Credential Name:", " anthropic-padded ");
+      fill(/Federation Rule ID/, "fdrl_new");
+      fill(/Organization ID/, "org-new");
+      fill(/Identity Token File/, "/var/run/secrets/anthropic/token");
+      await user.click(screen.getByRole("button", { name: "Add Credential" }));
+
+      await waitFor(() => {
+        expect(credentialCreateCall).toHaveBeenCalledWith(
+          "test-access-token",
+          expect.objectContaining({ credential_name: "anthropic-padded" }),
+        );
+      });
+      await waitFor(() => {
+        expect(props.form.getValues("litellm_credential_name")).toBe("anthropic-padded");
+      });
+    });
+
     it("keeps the credential dialog on the model's provider", async () => {
       const user = userEvent.setup();
       await renderAsRole("proxy_admin", Providers.Anthropic);

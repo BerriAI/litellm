@@ -4,7 +4,8 @@ from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from typing import Final
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -104,6 +105,7 @@ def _kind(update: Update | None) -> str | None:
         (_kwargs(), False, "reset"),
         (_kwargs(body={**_MARKED, "cache_control": {"type": "ephemeral"}}), True, "reset"),
         (_kwargs(body={**_MARKED, "system": "plain"}), True, None),
+        (_kwargs(provider="anthropic_google_cloud", raw=_raw(0, 0)), True, "miss:0"),
         (_kwargs(provider="bedrock"), True, None),
         (_kwargs(call_type="aresponses"), True, None),
         (_kwargs(cache_hit=True), True, None),
@@ -117,6 +119,7 @@ def _kind(update: Update | None) -> str | None:
         "failure",
         "unsupported-breakpoint",
         "not-caching",
+        "claude-on-google-cloud",
         "other-provider",
         "other-surface",
         "response-cache-hit",
@@ -454,17 +457,21 @@ async def test_a_failed_completion_resets_its_deployment(respx_mock: respx.MockR
     assert watched.events() == ["reset"]
 
 
-async def test_registration_is_opt_in_and_leaves_the_callback_lists_on_shutdown(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("saved", "configured", "registered"),
+    [(None, False, False), (None, True, True), (True, False, True), (False, True, False)],
+)
+async def test_registration_follows_the_saved_switch_then_the_config_and_leaves_the_callback_lists_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch, saved: bool | None, configured: bool, registered: bool
 ) -> None:
     from litellm.proxy.proxy_server import register_prompt_cache_alerts
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
+    record: Final = None if saved is None else SimpleNamespace(param_value=json.dumps(saved))
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=record)
     async with AsyncExitStack() as resources:
-        register_prompt_cache_alerts({}, MagicMock(), resources)
-        assert litellm.callbacks == []
-    async with AsyncExitStack() as resources:
-        register_prompt_cache_alerts({"prompt_cache_alerts": True}, MagicMock(), resources)
-        assert [type(callback) for callback in litellm.callbacks] == [PromptCacheAlertLogger]
+        await register_prompt_cache_alerts({"prompt_cache_alerts": configured}, prisma, resources)
+        assert [type(callback) for callback in litellm.callbacks] == ([PromptCacheAlertLogger] if registered else [])
     assert litellm.callbacks == []
