@@ -3,7 +3,7 @@ use litellm_config::{LitellmRole, RbacRole, UnregisteredJwtClientBehavior as Beh
 use serde_json::{Map, Value};
 
 use crate::{
-    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, Token,
+    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, TeamDenial, Token,
     authn::jwt::{
         self, Claims, JwtRequest, JwtSettings, KeyOrigin, MappedJwt,
         mapping::{self, Mapping, Pending, Resolved},
@@ -355,10 +355,19 @@ async fn resolve_jwt_principal<H: AuthHost>(
             }
             to_joined_team(found)
         }
-        None => to_joined_team(
+        None => match (
             team::single_team_fallback(host, user_teams, user_id.as_deref(), team_id_upsert)
                 .await?,
-        ),
+            &claimed.unreadable_claim,
+        ) {
+            (None, Some(team_id)) => {
+                return Err(TeamDenial::TeamNotFound {
+                    team_id: team_id.clone(),
+                }
+                .into());
+            }
+            (fallback, _) => to_joined_team(fallback),
+        },
         Some(selected) => (Some(selected), selected_team, selected_membership),
     };
     let member_id = user.as_ref().map(|user| user.user_id.as_str());
@@ -974,6 +983,58 @@ mod tests {
             expected.as_ref().map(|team| *team)
         );
         assert_eq!(calls(&host), expected_calls);
+    }
+
+    fn unreadable_claim_denied() -> Result<Option<&'static str>, Error> {
+        Err(JwtDenial::Team(TeamDenial::TeamNotFound {
+            team_id: "new".to_owned(),
+        })
+        .into())
+    }
+
+    #[rstest]
+    #[case::no_team(TeamRead::Unreadable, &[], unreadable_claim_denied(), &[])]
+    #[case::one_team(
+        TeamRead::Unreadable, &["home"], Ok(Some("home")),
+        &["team home upsert", "membership u1 home", "add_member u1 home"]
+    )]
+    #[case::two_teams(TeamRead::Unreadable, &["home", "other"], unreadable_claim_denied(), &[])]
+    #[case::only_team_gone(TeamRead::Unreadable, &["gone"], unreadable_claim_denied(), &["team gone upsert"])]
+    #[case::absent_claim_without_a_team(TeamRead::Absent, &[], Ok(None), &[])]
+    #[tokio::test]
+    async fn team_claim_fallback_runs_a_claimed_team_it_cannot_create_only_on_the_users_own_team(
+        #[case] claimed: TeamRead<String>,
+        #[case] user_teams: &[&str],
+        #[case] expected: Result<Option<&str>, Error>,
+        #[case] fallback_calls: &[&str],
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([
+                ("new", Ok(claimed)),
+                ("home", team("home")),
+                ("other", team("other")),
+            ]),
+            users: HashMap::from([("u1", user("u1", "internal_user", user_teams))]),
+            ..host(json!({"sub": "u1", "dept": "new"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("dept".into()),
+            team_claim_fallback: true,
+            ..config()
+        });
+        let provisioning = Some(Provisioning {
+            user_id_upsert: true,
+            team_id_upsert: true,
+        });
+        let identity = authorize_with(&host, request(CHAT), &settings, provisioning).await;
+        assert_eq!(team_id_of(&identity), expected.as_ref().map(|team| *team));
+        let claim_calls = [
+            "managed_agent",
+            "team new upsert",
+            "team new",
+            "resolve_user u1 team=- upsert",
+        ];
+        assert_eq!(calls(&host), [&claim_calls[..], fallback_calls].concat());
     }
 
     #[tokio::test]
