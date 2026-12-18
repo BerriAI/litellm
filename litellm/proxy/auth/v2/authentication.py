@@ -58,12 +58,13 @@ TokenLookup: TypeAlias = Callable[[str], Awaitable[PersonalAccessTokenRow | None
 OwnerLookup: TypeAlias = Callable[[str], Awaitable[LiteLLM_UserTable | None]]
 
 
-_SAME_ROW_WITHIN: Final = timedelta(seconds=1)
+_SAME_ROW_WITHIN: Final = timedelta(milliseconds=1)
 
 
 def _minted_for(token: PersonalAccessTokenRow, owner: LiteLLM_UserTable) -> bool:
     """A token is bound to the user row it was minted for, which the row's creation time tells apart from a later
-    row with the same id. The stamps of one row can differ by storage precision, never by a second."""
+    row with the same id. Both stamps are stored to the millisecond, so the stamps of one row differ by less than
+    one and anything further apart is another row."""
     if token.owner_created_at is None or owner.created_at is None:
         return token.owner_created_at is None and owner.created_at is None
     return abs(owner.created_at - token.owner_created_at) < _SAME_ROW_WITHIN

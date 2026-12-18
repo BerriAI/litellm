@@ -19,11 +19,13 @@ from litellm.proxy.auth.v2.token import PREFIX
 from litellm.proxy.deps.database import get_database
 from litellm.proxy.list_api.common import ManagementProblem, problem_response
 from litellm.proxy.management_endpoints.management_v1.personal_access_tokens import (
+    get_now,
     get_personal_access_tokens,
     get_stored_owners,
     router,
 )
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
+from litellm.types.proxy.management_endpoints.key_management_endpoints import CustomKeyPolicyRequest
 from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from tests.unit.repositories.personal_access_token_table import FIRST_CREATED_AT, TokenDatabase
 
@@ -35,6 +37,7 @@ ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_
 USERLESS: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
 ROWLESS: Final = UserAPIKeyAuth(user_id="a user id no user row holds", user_role=LitellmUserRoles.INTERNAL_USER)
 USER_CREATED_AT: Final = datetime(2025, 3, 1, 9, 30, tzinfo=timezone.utc)
+NOW: Final = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
 USER_ROWS: Final = MappingProxyType(
     {
         caller.user_id: LiteLLM_UserTable(user_id=caller.user_id, created_at=USER_CREATED_AT)
@@ -62,7 +65,13 @@ def _client(caller: UserAPIKeyAuth, database: TokenDatabase) -> TestClient:
         database, use_writer=True
     )
     app.dependency_overrides[get_stored_owners] = lambda: _stored_owner
+    app.dependency_overrides[get_now] = lambda: NOW
     return TestClient(app)
+
+
+def _expiry(response: Response) -> datetime:
+    assert response.status_code == 201, response.text
+    return datetime.fromisoformat(response.json()["expires_at"])
 
 
 def _created(database: TokenDatabase, caller: UserAPIKeyAuth, name: str) -> Mapping[str, object]:
@@ -213,18 +222,15 @@ def test_a_proxy_whose_keys_must_carry_a_setting_a_token_cannot_refuses_to_creat
         400,
         "application/problem+json",
         "urn:litellm:error:key-limits-not-supported",
-        f"This proxy requires keys to carry limits a personal access token cannot carry: {named}.",
+        f"A key this credential creates would carry limits a personal access token cannot carry: {named}.",
     )
     assert database.table.records == ()
 
 
 def test_a_default_key_duration_bounds_a_token_that_asks_for_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "default_key_generate_params", {"duration": "2h"})
-    before: Final = datetime.now(timezone.utc)
     created: Final = _client(ALICE, TokenDatabase()).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
-    assert created.status_code == 201, created.text
-    expires_at: Final = datetime.fromisoformat(created.json()["expires_at"])
-    assert before + timedelta(hours=2) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=2)
+    assert _expiry(created) == NOW + timedelta(hours=2)
 
 
 def test_the_personal_key_policy_decides_who_may_create_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,6 +303,65 @@ def test_the_operators_key_generate_hook_decides_on_the_personal_key_a_token_sta
     assert "laptop" not in hook.seen
 
 
+class _NoKeyOutlivesAnHour:
+    def __init__(self) -> None:
+        self.asked = ()
+
+    async def decide(self, request: CustomKeyPolicyRequest) -> Mapping[str, object]:
+        self.asked = (*self.asked, request)
+        expires: Final = request.effective_key.expires
+        return {
+            "decision": isinstance(expires, datetime) and expires <= NOW + timedelta(hours=1),
+            "message": "No key may outlive an hour",
+        }
+
+
+def test_the_operators_key_policy_decides_on_the_personal_key_a_token_stands_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy: Final = _NoKeyOutlivesAnHour()
+    monkeypatch.setattr(proxy_server, "user_custom_key_policy", policy.decide)
+    database: Final = TokenDatabase()
+    client: Final = _client(ALICE, database)
+    for body in ({"name": "laptop", "scopes": ALL_SCOPES}, {"name": "laptop", "scopes": ALL_SCOPES, "duration": "2h"}):
+        assert _problem(client.post(TOKENS, json=body)) == _refused_by_the_key_policy(403, "No key may outlive an hour")
+    assert database.table.records == ()
+    allowed: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"})
+    assert _expiry(allowed) == NOW + timedelta(minutes=30)
+    asked: Final = policy.asked[-1]
+    assert (asked.operation, asked.existing_key, asked.request.duration) == ("generate", None, "30m")
+    assert (asked.effective_key.user_id, asked.effective_key.key_alias, asked.effective_key.expires) == (
+        "alice",
+        f"pat-{allowed.json()['token_id']}",
+        NOW + timedelta(minutes=30),
+    )
+
+
+def test_a_key_that_hands_its_ip_allowlist_to_the_keys_it_creates_cannot_create_a_token() -> None:
+    allowlisted: Final = UserAPIKeyAuth(
+        user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"]
+    )
+    database: Final = TokenDatabase()
+    refused: Final = _client(allowlisted, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert _problem(refused) == (
+        400,
+        "application/problem+json",
+        "urn:litellm:error:key-limits-not-supported",
+        "A key this credential creates would carry limits a personal access token cannot carry: allowed_ips.",
+    )
+    assert database.table.records == ()
+
+
+def test_an_admins_allowlisted_key_creates_a_token_since_the_keys_it_creates_inherit_no_allowlist() -> None:
+    allowlisted: Final = UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, allowed_ips=["192.0.2.0/24"]
+    )
+    database: Final = TokenDatabase()
+    created: Final = _client(allowlisted, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert created.status_code == 201, created.text
+    assert len(database.table.records) == 1
+
+
 def test_a_duration_over_the_key_cap_is_refused_in_the_endpoints_error_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
     over: Final = _client(ALICE, TokenDatabase()).post(
@@ -309,14 +374,12 @@ def test_a_duration_over_the_key_cap_is_refused_in_the_endpoints_error_shape(mon
 
 def test_a_token_expires_after_the_duration_it_asked_for() -> None:
     database: Final = TokenDatabase()
-    before: Final = datetime.now(timezone.utc)
     response: Final = _client(ALICE, database).post(
         TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30d"}
     )
-    after: Final = datetime.now(timezone.utc)
-    assert response.status_code == 201, response.text
-    expires_at: Final = datetime.fromisoformat(response.json()["expires_at"])
-    assert before + timedelta(days=30) <= expires_at <= after + timedelta(days=30)
+    assert _expiry(response) == NOW + timedelta(days=30)
+    (stored,) = database.table.records
+    assert stored.expires_at == NOW + timedelta(days=30)
 
 
 def test_the_key_duration_cap_bounds_a_token_and_is_its_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,15 +389,10 @@ def test_the_key_duration_cap_bounds_a_token_and_is_its_default(monkeypatch: pyt
     over: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "2h"})
     assert over.status_code == 400, over.text
     assert database.table.records == ()
-    before: Final = datetime.now(timezone.utc)
     capped: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
-    after: Final = datetime.now(timezone.utc)
-    assert capped.status_code == 201, capped.text
-    expires_at: Final = datetime.fromisoformat(capped.json()["expires_at"])
-    assert before + timedelta(hours=1) <= expires_at <= after + timedelta(hours=1)
+    assert _expiry(capped) == NOW + timedelta(hours=1)
     within: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"})
-    assert within.status_code == 201, within.text
-    assert datetime.fromisoformat(within.json()["expires_at"]) < expires_at
+    assert _expiry(within) == NOW + timedelta(minutes=30)
 
 
 def test_listing_shows_the_callers_tokens_newest_first_without_a_secret_or_a_hash() -> None:

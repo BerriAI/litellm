@@ -1,5 +1,6 @@
+import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -8,15 +9,26 @@ import pytest
 from fastapi import Request
 from pydantic import JsonValue
 
+import litellm
+from litellm.models.budget import LiteLLM_BudgetTable
+from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth, hash_token
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.python import HttpCall, PythonAuthHost
 from litellm.proxy.auth.v2.authentication import Authenticated
-from litellm.proxy.auth.v2.bridge import authenticate_request, evict, stored_owner
+from litellm.proxy.auth.v2.bridge import (
+    TOKEN_CACHE,
+    authenticate_request,
+    cache_key,
+    evict,
+    stored_owner,
+    void_fill,
+)
 from litellm.proxy.auth.v2.token import mint
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.cache_invalidation import PythonCaches
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.repositories.personal_access_token_table import TokenDatabase
@@ -35,7 +47,11 @@ def _request(method: str, path: str, query: str = "") -> Request:
 
 
 def _host(
-    auth_host: HostFactory, database: TokenDatabase | None, request: Request, *owners: LiteLLM_UserTable
+    auth_host: HostFactory,
+    database: TokenDatabase | None,
+    request: Request,
+    *owners: LiteLLM_UserTable,
+    body: Mapping[str, object] | None = None,
 ) -> PythonAuthHost:
     host: Final = auth_host()
     for owner in owners:
@@ -44,7 +60,7 @@ def _host(
         host,
         prisma_client=database,
         route=request.scope["path"],
-        http=HttpCall(request=request, request_data={}, start_time=LONG_AGO),
+        http=HttpCall(request=request, request_data=dict(body or {}), start_time=LONG_AGO),
     )
 
 
@@ -374,3 +390,186 @@ async def test_a_store_that_cannot_answer_leaves_the_token_to_the_virtual_key_pa
 async def test_a_proxy_without_a_database_leaves_every_token_to_the_virtual_key_path(auth_host: HostFactory) -> None:
     request: Final = _request("GET", "/v1/models")
     assert await authenticate_request(mint(), request, _host(auth_host, None, request)) is None
+
+
+async def _evicted_here(token_hash: str) -> None:
+    await evict(token_hash)
+
+
+async def _evicted_by_another_worker(token_hash: str) -> None:
+    PythonCaches(evicted=(TOKEN_CACHE,), on_eviction=(void_fill,)).apply(cache_key(token_hash), None, None)
+
+
+@pytest.mark.parametrize("evicted", [_evicted_here, _evicted_by_another_worker], ids=["here", "by_another_worker"])
+@pytest.mark.parametrize("stored", [True, False], ids=["a_stored_token", "an_unknown_token"])
+async def test_a_lookup_that_read_the_store_before_its_token_was_evicted_caches_nothing(
+    auth_host: HostFactory, evicted: Callable[[str], Awaitable[None]], stored: bool
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read") if stored else mint()
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host(auth_host, database, request, owner)
+    database.table.hold_answers()
+    racing: Final = asyncio.create_task(authenticate_request(secret, request, host))
+    await database.table.answer_read.wait()
+    await database.table.delete({"token_hash": hash_token(secret)})
+    await evicted(hash_token(secret))
+    database.table.answers_released.set()
+    assert (await racing is not None) is stored
+    assert await authenticate_request(secret, request, host) is None
+    assert database.table.finds == 2
+
+
+GATEWAY_MCP: Final[Mapping[str, object]] = {
+    "type": "mcp",
+    "server_label": "litellm",
+    "server_url": "litellm_proxy",
+    "require_approval": "never",
+}
+FUNCTION_TOOL: Final[Mapping[str, object]] = {
+    "type": "function",
+    "function": {"name": "look_up", "parameters": {"type": "object", "properties": {"type": {"const": "mcp"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/responses", {"tools": [GATEWAY_MCP]}),
+        ("/v1/chat/completions", {"tools": [GATEWAY_MCP]}),
+        ("/v1/messages", {"tools": [GATEWAY_MCP]}),
+        ("/v1/completions", {"tools": [GATEWAY_MCP]}),
+        ("/v1/responses", {"tools": [{"type": "mcp", "server_label": "one", "server_url": "litellm_proxy/mcp/one"}]}),
+        ("/v1/responses", {"tools": ["not a tool", FUNCTION_TOOL, GATEWAY_MCP]}),
+        ("/v1/responses", {"tools": [{"type": "namespace", "name": "kit", "tools": [GATEWAY_MCP]}]}),
+        ("/v1/responses", {"input": [{"type": "additional_tools", "tools": [GATEWAY_MCP]}, {"role": "user"}]}),
+        (
+            "/v1/responses",
+            {"input": [{"type": "tool_search_output", "execution": "client", "call_id": "c1", "tools": [GATEWAY_MCP]}]},
+        ),
+        ("/v1/messages", {"mcp_servers": [{"type": "url", "url": "litellm_proxy", "name": "litellm"}]}),
+    ],
+    ids=[
+        "responses_tools",
+        "chat_tools",
+        "messages_tools",
+        "completions_tools",
+        "one_gateway_server",
+        "after_other_tools",
+        "inside_a_namespace",
+        "an_additional_tools_input_item",
+        "a_tool_search_output_input_item",
+        "anthropic_mcp_servers",
+    ],
+)
+async def test_a_token_cannot_have_the_gateway_run_mcp_tools_wherever_the_request_names_them(
+    auth_host: HostFactory, path: str, body: Mapping[str, object]
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("POST", path)
+    denied: Final = await _refusal(
+        secret, request, _host(auth_host, database, request, owner, body={"model": "a-model", **body})
+    )
+    assert (denied.code, denied.type, denied.param, denied.message) == (
+        "403",
+        "auth_error",
+        None,
+        "Personal access tokens cannot have the gateway run MCP tools",
+    )
+    assert not is_authentication_failure(denied)
+    assert not hasattr(request.state, "authv2")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"tools": [FUNCTION_TOOL]},
+        {"tools": [{"type": "mcp", "server_label": "theirs", "server_url": "https://mcp.example.com/mcp/tools"}]},
+        {"tools": [{"type": "web_search_preview"}]},
+        {"tools": []},
+        {"tools": "litellm_proxy"},
+        {"mcp_servers": [{"type": "url", "url": "https://mcp.example.com/sse", "name": "theirs"}]},
+        {"messages": [{"role": "user", "content": '{"type": "mcp", "server_url": "litellm_proxy"}'}]},
+        {},
+    ],
+    ids=[
+        "a_function_tool",
+        "an_mcp_server_the_gateway_does_not_serve",
+        "a_provider_tool",
+        "no_tools",
+        "tools_that_are_not_a_list",
+        "anthropic_mcp_servers_elsewhere",
+        "a_message_that_only_quotes_a_gateway_tool",
+        "no_tools_field",
+    ],
+)
+async def test_a_token_keeps_the_tools_its_provider_runs(auth_host: HostFactory, body: Mapping[str, object]) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("POST", "/v1/responses")
+    host: Final = _host(auth_host, database, request, owner, body={"model": "a-model", **body})
+    assert isinstance(await authenticate_request(secret, request, host), UserAPIKeyAuth)
+
+
+async def test_a_token_is_refused_for_its_owners_spent_model_budget_and_served_for_another_model(
+    auth_host: HostFactory,
+) -> None:
+    owner: Final = LiteLLM_UserTable(
+        user_id=_owner_id(), model_max_budget={"spent-model": {"budget_limit": 0.0, "time_period": "1d"}}
+    )
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("POST", "/v1/chat/completions")
+    with pytest.raises(litellm.BudgetExceededError) as exceeded:
+        await authenticate_request(
+            secret, request, _host(auth_host, database, request, owner, body={"model": "spent-model"})
+        )
+    assert exceeded.value.message == f"LiteLLM User: {owner.user_id}, exceeded budget for model=spent-model"
+    assert not hasattr(request.state, "authv2")
+    other: Final = _request("POST", "/v1/chat/completions")
+    served: Final = await authenticate_request(
+        secret, other, _host(auth_host, database, other, owner, body={"model": "another-model"})
+    )
+    assert isinstance(served, UserAPIKeyAuth)
+    listing: Final = _request("GET", "/v1/models")
+    assert isinstance(
+        await authenticate_request(secret, listing, _host(auth_host, database, listing, owner)), UserAPIKeyAuth
+    )
+
+
+async def test_a_token_carries_the_limits_and_region_of_the_end_user_its_request_names(auth_host: HostFactory) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    customer: Final = f"customer-{uuid.uuid4().hex}"
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, *ALL_ACTIONS)
+    request: Final = _request("POST", "/v1/chat/completions")
+    host: Final = _host(auth_host, database, request, owner, body={"model": "a-model", "user": customer})
+    host.user_api_key_cache.set_cache(
+        AuthObject.end_user(customer),
+        LiteLLM_EndUserTable(
+            user_id=customer,
+            blocked=False,
+            allowed_model_region="eu",
+            litellm_budget_table=LiteLLM_BudgetTable(rpm_limit=3, tpm_limit=700, max_budget=1.5),
+        ),
+        model_type=LiteLLM_EndUserTable,
+    )
+    caller: Final = await authenticate_request(secret, request, host)
+    assert isinstance(caller, UserAPIKeyAuth)
+    assert (
+        caller.end_user_id,
+        caller.end_user_rpm_limit,
+        caller.end_user_tpm_limit,
+        caller.end_user_max_budget,
+        caller.allowed_model_region,
+    ) == (customer, 3, 700, 1.5, "eu")
+    unnamed: Final = _request("POST", "/v1/chat/completions")
+    plain: Final = await authenticate_request(
+        secret, unnamed, _host(auth_host, database, unnamed, owner, body={"model": "a-model"})
+    )
+    assert isinstance(plain, UserAPIKeyAuth)
+    assert (plain.end_user_id, plain.end_user_rpm_limit, plain.allowed_model_region) == (None, None, None)

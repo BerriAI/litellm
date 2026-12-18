@@ -989,11 +989,23 @@ def _personal_key_generation_check(user_api_key_dict: UserAPIKeyAuth, data: Gene
     return True
 
 
-async def enforce_personal_key_generation_policy(user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest) -> None:
+async def enforce_personal_key_generation_policy(
+    user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest, now: datetime
+) -> None:
+    """Asks the operator's policy about `data` as it stands, so the caller applies key defaults and caps first."""
     from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
 
     await _run_custom_key_generate_hook(proxy_server, data)
     _personal_key_generation_check(user_api_key_dict=user_api_key_dict, data=data)
+    await _enforce_custom_key_policy(
+        hook=_custom_key_policy_hook(proxy_server),
+        build_policy_request=lambda: CustomKeyPolicyRequest(
+            operation="generate",
+            existing_key=None,
+            effective_key=_effective_key_for_generate(data=data, now=now),
+            request=data,
+        ),
+    )
 
 
 def key_generation_check(
@@ -1782,6 +1794,7 @@ def personal_key_settings(data: GenerateKeyRequest, user_api_key_dict: UserAPIKe
     applied_later: Final = (
         *(() if _default_allowed_routes_for(data, data.allowed_routes) is None else ("allowed_routes",)),
         *(("object_permission",) if isinstance(_default_key_object_permission(), dict) else ()),
+        *(("allowed_ips",) if resolve_key_allowed_ips(data.allowed_ips, user_api_key_dict) else ()),
     )
     return filled | frozenset(applied_later)
 

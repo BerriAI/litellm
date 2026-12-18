@@ -1,5 +1,6 @@
 """An in-memory `LiteLLM_PersonalAccessToken` table behind the Prisma actions the repository calls."""
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,6 +14,9 @@ class TokenTable:
         self.records = ()
         self.finds = 0
         self.failure = None
+        self.answer_read: Final = asyncio.Event()
+        self.answers_released: Final = asyncio.Event()
+        self.answers_released.set()
 
     def _matching(self, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
         return tuple(
@@ -23,7 +27,15 @@ class TokenTable:
         self.finds += 1
         if self.failure is not None:
             raise self.failure
-        return next(iter(self._matching(where)), None)
+        found: Final = next(iter(self._matching(where)), None)
+        self.answer_read.set()
+        await self.answers_released.wait()
+        return found
+
+    def hold_answers(self) -> None:
+        """Every find from now on reads its row at once and returns it only after `answers_released` is set."""
+        self.answer_read.clear()
+        self.answers_released.clear()
 
     async def find_many(self, where: Mapping[str, object], order: Mapping[str, str]) -> Sequence[SimpleNamespace]:
         assert order == {"created_at": "desc"}

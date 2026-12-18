@@ -1,3 +1,4 @@
+import json
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -227,6 +228,145 @@ def test_a_token_lists_and_calls_exactly_the_models_its_owners_personal_key_does
         assert _upstream_requests(gateway) == []
         assert _chat(gateway, allowed, token.secret, "allowed for the token").status_code == 200
         assert len(_upstream_requests(gateway)) == 1
+
+
+def test_a_token_is_held_to_its_owners_model_budget_exactly_as_the_owners_key_is(gateway: Gateway) -> None:
+    spent_budget: Final = {"budget_limit": 0, "time_period": "1d"}
+    with gateway.scenario() as scenario:
+        budgeted: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        free: Final = scenario.model(input_cost_per_token=0, output_cost_per_token=0)
+        unbudgeted: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        owner: Final = scenario.user(user_role="internal_user")
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET model_max_budget = %s::jsonb WHERE user_id = %s',
+            (json.dumps({budgeted: spent_budget, free: spent_budget}), owner),
+            database_url=gateway.database_url,
+        )
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+
+        refused_key: Final = eventually(
+            lambda: _chat(gateway, budgeted, key, "the key meets the spent budget"),
+            lambda response: response.status_code != 200,
+            seconds=90,
+        )
+        assert f"LiteLLM User: {owner}, exceeded budget for model={budgeted}" in refused_key.text, refused_key.text
+        _forget_upstream_requests(gateway)
+        refused_token: Final = _chat(gateway, budgeted, token.secret, "the token meets the spent budget")
+        assert refused_token.status_code == refused_key.status_code, refused_token.text
+        assert _error(refused_token) == _error(refused_key), refused_token.text
+        assert _upstream_requests(gateway) == []
+        for served in (free, unbudgeted):
+            assert _chat(gateway, served, key, "the key is served").status_code == 200
+            assert _chat(gateway, served, token.secret, "the token is served").status_code == 200
+
+
+def _chat_for_customer(gateway: Gateway, model: str, credential: str, customer: str | None) -> httpx.Response:
+    return gateway.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": f"customer quota {uuid.uuid4().hex}"}],
+            **({} if customer is None else {"user": customer}),
+        },
+        key=credential,
+    )
+
+
+def test_a_token_request_is_held_to_the_rate_limit_of_the_customer_it_names(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user")
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+        customer: Final = f"integration-customer-{uuid.uuid4().hex}"
+        created: Final = gateway.post("/customer/new", {"user_id": customer, "rpm_limit": 1})
+        scenario.cleanups.callback(gateway.post, "/customer/delete", {"user_ids": [customer]})
+        scenario.cleanups.callback(scenario.delete_budget, string_value(created["budget_id"]))
+
+        assert _chat_for_customer(gateway, model, token.secret, customer).status_code == 200
+        limited: Final = (
+            _chat_for_customer(gateway, model, token.secret, customer),
+            _chat_for_customer(gateway, model, key, customer),
+        )
+        assert [response.status_code for response in limited] == [429, 429], limited[0].text
+        assert [response.headers.get("rate_limited_by") for response in limited] == ["end_user", "end_user"]
+        assert _chat_for_customer(gateway, model, token.secret, None).status_code == 200
+
+
+GATEWAY_MCP: Final[dict[str, JsonValue]] = {
+    "type": "mcp",
+    "server_label": "litellm",
+    "server_url": "litellm_proxy",
+    "require_approval": "never",
+}
+FUNCTION_TOOL: Final[dict[str, JsonValue]] = {
+    "type": "function",
+    "function": {"name": "look_up", "description": "Looks a word up", "parameters": {"type": "object"}},
+}
+
+
+def _asking_the_gateway_for_mcp_tools(model: str) -> tuple[tuple[str, dict[str, JsonValue]], ...]:
+    turn: Final[list[JsonValue]] = [{"role": "user", "content": f"gateway tools {uuid.uuid4().hex}"}]
+    return (
+        ("/v1/responses", {"model": model, "input": turn, "tools": [GATEWAY_MCP]}),
+        ("/v1/chat/completions", {"model": model, "messages": turn, "tools": [GATEWAY_MCP]}),
+        (
+            "/v1/responses",
+            {"model": model, "input": [{"type": "additional_tools", "tools": [GATEWAY_MCP]}, *turn]},
+        ),
+        (
+            "/v1/messages",
+            {
+                "model": model,
+                "max_tokens": 16,
+                "messages": turn,
+                "mcp_servers": [{"type": "url", "url": "litellm_proxy", "name": "litellm"}],
+            },
+        ),
+    )
+
+
+def test_a_token_cannot_have_the_gateway_run_mcp_tools_and_keeps_the_tools_its_provider_runs(gateway: Gateway) -> None:
+    denial: Final = "Personal access tokens cannot have the gateway run MCP tools"
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user")
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+        _forget_upstream_requests(gateway)
+        by_the_token: Final = tuple(
+            gateway.request("POST", path, body, key=token.secret)
+            for path, body in _asking_the_gateway_for_mcp_tools(model)
+        )
+        assert [(response.status_code, denial in response.text) for response in by_the_token] == [
+            (403, True),
+            (403, True),
+            (403, True),
+            (403, True),
+        ], [response.text for response in by_the_token]
+        _assert_denied(by_the_token[1], denial)
+        assert _upstream_requests(gateway) == []
+
+        by_the_key: Final = tuple(
+            gateway.request("POST", path, body, key=key) for path, body in _asking_the_gateway_for_mcp_tools(model)
+        )
+        assert [(response.status_code == 403, denial in response.text) for response in by_the_key] == [
+            (False, False),
+            (False, False),
+            (False, False),
+            (False, False),
+        ], [response.text for response in by_the_key]
+        assert _upstream_requests(gateway) != [], [response.text for response in by_the_key]
+
+        with_a_function_tool: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "a function tool"}], "tools": [FUNCTION_TOOL]},
+            key=token.secret,
+        )
+        assert with_a_function_tool.status_code == 200, with_a_function_tool.text
 
 
 def test_a_token_is_refused_every_route_outside_its_three_operations(gateway: Gateway) -> None:
@@ -465,6 +605,77 @@ def test_a_view_only_user_cannot_create_a_token_or_a_key(gateway: Gateway) -> No
         assert refused_key.status_code in (401, 403), refused_key.text
         assert refused_token.status_code == refused_key.status_code, refused_token.text
         assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (viewer,)) == []
+
+
+def test_a_key_that_hands_its_ip_allowlist_to_the_keys_it_creates_cannot_create_a_token(gateway: Gateway) -> None:
+    loopback: Final[list[JsonValue]] = ["127.0.0.0/8", "::1"]
+    with gateway.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        allowlisted: Final = scenario.key(user_id=member, allowed_ips=loopback)
+        child: Final = gateway.post("/key/generate", {}, key=allowlisted)
+        scenario.cleanups.callback(gateway.post, "/key/delete", {"keys": [child["key"]]})
+        assert child["allowed_ips"] == loopback, child
+
+        refused: Final = _create(gateway, allowlisted)
+        assert (refused.status_code, refused.headers["content-type"]) == (400, "application/problem+json"), refused.text
+        assert object_value(refused.json())["type"] == "urn:litellm:error:key-limits-not-supported", refused.text
+        assert "limits a personal access token cannot carry: allowed_ips." in refused.text
+        assert gateway.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
+
+        _ = _mint(gateway, scenario, scenario.key(user_id=member))
+        admin: Final = scenario.user(user_role="proxy_admin")
+        _ = _mint(gateway, scenario, scenario.key(user_id=admin, allowed_ips=loopback))
+
+
+def test_the_operators_key_policy_decides_on_the_key_a_token_stands_for(gateway: Gateway, tmp_path: Path) -> None:
+    base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    general_settings: Final = base["general_settings"]
+    assert isinstance(general_settings, dict)
+    message: Final = "No key may outlive an hour"
+    (tmp_path / "key_policy.py").write_text(
+        "from datetime import datetime, timedelta, timezone\n\n\n"
+        "async def no_key_outlives_an_hour(request):\n"
+        "    expires = request.effective_key.expires\n"
+        "    latest = datetime.now(timezone.utc) + timedelta(hours=1)\n"
+        "    allowed = request.operation != 'generate' or (expires is not None and expires <= latest)\n"
+        f"    return {{'decision': allowed, 'message': {message!r}}}\n"
+    )
+    config: Final = tmp_path / "key-policy.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "general_settings": {**general_settings, "custom_key_policy": "key_policy.no_key_outlives_an_hour"},
+            }
+        )
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        member_key: Final = string_value(owned.post("/key/generate", {"user_id": member, "duration": "30m"})["key"])
+        scenario.cleanups.callback(owned.post, "/key/delete", {"keys": [member_key]})
+        refused: Final = (
+            owned.request("POST", "/key/generate", {}, key=member_key),
+            owned.request("POST", "/key/generate", {"duration": "2h"}, key=member_key),
+            _create(owned, member_key),
+            _create(owned, member_key, duration="2h"),
+        )
+        assert [(response.status_code, message in response.text) for response in refused] == [
+            (403, True),
+            (403, True),
+            (403, True),
+            (403, True),
+        ], [response.text for response in refused]
+        for refused_token in refused[2:]:
+            assert refused_token.headers["content-type"] == "application/problem+json", refused_token.text
+            assert object_value(refused_token.json())["type"] == "urn:litellm:error:key-policy-refusal"
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
+
+        before: Final = datetime.now(timezone.utc)
+        allowed: Final = _create(owned, member_key, duration="30m")
+        assert allowed.status_code == 201, allowed.text
+        scenario.cleanups.callback(_revoke_if_present, owned, string_value(allowed.json()["token_id"]))
+        expires_at: Final = datetime.fromisoformat(string_value(allowed.json()["expires_at"]))
+        assert before + timedelta(minutes=30) <= expires_at <= datetime.now(timezone.utc) + timedelta(minutes=30)
 
 
 def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gateway: Gateway, tmp_path: Path) -> None:

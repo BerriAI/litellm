@@ -120,9 +120,14 @@ def get_stored_owners() -> OwnerLookup:
     )
 
 
+def get_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 Caller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
 Tokens: TypeAlias = Annotated[PersonalAccessTokenRepository, Depends(get_personal_access_tokens)]
 StoredOwners: TypeAlias = Annotated[OwnerLookup, Depends(get_stored_owners)]
+Now: TypeAlias = Annotated[datetime, Depends(get_now)]
 
 
 def _described(row: PersonalAccessTokenRow) -> PersonalAccessToken:
@@ -137,7 +142,7 @@ def _described(row: PersonalAccessTokenRow) -> PersonalAccessToken:
 
 @router.post("", response_model=CreatedPersonalAccessToken, status_code=201)
 async def create_personal_access_token(
-    data: PersonalAccessTokenCreate, caller: Caller, tokens: Tokens, owners: StoredOwners
+    data: PersonalAccessTokenCreate, caller: Caller, tokens: Tokens, owners: StoredOwners, now: Now
 ) -> CreatedPersonalAccessToken:
     """Create a personal access token for yourself.
 
@@ -157,7 +162,7 @@ async def create_personal_access_token(
     try:
         beyond_a_token: Final = personal_key_settings(key_request, caller) - _SETTINGS_A_TOKEN_CARRIES
         if not beyond_a_token:
-            await enforce_personal_key_generation_policy(caller, key_request)
+            await enforce_personal_key_generation_policy(caller, key_request, now)
     except HTTPException as refusal:
         raise _key_policy_problem(refusal) from refusal
     if beyond_a_token:
@@ -165,7 +170,7 @@ async def create_personal_access_token(
             400,
             "key-limits-not-supported",
             "Key limits not supported",
-            "This proxy requires keys to carry limits a personal access token cannot carry: "
+            "A key this credential creates would carry limits a personal access token cannot carry: "
             f"{', '.join(sorted(beyond_a_token))}.",
         )
     duration: Final = key_request.duration
@@ -185,9 +190,7 @@ async def create_personal_access_token(
         user_id=caller.user_id,
         owner_created_at=owner.created_at,
         grants=store_grants(Grant(action=scope, target=UserTarget(user_id=caller.user_id)) for scope in data.scopes),
-        expires_at=(
-            None if duration is None else datetime.now(timezone.utc) + timedelta(seconds=duration_in_seconds(duration))
-        ),
+        expires_at=None if duration is None else now + timedelta(seconds=duration_in_seconds(duration)),
     )
     return CreatedPersonalAccessToken(
         token_id=row.token_id,
