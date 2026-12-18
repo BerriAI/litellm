@@ -134,7 +134,12 @@ def safe_dumps(
         default=str,
         ensure_ascii=ensure_ascii,
     )
-    return text if ensure_ascii else _SURROGATE.sub(_escape_code_point, text)
+    return text if ensure_ascii else escape_surrogates(text)
+
+
+def escape_surrogates(json_text: str) -> str:
+    """Write surrogate code points in JSON text as \\uXXXX escapes, since they cannot be encoded as UTF-8."""
+    return _SURROGATE.sub(_escape_code_point, json_text)
 
 
 def _escape_code_point(match: re.Match[str]) -> str:
