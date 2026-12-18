@@ -15,11 +15,15 @@ from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import kill_stray_process, paused, stop_child
 
 WORKERS: Final = 2
+MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
+CALLBACK_TYPO_CONFIG: Final = "litellm_settings:\n  callbacks: custom_callbacks_typo.proxy_handler_instance\n"
 
 
-def _start_proxy(directory: Path, port: int, log: Path, database_url: str | None) -> subprocess.Popen[bytes]:
+def _start_proxy(
+    directory: Path, port: int, log: Path, database_url: str | None, config: str = MASTER_KEY_CONFIG
+) -> subprocess.Popen[bytes]:
     config_path: Final = directory / "config.yaml"
-    config_path.write_text("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n")
+    config_path.write_text(config)
     inherited: Final = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
     database: Final = {} if database_url is None else {"DATABASE_URL": database_url}
     with log.open("wb") as sink:
@@ -60,8 +64,12 @@ def _query_engine_pids(worker: psutil.Process) -> frozenset[int]:
     return frozenset()
 
 
+def _console(log: Path) -> str:
+    return log.read_text(errors="replace")
+
+
 def _started_workers(log: Path) -> int:
-    return log.read_text(errors="replace").count("Started worker-")
+    return _console(log).count("Started worker-")
 
 
 def _serves(port: int) -> bool:
@@ -80,13 +88,23 @@ def _wait_until_serving(log: Path, port: int, started: int) -> None:
     )
 
 
+def _wait_until_replacing_workers(log: Path, port: int) -> None:
+    _wait_until_serving(log, port, started=WORKERS)
+    wait_until(
+        lambda: "a worker that exits is now replaced" in _console(log),
+        message="the proxy saying every Granian worker started",
+        timeout_s=30,
+        interval_s=0.1,
+    )
+
+
 def test_granian_replaces_each_killed_worker_and_the_replacement_serves(tmp_path: Path) -> None:
     port: Final = allocate_port()
     log: Final = tmp_path / "proxy.log"
     proxy: Final = _start_proxy(tmp_path, port, log, database_url=None)
     try:
         supervisor: Final = psutil.Process(proxy.pid)
-        _wait_until_serving(log, port, started=WORKERS)
+        _wait_until_replacing_workers(log, port)
         first, second = sorted(_worker_pids(supervisor))
 
         kill_stray_process(first)
@@ -119,7 +137,7 @@ def test_granian_stops_the_query_engine_a_killed_worker_leaves_behind(tmp_path: 
     with scratch_database("granian_reaper") as database_url, ExitStack() as cleanup:
         proxy: Final = _start_proxy(tmp_path, port, log, database_url)
         _ = cleanup.callback(stop_child, proxy)
-        _wait_until_serving(log, port, started=WORKERS)
+        _wait_until_replacing_workers(log, port)
         worker: Final = psutil.Process(min(_worker_pids(psutil.Process(proxy.pid))))
         engines: Final = _query_engine_pids(worker)
         assert engines, f"worker {worker.pid} started no Prisma query engine"
@@ -134,3 +152,19 @@ def test_granian_stops_the_query_engine_a_killed_worker_leaves_behind(tmp_path: 
             interval_s=0.5,
         )
         _wait_until_serving(log, port, started=WORKERS + 1)
+
+
+def test_granian_stops_instead_of_retrying_workers_that_fail_their_startup(tmp_path: Path) -> None:
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, allocate_port(), log, database_url=None, config=CALLBACK_TYPO_CONFIG)
+    try:
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting after its workers failed their startup",
+            timeout_s=300,
+            interval_s=0.5,
+        )
+    finally:
+        stop_child(proxy)
+    assert proxy.returncode == 1
+    assert "Respawning worker" not in _console(log)
