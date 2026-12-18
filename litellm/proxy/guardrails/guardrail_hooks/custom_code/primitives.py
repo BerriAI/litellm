@@ -116,9 +116,11 @@ def modify(
 _REGEX_FLAG_LETTERS: Final = MappingProxyType(
     {
         "a": re.ASCII,
+        "g": re.RegexFlag(0),
         "i": re.IGNORECASE,
         "m": re.MULTILINE,
         "s": re.DOTALL,
+        "u": re.UNICODE,
         "x": re.VERBOSE,
     }
 )
@@ -128,11 +130,11 @@ def _regex_flags(flags: object) -> int:
     if isinstance(flags, int):
         return flags
     if not isinstance(flags, str):
-        raise TypeError(f"regex flags must be an int or letters from 'aimsx', got {type(flags).__name__}")
+        raise TypeError(f"regex flags must be an int or letters from 'agimsux', got {type(flags).__name__}")
     letters: Final = frozenset(flags.lower())
     unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
     if unknown:
-        raise ValueError(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'aimsx'")
+        raise ValueError(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'agimsux'")
     return sum(_REGEX_FLAG_LETTERS[letter] for letter in letters)
 
 
@@ -143,7 +145,7 @@ def regex_match(text: str, pattern: str, flags: int | str = 0) -> bool:
     Args:
         text: The text to search in
         pattern: The regex pattern to match
-        flags: Optional regex flags, as an int or letters from "aimsx" such as "i" (default: 0)
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i" (default: 0)
 
     Returns:
         True if pattern matches, False otherwise
@@ -162,7 +164,7 @@ def regex_match_all(text: str, pattern: str, flags: int | str = 0) -> bool:
     Args:
         text: The text to match
         pattern: The regex pattern
-        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         True if pattern matches entire text, False otherwise
@@ -182,7 +184,7 @@ def regex_replace(text: str, pattern: str, replacement: str, flags: int | str = 
         text: The text to modify
         pattern: The regex pattern to find
         replacement: The replacement string
-        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         The text with replacements applied
@@ -201,7 +203,7 @@ def regex_find_all(text: str, pattern: str, flags: int | str = 0) -> list[str]:
     Args:
         text: The text to search
         pattern: The regex pattern to find
-        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         List of all matches

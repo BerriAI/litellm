@@ -167,6 +167,8 @@ async def test_regex_primitives_accept_letter_flags() -> None:
         '        ",".join(regex_find_all(text, r"litellm", flags="i")),\n'
         '        regex_replace(text, r"litellm", "aigateway", flags=2),\n'
         '        regex_replace(text, r"litellm", "aigateway", flags=""),\n'
+        '        regex_replace(text, r"litellm", "aigateway", flags="gi"),\n'
+        '        str(regex_match(text, r"^\\w+$", flags="mu")),\n'
         "    ])\n"
     )
     result: Final = await _compile(code).apply_guardrail(
@@ -181,6 +183,8 @@ async def test_regex_primitives_accept_letter_flags() -> None:
         "LiteLLM",
         "aigateway\nROUTES",
         "LiteLLM\nROUTES",
+        "aigateway\nROUTES",
+        "True",
     ]
 
 
