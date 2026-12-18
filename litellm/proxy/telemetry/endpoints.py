@@ -349,10 +349,10 @@ async def update_oss_telemetry_consent(
     except store_read_errors() as e:
         verbose_proxy_logger.warning("oss_telemetry: could not save consent: %s", e)
         raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE) from e
-    effective, stored, locked = await runtime.consent_status(database=db)
+    effective, stored, is_locked = await runtime.consent_status(database=db)
     return OssTelemetryConsentResponse(
         enabled=effective,
         stored_consent=stored,
-        editable=not locked,
-        locked_by_environment=locked,
+        editable=not is_locked,
+        locked_by_environment=is_locked,
     )
