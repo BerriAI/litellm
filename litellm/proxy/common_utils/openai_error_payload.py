@@ -18,8 +18,9 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import BadRequestError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import error_status_code
+from litellm.litellm_core_utils.exception_mapping_utils import non_object_content_item_error
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
 )
@@ -363,6 +364,17 @@ def no_retry_headers_for_attribute_errors(exc: BaseException, answered_status: i
     if any(isinstance(link, AttributeError) for link in chain(links, wrapped_links)):
         return MappingProxyType({SHOULD_RETRY_HEADER: "false"})
     return MappingProxyType({})
+
+
+def caller_content_item_error(exc: BaseException, request: Mapping[str, object]) -> BadRequestError | None:
+    requested_model: Final = request.get("model")
+    model: Final = requested_model if isinstance(requested_model, str) else None
+    found: Final = (
+        non_object_content_item_error(link, request, model, None)
+        for link in exception_chain(exc)
+        if isinstance(link, AttributeError)
+    )
+    return next((error for error in found if error is not None), None)
 
 
 def headers_with_litellm_call_id(headers: Mapping[str, str] | None, litellm_call_id: str) -> Mapping[str, str]:

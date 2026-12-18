@@ -2998,7 +2998,7 @@ def provider_origin_status(error: BaseException) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
-def _non_object_content_item_error(
+def non_object_content_item_error(
     error: AttributeError, completion_kwargs: object, model: str | None, custom_llm_provider: str | None
 ) -> BadRequestError | None:
     request: Final = as_str_mapping(completion_kwargs) or _NO_LITELLM_PARAMS
@@ -3042,7 +3042,7 @@ def exception_type(
         BadRequestError(message=str(original_exception), model=caller_model, llm_provider=caller_provider)
         if isinstance(original_exception, (SubschemaNotAnObjectError, DefsRefTargetNotASchemaError))
         else (
-            _non_object_content_item_error(original_exception, completion_kwargs, caller_model, caller_provider)
+            non_object_content_item_error(original_exception, completion_kwargs, caller_model, caller_provider)
             if isinstance(original_exception, AttributeError)
             else None
         )

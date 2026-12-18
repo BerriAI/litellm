@@ -204,6 +204,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
+    caller_content_item_error,
     detail_error_param,
     error_status_code,
     is_error_kind,
@@ -6046,7 +6047,8 @@ class ProxyBaseLLMRequestProcessing:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
-        billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
+        billing_logging_obj: Final = request_fields.get("litellm_logging_obj")
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
@@ -6056,7 +6058,11 @@ class ProxyBaseLLMRequestProcessing:
             dispatched_call_type=self.route_type,
         )
         # Use transformed exception if callback returned one, otherwise use original
-        failure: Final = transformed_exception if transformed_exception is not None else answered
+        failure: Final = (
+            transformed_exception
+            if transformed_exception is not None
+            else caller_content_item_error(answered, request_fields) or answered
+        )
         litellm_debug_info: Final = getattr(failure, "litellm_debug_info", "")
         verbose_proxy_logger.debug(
             "An error occurred: %s %s",

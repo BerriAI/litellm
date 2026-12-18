@@ -5376,10 +5376,10 @@ class TestHandleLLMApiExceptionDictDetail:
     through ProxyException instead of being str()-mangled into a Python repr.
     """
 
-    async def _invoke(self, exc: Exception, callback_headers: dict | None = None):
+    async def _invoke(self, exc: Exception, callback_headers: dict | None = None, data: dict | None = None):
         from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
-        processor = ProxyBaseLLMRequestProcessing(data={})
+        processor = ProxyBaseLLMRequestProcessing(data=data or {})
         user_api_key_dict = UserAPIKeyAuth(api_key="sk-test")
         proxy_logging_obj = MagicMock()
         proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
@@ -5501,6 +5501,26 @@ class TestHandleLLMApiExceptionDictDetail:
         exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
         exc.__context__ = AttributeError("'str' object has no attribute 'get'")
         proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "500"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+
+    async def test_a_hook_crash_on_a_string_content_item_answers_400_naming_it(self) -> None:
+        item: Final = "Say hi"
+        content: Final = [{"type": "text", "text": "Hi"}, item]
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": content}]}
+        with pytest.raises(AttributeError) as crash:
+            getattr(item, "get")
+        proxy_exc: Final = await self._invoke(crash.value, data=data)
+        assert proxy_exc.code == "400"
+        assert "messages[0].content[1]" in proxy_exc.message
+        assert "x-should-retry" not in proxy_exc.headers
+
+    async def test_a_crash_on_a_server_string_equal_to_a_content_item_stays_a_500(self) -> None:
+        data: Final = {"model": "gpt-5.6-luna", "messages": [{"role": "user", "content": ["Say hi"]}]}
+        server_value: Final = "".join(("Say", " hi"))
+        with pytest.raises(AttributeError) as crash:
+            getattr(server_value, "get")
+        proxy_exc: Final = await self._invoke(crash.value, data=data)
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
