@@ -2009,7 +2009,7 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
         optional_params.get("extra_body", {}).pop("azure_ad_token", None)
     )
     azure_ad_token: Final = (
-        str_param(litellm_params, "azure_ad_token") or request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+        request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN") or str_param(litellm_params, "azure_ad_token")
     )
 
     if not api_key and not (request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params)):

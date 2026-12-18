@@ -6528,6 +6528,16 @@ def get_optional_params(
     kept_out: Final = deployment_settings_kept_out(
         custom_llm_provider, deployment_settings_read_by_chat_handler(provider_config)
     )
+    refuse_deployment_settings_in_allowed_openai_params(
+        frozenset(
+            name
+            for name in allowed_openai_param_names(allowed_openai_params)
+            if name in kept_out and kwargs.get(name) is not None
+        ),
+        drop_params=drop_params,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+    )
     special_params: Final = {k: v for k, v in kwargs.items() if k not in kept_out}
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
@@ -7196,6 +7206,24 @@ def deployment_settings_kept_out(
     if forwards_every_param(custom_llm_provider):
         return frozenset()
     return DEPLOYMENT_SETTINGS - passed_through
+
+
+def refuse_deployment_settings_in_allowed_openai_params(
+    listed: frozenset[str], *, drop_params: bool | None, model: str, custom_llm_provider: str | None
+) -> None:
+    if not listed:
+        return
+    if litellm.drop_params is True or drop_params is True:
+        _warn_dropped_params(listed, model, custom_llm_provider)
+        return
+    raise UnsupportedParamsError(
+        status_code=400,
+        message=(
+            f"allowed_openai_params lists {sorted(listed)}, LiteLLM deployment settings that are never sent to "
+            f"{custom_llm_provider} in the request body. Send them in extra_body instead, or set "
+            "`litellm.drop_params = True` to drop them."
+        ),
+    )
 
 
 def header_auth_params(custom_llm_provider: str) -> frozenset[str]:

@@ -4045,13 +4045,6 @@ CLOUDFLARE_AZURE_GATEWAY: Final = "https://gateway.ai.cloudflare.com/v1/account/
             f"{CLOUDFLARE_AZURE_GATEWAY}/some-chat-model/chat/completions",
             CHAT_REPLY,
         ),
-        (
-            litellm.text_completion,
-            {"model": "azure_text/some-text-model", "prompt": "hi"},
-            CLOUDFLARE_AZURE_GATEWAY,
-            f"{CLOUDFLARE_AZURE_GATEWAY}/some-text-model/completions",
-            TEXT_COMPLETION_REPLY,
-        ),
     ),
 )
 @pytest.mark.parametrize("caller_token", (None, "caller-entra-token"))
@@ -4081,6 +4074,45 @@ def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_i
 
     sent: Final = upstream.calls.last.request
     assert sent.headers["Authorization"] == "Bearer deployment-entra-token"
+    assert {"azure_ad_token", "valkey_password"}.isdisjoint(json.loads(sent.content))
+
+
+@pytest.mark.parametrize(
+    ("caller_token", "environment_token", "signer"),
+    (
+        (None, None, "deployment-entra-token"),
+        (None, "environment-entra-token", "environment-entra-token"),
+        ("caller-entra-token", None, "caller-entra-token"),
+        ("caller-entra-token", "environment-entra-token", "caller-entra-token"),
+    ),
+)
+def test_azure_text_behind_a_cloudflare_gateway_signs_with_the_deployments_azure_ad_token_only_when_no_other_is_set(
+    caller_token: str | None,
+    environment_token: str | None,
+    signer: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    if environment_token is not None:
+        monkeypatch.setenv("AZURE_AD_TOKEN", environment_token)
+    upstream: Final = respx_mock.post(f"{CLOUDFLARE_AZURE_GATEWAY}/some-text-model/completions").respond(
+        200, json=dict(TEXT_COMPLETION_REPLY)
+    )
+
+    litellm.text_completion(
+        model="azure_text/some-text-model",
+        prompt="hi",
+        api_base=CLOUDFLARE_AZURE_GATEWAY,
+        api_version="2024-10-21",
+        azure_ad_token="deployment-entra-token",
+        valkey_password="deployment-valkey-password",
+        extra_body=None if caller_token is None else {"azure_ad_token": caller_token},
+    )
+
+    sent: Final = upstream.calls.last.request
+    assert sent.headers["Authorization"] == f"Bearer {signer}"
     assert {"azure_ad_token", "valkey_password"}.isdisjoint(json.loads(sent.content))
 
 
@@ -4121,17 +4153,24 @@ def test_allowed_openai_params_never_sends_a_deployment_secret_while_extra_body_
     respx_mock: respx.MockRouter,
 ) -> None:
     upstream: Final = respx_mock.post("https://vllm.internal/v1/chat/completions").respond(200, json=dict(CHAT_REPLY))
+    request: Final = {
+        "model": "hosted_vllm/some-chat-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_base": "https://vllm.internal/v1",
+        "api_key": "test-key",
+        "azure_ad_token": "deployment-entra-token",
+        "valkey_password": "deployment-valkey-password",
+        "allowed_openai_params": ["azure_ad_token", "valkey_password"],
+        "extra_body": {"bucket_name": "caller-bucket"},
+    }
 
-    litellm.completion(
-        model="hosted_vllm/some-chat-model",
-        messages=[{"role": "user", "content": "hi"}],
-        api_base="https://vllm.internal/v1",
-        api_key="test-key",
-        azure_ad_token="deployment-entra-token",
-        valkey_password="deployment-valkey-password",
-        allowed_openai_params=["azure_ad_token", "valkey_password"],
-        extra_body={"bucket_name": "caller-bucket"},
-    )
+    with pytest.raises(litellm.UnsupportedParamsError, match="extra_body") as refused:
+        litellm.completion(**request)
+    assert not upstream.called
+    assert "deployment-entra-token" not in str(refused.value)
+    assert "deployment-valkey-password" not in str(refused.value)
+
+    litellm.completion(**request, drop_params=True)
 
     assert json.loads(upstream.calls.last.request.content) == {
         "model": "some-chat-model",
