@@ -989,20 +989,20 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
-def _is_client_set_proxy_field(key: str, allow_client_mock_response: bool) -> bool:
-    if allow_client_mock_response and key in _CLIENT_MOCK_CONTROL_FIELDS:
-        return False
-    return key.startswith("user_api_key_") or key in _UNTRUSTED_ROOT_CONTROL_FIELDS
-
-
-def drop_client_set_proxy_fields(
-    data: MutableMapping[str, object],  # mutable-ok: strips the request dict that later hooks and failure logging share
-    user_api_key_dict: UserAPIKeyAuth,
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
-    allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    client_set_fields: Final = tuple(key for key in data if _is_client_set_proxy_field(key, allow_client_mock_response))
-    for key in client_set_fields:
-        data.pop(key)
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
 def _key_or_team_allows_client_message_redaction_opt_out(
@@ -1012,33 +1012,6 @@ def _key_or_team_allows_client_message_redaction_opt_out(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MESSAGE_REDACTION_OPT_OUT_METADATA_KEY,
     )
-
-
-def _drop_proxy_owned_metadata_keys(
-    metadata: MutableMapping[str, object],  # mutable-ok: strips the metadata dict the request carries on
-    allow_client_message_redaction_opt_out: bool,
-) -> None:
-    _strip_untrusted_request_header_controls(
-        metadata.get("headers"),
-        allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
-    )
-    proxy_owned_keys: Final = tuple(key for key in metadata if _is_proxy_owned_metadata_key(key))
-    for key in proxy_owned_keys:
-        metadata.pop(key)
-
-
-def drop_client_set_proxy_metadata_fields(
-    data: MutableMapping[str, object],  # mutable-ok: strips the request dict that later hooks and failure logging share
-    user_api_key_dict: UserAPIKeyAuth,
-) -> None:
-    allow_client_message_redaction_opt_out: Final = _key_or_team_allows_client_message_redaction_opt_out(
-        user_api_key_dict
-    )
-    for slot in ("metadata", "litellm_metadata"):
-        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
-            _drop_proxy_owned_metadata_keys(
-                normalized_metadata_slot(data, slot), allow_client_message_redaction_opt_out
-            )
 
 
 def _key_or_team_allows_client_pricing_override(
@@ -3702,8 +3675,13 @@ async def add_litellm_data_to_request(
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
+    _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
-    drop_client_set_proxy_fields(_body, user_api_key_dict)
+    drop_client_set_user_api_key_fields(_body)
+    for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
+        if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
+            continue
+        data.pop(_internal_key, None)
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {
         _metadata_field: _DECODED_JSON.validate_python(data.pop(_metadata_field))
@@ -3908,7 +3886,15 @@ async def add_litellm_data_to_request(
     # guardrails, spend tracking, audit logs, and identity resolution. Strip
     # by prefix so new ``user_api_key_*`` fields added in the future are
     # covered without per-key maintenance.
-    drop_client_set_proxy_metadata_fields(_body, user_api_key_dict)
+    for _meta_key in ("metadata", "litellm_metadata"):
+        _user_meta = data.get(_meta_key)
+        if isinstance(_user_meta, dict):
+            _strip_untrusted_request_header_controls(
+                _user_meta.get("headers"),
+                allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
+            )
+            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
+                _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
 
