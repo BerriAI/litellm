@@ -1006,7 +1006,7 @@ class DBSpendUpdateWriter:
                 raw_payload["team_id"] = team_id
 
             payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
-                SpendLogsPayload, conform_spend_log_columns(raw_payload)
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
             )
 
             if use_ledger:
@@ -1217,7 +1217,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         repository: Final = SpendLogsRepository(prisma_client)
         try:

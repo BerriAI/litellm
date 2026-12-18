@@ -8320,7 +8320,7 @@ class TestCliSsoAttributionMetadata:
             "session_data": None,
         }
         mock_prisma = MagicMock()
-        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + '}' * 110)
+        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + "}" * 110)
         mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
@@ -8367,9 +8367,7 @@ class TestCliSsoAttributionMetadata:
             "acme_employment_type": "contractor"
         }
         mock_prisma.db.litellm_usertable.update_many.assert_awaited_once()
-        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
-            "data"
-        ]
+        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs["data"]
         metadata: Final = json.loads(update_data["metadata"])
         assert metadata["acme_employment_type"] == "contractor"
         assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}

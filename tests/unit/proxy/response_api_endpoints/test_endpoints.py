@@ -32,7 +32,6 @@ from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks import PROXY_HOOKS
@@ -3170,6 +3169,7 @@ class TestResponsesWSFirstFrameModelAuth:
         import litellm
         from litellm.exceptions import RateLimitError
         from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -3189,7 +3189,9 @@ class TestResponsesWSFirstFrameModelAuth:
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            data["litellm_metadata"]["standard_logging_guardrail_information"] = [proxy_recorded({"guardrail_cost": 0.5})]
+            data["litellm_metadata"]["standard_logging_guardrail_information"] = [
+                proxy_recorded({"guardrail_cost": 0.5})
+            ]
             if outcome == "blocked":
                 raise blocked
             return {**data, "input": "my email is <EMAIL_ADDRESS>"}
@@ -4359,6 +4361,7 @@ class TestResponsesWSFirstFrameModelAuth:
         from unittest.mock import create_autospec
 
         from litellm.exceptions import RateLimitError
+        from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
         from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger

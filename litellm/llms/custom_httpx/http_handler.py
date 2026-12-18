@@ -21,7 +21,7 @@ from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
 from httpx._client import UseClientDefault
 from httpx._config import DEFAULT_LIMITS
-from httpx._types import CertTypes, QueryParamTypes, RequestFiles
+from httpx._types import CertTypes, QueryParamTypes, RequestExtensions, RequestFiles
 from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
@@ -101,6 +101,7 @@ def _build_request(
     files: RequestFiles | None = None,
     content: _RequestContent | None = None,
     timeout: float | httpx.Timeout | UseClientDefault | None = USE_CLIENT_DEFAULT,
+    extensions: RequestExtensions | None = None,
 ) -> httpx.Request:
     return client.build_request(
         method,
@@ -112,6 +113,7 @@ def _build_request(
         files=files,
         content=content,
         timeout=timeout,
+        extensions=extensions,
     )
 
 
@@ -491,6 +493,8 @@ def get_ssl_verify(
 def get_ssl_configuration(
     ssl_verify: VerifyTypes | None = None,
     http2: bool = False,
+    *,
+    cached: bool = True,
 ) -> bool | str | ssl.SSLContext:
     """
     Unified SSL configuration function that handles ssl_context and ssl_verify logic.
@@ -515,6 +519,7 @@ def get_ssl_configuration(
             - str: Path to CA bundle file
         http2: Whether the context is for an HTTP/2 client. httpx sets ALPN on the context it is given,
             so HTTP/2 clients get their own cached context instead of sharing the HTTP/1.1 one
+        cached: False returns a new SSLContext the caller may modify without affecting other clients.
 
     Returns:
         Union[bool, str, ssl.SSLContext]: Appropriate SSL configuration
@@ -538,6 +543,13 @@ def get_ssl_configuration(
             cafile = ssl_cert_file
         else:
             cafile = certifi.where()
+
+    if ssl_verify is not False and not cached:
+        return _create_ssl_context(
+            cafile=cafile,
+            ssl_security_level=ssl_security_level,
+            ssl_ecdh_curve=ssl_ecdh_curve,
+        )
 
     if ssl_verify is not False:
         # Create cache key from configuration parameters
@@ -945,6 +957,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
+        extensions: RequestExtensions | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -964,6 +977,7 @@ class AsyncHTTPHandler:
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = await self.client.get(
@@ -972,6 +986,7 @@ class AsyncHTTPHandler:
             headers=request_headers,
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
         return response
 
@@ -1012,6 +1027,7 @@ class AsyncHTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: RequestExtensions | None = None,
     ) -> httpx.Response:
         request: Final = self.client.build_request(
             "GET",
@@ -1019,6 +1035,7 @@ class AsyncHTTPHandler:
             headers=MappingProxyType({**headers, "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = await self.client.send(request, stream=True, follow_redirects=False)
         return await self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)
@@ -1751,6 +1768,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
+        extensions: RequestExtensions | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1769,6 +1787,7 @@ class HTTPHandler:
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = self.client.get(
@@ -1777,6 +1796,7 @@ class HTTPHandler:
             headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
 
         return response
@@ -1790,6 +1810,7 @@ class HTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: RequestExtensions | None = None,
     ) -> httpx.Response:
         request: Final = _build_request(
             self.client,
@@ -1798,6 +1819,7 @@ class HTTPHandler:
             headers=MappingProxyType({**(headers or {}), "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = self.client.send(request, stream=True, follow_redirects=False)
         return self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)

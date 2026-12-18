@@ -44,11 +44,12 @@ from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import atomic_check_and_increment_by_n
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend, EntitySpendCounterKeys
@@ -14544,8 +14545,9 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = _adapter_request(
-        b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}'
+    request: Final = MagicMock(spec=Request)
+    request.body = AsyncMock(
+        return_value=b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}'
     )
 
     with pytest.raises(ProxyException):
@@ -14643,7 +14645,8 @@ async def test_chat_completion_pass_through_endpoint_rejects_a_body_that_is_not_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = _adapter_request(b'["not", "an", "object"]')
+    request: Final = MagicMock(spec=Request)
+    request.body = AsyncMock(return_value=b'["not", "an", "object"]')
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(

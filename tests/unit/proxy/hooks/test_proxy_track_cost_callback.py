@@ -12,8 +12,9 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 import litellm
-from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.batch_utils import POLLED_BATCH_COST_IS_FINAL_KWARG, POLLED_BATCH_ID_KWARG
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
@@ -22,20 +23,14 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.llms.gemini.empty_image_response import UnservedImageError
-from litellm.proxy._types import (
-    ConfigGeneralSettings,
-    ProxyErrorTypes,
-    ProxyException,
-    SpendLogsPayload,
-    UserAPIKeyAuth,
-)
+from litellm.proxy._types import ConfigGeneralSettings, ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
+from litellm._internal_context import nested_tool_call_failure
 from litellm.proxy.guardrails.usage_tracking import _sum_usage_unit_increments
 from litellm.proxy.hooks.proxy_track_cost_callback import (
     HealthProbeFailureBiller,
@@ -48,11 +43,9 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     is_pre_routing_rejection,
     run_spend_event,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 from litellm.proxy.litellm_pre_call_utils import prepare_custom_guardrail_billing
-from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
-    InitPassThroughEndpointHelpers,
-    _carry_guardrail_logging_info,
-)
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _carry_guardrail_logging_info
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
@@ -67,7 +60,6 @@ from litellm.proxy.utils import (
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -631,7 +623,10 @@ async def test_async_post_call_failure_hook_carries_used_client_oauth_token_from
 @pytest.mark.parametrize(
     "metadata_buckets, expected",
     [
-        ({"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"used_client_oauth_token": False}}, False),
+        (
+            {"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"used_client_oauth_token": False}},
+            False,
+        ),
         ({"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"user_id": "caller"}}, None),
         ({"metadata": {"used_client_oauth_token": "yes"}}, None),
     ],
@@ -716,6 +711,7 @@ async def test_async_post_call_failure_hook_reads_used_client_oauth_token_from_t
         end_time=datetime.now(),
     )
     assert json.loads(payload["metadata"])["used_client_oauth_token"] is expected
+
 
 
 @pytest.mark.asyncio
@@ -4721,7 +4717,9 @@ async def test_track_cost_callback_failure_alert_never_carries_request_metadata_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity_field", ["agent_id", "billing_agent_id"])
-async def test_autonomous_llm_callback_persists_without_human_or_key(identity_field: str) -> None:  # test-quality-ok: verifies anonymous-agent charges reach the persistence boundary; no injection seam
+async def test_autonomous_llm_callback_persists_without_human_or_key(
+    identity_field: str,
+) -> None:  # test-quality-ok: verifies anonymous-agent charges reach the persistence boundary; no injection seam
     kwargs: Final = {
         "call_type": "acompletion",
         "model": "test-model",
@@ -5115,6 +5113,7 @@ async def test_async_post_call_failure_hook_settles_the_reservation_but_writes_n
     assert len(writer.rows) == rows_written
 
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
@@ -5137,7 +5136,6 @@ async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentic
         user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
     )
     assert len(writer.rows) == rows_written
-
 
 class _RecordedCharges:
     def __init__(self, outcomes: tuple[bool, ...]) -> None:

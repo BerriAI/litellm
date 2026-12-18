@@ -2695,6 +2695,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         True, strict=True, description="Parse request bodies consistently during authorization and routing."
     )
     completion_model: str | None = Field(None, description="proxy level default model for all chat completion calls")
+    bill_all_guardrail_entries_on_failure: bool = Field(
+        False,
+        strict=True,
+        description="Include custom guardrail charges added after the proxy cleans request metadata on failed calls",
+    )
     team_guardrails_resolve_os_environ: bool = Field(
         False,
         strict=True,
@@ -2704,11 +2709,6 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         strict=True,
         description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
-    )
-    bill_all_guardrail_entries_on_failure: bool = Field(
-        False,
-        strict=True,
-        description="Include custom guardrail charges added after the proxy cleans request metadata on failed calls",
     )
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"

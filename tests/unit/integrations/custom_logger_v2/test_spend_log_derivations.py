@@ -12,11 +12,14 @@ import litellm
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2 import derivations
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.litellm_pre_call_utils import prepare_custom_guardrail_billing
+from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall
 from litellm.proxy.utils import BilledFailedAttempt, ProxyLogging
 from litellm.types.integrations.custom_logger_v2 import BudgetReservation, Cost, SpendLogId
-from litellm.types.utils import Usage
+from litellm.types.utils import StandardLoggingGuardrailInformation, Usage
 
 
 class _Goldens(TypedDict):
@@ -81,6 +84,17 @@ def _request(raw: object) -> dict[str, object]:
     return request
 
 
+def _recorded_failure_request(raw: object) -> dict[str, object]:
+    request: Final = _request(raw)
+    field: Final = "standard_logging_guardrail_information"
+    for bucket in ("metadata", "litellm_metadata"):
+        metadata = request.get(bucket)
+        if isinstance(metadata, dict) and field in metadata:
+            entries: Final = cast("list[StandardLoggingGuardrailInformation]", metadata[field])
+            metadata[field] = [proxy_recorded(entry) for entry in entries]
+    return request
+
+
 @pytest.mark.parametrize("scenario", _named(_SUCCESS))
 def test_the_spend_log_id_is_the_recorded_request_id(scenario: dict[str, object]) -> None:
     derived: Final = derivations.spend_log_id(
@@ -92,7 +106,9 @@ def test_the_spend_log_id_is_the_recorded_request_id(scenario: dict[str, object]
 
 @pytest.mark.parametrize("scenario", _named(_FAILURE))
 def test_failure_ids_costs_and_billed_attempts_are_the_recorded_rows(scenario: dict[str, object]) -> None:
-    args: Final = HookArgs(auth=UserAPIKeyAuth(api_key="hashed-key"), request=_request(scenario["request"]))
+    args: Final = HookArgs(
+        auth=UserAPIKeyAuth(api_key="hashed-key"), request=_recorded_failure_request(scenario["request"])
+    )
     rows: Final = cast("list[Mapping[str, object]]", scenario["rows"])
 
     final_id: Final = derivations.failure_spend_log_id(args)
@@ -120,6 +136,138 @@ def test_billed_attempts_carry_their_retry_count_deployment_and_usage() -> None:
     assert attempts is not None
     assert [(attempt.attempted_retries, attempt.deployment_id) for attempt in attempts] == [(0, "dep-a"), (1, None)]
     assert [attempt.usage.prompt_tokens for attempt in attempts if attempt.usage] == [24, 24]
+
+
+@pytest.mark.parametrize(
+    ("bucket", "recorded", "finalized", "expected"),
+    [
+        ("metadata", False, False, 0.5),
+        ("metadata", True, False, 0.625),
+        ("litellm_metadata", True, False, 0.625),
+        ("litellm_metadata", False, True, 0.75),
+    ],
+)
+def test_failure_ledger_bills_only_recorded_guardrails_and_preserves_finalized_cost(
+    bucket: str, recorded: bool, finalized: bool, expected: float
+) -> None:
+    guardrail: Final = StandardLoggingGuardrailInformation(guardrail_name="scan", guardrail_cost=0.125)
+    entries: Final = [proxy_recorded(guardrail) if recorded else guardrail]
+    request: Final = {
+        **_BASE,
+        "litellm_call_id": "guardrail-cost-test",
+        "response_cost": 0.5,
+        "combined_usage_object": Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        "standard_logging_object": {
+            "cost_finalized": finalized,
+            "response_cost": 0.75 if finalized else 0.5,
+            "guardrail_information": entries,
+        },
+        bucket: {"standard_logging_guardrail_information": entries},
+    }
+    args: Final = HookArgs(
+        auth=UserAPIKeyAuth(api_key="fake-hashed-key"),
+        request=request,
+        result=RuntimeError("provider error"),
+    )
+
+    cost: Final = derivations.failure_cost(args)
+    spend: Final = derivations.spend_log_failure_input(args)
+
+    assert cost is not None and cost.failure_row_response_cost == pytest.approx(expected)
+    assert isinstance(spend, SpendLogCall)
+    (row,) = spend.rows
+    snapshot: Final = cast("Mapping[str, object]", row["standard_logging_object"])
+    assert snapshot["guardrail_information"] == (
+        entries if recorded else [{**guardrail, "guardrail_cost_in_spend": False}]
+    )
+    metadata: Final = cast("Mapping[str, Mapping[str, object]]", row["litellm_params"])["metadata"]
+    assert metadata.get("standard_logging_guardrail_information") == (entries if recorded else None)
+
+
+def test_failure_ledger_drops_client_injected_entry_when_mixed_with_proxy_recorded() -> None:
+    client_injected: Final = StandardLoggingGuardrailInformation(guardrail_name="forged", guardrail_cost=999.0)
+    real_guardrail: Final = proxy_recorded(
+        StandardLoggingGuardrailInformation(guardrail_name="real-scan", guardrail_cost=0.125)
+    )
+    request: Final = {
+        **_BASE,
+        "litellm_call_id": "mixed-guardrail-cost-test",
+        "standard_logging_object": {
+            "cost_finalized": False,
+            "response_cost": 0.0,
+            "guardrail_information": [client_injected, real_guardrail],
+        },
+        "metadata": {"standard_logging_guardrail_information": [client_injected, real_guardrail]},
+    }
+    args: Final = HookArgs(
+        auth=UserAPIKeyAuth(api_key="fake-hashed-key"),
+        request=request,
+        result=RuntimeError("guardrail blocked"),
+    )
+
+    cost: Final = derivations.failure_cost(args)
+    spend: Final = derivations.spend_log_failure_input(args)
+
+    assert cost is not None and cost.failure_row_response_cost == pytest.approx(0.125)
+    assert isinstance(spend, SpendLogCall)
+    assert spend.document["track"] is True
+    (row,) = spend.rows
+    snapshot: Final = cast("Mapping[str, object]", row["standard_logging_object"])
+    assert snapshot["guardrail_information"] == [
+        {**client_injected, "guardrail_cost_in_spend": False},
+        real_guardrail,
+    ]
+    metadata: Final = cast("Mapping[str, Mapping[str, object]]", row["litellm_params"])["metadata"]
+    assert metadata.get("standard_logging_guardrail_information") == [real_guardrail]
+
+
+def test_failure_ledger_skips_tracking_for_unmarked_guardrail_cost_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_error_logs": True})
+    client_injected: Final = StandardLoggingGuardrailInformation(guardrail_name="forged", guardrail_cost=999.0)
+    request: Final = {
+        **_BASE,
+        "litellm_call_id": "unmarked-only-test",
+        "metadata": {"standard_logging_guardrail_information": [client_injected]},
+    }
+    args: Final = HookArgs(
+        auth=UserAPIKeyAuth(api_key="fake-hashed-key"),
+        request=request,
+        result=RuntimeError("provider error"),
+    )
+
+    cost: Final = derivations.failure_cost(args)
+    spend: Final = derivations.spend_log_failure_input(args)
+
+    assert cost is not None and cost.failure_row_response_cost == 0.0
+    assert isinstance(spend, SpendLogCall)
+    assert spend.document["track"] is False
+    assert spend.rows == ()
+
+
+@pytest.mark.parametrize(("prepared", "expected"), [(False, 0.0), (True, 0.25)])
+def test_failure_ledger_respects_custom_guardrail_opt_in_only_when_prepared(
+    monkeypatch: pytest.MonkeyPatch, prepared: bool, expected: float
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"bill_all_guardrail_entries_on_failure": True})
+    request: Final[dict[str, object]] = {**_BASE, "litellm_call_id": "opt-in-test", "metadata": {}}
+    if prepared:
+        prepare_custom_guardrail_billing(request)
+    cast("dict[str, object]", request["metadata"])["standard_logging_guardrail_information"] = [
+        StandardLoggingGuardrailInformation(guardrail_name="custom", guardrail_cost=0.25)
+    ]
+    args: Final = HookArgs(
+        auth=UserAPIKeyAuth(api_key="fake-hashed-key"),
+        request=request,
+        result=RuntimeError("custom guardrail blocked"),
+    )
+
+    cost: Final = derivations.failure_cost(args)
+
+    assert cost is not None and cost.failure_row_response_cost == pytest.approx(expected)
 
 
 def test_a_failure_without_billed_attempts_has_none() -> None:

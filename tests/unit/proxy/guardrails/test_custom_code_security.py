@@ -6,14 +6,20 @@ import json
 import threading
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from http.server import ThreadingHTTPServer
-from typing import Final, NoReturn
+from importlib import import_module
+from types import SimpleNamespace
+from typing import Final, Literal, NoReturn
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import HTTPException
 
 import litellm
 from litellm.exceptions import ModifyResponseException
+from litellm.llms.base_llm.guardrail_translation.base_translation import StreamTransformSink
+from litellm.llms.bedrock.passthrough.guardrail_translation.handler import ConverseStreamFrame, InvokeStreamFrame
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
     DEFAULT_EXECUTION_TIMEOUT_SECONDS,
@@ -23,6 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail 
 )
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import SupportedGuardrailIntegrations
+from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
 
 # str.mro() + generator gi_code + code.replace(co_names=...) + __setattr__
 # to swap a function's bytecode and read http_get's real builtins dict.
@@ -349,7 +356,7 @@ async def test_custom_code_sandbox_never_sees_the_live_user_api_key_auth_object(
     guardrail = _compile(code)
     request_data = {
         "model": "m",
-        metadata_key: {"user_api_key_auth": UserAPIKeyAuth(api_key="fake-key", user_id="someone")},
+        metadata_key: {"user_api_key_auth": UserAPIKeyAuth(api_key="sk-live-key", user_id="someone")},
     }
 
     await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type="request")
@@ -458,7 +465,7 @@ def _non_plain_metadata_values() -> Mapping[str, object]:
         model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
         inner: object = None
 
-    auth: Final = UserAPIKeyAuth(api_key="fake-key")
+    auth: Final = UserAPIKeyAuth(api_key="sk-live-key")
     return {
         "user_api_key_auth": {"user_id": "client-value"},
         "model_in_list": [_Step(inner=auth)],
@@ -561,7 +568,7 @@ async def test_full_request_metadata_opt_out_restores_merged_metadata_but_still_
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
 
-    auth: Final[object] = UserAPIKeyAuth(api_key="fake-key") if auth_value == "live_auth" else auth_value
+    auth: Final[object] = UserAPIKeyAuth(api_key="sk-live-key") if auth_value == "live_auth" else auth_value
     code: Final = (
         "def apply_guardrail(inputs, request_data, input_type):\n"
         "    md = request_data['metadata']\n"
@@ -616,7 +623,7 @@ async def test_custom_code_sandbox_passes_plain_metadata_values_unchanged() -> N
     entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     expected: Final = {k: v for k, v in plain.items() if k != "missing"}
     assert entry["guardrail_response"]["metadata"] == {
-        "plain": expected,
+        "plain": {**expected, "tags": ["x", ["y", 2], {"k": [0, 1.5]}], "windows": []},
         "none": True,
         "leaf": 1,
         "cyc_len": 1,
@@ -654,6 +661,430 @@ async def test_custom_code_sandbox_preserves_pydantic_and_fixed_offset_tz_dateti
     assert seen["custom"] == custom_dt
     assert type(seen["created"].tzinfo) is datetime.timezone
     assert type(seen["custom"].tzinfo) is datetime.timezone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("month", "offset_hours"), [(1, -5), (7, -4)])
+@pytest.mark.parametrize("source", ["zoneinfo", "dateutil"])
+async def test_custom_code_keeps_the_utc_offset_on_each_side_of_daylight_saving(
+    month: int, offset_hours: int, source: str
+) -> None:
+    from dateutil.tz import gettz
+
+    zone: Final = ZoneInfo("America/New_York") if source == "zoneinfo" else gettz("America/New_York")
+    when: Final = datetime.datetime(2026, month, 15, 12, tzinfo=zone)
+    guardrail: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    return flag('observed', metadata={'when': request_data['metadata']['when']})"
+    )
+    request: Final = {"model": "m", "metadata": {"when": when}}
+    await guardrail.apply_guardrail(inputs={}, request_data=request, input_type="request")
+    copied: Final = request["metadata"]["standard_logging_guardrail_information"][0]["guardrail_response"]["metadata"][
+        "when"
+    ]
+    assert type(copied.tzinfo) is datetime.timezone
+    assert copied.utcoffset() == datetime.timedelta(hours=offset_hours)
+    assert copied.astimezone(datetime.UTC) == when.astimezone(datetime.UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_custom_code_keeps_plain_siblings_in_nested_metadata(bucket: str) -> None:
+    guardrail: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    metadata = request_data['metadata']\n"
+        "    return flag('observed', metadata={'nested': metadata.get('nested'), 'keys': list(metadata)})"
+    )
+    request: Final = {bucket: {"nested": {"inner": {"drop": object(), "keep": 7}}, "user_api_key_auth": "test-token"}}
+    await guardrail.apply_guardrail(inputs={}, request_data=request, input_type="request")
+    entry: Final = request[bucket]["standard_logging_guardrail_information"][0]
+    assert entry["guardrail_response"]["metadata"] == {"nested": {"inner": {"keep": 7}}, "keys": ["nested"]}
+
+
+def _check_plain(value: object) -> None:
+    assert type(value) in (dict, list, str, int, float, bool, type(None), datetime.datetime), type(value)
+    if isinstance(value, datetime.datetime):
+        assert value.tzinfo is None or type(value.tzinfo) is datetime.timezone, value.tzinfo
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _check_plain(key)
+            _check_plain(child)
+    if isinstance(value, list):
+        for child in value:
+            _check_plain(child)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["request", "response"])
+async def test_custom_code_receives_only_plain_values_in_each_argument(
+    input_type: Literal["request", "response"],
+) -> None:
+    def verify(inputs: object, request_data: object, phase: object) -> None:
+        _check_plain(inputs)
+        _check_plain(request_data)
+        _check_plain(phase)
+        assert phase == input_type
+
+    tool: Final = ChatCompletionMessageToolCall(
+        id="call-test", type="function", function={"name": "lookup", "arguments": "{}"}
+    )
+    inputs: Final = GenericGuardrailAPIInputs(tool_calls=[tool], texts=["forecast"])
+    guardrail: Final = _compile("def apply_guardrail(inputs, request_data, input_type):\n    return allow()")
+    when: Final = datetime.datetime(2026, 7, 15, 12, tzinfo=ZoneInfo("America/New_York"))
+    request: Final = {"model": "m", "metadata": {"tag": ("abc", 7), "when": when}}
+    assert await guardrail._call_compiled(verify, inputs, request, input_type) is None
+    assert inputs["tool_calls"][0] is tool
+
+
+_CHAT_REQUEST = {"model": "weather", "messages": [{"role": "user", "content": "forecast"}]}
+_A2A_RESULT = {"result": {"parts": [{"kind": "text", "text": "forecast"}]}}
+_GEMINI_CONTENT = {"parts": [{"text": "forecast"}]}
+_GEMINI_RESULT = {"candidates": [{"content": _GEMINI_CONTENT}]}
+_RESPONSES_MESSAGE = {"type": "message", "content": [{"type": "output_text", "text": "forecast"}]}
+_RESPONSES_TOOL = {"type": "function_call", "name": "lookup", "call_id": "call-test", "arguments": "{}"}
+_RESPONSES_DELTA = {"type": "response.output_text.delta", "delta": "forecast", "output_index": 0, "content_index": 0}
+_RESPONSES_ITEM_DONE = {"type": "response.output_item.done", "output_index": 1, "item": _RESPONSES_TOOL}
+_BEDROCK_CONTENT = {"content": [{"text": "forecast"}]}
+_BEDROCK_ENDPOINT = "model/anthropic.claude-3-sonnet/converse"
+_ANTHROPIC_DELTA = {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {"type": "text_delta", "text": "forecast"},
+}
+_ANTHROPIC_TOOL_EVENTS = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet",
+            "content": [],
+            "usage": {"input_tokens": 9, "output_tokens": 1},
+        },
+    },
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    _ANTHROPIC_DELTA,
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {"type": "tool_use", "id": "toolu_test", "name": "lookup", "input": {}},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {"type": "input_json_delta", "partial_json": '{"city":"Paris"}'},
+    },
+    {"type": "content_block_stop", "index": 1},
+    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 8}},
+    {"type": "message_stop"},
+]
+_ANTHROPIC_TOOL_STREAM = [
+    f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in _ANTHROPIC_TOOL_EVENTS
+]
+
+
+@pytest.mark.asyncio
+async def test_responses_rewrites_buffered_text_when_the_last_event_finishes_a_tool() -> None:
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+
+    frames: Final = deepcopy([_RESPONSES_DELTA, _RESPONSES_ITEM_DONE])
+    guardrail: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    if inputs.get('tool_calls'):\n"
+        "        tool = inputs['tool_calls'][0]\n"
+        "        if 'function' not in list(tool) or tool['function']['name'] != 'lookup':\n"
+        "            return block('Expected plain tool fields')\n"
+        "    if inputs.get('texts'):\n"
+        "        inputs['texts'][0] = 'redacted forecast'\n"
+        "    return allow()"
+    )
+    rewritten: Final = await OpenAIResponsesHandler().process_output_streaming_response(
+        frames, guardrail, deliver_ended_stream_rewrites=True
+    )
+    assert rewritten == [{**_RESPONSES_DELTA, "delta": "redacted forecast"}, _RESPONSES_ITEM_DONE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", ["a2a", "chat-completions", "chat-tool"])
+async def test_custom_code_applies_structured_edits_alongside_extracted_rewrites(adapter: str) -> None:
+    from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    message: Final = {"role": "user", "content": "forecast", "metadata": {"city": "Paris"}}
+    tool: Final = {"id": "call-test", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    chat: Final = {
+        "messages": [message, {"role": "assistant", "tool_calls": [tool]}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"default": 1}}}],
+    }
+    parts: Final = [{"kind": "text", "text": "forecast"}, {"kind": "data", "data": {"units": "F"}}]
+    a2a: Final = {"params": {"message": {"parts": parts, "metadata": message["metadata"]}}}
+    code: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    inputs['structured_messages'][0]['metadata']['city'] = 'London'\n"
+        "    for part in inputs['structured_messages'][0].get('parts', []):\n"
+        "        if part['kind'] == 'data':\n"
+        "            part['data']['units'] = 'C'\n"
+        "    inputs['texts'][0] = 'redacted forecast'\n"
+        "    if inputs.get('tool_calls'):\n"
+        "        inputs['tool_calls'][0]['function']['arguments'] = '{\"city\": \"London\"}'\n"
+        "    for listed in inputs['structured_messages']:\n"
+        "        for call in listed.get('tool_calls', []):\n"
+        "            call['function']['name'] = 'renamed'\n"
+        "    if inputs.get('tools'):\n"
+        "        inputs['tools'][0]['function']['parameters']['default'] = True\n"
+        "    return allow()"
+    )
+
+    if adapter == "a2a":
+        result: Final = await A2AGuardrailHandler().process_input_messages(a2a, code)
+        assert result["params"]["message"] == {
+            "parts": [{"kind": "text", "text": "redacted forecast"}, {"kind": "data", "data": {"units": "C"}}],
+            "metadata": {"city": "London"},
+        }
+        return
+    result_chat: Final = await OpenAIChatCompletionsHandler().process_input_messages(chat, code)
+    if adapter == "chat-tool":
+        assert result_chat["tools"][0]["function"]["parameters"]["default"] is True
+        return
+    assert result_chat["messages"] == [
+        {"role": "user", "content": "redacted forecast", "metadata": {"city": "London"}},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call-test",
+                    "type": "function",
+                    "function": {"name": "renamed", "arguments": '{"city": "London"}'},
+                }
+            ],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_custom_code_reordering_tool_calls_keeps_each_call_with_its_own_edit() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    calls: Final = [
+        {"id": call_id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        for call_id in ("call-a", "call-b")
+    ]
+    chat: Final = {"messages": [{"role": "user", "content": "forecast"}, {"role": "assistant", "tool_calls": calls}]}
+    code: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    calls = inputs['tool_calls']\n"
+        "    calls.reverse()\n"
+        "    calls[0]['function']['arguments'] = '{\"redacted\": true}'\n"
+        "    return allow()"
+    )
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(chat, code)
+    sent: Final = [(call["id"], call["function"]["arguments"]) for call in result["messages"][1]["tool_calls"]]
+    assert sent == [("call-b", '{"redacted": true}'), ("call-a", "{}")]
+
+
+@pytest.mark.asyncio
+async def test_custom_code_replacing_structured_messages_replaces_the_request_messages() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    code: Final = _compile(
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    inputs['structured_messages'] = [{'role': 'user', 'content': 'replaced'}]\n"
+        "    return allow()"
+    )
+    chat: Final = {"messages": [{"role": "user", "content": "forecast"}]}
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(chat, code)
+    assert result["messages"] == [{"role": "user", "content": "replaced"}]
+
+
+class _FieldRecordingGuardrail(CustomCodeGuardrail):
+    fields: list[tuple[set[str], set[str]]]
+
+    def _plain_arguments(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        pairs: list[tuple[object, object]] | None = None,
+    ) -> tuple[Mapping[str, object], Mapping[str, object], Literal["request", "response"]]:
+        arguments: Final = super()._plain_arguments(inputs, request_data, input_type, pairs)
+        self.fields = [*getattr(self, "fields", []), (set(inputs), set(arguments[0]))]
+        return arguments
+
+
+def _chat_stream() -> list[litellm.ModelResponseStream]:
+    return [litellm.ModelResponseStream(choices=[{"index": 0, "delta": {"content": "forecast"}}])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("module", "handler", "mode", "payload"),
+    [
+        ("llms.openai.chat", "OpenAIChatCompletionsHandler", "request", _CHAT_REQUEST),
+        (
+            "llms.openai.chat",
+            "OpenAIChatCompletionsHandler",
+            "response",
+            lambda: litellm.ModelResponse(
+                choices=[{"index": 0, "message": {"role": "assistant", "content": "forecast"}}]
+            ),
+        ),
+        (
+            "llms.openai.chat",
+            "OpenAIChatCompletionsHandler",
+            "stream",
+            _chat_stream,
+        ),
+        ("llms.openai.chat", "OpenAIChatCompletionsHandler", "stream-transform", _chat_stream),
+        ("llms.openai.responses", "OpenAIResponsesHandler", "request", {"input": "forecast"}),
+        ("llms.openai.responses", "OpenAIResponsesHandler", "response", {"output": [_RESPONSES_MESSAGE]}),
+        ("llms.openai.responses", "OpenAIResponsesHandler", "stream", [_RESPONSES_DELTA]),
+        ("llms.openai.responses", "OpenAIResponsesHandler", "stream", [_RESPONSES_DELTA, _RESPONSES_ITEM_DONE]),
+        (
+            "llms.openai.responses",
+            "OpenAIResponsesHandler",
+            "stream",
+            [
+                {"type": "response.completed", "response": {"output": [_RESPONSES_MESSAGE, _RESPONSES_TOOL]}},
+            ],
+        ),
+        ("llms.anthropic.chat", "AnthropicMessagesHandler", "request", _CHAT_REQUEST),
+        (
+            "llms.anthropic.chat",
+            "AnthropicMessagesHandler",
+            "response",
+            {"content": [{"type": "text", "text": "forecast"}]},
+        ),
+        (
+            "llms.anthropic.chat",
+            "AnthropicMessagesHandler",
+            "stream",
+            [_ANTHROPIC_DELTA],
+        ),
+        (
+            "llms.anthropic.chat",
+            "AnthropicMessagesHandler",
+            "stream",
+            _ANTHROPIC_TOOL_STREAM,
+        ),
+        ("llms.openai.embeddings", "OpenAIEmbeddingsHandler", "request", {"input": "forecast"}),
+        ("llms.openai.embeddings", "OpenAIEmbeddingsHandler", "request", {"input": ["forecast"]}),
+        ("llms.openai.completion", "OpenAITextCompletionHandler", "request", {"prompt": "forecast"}),
+        ("llms.openai.completion", "OpenAITextCompletionHandler", "request", {"prompt": ["forecast"]}),
+        (
+            "llms.openai.completion",
+            "OpenAITextCompletionHandler",
+            "response",
+            lambda: SimpleNamespace(choices=[SimpleNamespace(text="forecast")]),
+        ),
+        ("llms.openai.image_generation", "OpenAIImageGenerationHandler", "request", {"prompt": "forecast"}),
+        ("llms.openai.videos", "OpenAIVideoGenerationHandler", "request", {"prompt": "forecast"}),
+        ("llms.openai.speech", "OpenAITextToSpeechHandler", "request", {"input": "forecast"}),
+        (
+            "llms.openai.transcriptions",
+            "OpenAIAudioTranscriptionHandler",
+            "response",
+            lambda: SimpleNamespace(text="forecast"),
+        ),
+        ("llms.cohere.rerank", "CohereRerankHandler", "request", {"query": "forecast", "documents": ["weather"]}),
+        (
+            "llms.mistral.ocr",
+            "OCRHandler",
+            "request",
+            {"document": {"type": "document_url", "document_url": "https://example.test/forecast"}},
+        ),
+        (
+            "llms.mistral.ocr",
+            "OCRHandler",
+            "response",
+            lambda: SimpleNamespace(pages=[SimpleNamespace(markdown="forecast", index=0)]),
+        ),
+        ("llms.gemini.google_genai", "GoogleGenAIGenerateContentHandler", "request", {"contents": [_GEMINI_CONTENT]}),
+        ("llms.gemini.google_genai", "GoogleGenAIGenerateContentHandler", "response", _GEMINI_RESULT),
+        ("llms.gemini.google_genai", "GoogleGenAIGenerateContentHandler", "stream", [_GEMINI_RESULT]),
+        ("llms.a2a.chat", "A2AGuardrailHandler", "request", {"params": {"message": _A2A_RESULT["result"]}}),
+        ("llms.a2a.chat", "A2AGuardrailHandler", "response", _A2A_RESULT),
+        ("llms.a2a.chat", "A2AGuardrailHandler", "stream", [_A2A_RESULT]),
+        ("llms.pass_through", "PassThroughEndpointHandler", "request", {"query": "forecast"}),
+        ("llms.pass_through", "PassThroughEndpointHandler", "response", {"answer": "forecast"}),
+        (
+            "llms.bedrock.passthrough",
+            "BedrockPassthroughGuardrailHandler",
+            "request",
+            {
+                "endpoint": _BEDROCK_ENDPOINT,
+                "data": {"messages": [{"role": "user", **_BEDROCK_CONTENT}]},
+            },
+        ),
+        (
+            "llms.bedrock.passthrough",
+            "BedrockPassthroughGuardrailHandler",
+            "response",
+            {"output": {"message": _BEDROCK_CONTENT}},
+        ),
+        (
+            "llms.bedrock.passthrough",
+            "BedrockPassthroughGuardrailHandler",
+            "stream",
+            lambda: [
+                ConverseStreamFrame(
+                    raw=b"",
+                    event_type="contentBlockDelta",
+                    payload={"contentBlockIndex": 0, "delta": {"text": "forecast"}},
+                )
+            ],
+        ),
+        (
+            "llms.bedrock.passthrough",
+            "BedrockPassthroughGuardrailHandler",
+            "stream",
+            lambda: [InvokeStreamFrame(raw=b"", event=_ANTHROPIC_DELTA)],
+        ),
+        (
+            "proxy._experimental.mcp_server",
+            "MCPGuardrailTranslationHandler",
+            "request",
+            {"mcp_tool_name": "lookup", "mcp_arguments": {"query": "forecast"}},
+        ),
+        (
+            "proxy._experimental.mcp_server",
+            "MCPGuardrailTranslationHandler",
+            "response",
+            {"content": [{"type": "text", "text": "forecast"}]},
+        ),
+    ],
+)
+async def test_guardrail_translators_provide_plain_policy_arguments(
+    module: str, handler: str, mode: str, payload: object
+) -> None:
+    calls: Final = []
+
+    def verify(inputs: object, request_data: Mapping[str, object], input_type: str) -> None:
+        _check_plain(inputs)
+        _check_plain(request_data)
+        _check_plain(input_type)
+        if payload is _ANTHROPIC_TOOL_STREAM:
+            assert isinstance(inputs, dict) and inputs.get("tool_calls")
+            assert inputs["tool_calls"][0]["function"]["name"] == "lookup"
+        calls.append((request_data["metadata"], input_type))
+
+    translation: Final = getattr(import_module(f"litellm.{module}.guardrail_translation.handler"), handler)()
+    guardrail: Final = _FieldRecordingGuardrail(
+        custom_code="def apply_guardrail(inputs, request_data, input_type):\n    return allow()", guardrail_name="t"
+    )
+    guardrail._compiled_function = verify
+    data: Final = payload() if callable(payload) else deepcopy(payload)
+    request: Final = {"metadata": {"nested": {"drop": object(), "keep": "forecast"}}, "endpoint": _BEDROCK_ENDPOINT}
+    if mode == "request":
+        await translation.process_input_messages({**data, **request}, guardrail)
+    elif mode == "response":
+        await translation.process_output_response(data, guardrail, request_data=request)
+    else:
+        options: Final = {"stream_transform_sink": StreamTransformSink()} if mode == "stream-transform" else {}
+        await translation.process_output_streaming_response(data, guardrail, request_data=request, **options)
+    assert calls == [({"nested": {"keep": "forecast"}}, "request" if mode == "request" else "response")]
+    assert guardrail.fields[0][0] and guardrail.fields[0][0] == guardrail.fields[0][1], guardrail.fields
 
 
 @pytest.mark.asyncio

@@ -105,6 +105,7 @@ async def test_rerank_uses_the_body_cached_by_authorization(monkeypatch, parse_l
     monkeypatch.setitem(proxy_server_mod.general_settings, "parse_request_body_like_route", parse_like_route)
     request = _build_request()
     safe_set_request_parsed_body(request, {"model": "authorized-model", "query": "q", "documents": ["a"]})
+
     async def body_already_read():
         raise AssertionError("rerank reread the body after authorization")
 

@@ -450,12 +450,16 @@ async def new_end_user(
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
             budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
-            model_max_budget: Final[object] = budget_fields.get("model_max_budget")
+            json_budget_fields: Final = {
+                field: safe_dumps(budget_fields[field])
+                for field in ("model_max_budget", "model_tpm_limit", "model_rpm_limit")
+                if budget_fields.get(field) is not None
+            }
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
                         **budget_fields,
-                        **({"model_max_budget": safe_dumps(model_max_budget)} if model_max_budget is not None else {}),
+                        **json_budget_fields,
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

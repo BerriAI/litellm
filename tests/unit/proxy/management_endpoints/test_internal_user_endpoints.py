@@ -3047,7 +3047,7 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
         new_callable=mocker.AsyncMock,
     )
 
-    payload: Final = {"litellm/budget": "x", 'a: 1}) { count } #': "y"}
+    payload: Final = {"litellm/budget": "x", "a: 1}) { count } #": "y"}
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": payload}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-metadata", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -3097,7 +3097,6 @@ async def test_bulk_all_users_update_rejects_non_column_and_non_string_list_payl
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
-    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
     mocker.patch(  # test-quality-ok: substitute the database dependency
         "litellm.proxy.proxy_server.prisma_client",
         prisma_client,
@@ -3131,7 +3130,6 @@ async def test_bulk_all_users_update_serializes_model_max_budget_and_allows_vali
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
     saved_user: Final = LiteLLM_UserTable(user_id="user-bulk-valid")
-    mocker.patch("litellm.proxy.proxy_server.premium_user", True)
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
@@ -3166,6 +3164,43 @@ async def test_bulk_all_users_update_serializes_model_max_budget_and_allows_vali
     assert written["models"] == ["openai/gpt-4o-mini"]
     assert isinstance(written["model_max_budget"], str)
     assert json.loads(written["model_max_budget"])["openai/gpt-4o-mini"]["max_budget"] == 2.5
+
+
+@pytest.mark.asyncio
+async def test_bulk_all_users_update_clears_rollover_max_budget_and_credit(mocker: MockerFixture) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    saved_user: Final = LiteLLM_UserTable(user_id="user-rollover", max_budget=50.0, rollover_max_budget=100.0)
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
+    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    mocker.patch(  # test-quality-ok: substitute the database dependency
+        "litellm.proxy.proxy_server.prisma_client",
+        prisma_client,
+    )
+    mocker.patch(  # test-quality-ok: real isolated cache
+        "litellm.proxy.proxy_server.user_api_key_cache",
+        UserApiKeyCache(),
+    )
+    mocker.patch(  # test-quality-ok: observe the Redis publication boundary
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"rollover_max_budget": None}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-bulk", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+
+    assert response.successful_updates == 1
+    written: Final = prisma_client.db.litellm_usertable.update_many.await_args.kwargs["data"]
+    assert written["rollover_max_budget"] is None
+    assert written["rollover_credit"] is None
 
 
 @pytest.mark.asyncio
