@@ -414,8 +414,27 @@ def _tool_choice_naming_litellm_web_search(
     }
 
 
+def _responses_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    choice: Final = _as_str_mapping(kwargs.get("tool_choice"))
+    if choice is not None and choice.get("type") != "function" and is_web_search_tool_responses(choice):
+        return MappingProxyType({"tool_choice": {"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}})
+    return _tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses)
+
+
 def _kept_allowed_tools_tool_choice(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     return allowed_tools_tool_choice_kept_on_follow_up(optional_params.get("tool_choice"))
+
+
+def _responses_followup_tool_choice(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = _kept_allowed_tools_tool_choice(optional_params)
+    if kept:
+        return kept
+    choice: Final = optional_params.get("tool_choice")
+    choice_mapping: Final = _as_str_mapping(choice)
+    forces_the_search: Final = choice == "required" or (
+        choice_mapping is not None and is_web_search_tool_responses(choice_mapping)
+    )
+    return MappingProxyType({"tool_choice": "auto"}) if forces_the_search else MappingProxyType({})
 
 
 def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str | Mapping[str, str]) -> object:
@@ -928,7 +947,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_kwargs: Final = {
             **_kept_on_the_responses_agentic_loop(kwargs, tools),
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses),
+            **_responses_tool_choice_naming_litellm_web_search(kwargs),
         }
 
         if kwargs.get("stream"):
@@ -1659,7 +1678,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if k
                 not in {"tools", "tool_choice", "stream", "model_alias_map", "stream_response", "custom_prompt_dict"}
             },
-            **_kept_allowed_tools_tool_choice(_OPTIONAL_PARAMS.validate_python(optional_params)),
+            **_responses_followup_tool_choice(_OPTIONAL_PARAMS.validate_python(optional_params)),
         }
 
         kwargs_for_followup: Final = {
