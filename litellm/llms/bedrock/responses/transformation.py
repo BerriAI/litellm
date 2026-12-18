@@ -11,11 +11,10 @@ Payloads and SSE follow the OpenAI Responses spec, so this inherits
 OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, the
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
-Tools: bedrock-runtime runs no server-side tools, so it rejects Codex's default
-``web_search`` tool with "web search is not supported for this request". The
-Converse bridge dropped that tool silently (Converse has no web search either),
-so this config drops every tool type the endpoint rejects the same way. The
-supported set is the one bedrock-runtime's own validation error names.
+Tools: bedrock-runtime hosts Web Search on the Responses API, so ``web_search``
+is forwarded. Other unsupported server-side tool types (such as ``file_search``
+and ``image_generation``) are still dropped the same way the Converse bridge
+dropped them. The supported set matches what bedrock-runtime accepts.
 
 Parity with the Converse bridge on what it used to accept: ``background`` never
 reached Converse (the bridge answered synchronously), while bedrock-runtime rejects
@@ -77,7 +76,7 @@ BEDROCK_RUNTIME_OPENAI_BASE_SUFFIXES: Final = (
     "/v1",
 )
 BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES: Final = frozenset(
-    {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer"}
+    {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer", "web_search"}
 )
 BEDROCK_RUNTIME_UNSUPPORTED_RESPONSE_PARAMS: Final = frozenset({"background"})
 REMOTE_IMAGE_URL_SCHEMES: Final = ("http://", "https://")

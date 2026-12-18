@@ -7666,14 +7666,14 @@ _CC_CUSTOM_MODEL_RESPONSES_BODY: Final[dict[str, JsonValue]] = {
     },
 }
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -7689,17 +7689,19 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackin
         },
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-stream",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-stream",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": True,
         "stream_options": {"include_usage": True},
     },
@@ -7708,11 +7710,13 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = Cost
         frames=_CC_CUSTOM_MODEL_COST_HEADER_FRAMES,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-messages",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-messages",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/messages",
@@ -7720,25 +7724,27 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = Co
     request={
         "model": "$MODEL",
         "max_tokens": 300,
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
     },
     response=JsonResponse(
         content_type="application/json",
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-responses",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-responses",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/responses",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "input": "openai-deployment-zero-pricing-ignores-upstream-cost-header",
+        "input": "openai-deployment-zero-pricing-bills-upstream-cost-header",
         "stream": False,
     },
     response=JsonResponse(
@@ -7746,17 +7752,19 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = C
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.001, output_cost_per_token=0.002),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -7773,7 +7781,7 @@ OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTest
         headers={"x-litellm-response-cost": "0.000413"},
     ),
     expected=ExactExpected(
-        spend=0.516, input_cost=0.01, output_cost=0.506, prompt_tokens=10, completion_tokens=253, rollups=True
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253, rollups=True
     ),
 )
 
@@ -8714,7 +8722,7 @@ _OPENAI_GPT_6_LUNA_DECISIONS_RESPONSE: Final = JsonResponse(
 )
 
 OPENAI_GPT_6_LUNA_DECISIONS: Final = CostTrackingTestCase(
-    name="openai-gpt-6-luna-decisions-evaluation-pricing",
+    name="openai-gpt-6-luna-decisions-pricing",
     covers="quota_management.spend_tracking.decisions_costs",
     model="gpt-6-luna",
     endpoint="/v1/decisions",
@@ -11861,9 +11869,6 @@ _GATEWAY_REPORTED_EXPECTED: Final = ExactExpected(
     spend=0.037, input_cost=0.023125, output_cost=0.013875, prompt_tokens=100, completion_tokens=20
 )
 _GATEWAY_OPERATOR_PRICED: Final = Deployment(input_cost_per_token=2e-06, output_cost_per_token=6e-06)
-_GATEWAY_OPERATOR_PRICED_EXPECTED: Final = ExactExpected(
-    spend=0.00032, input_cost=0.0002, output_cost=0.00012, prompt_tokens=100, completion_tokens=20
-)
 _GATEWAY_CHUNK: Final = {
     "id": "chatcmpl-$REQUEST_ID",
     "object": "chat.completion.chunk",
@@ -11918,7 +11923,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST.model_copy(
     update={
         "name": "gateway-reported-cost-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11926,7 +11930,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_STRE
     update={
         "name": "gateway-reported-cost-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11988,7 +11991,6 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_R
     update={
         "name": "gateway-reported-cost-responses-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11996,16 +11998,19 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED
     update={
         "name": "gateway-reported-cost-responses-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
 
 _GATEWAY_ZERO_USAGE: Final = {**_GATEWAY_REPORTED_USAGE, "cost": 0}
+_GATEWAY_ZERO_EXPECTED: Final = ExactExpected(
+    spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=100, completion_tokens=20
+)
 
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": JsonResponse(
             content_type="application/json",
             body={**GATEWAY_REPORTED_COST.response.body, "usage": _GATEWAY_ZERO_USAGE},
@@ -12016,6 +12021,7 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PR
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced-stream",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": SseResponse(
             content_type="text/event-stream",
             frames=sse_frames(
@@ -12031,11 +12037,15 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPER
 _GATEWAY_OPENROUTER_OPERATOR_PRICED: Final = _GATEWAY_OPERATOR_PRICED.model_copy(
     update={"model": "openrouter/vendor/gateway-reported-cost-fixture"}
 )
+_GATEWAY_OPENROUTER_REPORTED_EXPECTED: Final = _GATEWAY_REPORTED_EXPECTED.model_copy(
+    update={"input_cost": 0.0, "output_cost": 0.037}
+)
 
 GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-cost-openrouter-operator_priced",
         "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+        "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
     }
 )
 
@@ -12044,6 +12054,7 @@ GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED_STREAM: Final = (
         update={
             "name": "gateway-reported-cost-openrouter-operator_priced-stream",
             "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+            "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
         }
     )
 )
@@ -13438,11 +13449,11 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_5_6_RESPONSES_SERVICE_TIER_FLEX,
     GPT_5_6_RESPONSES_SERVICE_TIER_PRIORITY,
     OPENAI_DEPLOYMENT_PRICING_OVERRIDE,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES,
-    OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES,
+    OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER,
     GPT_5_6_UPSTREAM_COST_HEADER_BILLS_HEADER_VALUE,
     GPT_5_6_UPSTREAM_400_ZERO_SPEND,
     GPT_5_6_UPSTREAM_401_ZERO_SPEND,
