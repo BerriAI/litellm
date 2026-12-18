@@ -322,6 +322,8 @@ class LiteLLMRoutes(enum.Enum):
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs/{fine_tuning_job_id}",
+        "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         # models
