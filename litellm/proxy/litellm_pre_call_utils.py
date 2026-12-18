@@ -20,6 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -65,12 +66,14 @@ from litellm.constants import (
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
 )
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.integrations.custom_guardrail import merged_guardrail_entries, without_server_streaming_classification
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -90,6 +93,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     iter_client_callback_metadata_dicts,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
@@ -587,6 +591,9 @@ LITELLM_METADATA_ROUTES: Final = (
     "responses",
     "files",
     "interactions",
+    "/decisions",
+    "/systemone",
+    "/extraction",
 )
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
@@ -1115,6 +1122,49 @@ def _strip_client_pricing_overrides(data: dict[str, object]) -> None:
         )
 
 
+_GUARDRAIL_BILLING_BUCKETS: Final = ("metadata", "litellm_metadata", "proxy_server_request")
+_PREPARED_LOGGING_OBJS: Final[WeakSet[LiteLLMLoggingObj]] = WeakSet()
+
+
+class GuardrailBillingMetadata(dict[str, object]):
+    """A metadata or request-context bucket marked after incoming guardrail entries were removed."""
+
+
+def prepare_custom_guardrail_billing(data: dict[str, object]) -> None:  # mutable-ok: prepares the hook input in place
+    for name in ("metadata", "litellm_metadata"):
+        if (bucket := object_mapping(data.get(name))) is not None:
+            data[name] = GuardrailBillingMetadata(  # rebind-ok: subsequent hooks write charges into this clean bucket
+                (key, value) for key, value in bucket.items() if key != "standard_logging_guardrail_information"
+            )
+    if (proxy_req := object_mapping(data.get("proxy_server_request"))) is not None:
+        data["proxy_server_request"] = GuardrailBillingMetadata(proxy_req)  # rebind-ok: survives metadata reassignment
+    if isinstance(logging_obj := data.get("litellm_logging_obj"), LiteLLMLoggingObj):
+        _PREPARED_LOGGING_OBJS.add(logging_obj)
+
+
+def is_custom_guardrail_billing_prepared(fields: Mapping[str, object]) -> bool:
+    if any(isinstance(fields.get(name), GuardrailBillingMetadata) for name in _GUARDRAIL_BILLING_BUCKETS):
+        return True
+    litellm_params: Final = object_mapping(fields.get("litellm_params"))
+    if litellm_params is not None and isinstance(litellm_params.get("proxy_server_request"), GuardrailBillingMetadata):
+        return True
+    logging_obj: Final = fields.get("litellm_logging_obj")
+    return isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj in _PREPARED_LOGGING_OBJS
+
+
+def carry_custom_guardrail_billing_provenance(
+    request_data: dict[str, object],  # mutable-ok: preserves provenance on failure hook input
+    logging_obj: object,
+) -> None:
+    """Keep prepared-request provenance on ``request_data`` after ``litellm_logging_obj`` is popped."""
+    if not (isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj in _PREPARED_LOGGING_OBJS):
+        return
+    if any(isinstance(request_data.get(name), GuardrailBillingMetadata) for name in _GUARDRAIL_BILLING_BUCKETS):
+        return
+    proxy_req: Final = object_mapping(request_data.get("proxy_server_request"))
+    request_data["proxy_server_request"] = GuardrailBillingMetadata(proxy_req or {})  # rebind-ok: keep provenance
+
+
 def strip_client_guardrail_information(data: dict[str, object]) -> None:  # mutable-ok: strips the request body in place
     """Guardrail hooks write this field and its cost is billed, so no key or team setting keeps a caller's value."""
     for metadata_key in ("metadata", "litellm_metadata"):
@@ -1434,7 +1484,8 @@ def should_auto_drop_params_for_agentic_cli(
     if caller_set_drop_params:
         return False
     litellm_settings: Final = _request_fields(proxy_config.config.get("litellm_settings"))
-    return normalize_drop_params(litellm_settings.get("drop_params")) is not False
+    configured: Final = litellm_settings.get("drop_params", litellm_settings.get("best_effort"))
+    return normalize_drop_params(configured) is not False
 
 
 def parse_litellm_settings_drop_params(value: object) -> bool:
@@ -3649,6 +3700,7 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
+    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
@@ -4216,6 +4268,9 @@ async def add_litellm_data_to_request(
         data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
         messages_stamp: Final = MessagesKeyHashStamp(stampable_hash, cache_key_hint)
         request.state.litellm_messages_key_hash_stamp = messages_stamp  # rebind-ok: per-request proxy state
+
+    if general_settings is not None and general_settings.get("bill_all_guardrail_entries_on_failure") is True:
+        prepare_custom_guardrail_billing(cast("dict[str, object]", data))  # cast-ok: proxy request JSON object
 
     end_time: Final = time.time()
     asyncio.create_task(
@@ -5617,6 +5672,7 @@ async def add_guardrails_from_policy_engine(
 _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     (
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.BEDROCK.value,
         LlmProviders.BEDROCK_MANTLE.value,
         LlmProviders.VERTEX_AI.value,

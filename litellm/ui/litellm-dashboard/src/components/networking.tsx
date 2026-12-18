@@ -241,6 +241,9 @@ export const getProxyBaseUrl = (): string => {
   return browserLocation?.origin ?? "";
 };
 
+export const getServingProxyBaseUrl = (): string =>
+  controlPlaneProxyOrigin() ?? discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "";
+
 export const getRuntimeBackendBaseUrl = (): string | null => runtimeBackendBaseUrl;
 
 export const getUiPageUrl = (url: string, relativePath = false): string => {
@@ -1720,7 +1723,7 @@ export const modelInfoCall = async (
       params.append("search", search.trim());
     }
     if (modelName && modelName.trim()) {
-      params.append("model", modelName.trim());
+      params.append("model", modelName);
     }
     if (modelId && modelId.trim()) {
       params.append("modelId", modelId.trim());
@@ -1741,7 +1744,7 @@ export const modelInfoCall = async (
       params.append("exclude_auto_routers", "true");
     }
     if (accessGroup && accessGroup.trim()) {
-      params.append("access_group", accessGroup.trim());
+      params.append("access_group", accessGroup);
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
