@@ -1612,7 +1612,7 @@ def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_u
 
 @pytest.mark.parametrize(
     ("yaml_general_settings", "set_in_config"),
-    [({"alerting": []}, True), ({"alerting": ["ms_teams"]}, True), ({"master_key": "sk-1234"}, False)],
+    [({"alerting": []}, True), ({"alerting": ["ms_teams"]}, True), ({"alert_types": ["llm_exceptions"]}, False)],
     ids=["config-turns-alerting-off", "config-sets-ms-teams", "config-leaves-alerting-to-the-database"],
 )
 def test_get_config_callbacks_says_whether_config_yaml_sets_the_alert_destinations(
