@@ -106,6 +106,42 @@ export function storeLoginToken(token: string) {
 }
 
 /**
+ * Decodes the payload of a JWT without verifying its signature.
+ *
+ * Returns null when the value is not a well-formed `header.payload.signature`
+ * JWT, so callers can use it to tell a real dashboard token apart from an
+ * unrelated opaque cookie value.
+ */
+function decodeJwtPayload(token: string): Record<string, any> | null {
+  if (typeof atob !== "function") return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const decoded = JSON.parse(atob(padded));
+    return decoded && typeof decoded === "object" ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the value looks like a LiteLLM dashboard token. The payload of the
+ * dashboard JWT always carries the user id and/or the virtual key.
+ */
+function isLiteLLMToken(token: string): boolean {
+  const decoded = decodeJwtPayload(token);
+  if (!decoded) return false;
+  return decoded.user_id !== undefined || decoded.key !== undefined;
+}
+
+/** True when the value is a JWT with a JSON payload we can read. */
+function isDecodableToken(token: string): boolean {
+  return decodeJwtPayload(token) !== null;
+}
+
+/**
  * Reads a cookie value directly from document.cookie with no fallback.
  *
  * Use this in flows that decide whether to redirect on the basis of "is the user
@@ -113,17 +149,32 @@ export function storeLoginToken(token: string) {
  * triggered from a different origin (e.g. dev UI on :3000 cannot reach
  * sessionStorage on the proxy origin :4000), which produces an infinite
  * logout/login redirect.
+ *
+ * When several cookies share the same name, browsers return them in creation
+ * order and a cookie set on a shared parent domain (e.g. `.example.com`) is
+ * visible to every subdomain. A foreign application on a sibling subdomain can
+ * therefore own a `token` cookie that is older — and thus returned earlier —
+ * than ours. Returning that value makes the dashboard treat a valid session as
+ * expired, clear the real token and bounce the user back to the login page
+ * forever. So prefer the value that is actually shaped like our token.
  */
 export function getCookieFromDocument(name: string) {
   if (typeof document === "undefined") return null;
-  const row = document.cookie.split("; ").find((r) => r.startsWith(name + "="));
-  if (!row) return null;
-  const raw = row.split("=").slice(1).join("=");
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  const rows = document.cookie.split("; ").filter((r) => r.startsWith(name + "="));
+  if (rows.length === 0) return null;
+
+  const values = rows.map((row) => {
+    const raw = row.split("=").slice(1).join("=");
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  });
+
+  if (values.length === 1) return values[0];
+
+  return values.find(isLiteLLMToken) ?? values.find(isDecodableToken) ?? values[0];
 }
 
 /**
