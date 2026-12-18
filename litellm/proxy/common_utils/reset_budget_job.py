@@ -374,8 +374,9 @@ _CUSTOMER_ORGS: Final = _LinkedTable(
     columns=("alias",),
 )
 
+_MEMBER_COUNTER_EVICTIONS: Final = _LinkedCacheSource(_TEAM_MEMBERSHIPS, _membership_counter_evictions)
+
 _STAMPED_ROW_EVICTIONS: Final[tuple[_LinkedCacheSource, ...]] = (
-    _LinkedCacheSource(_TEAM_MEMBERSHIPS, _membership_counter_evictions),
     _LinkedCacheSource(_TIER_KEYS, _key_evictions),
     _LinkedCacheSource(_ORGS, _org_counter_evictions),
     _LinkedCacheSource(_TAGS, _tag_evictions),
@@ -479,13 +480,17 @@ def _customer_ids_by_reset(
 
 
 def _queue_customer_page_resets(
-    writes: WindowedSpendResetWrites, id_field: str, ids_by_reset: Mapping[_CustomerResetKey, tuple[str, ...]]
+    writes: WindowedSpendResetWrites,
+    id_field: str,
+    ids_by_reset: Mapping[_CustomerResetKey, tuple[str, ...]],
+    starts_unspent_rows: bool,
 ) -> None:
     """``_queue_enduser_tier_resets`` for one page of customer rows, grouped by the cap each row carries over and the
     window its clock tier closes."""
     for (cap, window, period_start), ids in ids_by_reset.items():
         page = {id_field: {"in": list(ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
-        writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
+        if starts_unspent_rows:
+            writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
         if cap is None:
             writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
             continue
@@ -542,6 +547,19 @@ _HELD_CHARGES_HORIZON_QUERY: Final = (
     """ELSE '-infinity'::timestamp END)::text AS horizon """
     """FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend'"""
 )
+
+
+_DELIVERIES_IN_USE_QUERY: Final = (
+    """SELECT (EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery") """
+    """OR EXISTS (SELECT 1 FROM "LiteLLM_CustomerOrganizationTable")) AS deliveries_in_use"""
+)
+
+
+class _DeliveriesInUseRow(TypedDict):
+    deliveries_in_use: ReadOnly[bool]
+
+
+_DELIVERIES_IN_USE_ROWS: Final = TypeAdapter(tuple[_DeliveriesInUseRow])
 
 
 _HELD_CHARGES_SELECT: Final = (
@@ -614,9 +632,10 @@ def _queue_budget_linked_resets(
 ) -> None:
     """Reset one linked table's spend for every expiring tier: tiers with a
     rollover cap keep spend beyond the cap (decrement preserves writes racing
-    the reset), everything else is zeroed as before. Rows with no spend only
-    start their new period, so a charge served before the reset that is
-    delivered after it stays out of it. ``zero_without_spend`` zeroes every
+    the reset), everything else is zeroed as before. Where a request's spend
+    can arrive as a stored delivery, rows with no spend also start their new
+    period, so a charge served before the reset that is delivered after it
+    stays out of it. ``zero_without_spend`` zeroes every
     row of a tier without a cap instead, as team memberships always have.
     Zero the under-cap rows BEFORE decrementing the over-cap ones: the
     statements run sequentially in one transaction, so the reverse order lets
@@ -624,8 +643,9 @@ def _queue_budget_linked_resets(
     and erase its carried spend."""
     plain_ids: Final = tuple(bid for bid in cascade.budget_ids if bid not in cascade.rollover_caps)
     stamped_ids: Final = (*cascade.rollover_caps, *(() if zero_without_spend else plain_ids))
-    for period_start, budget_ids in _budget_ids_by_period_start(cascade, stamped_ids).items():
-        writes.queue_period_start(budget_ids, period_start)
+    if cascade.starts_unspent_rows:
+        for period_start, budget_ids in _budget_ids_by_period_start(cascade, stamped_ids).items():
+            writes.queue_period_start(budget_ids, period_start)
     for budget_id, cap in cascade.rollover_caps.items():
         writes.queue_spend_zero(
             where={"budget_id": budget_id, "spend": {"gt": 0, "lte": cap}},
@@ -686,6 +706,7 @@ def _queue_enduser_page_resets(
             cap=cascade.rollover_caps.get(tier),
             window=cascade.windows.get(tier),
             period_start=_tier_period_start(cascade, tier),
+            starts_unspent_rows=cascade.starts_unspent_rows,
         )
 
 
@@ -695,9 +716,11 @@ def _queue_enduser_tier_resets(
     cap: float | None,
     window: str | None,
     period_start: datetime,
+    starts_unspent_rows: bool,
 ) -> None:
     page: Final = {"user_id": {"in": list(user_ids)}}  # bounded-ok: one page of RESET_BUDGET_JOB_BATCH_SIZE ids
-    writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
+    if starts_unspent_rows:
+        writes.queue_period_start(where={**page, **_UNSPENT_ROWS_WHERE}, window=window, period_start=period_start)
     if cap is None:
         writes.queue_spend_zero(where={**page, **_SPENT_ROWS_WHERE}, window=window, period_start=period_start)
         return
@@ -729,6 +752,7 @@ class _BudgetCascade:
     unlinked_enduser_tier: str | None = None
     key_default_tiers: frozenset[str] = frozenset()
     held_charges: _HeldCharges = field(default_factory=_HeldCharges)
+    starts_unspent_rows: bool = True
 
     @property
     def customer_budget_ids(self) -> tuple[str, ...]:
@@ -946,11 +970,13 @@ class ResetBudgetJob:
         reset_settings: BudgetResetSettings | None = None,
         pod_lock_manager: PodLockManager | None = None,
         clock: Callable[[], float] = time.monotonic,
+        deliveries_configured: Callable[[], bool] = lambda: True,
     ):
         self.proxy_logging_obj: ProxyLogging = proxy_logging_obj
         self.prisma_client: PrismaClient = prisma_client
         self.reset_settings: BudgetResetSettings = reset_settings or get_budget_reset_settings()
         self.pod_lock_manager: PodLockManager | None = pod_lock_manager
+        self._deliveries_configured: Callable[[], bool] = deliveries_configured
         self._clock: Callable[[], float] = clock
         self._lease_renewed_at: float | None = None
 
@@ -1226,6 +1252,24 @@ class ResetBudgetJob:
         )
         return frozenset(tier for row in rows if isinstance(tier := row.get("budget_id"), str))
 
+    async def _late_deliveries_possible(self) -> bool:
+        """Whether a charge served before this reset can still reach a row after it. That needs a stored delivery:
+        the ledger or the Rust gateway is configured, a delivery is still stored, or a customer organization exists,
+        since a request charged to one stores a delivery whatever the setting. Read from the writer for the reason
+        ``_key_default_tiers`` is."""
+        if self._deliveries_configured():
+            return True
+        database: Final = cast("BudgetLimitsTransaction", self.prisma_client.writer_db)  # cast-ok: typed raw query
+        rows: Final = await self._with_db_retry(
+            lambda: db_spanned(
+                "reset_budget_deliveries_in_use",
+                "LiteLLM_SpendLogDelivery",
+                lambda: database.query_raw(_DELIVERIES_IN_USE_QUERY),
+            ),
+            reason="reset_budget_read_deliveries_in_use_failure",
+        )
+        return _DELIVERIES_IN_USE_ROWS.validate_python(rows)[0]["deliveries_in_use"]
+
     async def _held_charges_at_start(self, key_default_tiers: frozenset[str]) -> _HeldCharges:
         """The pending charges of the whole delivery backlog, read once per sweep rather than once per page of
         customers. Only a key default tier needs them. Raises on a failed read so the tiers stay due."""
@@ -1287,7 +1331,7 @@ class ResetBudgetJob:
             return MappingProxyType({**linked, **dict.fromkeys(unlinked, cascade.unlinked_enduser_tier)}), held
         if not unlinked or not cascade.key_default_tiers:
             return MappingProxyType(linked), held
-        current: Final = await self._read_held_charges(held)
+        current: Final = await self._read_held_charges(held) if cascade.starts_unspent_rows else held
         charged: Final = tuple(
             chain.from_iterable(
                 ((user_id, api_key) for api_key in cascade.held_charges.api_keys(user_id) | current.api_keys(user_id))
@@ -1463,6 +1507,7 @@ class ResetBudgetJob:
         if not budget_ids:
             return _EMPTY_CASCADE
         key_default_tiers: Final = await self._key_default_tiers(budget_ids)
+        starts_unspent_rows: Final = await self._late_deliveries_possible()
 
         rollover_caps: Final[Mapping[str, float]] = MappingProxyType(
             {
@@ -1509,7 +1554,10 @@ class ResetBudgetJob:
             ),
             unlinked_enduser_tier=_unlinked_enduser_tier(budget_ids),
             key_default_tiers=key_default_tiers,
-            held_charges=await self._held_charges_at_start(key_default_tiers),
+            held_charges=(
+                await self._held_charges_at_start(key_default_tiers) if starts_unspent_rows else _HeldCharges()
+            ),
+            starts_unspent_rows=starts_unspent_rows,
         )
 
     async def _reset_enduser_spend(self, cascade: _BudgetCascade) -> int:
@@ -1524,7 +1572,8 @@ class ResetBudgetJob:
         """
         if not cascade.budget_ids:
             return 0
-        where: Final = _enduser_candidates_where(cascade)
+        candidates: Final = _enduser_candidates_where(cascade)
+        where: Final = candidates if cascade.starts_unspent_rows else {**candidates, **_SPENT_ROWS_WHERE}
         walk = _first_enduser_page(cascade)  # rebind-ok: keyset cursor advances one committed page at a time
         while walk.cursor is not None:
             walk = await self._reset_enduser_page(
@@ -1612,7 +1661,7 @@ class ResetBudgetJob:
             ids = tuple(row_id(row) for row in rows)
             ids_by_reset = _customer_ids_by_reset(rows, ids, now, cascade)
             await self._with_db_write_retry(
-                lambda: self._commit_customer_page(batch_table, id_field, ids_by_reset),
+                lambda: self._commit_customer_page(batch_table, id_field, ids_by_reset, cascade.starts_unspent_rows),
                 reason=f"reset_budget_write_customer_{entity}s_failure",
             )
             await self._evict_customer_page(entity, tuple(row_id(row) for row in rows if (row.spend or 0) > 0))
@@ -1631,12 +1680,13 @@ class ResetBudgetJob:
         batch_table: CustomerSpendTable,
         id_field: str,
         ids_by_reset: Mapping[_CustomerResetKey, tuple[str, ...]],
+        starts_unspent_rows: bool,
     ) -> None:
         async with (
             db_span("reset_budget_customers", batch_table),
             customer_spend_reset_unit_of_work(self._new_batch, batch_table) as writes,
         ):
-            _queue_customer_page_resets(writes, id_field, ids_by_reset)
+            _queue_customer_page_resets(writes, id_field, ids_by_reset, starts_unspent_rows)
 
     @staticmethod
     def _rows_on_expiring_tiers(rows: Sequence[_EndUserRow], tiers: Mapping[str, str]) -> tuple[_EndUserRow, ...]:
@@ -1712,10 +1762,14 @@ class ResetBudgetJob:
                     )
 
     async def _spent_linked_evictions(self, cascade: _BudgetCascade) -> tuple[tuple[_RowEvictions, ...], ...]:
-        """The cached rows of every linked row the tier reset is about to change the spend of, a page at a time."""
+        """The cached rows of every linked row the tier reset is about to change the spend of, a page at a time. With
+        no late delivery possible, the counters of only those rows too."""
         if not cascade.budget_ids:
             return ()
-        pages: Final = [await self._spent_pages(source, cascade) for source in _SPENT_ROW_EVICTIONS]
+        sources: Final = (
+            _SPENT_ROW_EVICTIONS if cascade.starts_unspent_rows else (*_SPENT_ROW_EVICTIONS, *_STAMPED_ROW_EVICTIONS)
+        )
+        pages: Final = [await self._spent_pages(source, cascade) for source in sources]
         return tuple(chain.from_iterable(pages))
 
     async def _spent_pages(
@@ -1732,7 +1786,7 @@ class ResetBudgetJob:
         rows of the ones whose spend it changed, as ``_spent_linked_evictions`` read them before the commit."""
         if not cascade.budget_ids:
             return
-        for source in _STAMPED_ROW_EVICTIONS:
+        for source in (_MEMBER_COUNTER_EVICTIONS, *(_STAMPED_ROW_EVICTIONS if cascade.starts_unspent_rows else ())):
             async for page in self._linked_pages(source, cascade, spent_only=False):
                 await self._apply_evictions(page)
         for page in spent:

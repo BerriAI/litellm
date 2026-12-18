@@ -414,6 +414,7 @@ class MockDB:
         self.charges_committed_after_held_read: Dict[int, List[tuple[str, str]]] = {}
         self.held_charge_reads: List[str | None] = []
         self.transaction_starts = 0
+        self.deliveries_in_use = False
 
     def _linked_page(self, query: str, args: Sequence[Any]) -> List[Dict[str, Any]]:
         """One keyset page of a linked table's canned rows past the cursor, carrying the columns the query selects."""
@@ -469,6 +470,8 @@ class MockDB:
         if "pg_stat_activity" in query:
             self.transaction_starts += 1
             return [{"horizon": str(self.transaction_starts)}]
+        if "AS deliveries_in_use" in query:
+            return [{"deliveries_in_use": self.deliveries_in_use}]
         if "LiteLLM_SpendLogDelivery" in query:
             return self._held_charges(args[0] if args else None)
         assert "metadata->>'end_user_budget_id'" in query, f"Unexpected query_raw call: {query}"
@@ -1434,6 +1437,54 @@ def test_tiers_that_closed_at_different_times_each_start_their_own_rows_period_a
         (("weekly",), {"spend": 0, "budget_period_start": weekly_closed}),
     ]
 
+
+
+@pytest.mark.parametrize(
+    "deliveries_configured, deliveries_in_use, late_delivery_possible",
+    [(False, False, False), (False, True, True), (True, False, True)],
+    ids=["no_delivery_possible", "delivery_stored", "ledger_or_gateway_on"],
+)
+def test_a_tier_reset_starts_and_uncaches_unspent_rows_only_where_a_late_delivery_can_reach_them(
+    mock_prisma_client,
+    mock_proxy_logging,
+    monkeypatch,
+    deliveries_configured,
+    deliveries_in_use,
+    late_delivery_possible,
+):
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+    budget: Final = _budget_row(budget_id="budget-1")
+    mock_prisma_client.data["budget"] = [budget]
+    mock_prisma_client.db.deliveries_in_use = deliveries_in_use
+    mock_prisma_client.db.litellm_verificationtoken.set_find_many_results(
+        [type("Key", (), {"token": token, "spend": spend}) for token, spend in (("sk-spent", 3.0), ("sk-idle", 0.0))]
+    )
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            type("EndUser", (), {"user_id": "customer-idle", "spend": 0.0, "budget_id": "budget-1"}),
+            type("EndUser", (), {"user_id": "customer-spent", "spend": 4.0, "budget_id": "budget-1"}),
+        ]
+    )
+    job: Final = ResetBudgetJob(
+        proxy_logging_obj=mock_proxy_logging,
+        prisma_client=mock_prisma_client,
+        deliveries_configured=lambda: deliveries_configured,
+    )
+
+    asyncio.run(job.reset_budget_for_litellm_budget_table())
+
+    unspent_rows_started: Final = {
+        write["table"]
+        for write in mock_prisma_client.db.batch_calls
+        if write.get("data", {}).keys() - {"spend_reset_window"} == {"budget_period_start"}
+    }
+    assert unspent_rows_started == (
+        {"enduser", "key", "org", "tag", "model_access_group", "project", "customer_org"}
+        if late_delivery_possible
+        else set()
+    )
+    assert {"spend:key:sk-spent", "spend:end_user:customer-spent"} <= counter_cache.deleted()
+    assert ("spend:key:sk-idle" in counter_cache.deleted()) is late_delivery_possible
 
 def _quiet_customer_evictions(monkeypatch):
     """The walk evicts cached hierarchies after each page; the stubbed proxy module has no broadcast channel."""

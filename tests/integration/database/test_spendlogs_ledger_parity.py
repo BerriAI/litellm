@@ -2986,3 +2986,53 @@ async def test_spend_flush_drains_deliveries_stored_by_this_process_even_after_d
         deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()
     assert deliveries == [("applied",)]
     assert _key_spend(parity_database) == (0.25,)
+
+
+@pytest.mark.parametrize(
+    "ledger, stored, unspent_rows_start",
+    [(False, None, False), (False, "delivery", True), (False, "customer_organization", True), (True, None, True)],
+    ids=["no_delivery_possible", "delivery_stored", "customer_organization", "ledger_on"],
+)
+@pytest.mark.asyncio
+async def test_a_tier_reset_starts_unspent_rows_only_where_a_charge_can_still_arrive_as_a_stored_delivery(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger: bool, stored: str | None, unspent_rows_start: bool
+) -> None:
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
+
+    closed_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration='1d', budget_reset_at=%s", (closed_at,)
+        )
+        connection.execute("UPDATE \"LiteLLM_VerificationToken\" SET budget_id='budget', spend=2")
+        connection.execute("INSERT INTO \"LiteLLM_VerificationToken\" (token, budget_id) VALUES ('idle-key', 'budget')")
+        connection.execute("UPDATE \"LiteLLM_EndUserTable\" SET budget_id='budget', spend=3")
+        connection.execute(
+            "INSERT INTO \"LiteLLM_EndUserTable\" (user_id, budget_id) VALUES ('idle-customer', 'budget')"
+        )
+        if stored == "delivery":
+            connection.execute(
+                'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+                "VALUES ('held', 'held', '{}'::jsonb, false)"
+            )
+        if stored == "customer_organization":
+            connection.execute(
+                'INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id, created_by, updated_by) '
+                "VALUES ('customer-org', 'test', 'test')"
+            )
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": ledger})
+        await ResetBudgetJob(
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+            prisma_client=client,
+            deliveries_configured=drains_spend_logs_ledger,
+        ).reset_budget_for_litellm_budget_table()
+    idle_start: Final = closed_at.replace(tzinfo=None) if unspent_rows_start else None
+    with psycopg.connect(parity_database) as connection:
+        assert connection.execute(
+            'SELECT token, spend, budget_period_start FROM "LiteLLM_VerificationToken" ORDER BY token'
+        ).fetchall() == [(_PARITY_KEY, 0.0, closed_at.replace(tzinfo=None)), ("idle-key", 0.0, idle_start)]
+        assert connection.execute(
+            'SELECT user_id, spend, budget_period_start FROM "LiteLLM_EndUserTable" ORDER BY user_id'
+        ).fetchall() == [("end-user", 0.0, closed_at.replace(tzinfo=None)), ("idle-customer", 0.0, idle_start)]
