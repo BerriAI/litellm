@@ -1806,6 +1806,25 @@ def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
                 "search_context_size": "low",
             },
         ),
+        ("audio", {"voice": "alloy", "format": "wav"}, {"format": "wav", "voice": "alloy"}),
+        ("prediction", {"type": "content", "content": "draft"}, {"content": "draft", "type": "content"}),
+        (
+            "mcp_servers",
+            [{"type": "url", "url": "https://mcp.example.com", "name": "docs"}],
+            [{"name": "docs", "url": "https://mcp.example.com", "type": "url"}],
+        ),
+        ("cache_control", {"type": "ephemeral", "ttl": "1h"}, {"ttl": "1h", "type": "ephemeral"}),
+        (
+            "output_format",
+            {"type": "json_schema", "schema": {"type": "object"}},
+            {"schema": {"type": "object"}, "type": "json_schema"},
+        ),
+        (
+            "context_management",
+            {"edits": [{"type": "clear_tool_uses_20250919", "keep": {"type": "tool_uses", "value": 3}}]},
+            {"edits": [{"keep": {"type": "tool_uses", "value": 3}, "type": "clear_tool_uses_20250919"}]},
+        ),
+        ("container", {"type": "auto", "file_ids": ["file_1"]}, {"file_ids": ["file_1"], "type": "auto"}),
     ),
 )
 def test_cache_reuses_reordered_structured_parameters(
@@ -1867,6 +1886,10 @@ def test_semantic_cache_scope_ignores_parameter_order_but_preserves_tenant_and_g
         pytest.param(
             lambda schema: {"text": {"format": {"type": "json_schema", "name": "lookup", "schema": schema}}},
             id="responses-format",
+        ),
+        pytest.param(
+            lambda schema: {"output_format": {"type": "json_schema", "schema": schema}},
+            id="messages-output-format",
         ),
     ),
 )

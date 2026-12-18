@@ -188,24 +188,6 @@ _RECURSIVE_REPR_PLACEHOLDERS: Final[Mapping[type, str]] = MappingProxyType(
 )
 _WALKED_TYPES: Final = frozenset(_RECURSIVE_REPR_PLACEHOLDERS)
 _NO_IDS: Final[frozenset[int]] = frozenset()
-_STRUCTURED_CACHE_PARAMS: Final = frozenset(
-    {
-        "messages",
-        "input",
-        "system",
-        "tools",
-        "functions",
-        "tool_choice",
-        "function_call",
-        "response_format",
-        "text",
-        "thinking",
-        "reasoning",
-        "logit_bias",
-        "stream_options",
-        "web_search_options",
-    }
-)
 _ORDERED_WRAPPER_FIELDS: Final = frozenset(
     {
         "function",
@@ -218,6 +200,7 @@ _ORDERED_WRAPPER_FIELDS: Final = frozenset(
         "cache_control",
         "user_location",
         "approximate",
+        "edits",
     }
 )
 _ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
@@ -352,16 +335,12 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
     return _level_holds_large_str(children, visited.union(fresh), depth + 1)
 
 
-def _format_fragments(value: object, *, order_objects: bool) -> Iterator[str]:
+def _format_fragments(value: object) -> Iterator[str]:
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
         return
-    has_large_string: Final = _level_holds_large_str((value,), _NO_IDS, 0)
-    if not order_objects and not has_large_string:
-        yield repr(value)
-        return
-    walk: Final = _ids_to_walk(value, _NO_IDS, 0) if has_large_string else _NO_IDS
-    yield from _repr_fragments(value, walk, _NO_IDS, 0, order_objects)
+    walk: Final = _ids_to_walk(value, _NO_IDS, 0) if _level_holds_large_str((value,), _NO_IDS, 0) else _NO_IDS
+    yield from _repr_fragments(value, walk, _NO_IDS, 0, True)
 
 
 def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
@@ -960,7 +939,7 @@ class Cache:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
-            yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
+            yield from _format_fragments(param_value)
         if (endpoint := kwargs.get(CACHE_KEY_ENDPOINT_KWARG)) is not None:
             yield f"endpoint: {endpoint}"
         if is_semantic_cache:
