@@ -243,7 +243,8 @@ def test_anthropic_completion_answers_400_when_extra_body_raises_max_tokens_with
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(return_value=httpx.Response(500))
 
     with pytest.raises(
-        litellm.BadRequestError, match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)")
+        litellm.BadRequestError,
+        match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)"),
     ):
         litellm.completion(
             model="anthropic/claude-sonnet-5-5",
@@ -1514,7 +1515,11 @@ async def test_anthropic_chat_stream_skips_a_data_line_it_cannot_read_as_an_obje
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
         {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
         {"type": "message_stop"},
     )
     frames: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
@@ -4503,6 +4508,65 @@ def test_anthropic_streaming_invalid_key_maps_to_authentication_error() -> None:
     assert route.calls.last.request.headers["x-api-key"] == "bad-anthropic-key"
 
 
+def _raised_by_streaming_completion(response: httpx.Response) -> Exception:
+    with respx.mock:
+        respx.post("https://api.anthropic.com/v1/messages").mock(return_value=response)
+        with pytest.raises(Exception) as exc_info:  # noqa: PT011  # the caller compares the class it gets
+            for _ in litellm.completion(
+                model="anthropic/claude-haiku-4-5-20251001",
+                messages=[{"role": "user", "content": "Say hello"}],
+                stream=True,
+                api_key="test-anthropic-key",
+                max_retries=0,
+            ):
+                pass
+    return getattr(exc_info.value, "original_exception", None) or exc_info.value
+
+
+@pytest.mark.parametrize(
+    ("error_type", "http_status"),
+    [
+        ("invalid_request_error", 400),
+        ("authentication_error", 401),
+        ("billing_error", 402),
+        ("permission_error", 403),
+        ("not_found_error", 404),
+        ("conflict_error", 409),
+        ("request_too_large", 413),
+        ("rate_limit_error", 429),
+        ("api_error", 500),
+        ("overloaded_error", 529),
+    ],
+)
+def test_stream_error_frame_raises_what_the_same_error_raises_as_an_http_answer(
+    error_type: str, http_status: int
+) -> None:
+    error_body: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+    message_start: Final = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5-20251001",
+            "content": [],
+            "stop_reason": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        },
+    }
+    frames: Final = (("message_start", message_start), ("error", error_body))
+    sse: Final = "".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames)
+
+    from_http_answer: Final = _raised_by_streaming_completion(httpx.Response(http_status, json=error_body))
+    from_frame: Final = _raised_by_streaming_completion(
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+    )
+
+    assert type(from_frame) is type(from_http_answer)
+    assert getattr(from_frame, "status_code", None) == getattr(from_http_answer, "status_code", None)
+    assert "refused by upstream" in str(from_frame)
+
+
 def _message_stream_events(stop_reason: str, stop_details: dict | None) -> tuple[dict, ...]:
     return (
         {
@@ -4877,7 +4941,11 @@ _KIMI_TOOL_ROUND: Final = [
         "role": "assistant",
         "content": None,
         "tool_calls": [
-            {"id": "functions.Bash:0", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}
+            {
+                "id": "functions.Bash:0",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "ls"}'},
+            }
         ],
     },
     {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "README.md"},
@@ -4897,10 +4965,19 @@ _DONE_MESSAGE: Final = {
 def _done_stream() -> bytes:
     events: Final = (
         ("message_start", {"type": "message_start", "message": {**_DONE_MESSAGE, "content": []}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+        ),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        ),
         ("message_stop", {"type": "message_stop"}),
     )
     return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
@@ -4939,7 +5016,9 @@ def test_anthropic_chat_renames_tool_call_ids_only_for_an_upstream_that_enforces
 ) -> None:
     monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(return_value=httpx.Response(200, json=_DONE_MESSAGE))
+    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
 
     litellm.completion(
         model="anthropic/kimi-k2", messages=messages, tools=[_BASH_TOOL], api_base=api_base, api_key="sk-test"
