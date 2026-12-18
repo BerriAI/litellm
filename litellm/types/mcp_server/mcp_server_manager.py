@@ -209,6 +209,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )

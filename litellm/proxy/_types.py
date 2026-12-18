@@ -23,6 +23,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     ValidatorFunctionWrapHandler,
     WrapValidator,
     field_validator,
@@ -322,6 +323,8 @@ class LiteLLMRoutes(enum.Enum):
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs/{fine_tuning_job_id}",
+        "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         # models
@@ -2247,6 +2250,14 @@ class BlockModelRequest(LiteLLMPydanticObjectBase):
 CALLBACK_VAR_NAMES: Final = frozenset({*StandardCallbackDynamicParams.__annotations__, *OTEL_DESTINATION_VARS})
 
 
+STORED_CALLBACK_ENTRY: Final = "stored_callback_entry"
+"""Validation context key for entries read back from key or team metadata.
+
+A new entry with a null variable is rejected. An entry stored before that check keeps resolving the way it always
+has, so a callback that works today is not dropped at request time.
+"""
+
+
 class AddTeamCallback(LiteLLMPydanticObjectBase):
     callback_name: str
     callback_type: Literal["success", "failure", "success_and_failure"] | None = "success_and_failure"
@@ -2254,13 +2265,16 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_callback_vars(cls, values):
+    def validate_callback_vars(cls, values, info: ValidationInfo):
+        is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if value is None and not is_stored_entry:
+                continue
             callback_vars[key] = str(value)
             validate_no_callback_env_reference(key, callback_vars[key], source="key/team callback metadata")
             if key == "langfuse_environment":
