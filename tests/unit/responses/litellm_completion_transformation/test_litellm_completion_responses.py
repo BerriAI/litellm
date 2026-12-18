@@ -1537,6 +1537,55 @@ class TestFunctionCallTransformation:
 
         assert chunk["function"]["arguments"] == "{}"
 
+    @pytest.mark.parametrize(
+        ("tool_call_item", "expected_arguments"),
+        [
+            ({"type": "function_call", "name": "list_files", "arguments": "", "call_id": "call_1"}, {}),
+            ({"type": "function_call", "name": "list_files", "call_id": "call_1"}, {}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "input": "", "call_id": "call_1"}, {"content": ""}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1"}, {"content": ""}),
+        ],
+    )
+    def test_replayed_tool_call_without_arguments_is_sent_as_valid_json(
+        self, tool_call_item: dict[str, str], expected_arguments: dict[str, str]
+    ):
+        """Strict Chat Completions gateways reject an assistant tool call whose arguments are not JSON."""
+        output_type = "custom_tool_call_output" if tool_call_item["type"] == "custom_tool_call" else "function_call_output"
+        messages = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"type": "message", "role": "user", "content": "List the files"},
+                tool_call_item,
+                {"type": output_type, "call_id": "call_1", "output": "a.txt"},
+            ],
+            responses_api_request={},
+        )
+
+        sent_arguments = [
+            tool_call["function"]["arguments"]
+            for message in messages
+            for tool_call in message_field(message, "tool_calls") or []
+        ]
+        assert [json.loads(arguments) for arguments in sent_arguments] == [expected_arguments]
+
+    def test_cached_tool_call_without_arguments_is_sent_as_valid_json(self):
+        """A tool call the model made with no arguments is replayed from the cache on the next turn."""
+        tool_call_id = "call_cached_without_arguments"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "list_files", "arguments": ""}},
+        )
+
+        try:
+            messages = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "function_call_output", "call_id": tool_call_id, "output": "a.txt"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {}
+
     def test_complete_input_transformation_with_function_calls(self):
         """Test the complete transformation with the exact input from the issue"""
         test_input = [
