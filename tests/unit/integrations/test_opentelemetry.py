@@ -34,7 +34,7 @@ from opentelemetry.sdk._logs.export import (
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader, MetricsData
+from opentelemetry.sdk.metrics.export import DataPointT, HistogramDataPoint, InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
@@ -6723,7 +6723,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         return metric_reader
 
     @staticmethod
-    def _cost_points(reader):
+    def _cost_points(reader: InMemoryMetricReader) -> list[DataPointT]:
         return [
             dp
             for rm in reader.get_metrics_data().resource_metrics
