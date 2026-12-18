@@ -152,19 +152,38 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
-    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
-        return None
+def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
     return called if isinstance(called, str) and called else None
 
 
-def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
-    called: Final = _called_bedrock_url(logging_obj)
-    if configured is None or called is None or _origin(called) == _origin(configured):
-        return configured
-    return _origin(called)
+def _is_under(url: str, base: str | None) -> bool:
+    if base is None:
+        return False
+    called: Final = urlsplit(url)
+    configured: Final = urlsplit(base)
+    prefix: Final = configured.path.rstrip("/")
+    return (called.scheme, called.netloc) == (configured.scheme, configured.netloc) and (
+        called.path == prefix or called.path.startswith((f"{prefix}/", f"{prefix}:"))
+    )
+
+
+def _reported_api_base(
+    model: str, request: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None
+) -> str | None:
+    configured: Final = get_api_base(model=model, optional_params=request)
+    racing: Final = bool(_hidden_params_mapping(request).get("fastest_response"))
+    called: Final = _called_url(logging_obj)
+    match getattr(logging_obj, "custom_llm_provider", None):
+        case "vertex_ai" | "vertex_ai_beta" if cache_hit is True or racing:
+            return configured
+        case "vertex_ai" | "vertex_ai_beta" if called is not None and not _is_under(called, configured):
+            return called
+        case "bedrock" if configured is not None and called is not None and _origin(called) != _origin(configured):
+            return _origin(called)
+        case _:
+            return configured
 
 
 def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
@@ -211,8 +230,7 @@ class ResponseMetadata:
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
-                get_api_base(model=model or "", optional_params=_OPAQUE_REQUEST_KWARGS.validate_python(kwargs)),
-                logging_obj,
+                model or "", _OPAQUE_REQUEST_KWARGS.validate_python(kwargs), logging_obj, cache_hit
             ),
             "model_id": model_id,
             "response_cost": logging_obj.response_cost_calculator(
