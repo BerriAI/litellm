@@ -4617,6 +4617,80 @@ class TestPIIMaskingScenario:
                     "同", "意", "[PERSON]", "", "也", "同", "意", "谢谢", "大家",
                 ],
             ),
+            (
+                ((r"Dana J\. Smith|Marcus A Bell", "[PERSON]"),),
+                (" We met Dana J. Smith", " Marcus A Bell agreed today"),
+                ("We", "met", "Dana", "J", "Smith", "Marcus", "A", "Bell", "agreed", "today"),
+                [" We met [PERSON]", " [PERSON] agreed today"],
+                ["We", "met", "[PERSON]", "", "", "[PERSON]", "", "", "agreed", "today"],
+            ),
+            (
+                (("Suite 5", "[LOCATION]"), ("Dana", "[PERSON]")),
+                (" Send it to Suite 5.", " Dana will sign."),
+                ("Send", "it", "to", "Suite", "5", "Dana", "will", "sign"),
+                [" Send it to [LOCATION]", " [PERSON] will sign"],
+                ["Send", "it", "to", "[LOCATION]", "", "[PERSON]", "will", "sign"],
+            ),
+            (
+                (("Dana Whitfield|Marcus", "REDACTED"),),
+                (" We met Dana Whitfield.", " Marcus, you were late.", " Thank you."),
+                ("We", "met", "Dana", "Whitfield", "Marcus", "you", "were", "late", "Thank", "you"),
+                [" We met REDACTED", " REDACTED, you were late", " Thank you"],
+                ["We", "met", "REDACTED", "", "REDACTED", "you", "were", "late", "Thank", "you"],
+            ),
+            (
+                ((r"Dana Whitfield\. Marcus", "[PERSON][PERSON]"),),
+                (" We met Dana Whitfield.", " Marcus, you were late.", " Thank you."),
+                ("We", "met", "Dana", "Whitfield", "Marcus", "you", "were", "late", "Thank", "you"),
+                [" We met [PERSON]", " [PERSON], you were late", " Thank you"],
+                ["We", "met", "[PERSON]", "", "[PERSON]", "you", "were", "late", "Thank", "you"],
+            ),
+            (
+                (("Dana Whitfield|Marcus", "[PERSON]"), ("Paris", "****")),
+                (" We met Dana Whitfield.", " Paris, Marcus said.", " Thank you."),
+                ("We", "met", "Dana", "Whitfield", "Paris", "Marcus", "said", "Thank", "you"),
+                [" We met [PERSON]", " ****, [PERSON] said", " Thank you"],
+                ["We", "met", "[PERSON]", "", "****", "[PERSON]", "said", "Thank", "you"],
+            ),
+            (
+                (("Dana Whitfield", "[PERSON]"), ("Paris", "[LOCATION]")),
+                (" We met Dana Whitfield.", " Paris, sadly, was rainy."),
+                ("We", "met", "Dana", "Whitfield", "Paris", "sadly", "was", "rainy"),
+                [" We met [PERSON]", " [LOCATION], sadly, was rainy"],
+                ["We", "met", "[PERSON]", "", "[LOCATION]", "sadly", "was", "rainy"],
+            ),
+            (
+                (("田中|山田|ジョン", "[PERSON] [PERSON] [PERSON]"),),
+                ("田中さんに会いました。", "山田さんも来ました。", "ジョンさんは帰りました。"),
+                (
+                    "田", "中", "さ", "ん", "に", "会", "い", "ま", "し", "た。",
+                    "山", "田", "さ", "ん", "も", "来", "ま", "し", "た。",
+                    "ジ", "ョ", "ン", "さ", "ん", "は", "帰", "り", "ま", "し", "た。",
+                ),
+                [
+                    "[PERSON] [PERSON] [PERSON]さんに会いました",
+                    "[PERSON] [PERSON] [PERSON]さんも来ました",
+                    "[PERSON][PERSON][PERSON]さんは帰りました",
+                ],
+                [
+                    "[PERSON] [PERSON] [PERSON]", "", "さ", "ん", "に", "会", "い", "ま", "し", "た",
+                    "[PERSON] [PERSON] [PERSON]", "", "さ", "ん", "も", "来", "ま", "し", "た",
+                    "[PERSON]", "[PERSON]", "[PERSON]", "さ", "ん", "は", "帰", "り", "ま", "し", "た",
+                ],
+            ),
+            (
+                (("ジョン", "[PERSON] **** ****"),),
+                ("ヤマダタロウさんに 会いました。", "ジョンも同意しました。", "ありがとう。"),
+                (
+                    "ヤ", "マ", "ダ", "タ", "ロ", "ウ", "さん", "に", "会", "いました",
+                    "ジ", "ョ", "ン", "も", "同", "意", "しました", "ありがとう",
+                ),
+                ["ヤマダタロウさんに 会いました", "[PERSON]********も同意しました", "ありがとう"],
+                [
+                    "ヤ", "マ", "ダ", "タ", "ロ", "ウ", "さん", "に", "会", "いました",
+                    "[PERSON]", "****", "****", "も", "同", "意", "しました", "ありがとう",
+                ],
+            ),
         ],
     )
     async def test_each_mask_stays_with_its_own_name_when_one_text_returns_without_sentence_stops(

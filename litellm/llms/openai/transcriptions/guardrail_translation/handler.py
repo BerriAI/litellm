@@ -142,10 +142,16 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
     return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
+def _word_masks(word: str) -> tuple[str, ...]:
+    bare: Final = word.rstrip(_WORD_END_MARKS)
+    masks: Final = tuple(_INNERMOST_BRACKETED.findall(bare))
+    if not masks or "".join(masks) != bare:
+        return (word,)
+    return (*masks[:-1], masks[-1] + word[len(bare) :])
+
+
 def _mask_copies(piece: str) -> tuple[str, ...]:
-    words: Final = tuple(piece.split())
-    masks: Final = tuple(_INNERMOST_BRACKETED.findall(words[0])) if len(frozenset(words)) == 1 else ()
-    return masks * len(words) if masks and "".join(masks) == words[0] else words
+    return tuple(chain.from_iterable(_word_masks(word) for word in piece.split()))
 
 
 def _holds_letters(word: str) -> bool:
@@ -154,11 +160,17 @@ def _holds_letters(word: str) -> bool:
 
 def _opens_name(words: tuple[str, ...], index: int) -> bool:
     previous: Final = words[index - 1] if index else ""
-    return not _holds_letters(previous) or previous.endswith(tuple(_WORD_END_MARKS))
+    initial: Final = len(previous) == 2 and previous[0].isupper()
+    return not _holds_letters(previous) or (previous.endswith(tuple(_WORD_END_MARKS)) and not initial)
+
+
+def _is_mask(copy: str) -> bool:
+    bare: Final = copy.rstrip(_WORD_END_MARKS)
+    return _INNERMOST_BRACKETED.fullmatch(bare) is not None or not _holds_letters(bare)
 
 
 def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int, ...]:
-    if len(frozenset(copies)) != 1 and not all(_INNERMOST_BRACKETED.fullmatch(copy) for copy in copies):
+    if len(frozenset(copy.rstrip(_WORD_END_MARKS) for copy in copies)) != 1 and not all(map(_is_mask, copies)):
         return ()
     named: Final = tuple(index for index, word in enumerate(words) if _holds_letters(word))
     names: Final = tuple(index for index in named if _opens_name(words, index))
@@ -172,7 +184,8 @@ def _spread_owners(copies: tuple[str, ...], words: tuple[str, ...]) -> tuple[int
 def _spread_masks(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     joined: Final = _joined(guardrailed)
     copies: Final = _mask_copies(joined)
-    owners: Final = _spread_owners(copies, originals) or (0,)
+    first_named: Final = next((index for index, original in enumerate(originals) if _holds_letters(original)), 0)
+    owners: Final = _spread_owners(copies, originals) or (first_named,)
     if len(owners) == 1:
         return tuple(joined if index == owners[0] else "" for index in range(len(originals)))
     return tuple(copies[owners.index(index)] if index in owners else "" for index in range(len(originals)))
@@ -544,10 +557,13 @@ def _long_anchor(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[int, 
 
 def _strands_a_mark(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> bool:
     return any(
-        len(change) == 1
-        and change in _FULLWIDTH_ENDS
-        and _letters_and_digits((original,))
-        and not _UNSPACED.search(original)
+        (
+            len(change) == 1
+            and change in _FULLWIDTH_ENDS
+            and _letters_and_digits((original,))
+            and not _UNSPACED.search(original)
+        )
+        or (not original.strip(_WORD_END_MARKS) and bool(change.strip(_WORD_END_MARKS)))
         for original, change in zip(originals, guardrailed)
     )
 
