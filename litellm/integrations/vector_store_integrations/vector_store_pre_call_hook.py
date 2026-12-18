@@ -20,6 +20,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import VectorStoreSearchError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks, proxy_load_balanced_callbacks
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -215,14 +216,20 @@ class VectorStorePreCallHook(CustomLogger):
         context_messages: Sequence[AllMessageValues],
     ) -> tuple[AllMessageValues, ...]:
         request_data: Final = _scan_request(model, non_default_params)
+
+        def scans(callback: CustomGuardrail) -> bool:
+            return callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.pre_call)
+
+        scanning: Final = tuple(
+            callback for callback in litellm.callbacks if isinstance(callback, CustomGuardrail) and scans(callback)
+        )
+        if not scanning:
+            return tuple(context_messages)
         guardrails: Final = tuple(
             callback
-            for callback in litellm.callbacks
+            for callback in proxy_load_balanced_callbacks(scanning, scans, GuardrailPicks(), eligible_only=True)
             if isinstance(callback, CustomGuardrail)
-            and callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.pre_call)
         )
-        if not guardrails:
-            return tuple(context_messages)
         scanned: Final = [
             await self._scan_through(guardrails=guardrails, request_data=request_data, messages=(context_message,))
             for context_message in context_messages

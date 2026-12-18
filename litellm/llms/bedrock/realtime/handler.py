@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
+    RealtimeGuardrailPicks,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailVerdict,
     RealtimeToolOutput,
@@ -46,6 +47,7 @@ from litellm.litellm_core_utils.realtime_guardrails import (
     guardrail_voice_prompt_events,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    realtime_session_callbacks,
     rewritten_item,
 )
 from litellm.litellm_core_utils.realtime_streaming import DefaultLoggedRealTimeEventTypes
@@ -531,6 +533,7 @@ class BedrockRealtimeGuardrails:
         self._request_data: Final = request_data
         self._user_api_key_dict: Final = user_api_key_dict
         self._callbacks: Final = callbacks
+        self._guardrail_picks: Final = RealtimeGuardrailPicks()
         self._violation_count = 0
         self._drop_next_response_create = False
         self._failed = False
@@ -544,7 +547,12 @@ class BedrockRealtimeGuardrails:
     ) -> RealtimeGuardrailVerdict | _GuardrailUnavailable:
         try:
             return await realtime_guardrail_verdict(
-                texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks()
+                texts,
+                role,
+                (hook,),
+                self._request_data,
+                self._user_api_key_dict,
+                realtime_session_callbacks(self._callbacks(), self._request_data, (hook,), self._guardrail_picks),
             )
         except Exception as e:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a Bedrock failure
             verbose_proxy_logger.warning("Bedrock Realtime: a guardrail failed, ending the session: %s", e)
