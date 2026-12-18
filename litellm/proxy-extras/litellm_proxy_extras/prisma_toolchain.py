@@ -37,6 +37,8 @@ raised it above the deploy default keeps that larger budget for deploy unless
 the deploy override says otherwise.
 """
 
+import functools
+import importlib
 import importlib.util
 import math
 import os
@@ -46,15 +48,11 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from importlib.machinery import ModuleSpec
 from pathlib import Path
-from typing import IO, Optional, Union
+from typing import IO, Final, Optional, Protocol, Union
 
 from litellm_proxy_extras._logging import logger
-
-try:
-    from prisma import config as prisma_config
-except ImportError:
-    prisma_config = None
 
 PRISMA_COMMAND_TIMEOUT_ENV_VAR = "LITELLM_PRISMA_COMMAND_TIMEOUT"
 PRISMA_BOOTSTRAP_TIMEOUT_ENV_VAR = "LITELLM_PRISMA_BOOTSTRAP_TIMEOUT"
@@ -70,6 +68,17 @@ DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT = 600.0
 
 BOOTSTRAP_ARG = "--version"
 PRISMA_CONSOLE_SCRIPT = "prisma"
+ISOLATED_PRISMA_PACKAGE: Final = "_litellm_isolated_prisma"
+
+
+class PrismaConfig(Protocol):
+    """The Prisma settings that locate the toolchain on disk."""
+
+    @property
+    def binary_cache_dir(self) -> Path: ...
+
+    @property
+    def nodeenv_cache_dir(self) -> Path: ...
 
 
 @dataclass(frozen=True)
@@ -129,11 +138,34 @@ def prisma_migrate_deploy_timeout() -> float:
     return max(DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT, prisma_command_timeout())
 
 
+@functools.cache
+def load_prisma_config() -> PrismaConfig | None:
+    """Prisma's own settings, read without importing the generated client, or None if unavailable.
+
+    Importing anything from ``prisma`` runs its ``__init__``, which loads the
+    generated types: seconds on Python 3.13 and older, over a minute on 3.14.
+    The config module needs none of them, so it is loaded from the same files
+    under a separate package name whose ``__init__`` never runs.
+    """
+    package: Final = importlib.util.find_spec(PRISMA_CONSOLE_SCRIPT)
+    if package is None or package.submodule_search_locations is None:
+        return None
+    isolated: Final = ModuleSpec(ISOLATED_PRISMA_PACKAGE, None, is_package=True)
+    isolated.submodule_search_locations = list(package.submodule_search_locations)
+    sys.modules[ISOLATED_PRISMA_PACKAGE] = importlib.util.module_from_spec(isolated)
+    try:
+        return importlib.import_module(f"{ISOLATED_PRISMA_PACKAGE}._config").config
+    except (ImportError, AttributeError) as e:
+        logger.warning("Could not load the Prisma config: %s", e)
+        return None
+
+
 def nodeenv_cache_dir() -> Optional[Path]:
     """Where Prisma installs its private Node runtime, or None if unknowable."""
     override = os.getenv(NODEENV_CACHE_DIR_ENV_VAR)
     if override:
         return Path(override).absolute()
+    prisma_config: Final = load_prisma_config()
     if prisma_config is not None:
         try:
             return Path(prisma_config.nodeenv_cache_dir).absolute()
@@ -153,6 +185,7 @@ def prisma_cli_entrypoint() -> Path | None:
     override = os.getenv(BINARY_CACHE_DIR_ENV_VAR)
     if override:
         return Path(override) / PRISMA_CLI_ENTRYPOINT
+    prisma_config: Final = load_prisma_config()
     if prisma_config is None:
         return None
     try:
