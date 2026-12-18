@@ -1043,9 +1043,13 @@ class Cache:
         Returns:
             str: The final hashed cache key with the redis namespace.
         """
-        dynamic_cache_control: Final[DynamicCacheControl] = kwargs.get("cache", {})
+        dynamic_cache_control: Final[DynamicCacheControl | None] = kwargs.get("cache")
         metadata: Final = kwargs.get("metadata") or {}
-        namespace: Final = dynamic_cache_control.get("namespace") or metadata.get("redis_namespace") or self.namespace
+        namespace: Final = (
+            (dynamic_cache_control.get("namespace") if dynamic_cache_control is not None else None)
+            or metadata.get("redis_namespace")
+            or self.namespace
+        )
         if namespace:
             hash_hex = f"{namespace}:{hash_hex}"
         verbose_logger.debug("Final hashed key: %s", hash_hex)

@@ -59,6 +59,33 @@ _CACHING_TEST_MESSAGES: Final = [{"role": "user", "content": "who is ishaan 5222
 messages = [{"role": "user", "content": "who is ishaan 5222"}]
 
 
+def test_null_cache_controls_retain_the_default_namespace() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, namespace="default")
+    request: Final = {"model": "cache-repro", "input": "hello"}
+    default_key: Final = cache.get_cache_key(**request)
+
+    assert cache.get_cache_key(**request, cache=None) == default_key
+    assert cache.get_cache_key(**request, cache={}) == default_key
+    assert cache.get_cache_key(**request, cache={"namespace": "request"}) != default_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_async", [False, True], ids=["completion", "acompletion"])
+async def test_completion_reads_the_cache_with_null_controls(monkeypatch: pytest.MonkeyPatch, call_async: bool) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, namespace="default"))
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}
+
+    if call_async:
+        first = await acompletion(**request, mock_response="cached")
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        repeat = await acompletion(**request, mock_response="uncached", cache=None)
+    else:
+        first = completion(**request, mock_response="cached")
+        repeat = completion(**request, mock_response="uncached", cache=None)
+
+    assert repeat.id == first.id
+
+
 @pytest.fixture
 def preserve_litellm_set_verbose(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "set_verbose", litellm.set_verbose)
