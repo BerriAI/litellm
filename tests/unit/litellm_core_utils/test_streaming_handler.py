@@ -13016,6 +13016,75 @@ def test_openai_stream_treats_the_text_free_logprobs_of_every_packed_choice_alik
     assert entry_counts[0] == entry_counts[1], emitted
 
 
+def test_openai_stream_relays_token_ids_held_behind_choice_0s_finish_when_their_choice_comes_packed_second(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [
+                        {
+                            "index": index,
+                            "delta": {"content": f"t{index}"},
+                            "finish_reason": None,
+                            "token_ids": [100 + index],
+                        }
+                    ]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {"content": "f0"}, "finish_reason": "stop", "token_ids": [103]}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": None, "token_ids": [105, 106]}]),
+            _openai_chat_chunk(
+                [
+                    {"index": 2, "delta": {}, "finish_reason": None, "token_ids": [110]},
+                    {"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [107]},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 2, "delta": {}, "finish_reason": "length"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert list(
+        chain.from_iterable(choice.model_dump().get("token_ids") or [] for choice in choices if choice.index == 1)
+    ) == [101, 105, 106, 107], emitted
+
+
+def test_openai_stream_sends_no_empty_choice_for_packed_token_ids_under_post_call_rules(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12]},
+                    {"index": 1, "delta": {}, "finish_reason": None, "token_ids": [21]},
+                ]
+            ),
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": "x"}, "finish_reason": "stop"}])
+                for index in (0, 1)
+            ),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert [
+        choice.index
+        for choice in choices
+        if not choice.delta.content and choice.delta.role is None and choice.finish_reason is None
+    ] == [], emitted
+
+
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
     logging_obj: Logging,
 ) -> None:
