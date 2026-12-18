@@ -557,6 +557,15 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     def _strips_thinking_blocks(self) -> bool:
         return True
 
+    def _should_preserve_thinking_blocks_for_endpoint(
+        self,
+        custom_llm_provider: str | None,
+        api_base: str | None,
+    ) -> bool:
+        return not self._strips_thinking_blocks() or self._should_preserve_cache_control_for_endpoint(
+            custom_llm_provider, api_base
+        )
+
     @staticmethod
     def _without_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
         if "thinking_blocks" not in message:
@@ -571,12 +580,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
-        cleaned_messages: Final = (
-            [self._without_thinking_blocks(message) for message in filled_messages]
-            if self._strips_thinking_blocks()
-            else filled_messages
-        )
-        hoisted_messages: Final = hoist_images_from_tool_messages(cleaned_messages)
+        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
@@ -617,7 +621,19 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         list[AllMessageValues]  # mutable-ok: mirrors override contract
         | Coroutine[object, object, list[AllMessageValues]]
     ):
-        return self._transform_messages(messages, model, is_async)
+        if is_async:
+            async_transformed: Final = self._transform_messages(messages, model, is_async=True)
+            if not self._strips_thinking_blocks():
+                return async_transformed
+
+            async def _strip_async() -> list[AllMessageValues]:  # mutable-ok: mirrors transform_messages contract
+                return [self._without_thinking_blocks(message) for message in await async_transformed]
+
+            return _strip_async()
+        sync_transformed: Final = self._transform_messages(messages, model, is_async=False)
+        if not self._strips_thinking_blocks():
+            return sync_transformed
+        return [self._without_thinking_blocks(message) for message in sync_transformed]
 
     def remove_cache_control_flag_from_messages_and_tools(
         self,
@@ -848,19 +864,27 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        raw_transformed_messages: Final = self._transform_messages(
+            messages=list(
+                self._prompt_cache_breakpoints_as_cache_control(
+                    model,
+                    self._prompt_cache_ordered_messages(messages, request_litellm_params),
+                    request_params,
+                    request_litellm_params,
+                )
+            ),
+            model=model,
+        )
+        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        cleaned_messages: Final = (
+            raw_transformed_messages
+            if self._should_preserve_thinking_blocks_for_endpoint(custom_llm_provider, api_base)
+            else [self._without_thinking_blocks(message) for message in raw_transformed_messages]
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
-            messages=self._transform_messages(
-                messages=list(
-                    self._prompt_cache_breakpoints_as_cache_control(
-                        model,
-                        self._prompt_cache_ordered_messages(messages, request_litellm_params),
-                        request_params,
-                        request_litellm_params,
-                    )
-                ),
-                model=model,
-            ),
+            messages=cleaned_messages,
             tools=optional_params.get("tools", []),
             prompt_cache_options=_prompt_cache_options(request_params),
             litellm_params=request_litellm_params,
