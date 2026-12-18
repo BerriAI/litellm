@@ -5150,6 +5150,7 @@ class MCPServerManager:
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
                         for_list_tools=True,
+                        server_guardrails=server.guardrails or (),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)

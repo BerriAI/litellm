@@ -57,7 +57,7 @@ def _decode_unverified(token: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _make_signer(**kwargs: Any):
+def _make_signer(*, default_on: bool = True, **kwargs: Any):
     # Reset singleton before each signer creation to avoid cross-test pollution
     import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as mod
 
@@ -70,7 +70,7 @@ def _make_signer(**kwargs: Any):
     return MCPJWTSigner(
         guardrail_name="test-jwt-signer",
         event_hook="pre_mcp_call",
-        default_on=True,
+        default_on=default_on,
         **kwargs,
     )
 
@@ -1357,6 +1357,47 @@ async def test_inject_mcp_jwt_signs_for_list_tools_path():
     decoded = _decode_unverified(token)
     scopes = set(decoded["scope"].split())
     assert scopes == {"mcp:tools/list"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_on", "key_metadata", "team_metadata", "server_guardrails", "signed"),
+    [
+        pytest.param(False, {}, {}, (), False, id="off-by-default-and-unattached"),
+        pytest.param(False, {"guardrails": ["test-jwt-signer"]}, {}, (), True, id="attached-to-key"),
+        pytest.param(False, {}, {"guardrails": ["test-jwt-signer"]}, (), True, id="attached-to-team"),
+        pytest.param(False, {}, {}, ("test-jwt-signer",), True, id="attached-to-mcp-server"),
+        pytest.param(False, {"guardrails": ["other-guardrail"]}, {}, ("other-guardrail",), False, id="other-attached"),
+        pytest.param(True, {}, {}, (), True, id="on-by-default"),
+        pytest.param(True, {"disable_global_guardrails": True}, {}, (), False, id="key-disables-global-guardrails"),
+        pytest.param(True, {}, {"opted_out_global_guardrails": ["test-jwt-signer"]}, (), False, id="team-opted-out"),
+    ],
+)
+async def test_inject_mcp_jwt_signs_tools_list_only_where_the_signer_is_enabled(
+    default_on: bool,
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    server_guardrails: tuple[str, ...],
+    signed: bool,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
+        inject_mcp_jwt_headers_for_upstream,
+    )
+
+    _make_signer(default_on=default_on)
+
+    headers: Final = await inject_mcp_jwt_headers_for_upstream(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key", user_id="alice", metadata=key_metadata, team_metadata=team_metadata
+        ),
+        extra_headers={"X-Trace": "1"},
+        for_list_tools=True,
+        server_guardrails=server_guardrails,
+    )
+
+    assert ("Authorization" in headers) is signed, headers.keys()
+    assert headers["X-Trace"] == "1"
 
 
 @pytest.mark.asyncio

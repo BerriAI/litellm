@@ -8726,6 +8726,45 @@ class TestMCPServerManager:
         assert listed is not None and listed.description == "listed catalog"
 
     @pytest.mark.parametrize(
+        ("default_on", "server_guardrails", "signed"),
+        [
+            pytest.param(False, None, False, id="off-by-default-and-unattached"),
+            pytest.param(False, ("mcp-jwt-signer",), True, id="attached-to-mcp-server"),
+            pytest.param(True, None, True, id="on-by-default"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_tools_list_carries_the_signer_jwt_only_where_the_signer_is_enabled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        default_on: bool,
+        server_guardrails: tuple[str, ...] | None,
+        signed: bool,
+    ) -> None:
+        from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+
+        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
+        manager = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(return_value=_listing_client())
+        manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
+        server = MCPServer(
+            server_id="docs",
+            name="docs",
+            transport=MCPTransport.http,
+            url="http://docs",
+            auth_type=MCPAuth.none,
+            guardrails=server_guardrails,
+        )
+
+        await manager._get_tools_from_server(
+            server=server, user_api_key_auth=UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+        )
+
+        upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
+        assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
+
+    @pytest.mark.parametrize(
         ("signer", "static_headers"),
         [
             pytest.param(MagicMock(), None, id="signer"),
@@ -17962,6 +18001,9 @@ async def test_tools_list_signed_by_the_gateway_jwt_signer_is_fetched_every_time
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
 
     class _Signer:
+        def should_run_guardrail(self, data: object, event_type: object) -> bool:
+            return True
+
         async def async_pre_call_hook(
             self, user_api_key_dict: UserAPIKeyAuth | None, cache: object, data: object, call_type: str
         ) -> Mapping[str, object]:
@@ -18026,6 +18068,9 @@ async def test_tools_list_keeps_the_server_key_in_authorization_when_the_jwt_sig
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
 
     class _Signer:
+        def should_run_guardrail(self, data: object, event_type: object) -> bool:
+            return True
+
         async def async_pre_call_hook(
             self, user_api_key_dict: UserAPIKeyAuth | None, cache: object, data: object, call_type: str
         ) -> Mapping[str, object]:
