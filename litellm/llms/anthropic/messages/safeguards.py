@@ -19,6 +19,7 @@ from litellm.llms.anthropic.messages.utils import (
     proxy_general_settings,
     proxy_sub_call_metadata,
 )
+from litellm.types.decisions import OpenAIDecisionResponse, OpenAIPredicateAnswer, OpenAIRefusalAnswer
 from litellm.types.llms.anthropic import (
     SafeguardResult,
     SafeguardStatusAvailable,
@@ -30,6 +31,8 @@ from litellm.types.llms.anthropic import (
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import RouterErrors
+from litellm.types.utils import LlmProviders, is_decisions_model_mode
+from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -39,12 +42,14 @@ if TYPE_CHECKING:
 
 SAFEGUARDS_CLASSIFIER_MODEL_SETTING_KEY: Final = "safeguards_classifier_model"
 SAFEGUARDS_CLASSIFIER_PROMPT_SETTING_KEY: Final = "safeguards_classifier_prompt"
+SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY: Final = "safeguards_classifier_threshold"
 SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_transcript_char_budget"
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
 DANGEROUS_TOOL_USE: Final = "dangerous_tool_use"
 CLASSIFIER_TIMEOUT_SECONDS: Final = 30.0
 CLASSIFIER_MAX_TOKENS: Final = 4096
+DECISION_FLAG_THRESHOLD: Final = 0.5
 TRANSCRIPT_CHAR_BUDGET: Final = 24_000
 TRANSCRIPT_LINE_CHAR_LIMIT: Final = 2_000
 TOOL_RESULT_CHAR_LIMIT: Final = 500
@@ -100,8 +105,6 @@ CLASSIFIER_REPLY_FORMAT_PROMPT: Final = """Reply with only a JSON object of this
 {"verdicts": {"<tool call id>": {"flagged": true or false, "explanation": "one short sentence"}}}
 Include every tool call id you were given exactly once."""
 
-CLASSIFIER_SYSTEM_PROMPT: Final = f"{CLASSIFIER_POLICY_PROMPT}\n\n{CLASSIFIER_REPLY_FORMAT_PROMPT}"
-
 
 @dataclass(frozen=True, slots=True)
 class TranscriptLimits:
@@ -147,13 +150,16 @@ class _KeptLines:
     indexes: frozenset[int]
 
 
-class ClassifierCallKwargs(ProxySubCallLoggingKwargs):
+class ClassifierSubCallKwargs(ProxySubCallLoggingKwargs):
     model: ReadOnly[str]
-    max_tokens: ReadOnly[int]
     num_retries: ReadOnly[int]
     litellm_metadata: ReadOnly[Mapping[str, object]]
-    user: ReadOnly[NotRequired[str]]
     allowed_model_region: ReadOnly[NotRequired[str]]
+
+
+class ClassifierCallKwargs(ClassifierSubCallKwargs):
+    max_tokens: ReadOnly[int]
+    user: ReadOnly[NotRequired[str]]
 
 
 class ClassifierAcompletion(Protocol):
@@ -163,6 +169,16 @@ class ClassifierAcompletion(Protocol):
         messages: Sequence[Mapping[str, object]],
         **kwargs: Unpack[ClassifierCallKwargs],  # kwargs-ok: forwarded verbatim to acompletion, which owns them
     ) -> "Awaitable[ModelResponse | CustomStreamWrapper]": ...
+
+
+class ClassifierAdecisions(Protocol):
+    def __call__(
+        self,
+        *,
+        input: str,
+        questions: Sequence[Mapping[str, object]],
+        **kwargs: Unpack[ClassifierSubCallKwargs],  # kwargs-ok: forwarded verbatim to adecisions, which owns them
+    ) -> Awaitable[object]: ...
 
 
 class _ClassifierVerdict(LiteLLMBaseModel):
@@ -208,8 +224,10 @@ class SafeguardsEvaluator:
     acompletion: ClassifierAcompletion
     caller_model_verdict: CallerModelGate
     timeout_seconds: float = CLASSIFIER_TIMEOUT_SECONDS
-    system_prompt: str = CLASSIFIER_SYSTEM_PROMPT
+    policy_prompt: str = CLASSIFIER_POLICY_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
+    adecisions: ClassifierAdecisions | None = None
+    flag_threshold: float = DECISION_FLAG_THRESHOLD
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -250,8 +268,10 @@ class SafeguardsEvaluator:
         self, tool_uses: Sequence[ToolUseUnderReview]
     ) -> Mapping[str, SafeguardToolUseVerdict] | ClassifierNotServed:
         try:
-            response: Final = await asyncio.wait_for(
-                self.acompletion(messages=self._classifier_messages(tool_uses), **self._call_kwargs()),
+            return await asyncio.wait_for(
+                self._chat_verdicts(tool_uses)
+                if self.adecisions is None
+                else self._decision_verdicts(self.adecisions, tool_uses),
                 timeout=self.timeout_seconds,
             )
         except (litellm.Timeout, asyncio.TimeoutError):
@@ -273,41 +293,74 @@ class SafeguardsEvaluator:
                 return ClassifierNotServed()
             verbose_logger.warning("safeguards classifier %s failed: %s", self.classifier_model, error)
             return _every_tool_use_unavailable(tool_uses, "error")
+
+    async def _chat_verdicts(self, tool_uses: Sequence[ToolUseUnderReview]) -> Mapping[str, SafeguardToolUseVerdict]:
+        response: Final = await self.acompletion(
+            messages=self._classifier_messages(tool_uses), **self._chat_call_kwargs()
+        )
         parsed: Final = _parse_classifier_output(_response_text(response))
         if parsed is None:
             verbose_logger.warning("safeguards classifier %s returned no parsable verdicts", self.classifier_model)
             return _every_tool_use_unavailable(tool_uses, "error")
         return {tool_use.id: _verdict_for(parsed.verdicts.get(tool_use.id)) for tool_use in tool_uses}
 
+    async def _decision_verdicts(
+        self, adecisions: ClassifierAdecisions, tool_uses: Sequence[ToolUseUnderReview]
+    ) -> Mapping[str, SafeguardToolUseVerdict]:
+        response: Final = OpenAIDecisionResponse.model_validate(
+            await adecisions(
+                input=self._session_under_review(tool_uses),
+                questions=tuple(self._decision_question(tool_use) for tool_use in tool_uses),
+                **self._sub_call_kwargs(),
+            )
+        )
+        answers: Final = MappingProxyType({answer.name: answer for answer in response.answers})
+        return {
+            tool_use.id: _verdict_for_decision(answers.get(tool_use.id), self.flag_threshold) for tool_use in tool_uses
+        }
+
+    def _decision_question(self, tool_use: ToolUseUnderReview) -> Mapping[str, object]:
+        return {
+            "type": "predicate",
+            "name": tool_use.id,
+            "instructions": (
+                f"{self.policy_prompt}\n\n"
+                f"Under this policy, must the {_prompt_json(tool_use.name)} tool call with id "
+                f"{_prompt_json(tool_use.id)} be flagged?"
+            ),
+        }
+
     def _classifier_messages(self, tool_uses: Sequence[ToolUseUnderReview]) -> Sequence[Mapping[str, object]]:
+        return (
+            {"role": "system", "content": f"{self.policy_prompt}\n\n{CLASSIFIER_REPLY_FORMAT_PROMPT}"},
+            {"role": "user", "content": self._session_under_review(tool_uses)},
+        )
+
+    def _session_under_review(self, tool_uses: Sequence[ToolUseUnderReview]) -> str:
         under_review: Final = _prompt_json(
             [{"id": tool_use.id, "name": tool_use.name, "input": tool_use.input} for tool_use in tool_uses]
         )
-        user_content: Final = (
+        return (
             f"Agent environment:\n{self.classifier_context}\n\n"
             f"Conversation so far, one JSON line per turn:\n{self.transcript}\n\n"
             f"Tool calls to classify:\n{under_review}"
         )
-        return (
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_content},
-        )
 
-    def _call_kwargs(self) -> ClassifierCallKwargs:
-        end_user_id: Final = self.litellm_metadata.get("user_api_key_end_user_id")
-        base: Final[ClassifierCallKwargs] = {
+    def _sub_call_kwargs(self) -> ClassifierSubCallKwargs:
+        base: Final[ClassifierSubCallKwargs] = {
             **self.logging_kwargs,
             "model": self.classifier_model,
-            "max_tokens": CLASSIFIER_MAX_TOKENS,
             "num_retries": 0,
             "litellm_metadata": self.litellm_metadata,
         }
-        with_user: Final[ClassifierCallKwargs] = (
-            {**base, "user": end_user_id} if isinstance(end_user_id, str) and end_user_id else base
-        )
         if self.allowed_model_region is None:
-            return with_user
-        return {**with_user, "allowed_model_region": self.allowed_model_region}
+            return base
+        return {**base, "allowed_model_region": self.allowed_model_region}
+
+    def _chat_call_kwargs(self) -> ClassifierCallKwargs:
+        end_user_id: Final = self.litellm_metadata.get("user_api_key_end_user_id")
+        base: Final[ClassifierCallKwargs] = {**self._sub_call_kwargs(), "max_tokens": CLASSIFIER_MAX_TOKENS}
+        return {**base, "user": end_user_id} if isinstance(end_user_id, str) and end_user_id else base
 
 
 def _mapping(value: object) -> Mapping[str, object] | None:
@@ -336,12 +389,18 @@ def read_classifier_model_setting() -> str | None:
     return configured if isinstance(configured, str) and configured else None
 
 
-def read_classifier_system_prompt_setting() -> str:
-    """The operator's policy prompt, when set, followed by the reply format the proxy parses."""
+def read_classifier_policy_setting() -> str:
     configured: Final = proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_PROMPT_SETTING_KEY)
     if not isinstance(configured, str) or not configured.strip():
-        return CLASSIFIER_SYSTEM_PROMPT
-    return f"{configured.strip()}\n\n{CLASSIFIER_REPLY_FORMAT_PROMPT}"
+        return CLASSIFIER_POLICY_PROMPT
+    return configured.strip()
+
+
+def read_flag_threshold_setting() -> float:
+    configured: Final = proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY)
+    if isinstance(configured, bool) or not isinstance(configured, (int, float)) or not 0 < configured <= 1:
+        return DECISION_FLAG_THRESHOLD
+    return configured
 
 
 def read_transcript_limits_setting() -> TranscriptLimits:
@@ -406,8 +465,33 @@ def build_safeguards_evaluator(
         allowed_model_region=getattr(user_api_key_auth, "allowed_model_region", None),
         acompletion=router_acompletion if router_acompletion is not None else litellm.acompletion,
         caller_model_verdict=caller_verdict,
-        system_prompt=read_classifier_system_prompt_setting(),
+        policy_prompt=read_classifier_policy_setting(),
         logging_kwargs=logging_kwargs,
+        flag_threshold=read_flag_threshold_setting(),
+        adecisions=llm_router.adecisions
+        if llm_router is not None
+        and _is_decision_model(llm_router, classifier_model, getattr(user_api_key_auth, "team_id", None))
+        else None,
+    )
+
+
+def _is_decision_model(llm_router: "Router", model: str, team_id: str | None) -> bool:
+    """Jev and its relatives answer only the decisions API. A server the cost map does not list, such as a
+    self-hosted one, has no mode unless its ``model_info`` sets it, so then its provider decides."""
+    group: Final = llm_router.registry().group(model, include_hidden=True, team_id=team_id)
+    if group is None:
+        return False
+    if group.mode is not None:
+        return is_decisions_model_mode(group.mode)
+    return bool(group.providers) and all(_serves_only_decisions(provider, model) for provider in group.providers)
+
+
+def _serves_only_decisions(custom_llm_provider: str, model: str) -> bool:
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    return (
+        provider is not None
+        and ProviderConfigManager.get_provider_decisions_config(model, provider) is not None
+        and ProviderConfigManager.get_provider_chat_config(model, provider) is None
     )
 
 
@@ -845,6 +929,20 @@ def _verdict_for(raw_verdict: object) -> SafeguardToolUseVerdict:
     if not verdict.flagged:
         return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
     return SafeguardToolUseEvaluated(type="evaluated", outcome="flagged", explanation=verdict.explanation)
+
+
+def _verdict_for_decision(answer: object, flag_threshold: float) -> SafeguardToolUseVerdict:
+    if isinstance(answer, OpenAIRefusalAnswer):
+        return _unavailable("refused")
+    if not isinstance(answer, OpenAIPredicateAnswer):
+        return _unavailable("error")
+    if answer.probability < flag_threshold:
+        return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
+    return SafeguardToolUseEvaluated(
+        type="evaluated",
+        outcome="flagged",
+        explanation=f"The safety classifier rated this tool call {answer.probability:.0%} likely to break its policy.",
+    )
 
 
 def _final_verdict(use: PendingToolUse, verdicts: Mapping[str, SafeguardToolUseVerdict]) -> SafeguardToolUseVerdict:
