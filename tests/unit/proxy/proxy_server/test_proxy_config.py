@@ -2713,6 +2713,88 @@ async def test_bucket_config_reload_sends_the_new_key_when_only_the_variable_a_c
 
     assert authorizations == ["Bearer luna-vault-key", "Bearer luna-vault-rotated-key"]
 
+
+async def _keys_sent_by_the_file_key_models(router: litellm.Router, respx_mock: respx.MockRouter) -> tuple[str, ...]:
+    upstream: Final = respx_mock.post("https://luna.invalid/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "c1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    calls_before: Final = upstream.call_count
+    for model in ("luna-direct", "luna-vault"):
+        await router.acompletion(model=model, messages=list(_HI))
+    return tuple(call.request.headers["authorization"] for call in upstream.calls[calls_before:])
+
+
+async def _boot_from_the_file_key_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ProxyConfig, litellm.Router]:
+    monkeypatch.setenv("LUNA_FILE_KEY", "luna-file-unset")
+    monkeypatch.delenv("LUNA_FILE_KEY")
+    monkeypatch.setenv("OPENAI_API_KEY", "luna-pod-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    direct_model: Final = _luna_entry(
+        "luna-direct", {"api_key": "os.environ/LUNA_FILE_KEY", "api_base": "https://luna.invalid/v1"}
+    )
+    upload: Final = {
+        **_vault_upload("https://luna.invalid/v1", "os.environ/LUNA_FILE_KEY", direct_model),
+        "environment_variables": {"LUNA_FILE_KEY": "luna-file-key"},
+    }
+    return await _boot_from_bucket(monkeypatch, _FakeBucket(upload))
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_boot_and_an_identical_reload_send_the_key_the_files_environment_variables_set(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch)
+    sent_at_boot: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert sent_at_boot == ("Bearer luna-file-key", "Bearer luna-file-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_at_boot
+    assert _reload_summaries(caplog) == ()
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_boot_and_an_identical_reload_keep_the_files_key_when_a_db_row_sets_the_same_variable(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch)
+    sent_at_boot: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    db_environment: Final = SimpleNamespace(
+        param_name="environment_variables", param_value={"LUNA_FILE_KEY": encrypt_value_helper("luna-db-key")}
+    )
+    db: Final = MagicMock()
+    db.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+    monkeypatch.setattr(
+        proxy_server,
+        "get_config_param",
+        AsyncMock(side_effect=lambda _db, section: db_environment if section == "environment_variables" else None),
+    )
+
+    await sync_db_models()
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert os.environ["LUNA_FILE_KEY"] == "luna-db-key"
+    assert sent_at_boot == ("Bearer luna-file-key", "Bearer luna-file-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_at_boot
+    assert _reload_summaries(caplog) == ()
+
+
 @pytest.mark.asyncio
 async def test_bucket_config_reload_warns_once_about_settings_that_need_a_restart(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

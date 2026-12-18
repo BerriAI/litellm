@@ -6993,7 +6993,7 @@ class ProxyConfig:
             llm_router.apply(ChangeSet(assign={"cache_responses": True}))
             verbose_proxy_logger.debug("Set router.cache_responses=True after initializing cache")
 
-    async def get_config(self, config_file_path: str | None = None) -> dict:
+    async def get_config(self, config_file_path: str | None = None, *, environment_first: bool = False) -> dict:
         """
         Load config file
         Supports reading from:
@@ -7004,6 +7004,7 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
+            environment_first (bool): set the bucket file's environment_variables before resolving os.environ/ refs
         Returns:
             dict: config
 
@@ -7068,6 +7069,8 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
+        if environment_first:
+            self._reload_bucket_environment(self._bucket_config_read)
 
         config = dict(
             keeping_refreshed_redis_passwords(
@@ -7281,7 +7284,10 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
 
-        config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        config: Final[dict] = await self.get_config(
+            config_file_path=config_file_path,
+            environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
+        )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
 
         self._warn_on_misplaced_jwt_keys(config=config)
