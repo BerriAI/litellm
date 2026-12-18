@@ -187,7 +187,8 @@ class GuardrailsAI(CustomGuardrail):
         validate_tool_text: Final = (
             self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
         )
-        updated_text: Final = None if text is None else await self._validated_text(text, data)
+        validated_text: Final = None if text is None else await self._validated_text(text, data)
+        updated_text: Final = None if validated_text == text else validated_text
         validated_tool_texts: Final = await gather_then_raise_first_failure(
             validate_tool_text(field.text, data) for field in tool_fields
         )

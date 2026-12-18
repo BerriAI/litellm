@@ -494,3 +494,25 @@ async def test_guardrails_ai_validates_the_prompt_first_then_tool_outputs_at_onc
     assert exc_info.value.detail["guardrails_ai_response"]["rawLlmOutput"] == "first tool output"
     assert client.peak_in_flight == 2
     assert client.answered == ["summarize it", "second tool output", "first tool output"]
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_process_input_keeps_the_user_message_as_sent_when_validation_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _ValidatingGuardrailsClient({})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    user_message = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Compare this image:"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/first.png"}},
+            {"type": "text", "text": "with this one:"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/second.png"}},
+        ],
+    }
+
+    result = await _guardrails_ai().process_input({"messages": [user_message]}, "acompletion")
+
+    assert result["messages"] == [user_message]
+    assert len(client.llm_outputs) == 1
