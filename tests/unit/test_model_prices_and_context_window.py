@@ -874,6 +874,15 @@ def test_chat_latest_declares_the_one_effort_openai_accepts(prices: dict):
     assert resolve_supported_reasoning_efforts(prices["chat-latest"], deployment_is_mapped=True) == ("medium",)
 
 
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("provider", ("azure", "azure_ai"))
+def test_azure_luna_advertises_decisions(path: Path, provider: str) -> None:
+    """https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions (2026-12-18)."""
+    prices: Final = TypeAdapter(CostMap).validate_json(path.read_bytes())
+    endpoints: Final = prices[f"{provider}/gpt-6-luna"]["supported_endpoints"]
+    assert isinstance(endpoints, list) and "/v1/decisions" in endpoints
+
+
 @pytest.mark.parametrize("key", ["azure/gpt-chat-latest", "azure/chat-latest", "azure/us/gpt-chat-latest"])
 def test_azure_gpt_chat_latest_declares_the_one_effort_azure_accepts(prices: dict, key: str):
     """Azure answers every reasoning_effort on a gpt-chat-latest deployment except medium with

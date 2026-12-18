@@ -4680,7 +4680,8 @@
         "source": "https://azure.microsoft.com/en-us/blog/gpt-6-astra-sol-and-luna-for-production-agents-in-microsoft-foundry/",
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses"
+            "/v1/responses",
+            "/v1/decisions"
         ],
         "supported_modalities": [
             "text",
@@ -6762,7 +6763,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/gpt-4.1-2025-04-14": {
         "deprecation_date": "2027-04-14",
@@ -6806,7 +6807,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
@@ -6850,7 +6851,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/gpt-4.1-mini-2025-04-14": {
         "deprecation_date": "2027-04-14",
@@ -6894,7 +6895,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/gpt-4.1-nano": {
         "deprecation_date": "2027-04-14",
@@ -9925,7 +9926,8 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses"
+            "/v1/responses",
+            "/v1/decisions"
         ],
         "supported_modalities": [
             "text",
@@ -13023,7 +13025,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/us/gpt-4.1-mini-2025-04-14": {
         "deprecation_date": "2027-04-14",
@@ -13067,7 +13069,7 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": false
+        "supports_web_search": true
     },
     "azure/us/gpt-4.1-nano-2025-04-14": {
         "deprecation_date": "2027-04-14",
@@ -139407,5 +139409,23 @@
         "supports_audio_output": true,
         "supports_function_calling": true,
         "supports_video_input": true
+    },
+    "fireworks_ai/accounts/fireworks/models/ultramarine-1-flash": {
+        "cache_read_input_token_cost": 3e-08,
+        "cache_read_input_token_cost_priority": 3.75e-08,
+        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token_priority": 1.875e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "output_cost_per_token_priority": 6.25e-07,
+        "source": "https://docs.fireworks.ai/serverless/pricing.md",
+        "supports_function_calling": false,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": false,
+        "supports_vision": true
     }
 }
