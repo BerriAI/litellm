@@ -1693,10 +1693,32 @@ class ToolOutput:
 _TOOL_OUTPUT_ROLES: Final = frozenset({"tool", "function"})
 
 
+def _joined_text_parts(parts: object) -> str:
+    return "\n".join(text for part in as_object_list(parts) or () if (text := _text_part(part)) is not None)
+
+
+def _tool_output_part_text(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case {"type": "search_result", "content": content}:
+            return _joined_text_parts(content) or None
+        case {"type": "document", "source": {"type": "text", "data": str() as data}}:
+            return data
+        case {"type": "document", "source": {"type": "content", "content": str() as text}}:
+            return text
+        case {"type": "document", "source": {"type": "content", "content": content}}:
+            return _joined_text_parts(content) or None
+        case _:
+            return None
+
+
 def _tool_output_text(content: object) -> str:
     if isinstance(content, str):
         return content
-    return "\n".join(text for part in as_object_list(content) or () if (text := _text_part(part)) is not None)
+    return "\n".join(
+        text for part in as_object_list(content) or () if (text := _tool_output_part_text(part)) is not None
+    )
 
 
 def _tool_output(message_index: int, block_index: int | None, content: object) -> tuple[ToolOutput, ...]:
@@ -1736,18 +1758,24 @@ def current_turn_tool_outputs(messages: Sequence[object]) -> tuple[ToolOutput, .
     )
 
 
+def _part_with_text(part: object, text: str) -> object:
+    if _text_part(part) is None:
+        return {"type": "text", "text": text}
+    return {**(as_str_mapping(part) or {}), "text": text}
+
+
 def _content_with_text(content: object, text: str) -> object:
     parts: Final = as_object_list(content)
     first_text_index: Final = next(
-        (index for index, part in enumerate(parts or ()) if _text_part(part) is not None),
+        (index for index, part in enumerate(parts or ()) if _tool_output_part_text(part) is not None),
         None,
     )
     if parts is None or first_text_index is None:
         return text
     return [
-        {**(as_str_mapping(part) or {}), "text": text} if index == first_text_index else part
+        _part_with_text(part, text) if index == first_text_index else part
         for index, part in enumerate(parts)
-        if index == first_text_index or _text_part(part) is None
+        if index == first_text_index or _tool_output_part_text(part) is None
     ]
 
 

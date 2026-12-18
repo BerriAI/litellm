@@ -13,6 +13,7 @@ from litellm.proxy.guardrails.guardrail_hooks.guardrails_ai.guardrails_ai import
     GuardrailsAI,
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import Choices, Message, ModelResponse
 
 
@@ -379,3 +380,29 @@ async def test_guardrails_ai_process_input_validates_a_tool_only_turn(
 
     assert result["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "ssn [REDACTED]"}
     assert client.llm_outputs == ["ssn 078-05-1120"]
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_only_masks_the_tool_output_in_the_logged_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _ValidatingGuardrailsClient({"ssn 078-05-1120": "ssn [REDACTED]"})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    guardrail = GuardrailsAI(
+        guardrail_name="test_guard",
+        api_base="http://guardrails.test",
+        guard_name="pii_guard",
+        event_hook=GuardrailEventHooks.logging_only,
+    )
+    kwargs = {
+        "messages": [
+            _TOOL_CALL_MESSAGE,
+            {"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"},
+            {"role": "user", "content": "summarize it"},
+        ]
+    }
+
+    logged_kwargs, _ = await guardrail.async_logging_hook(kwargs, None, "acompletion")
+
+    assert logged_kwargs["messages"][1] == {"role": "tool", "tool_call_id": "call_1", "content": "ssn [REDACTED]"}
+    assert client.llm_outputs == ["summarize it", "ssn 078-05-1120"]

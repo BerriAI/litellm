@@ -6971,3 +6971,36 @@ async def test_skip_tool_message_in_guardrail_keeps_tool_outputs_out_of_model_ar
     await _run_request_hook(guardrail, data)
 
     assert _scanned_prompt_texts(guardrail) == ["and then?"]
+
+
+
+def _long_tool_output_turn() -> dict[str, object]:
+    return {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "very long tool output"},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_tool_output_scan_with_a_skipped_filter_fails_by_default():
+    guardrail = _tool_turn_guardrail([_clean_armor_response(), _skipped_armor_response()], GuardrailEventHooks.pre_call)
+
+    with pytest.raises(ModelArmorAPIError, match="skipped a filter"):
+        await _run_request_hook(guardrail, _long_tool_output_turn())
+
+    assert _scanned_prompt_texts(guardrail) == ["and then?", "very long tool output"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_output_scan_with_a_skipped_filter_passes_when_fail_on_error_is_off():
+    guardrail = _tool_turn_guardrail(
+        [_clean_armor_response(), _skipped_armor_response()], GuardrailEventHooks.pre_call, fail_on_error=False
+    )
+    data: Final = _long_tool_output_turn()
+
+    assert await _run_request_hook(guardrail, data) is data
+    assert _scanned_prompt_texts(guardrail) == ["and then?", "very long tool output"]

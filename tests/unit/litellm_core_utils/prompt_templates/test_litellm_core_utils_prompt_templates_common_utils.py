@@ -1677,3 +1677,54 @@ def test_messages_with_tool_output_texts_rewrites_tool_outputs_and_keeps_their_i
         },
     )
     assert messages == original
+
+
+def test_tool_result_search_result_and_text_document_blocks_are_screened_and_masked_in_place() -> None:
+    pdf: Final = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}}
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {
+                            "type": "search_result",
+                            "source": "https://example.com/a",
+                            "title": "A",
+                            "content": [{"type": "text", "text": "search ssn 078-05-1120"}],
+                        },
+                        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "doc"}},
+                        {
+                            "type": "document",
+                            "source": {"type": "content", "content": [{"type": "text", "text": "content doc"}]},
+                        },
+                        {"type": "document", "source": {"type": "content", "content": "string doc"}},
+                        pdf,
+                    ],
+                },
+            ],
+        },
+    ]
+    tool_outputs: Final = current_turn_tool_outputs(messages)
+
+    rewritten: Final = messages_with_tool_output_texts(
+        messages, {tool_output: "search ssn [REDACTED]" for tool_output in tool_outputs}
+    )
+
+    assert tool_outputs == (
+        ToolOutput(message_index=0, block_index=0, text="search ssn 078-05-1120\ndoc\ncontent doc\nstring doc"),
+    )
+    assert rewritten == (
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "text", "text": "search ssn [REDACTED]"}, pdf],
+                },
+            ],
+        },
+    )

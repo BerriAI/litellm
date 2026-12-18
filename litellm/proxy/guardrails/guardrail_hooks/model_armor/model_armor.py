@@ -776,7 +776,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
-    async def _scanned_prompt_text(self, content: str, data: dict[str, object], hook_name: str) -> str | None:
+    async def _scanned_prompt_text(
+        self, content: str, data: dict[str, object], hook_name: str, *, skipped_filter_fails: bool
+    ) -> str | None:
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
         )
@@ -800,6 +802,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     status_code=400,
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
+            incomplete: Final = self._incomplete_scan_error(
+                armor_response, skipped_filter_fails=skipped_filter_fails, owes_a_rewrite=False
+            )
+            if incomplete is not None:
+                raise incomplete
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
             return None
@@ -824,12 +831,17 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
         content: Final = get_last_user_message(list(messages))
-        sanitized_content: Final = await self._scanned_prompt_text(content, data, hook_name) if content else None
+        sanitized_content: Final = (
+            await self._scanned_prompt_text(content, data, hook_name, skipped_filter_fails=False) if content else None
+        )
         tool_outputs: Final = (
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_outputs(messages)
         )
         sanitized_tool_texts: Final = tuple(
-            [await self._scanned_prompt_text(tool_output.text, data, hook_name) for tool_output in tool_outputs]
+            [
+                await self._scanned_prompt_text(tool_output.text, data, hook_name, skipped_filter_fails=True)
+                for tool_output in tool_outputs
+            ]
         )
         tool_output_rewrites: Final = {
             tool_output: text for tool_output, text in zip(tool_outputs, sanitized_tool_texts) if text is not None
