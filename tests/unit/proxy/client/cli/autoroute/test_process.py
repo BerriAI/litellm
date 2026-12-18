@@ -5,6 +5,7 @@ from typing import Optional
 from unittest.mock import patch
 
 import pytest
+from dotenv import dotenv_values, find_dotenv
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
 from litellm.proxy.client.cli.commands.autoroute.process import (
@@ -84,19 +85,98 @@ class TestLaunchProxy:
         assert (proxy_folder / proxy_environment["REQUESTS_CA_BUNDLE"]).read_text() == "caller's bundle"
         assert (proxy_folder / proxy_environment["SSL_CERT_DIR"]).samefile(start_folder / "certs")
 
-    def test_tls_settings_that_name_no_file_in_the_callers_folder_pass_through_unchanged(self, tmp_path, monkeypatch):
+    def test_relative_paths_in_other_settings_point_into_the_callers_folder_even_before_they_exist(
+        self, tmp_path, monkeypatch
+    ):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        (start_folder / "service-account.json").write_text("caller's credentials")
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv("CUSTOM_TIKTOKEN_CACHE_DIR", "./tiktoken-cache")
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "service-account.json")
+        monkeypatch.setenv("VERTEX_CREDENTIALS", "service-account.json")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        cache_folder = proxy_folder / proxy_environment["CUSTOM_TIKTOKEN_CACHE_DIR"]
+        assert os.path.normpath(cache_folder) == os.path.normpath(start_folder / "tiktoken-cache")
+        assert (proxy_folder / proxy_environment["GOOGLE_APPLICATION_CREDENTIALS"]).read_text() == "caller's credentials"
+        assert (proxy_folder / proxy_environment["VERTEX_CREDENTIALS"]).read_text() == "caller's credentials"
+
+    def test_settings_that_are_not_relative_paths_in_the_callers_folder_pass_through_unchanged(
+        self, tmp_path, monkeypatch
+    ):
+        (tmp_path / "DEBUG").write_text("")
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("SSL_VERIFY", "False")
-        monkeypatch.setenv("SSL_CERT_FILE", "")
-        monkeypatch.setenv("SSL_CERTIFICATE", "/etc/ssl/client.pem")
+        unchanged = {
+            "SSL_VERIFY": "False",
+            "SSL_CERT_FILE": "",
+            "SSL_CERTIFICATE": "/etc/ssl/client.pem",
+            "AWS_SHARED_CREDENTIALS_FILE": "~/.aws/credentials",
+            "VERTEX_CREDENTIALS": '{"type": "service_account"}',
+            "UI_LOGO_PATH": "https://example.com/logo.png",
+            "LITELLM_LOG": "DEBUG",
+        }
+        for name, value in unchanged.items():
+            monkeypatch.setenv(name, value)
 
         with patch.object(process_module.subprocess, "Popen") as mock_popen:
             launch_proxy(tmp_path / "config.yaml", 12345, tmp_path / "proxy.log")
 
         proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
-        assert proxy_environment["SSL_VERIFY"] == "False"
-        assert proxy_environment["SSL_CERT_FILE"] == ""
-        assert proxy_environment["SSL_CERTIFICATE"] == "/etc/ssl/client.pem"
+        assert {name: proxy_environment[name] for name in unchanged} == unchanged
+
+    @pytest.mark.parametrize(
+        ("start_folder_parts", "other_dotenv_parts", "home_dotenv_reaches_proxy"),
+        [
+            (("home", "project"), ("unrelated",), True),
+            (("outside", "project"), ("unrelated",), False),
+            (("home", "project"), ("home", "project"), False),
+        ],
+        ids=["start_inside_home", "start_outside_home", "start_below_its_own_dotenv"],
+    )
+    def test_home_dotenv_reaches_the_proxy_only_when_the_callers_folder_would_have_found_it(
+        self, tmp_path, monkeypatch, start_folder_parts, other_dotenv_parts, home_dotenv_reaches_proxy
+    ):
+        home = tmp_path / "home"
+        start_folder = tmp_path.joinpath(*start_folder_parts)
+        other_dotenv_folder = tmp_path.joinpath(*other_dotenv_parts)
+        start_folder.mkdir(parents=True)
+        home.mkdir(exist_ok=True)
+        other_dotenv_folder.mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("FROM_HOME_DOTENV=home\n")
+        (other_dotenv_folder / ".env").write_text("FROM_OTHER_DOTENV=other\n")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(start_folder)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        monkeypatch.chdir(mock_popen.call_args.kwargs["cwd"])
+        proxy_dotenv_settings = dotenv_values(find_dotenv(usecwd=True))
+        assert proxy_dotenv_settings.get("FROM_HOME_DOTENV") == ("home" if home_dotenv_reaches_proxy else None)
+        assert "FROM_OTHER_DOTENV" not in proxy_dotenv_settings
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
+    def test_starting_from_a_deleted_folder_still_launches_the_proxy_with_the_callers_settings(
+        self, tmp_path, monkeypatch
+    ):
+        deleted_folder = tmp_path / "deleted"
+        deleted_folder.mkdir()
+        monkeypatch.chdir(deleted_folder)
+        deleted_folder.rmdir()
+        monkeypatch.setenv("SSL_CERT_FILE", "corp-ca.pem")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        assert mock_popen.call_args.kwargs["cwd"].is_dir()
+        proxy_environment = mock_popen.call_args.kwargs.get("env") or os.environ
+        assert proxy_environment["SSL_CERT_FILE"] == "corp-ca.pem"
 
 
 def _raise_process_lookup(_pid: int) -> int:

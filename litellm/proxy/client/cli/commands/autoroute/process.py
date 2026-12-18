@@ -68,29 +68,111 @@ def is_port_available(port: int) -> bool:
         return True
 
 
-_TLS_PATH_VARIABLES: Final = frozenset(
-    ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CERTIFICATE", "SSL_VERIFY", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+_PATH_SETTINGS: Final = frozenset(
+    (
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSL_CERTIFICATE",
+        "SSL_CERTFILE_PATH",
+        "SSL_KEYFILE_PATH",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "REDIS_SSL_CA_CERTS",
+        "REDIS_SSL_CERTFILE",
+        "REDIS_SSL_KEYFILE",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GCS_PATH_SERVICE_ACCOUNT",
+        "FOCUS_GCS_PATH_SERVICE_ACCOUNT",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "AZURE_CERTIFICATE_PATH",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "HCP_VAULT_CLIENT_CERT",
+        "HCP_VAULT_CLIENT_KEY",
+        "CYBERARK_CLIENT_CERT",
+        "CYBERARK_CLIENT_KEY",
+        "CHATGPT_TOKEN_DIR",
+        "GITHUB_COPILOT_TOKEN_DIR",
+        "XAI_OAUTH_TOKEN_DIR",
+        "CONFIG_FILE_PATH",
+        "LITELLM_UI_PATH",
+        "LITELLM_ASSETS_PATH",
+        "LITELLM_MIGRATION_DIR",
+        "PRISMA_CLI_PATH",
+        "PRISMA_SCHEMA_PATH",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "CUSTOM_TIKTOKEN_CACHE_DIR",
+        "MCP_NPM_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+    )
+)
+_PATH_OR_VALUE_SETTINGS: Final = frozenset(
+    (
+        "SSL_VERIFY",
+        "VERTEX_CREDENTIALS",
+        "VERTEXAI_CREDENTIALS",
+        "DEFAULT_GOOGLE_APPLICATION_CREDENTIALS",
+        "UI_LOGO_PATH",
+        "UI_LOGO_PATH_DARK",
+    )
 )
 
 
-def _anchor_tls_path(start_folder: Path, name: str, value: str) -> str:
-    if name not in _TLS_PATH_VARIABLES or not value or os.path.isabs(value):
+def _anchor_relative_path(start_folder: Path, name: str, value: str) -> str:
+    if not value or value.startswith("~"):
         return value
     candidate: Final = start_folder / value
-    return str(candidate) if candidate.exists() else value
+    if name in _PATH_SETTINGS or (name in _PATH_OR_VALUE_SETTINGS and os.path.exists(candidate)):
+        return str(candidate)
+    return value
 
 
-def _proxy_environment(start_folder: Path) -> Mapping[str, str]:
-    return MappingProxyType({name: _anchor_tls_path(start_folder, name, value) for name, value in os.environ.items()})
+def _start_folder() -> Path | None:
+    try:
+        return Path.cwd()
+    except FileNotFoundError:
+        return None
+
+
+def _search_reaches_home_dotenv(start_folder: Path | None) -> bool:
+    if start_folder is None:
+        return False
+    nearest: Final = next(
+        (folder / ".env" for folder in (start_folder, *start_folder.parents) if os.path.isfile(folder / ".env")), None
+    )
+    return nearest is not None and nearest.resolve() == (Path.home() / ".env").resolve()
+
+
+def _proxy_environment(start_folder: Path | None) -> Mapping[str, str] | None:
+    if start_folder is None:
+        return None
+    return MappingProxyType(
+        {name: _anchor_relative_path(start_folder, name, value) for name, value in os.environ.items()}
+    )
 
 
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
     """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
     ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
-    Relative TLS file paths the caller exported still point at the caller's folder."""
+    An empty ``.env`` there ends the proxy's upward ``.env`` search unless the search from the caller's folder would
+    have reached ``~/.env``, and relative paths in the caller's settings still point into the caller's folder."""
     working_dir: Final = log_path.parent / "proxy" / "workdir"
     working_dir.mkdir(parents=True, exist_ok=True)
-    environment: Final = _proxy_environment(Path.cwd())
+    start_folder: Final = _start_folder()
+    search_stop: Final = working_dir / ".env"
+    if _search_reaches_home_dotenv(start_folder):
+        search_stop.unlink(missing_ok=True)
+    else:
+        search_stop.write_text("")
+    environment: Final = _proxy_environment(start_folder)
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
             [
