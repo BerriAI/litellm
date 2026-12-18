@@ -46,15 +46,15 @@ _EXPECTED_ENDPOINTS: Final = {
 APIMART_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("apimart/")))
 
 
-def _cost_of_one_million_in_and_out_with_400k_cache_hits(model: str) -> float:
+def _cost(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> float:
     return litellm.completion_cost(
         completion_response=ModelResponse(
             model=model,
             usage=Usage(
-                prompt_tokens=1_000_000,
-                completion_tokens=1_000_000,
-                total_tokens=2_000_000,
-                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400_000),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
             ),
         ),
         model=model,
@@ -62,12 +62,23 @@ def _cost_of_one_million_in_and_out_with_400k_cache_hits(model: str) -> float:
     )
 
 
-def _expected_cost(rates: dict[str, float]) -> float:
+def _expected_cost(
+    rates: dict[str, float], prompt_tokens: int, completion_tokens: int, cached_tokens: int, tier: str = ""
+) -> float:
     return (
-        600_000 * rates["input_cost_per_token"]
-        + 400_000 * rates["cache_read_input_token_cost"]
-        + 1_000_000 * rates["output_cost_per_token"]
+        (prompt_tokens - cached_tokens) * rates[f"input_cost_per_token{tier}"]
+        + cached_tokens * rates[f"cache_read_input_token_cost{tier}"]
+        + completion_tokens * rates[f"output_cost_per_token{tier}"]
     )
+
+
+_LONG_CONTEXT_TIERS: Final = {
+    "apimart/gpt-5.4": "_above_272k_tokens",
+    "apimart/gpt-5.5": "_above_272k_tokens",
+    "apimart/gpt-6-sol": "_above_272k_tokens",
+    "apimart/gpt-6.2-sol": "_above_272k_tokens",
+    "apimart/grok-4.7": "_above_200k_tokens",
+}
 
 
 def test_apimart_is_a_registered_provider():
@@ -145,8 +156,15 @@ def test_apimart_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("model", APIMART_MODELS)
 def test_apimart_bills_the_listed_rates(model: str):
-    assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model) == pytest.approx(
-        _expected_cost(litellm.model_cost[model])
+    assert _cost(model, 100_000, 100_000, 40_000) == pytest.approx(
+        _expected_cost(litellm.model_cost[model], 100_000, 100_000, 40_000)
+    )
+
+
+@pytest.mark.parametrize(("model", "tier"), sorted(_LONG_CONTEXT_TIERS.items()))
+def test_apimart_bills_long_prompts_at_the_long_context_rates(model: str, tier: str):
+    assert _cost(model, 400_000, 100_000, 160_000) == pytest.approx(
+        _expected_cost(litellm.model_cost[model], 400_000, 100_000, 160_000, tier=tier)
     )
 
 
