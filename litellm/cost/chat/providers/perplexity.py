@@ -6,7 +6,7 @@ Helper util for handling perplexity-specific cost calculation
 from datetime import datetime
 from typing import Final
 
-from litellm.cost.shared.utils import call_context, prices_for
+from litellm.cost.shared.billed_usage import call_context, prices_for
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info

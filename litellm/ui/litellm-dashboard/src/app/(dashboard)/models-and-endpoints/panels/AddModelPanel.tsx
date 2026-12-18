@@ -73,7 +73,7 @@ export default function AddModelPanel() {
     if (!isValid) {
       return false;
     }
-    await handleAddModelSubmit(
+    return handleAddModelSubmit(
       mountedValues(),
       accessToken,
       {
@@ -84,7 +84,6 @@ export default function AddModelPanel() {
       },
       refresh,
     );
-    return true;
   };
 
   return (

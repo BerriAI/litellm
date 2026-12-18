@@ -108,10 +108,8 @@ def create_genai_metrics(meter: Meter) -> GenAIMetrics:
     )
 
 
-# A metric datapoint's attributes. Values are the strings the recorder builds, except
-# the request model, which is whatever the caller passed and may be absent.
-MetricAttributes: TypeAlias = Mapping[str, "str | None"]
-_LabelSet: TypeAlias = tuple[tuple[str, "str | None"], ...]
+MetricAttributes: TypeAlias = Mapping[str, str]
+_LabelSet: TypeAlias = tuple[tuple[str, str], ...]
 
 ERROR_TYPE_FALLBACK: Final = "_OTHER"
 
@@ -415,7 +413,9 @@ class GenAIMetricRecorder:
         only narrow it. An operator who names an excluded attribute in an include
         list gets nothing for it rather than reintroducing an unbounded label.
         """
-        return {k: v for k, v in self._common_attributes(kwargs).items() if k in METRIC_ATTRIBUTE_CEILING}
+        return {
+            k: v for k, v in self._common_attributes(kwargs).items() if k in METRIC_ATTRIBUTE_CEILING and v is not None
+        }
 
     def _ensure_filter(self) -> None:
         if self._filter_resolved:

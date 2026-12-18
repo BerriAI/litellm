@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,7 +41,8 @@ const ARTIFACT = {
   can_edit: false,
   allow_public_links: false,
   allow_sharing_with_everyone: false,
-  html: PAGE,
+  source: { format: "html", content: PAGE },
+  content_hash: "b".repeat(64),
 };
 
 let answers: Record<string, { status: number; body: unknown }> = {};
@@ -88,6 +89,167 @@ describe("Artifact viewer page", () => {
     expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("requires the active inner frame and pins the confirmed URL to the first allowed request", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: { ...ARTIFACT, viewer_policy: { allowed_link_domains: ["docs.example.org"], allowed_image_domains: [] } },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const outer = await screen.findByTitle<HTMLIFrameElement>("Artifact: Q4 report");
+    const inner = document.createElement("iframe");
+    outer.contentDocument?.body.append(inner);
+    const activation = { isActive: false };
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+    const send = (source: Window | null, href: string) => {
+      fireEvent(window, new MessageEvent("message", { source, data: { type: "artifact-link", href } }));
+    };
+    const guide = "https://docs.example.org/start";
+    try {
+      send(inner.contentWindow, guide);
+      activation.isActive = true;
+      send(window, guide);
+      send(outer.contentWindow, guide);
+      send(inner.contentWindow, "https://example.org");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      send(inner.contentWindow, guide);
+      send(inner.contentWindow, "https://docs.example.org/changed");
+      expect(await screen.findByRole("link", { name: "Open link" })).toHaveAttribute("href", guide);
+    } finally {
+      Reflect.deleteProperty(navigator, "userActivation");
+    }
+  });
+
+  it.each([true, false])("ignores policy for public artifacts with signedIn=%s", async (signedIn) => {
+    session.signedIn = signedIn;
+    answers[signedIn ? "/artifact/art-1" : "/public/artifact"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        visibility: "public",
+        viewer_policy: {
+          allowed_link_domains: ["*"],
+          allowed_image_domains: ["example.org"],
+          allowed_data_origins: ["https://data.example.org"],
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByTitle("Artifact: Q4 report")).toHaveAttribute("srcdoc", artifactFrameDocument(PAGE));
+  });
+
+  it("confirms a permitted Markdown link and isolates the approved image", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        viewer_policy: { allowed_link_domains: ["docs.example.org"], allowed_image_domains: ["*.images.example.org"] },
+        source: {
+          format: "markdown",
+          content:
+            "[Guide](https://docs.example.org/start) [Blocked](https://example.org) ![Chart](https://cdn.images.example.org/chart.png) ![Other](https://example.org/a.png)",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const chart = await screen.findByTitle("Chart");
+    expect(chart).toHaveAttribute("sandbox", "");
+    expect(chart).toHaveAttribute("srcdoc", expect.stringContaining("https://cdn.images.example.org/chart.png"));
+    expect(screen.queryByTitle("Other")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Blocked" })).not.toBeInTheDocument();
+    const guide = screen.getByRole("button", { name: "Guide" });
+    await user.click(guide);
+    const target = await screen.findByRole("link", { name: "Open link" });
+    expect(target).toHaveAttribute("href", "https://docs.example.org/start");
+    expect(target).toHaveAttribute("rel", "noopener noreferrer");
+    expect(target).toHaveAttribute("target", "_blank");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("opens a Markdown document with nested sections, distinct duplicate headings, and inert author content", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content:
+            "# Review\n\n## Results\n\n### Timing\n\nFirst sample.\n\n## Results\n\n![Chart](https://example.org/chart.png) [Source](https://example.org) <b>literal</b>",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByRole("heading", { name: "Review" })).toBeVisible();
+    expect(screen.getByText(/<b>literal<\/b>/)).toBeVisible();
+    expect(screen.queryByRole("img", { name: "Chart" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Source" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Outline" }));
+    const results = await screen.findAllByRole("link", { name: "Results" });
+    expect(results.map((link) => link.getAttribute("href"))).toEqual(["#section-results", "#section-results-1"]);
+    expect(screen.getByRole("link", { name: "Timing" })).toHaveAttribute("href", "#section-timing");
+  });
+
+  it("resolves links to the document title and headings inside quotes and lists", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content: [
+            "# Report",
+            "> ## Findings",
+            "- ### Findings",
+            "[Top](#report) [Quote](#findings) [List](#findings-1)",
+          ].join("\n\n"),
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const title = await screen.findByRole("heading", { name: "Report" });
+    const [quote, list] = screen.getAllByRole("heading", { name: "Findings" });
+    for (const [label, target] of [
+      ["Top", title],
+      ["Quote", quote],
+      ["List", list],
+    ] as const) {
+      expect(target.id).not.toBe("");
+      expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", `#${target.id}`);
+    }
+    expect(screen.queryByRole("button", { name: "Outline" })).not.toBeInTheDocument();
+  });
+
+  it("links a footnote to its definition and back to each reference", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content: "First[^note] then again[^note].\n\n[^note]: Supporting evidence.",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const citations = await screen.findAllByRole("link", { name: "1" });
+    const definition = screen.getByRole("listitem");
+    const backLinks = screen.getAllByRole("link", { name: /back to reference/i });
+    expect(definition).toHaveTextContent("Supporting evidence.");
+    expect(backLinks).toHaveLength(2);
+    expect(citations).toHaveLength(2);
+    for (const [index, citation] of citations.entries()) {
+      expect(citation).toHaveAccessibleDescription("Footnotes");
+      expect(citation).toHaveAttribute("href", `#${definition.id}`);
+      expect(citation.id).not.toBe("");
+      expect(backLinks[index]).toHaveAttribute("href", `#${citation.id}`);
+    }
   });
 
   it("falls back to the owner's user id in the notice when the owner has no email", async () => {

@@ -106,7 +106,9 @@ where
             Ok(())
         };
         let (abort, registration) = AbortHandle::new_pair();
-        self.abort = Some(abort);
+        if let Some(previous) = self.abort.replace(abort) {
+            previous.abort();
+        }
         let awaitable = run_async_value(py, async move {
             Abortable::new(future, registration)
                 .await

@@ -48,7 +48,7 @@ def iter_client_callback_metadata_dicts(
             yield key, candidate
 
 
-def _is_env_reference(value: object) -> bool:
+def is_callback_env_reference(value: object) -> bool:
     return isinstance(value, str) and "os.environ/" in value
 
 
@@ -69,7 +69,7 @@ def _raise_env_reference_error(param: str, *, source: str) -> None:
 
 
 def validate_no_callback_env_reference(param: str, value: object, *, source: str) -> None:
-    if _is_env_reference(value):
+    if is_callback_env_reference(value):
         _raise_env_reference_error(param, source=source)
 
 
@@ -190,6 +190,8 @@ _request_blocked_callback_params: Final = frozenset(
         "mixpanel_region",
     }
 )
+
+REQUEST_READABLE_CALLBACK_PARAMS: Final = frozenset(_supported_callback_params) - _request_blocked_callback_params
 
 # Request-blocked params that must still reach ``standard_callback_dynamic_params``
 # when the proxy itself stamped them from admin-configured team/key callback

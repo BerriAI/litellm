@@ -1022,7 +1022,7 @@ class MistralConfig(OpenAIGPTConfig):
                                         thinking_texts.append(thinking_block.get("text", ""))
                                 thinking_content = "\n".join(thinking_texts)
                             elif block.get("type") == "text":
-                                text_content = block.get("text", "")
+                                text_content += block.get("text", "")
 
                         # Set the extracted content
                         choice["message"]["content"] = text_content
