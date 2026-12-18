@@ -9023,7 +9023,7 @@ def validate_environment(
             else:
                 missing_keys.append("ANTHROPIC_API_KEY")
         elif custom_llm_provider in ("cohere", "cohere_chat"):
-            if "COHERE_API_KEY" in os.environ:
+            if "COHERE_API_KEY" in os.environ or api_base is not None:
                 keys_in_environment = True
             else:
                 missing_keys.append("COHERE_API_KEY")

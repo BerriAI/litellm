@@ -11287,6 +11287,22 @@ def test_validate_environment_accepts_a_key_set_in_code_for_openai_and_cohere(
 
 
 @pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize("model", ["cohere_chat/command-r", "cohere/command-r"])
+def test_validate_environment_needs_no_cohere_key_for_a_custom_api_base(model: str) -> None:
+    custom_base: Final = validate_environment(model=model, api_base="http://localhost:4000")
+
+    assert custom_base == {"keys_in_environment": True, "missing_keys": []}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
+@pytest.mark.parametrize("model", ["text-completion-openai/gpt-3.5-turbo-instruct", "openai/gpt-4o"])
+def test_validate_environment_still_needs_an_openai_key_for_a_custom_api_base(model: str) -> None:
+    custom_base: Final = validate_environment(model=model, api_base="http://localhost:4000")
+
+    assert custom_base == {"keys_in_environment": False, "missing_keys": ["OPENAI_API_KEY"]}
+
+
+@pytest.mark.usefixtures("no_provider_keys")
 @pytest.mark.parametrize(
     ("model", "setting", "key_name"),
     [
