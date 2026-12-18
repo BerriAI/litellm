@@ -1,4 +1,17 @@
-from typing import Literal
+from typing import Final, Literal
+
+_INPUT_CALL_TYPES: Final = frozenset({"embedding", "aembedding", "moderation", "amoderation"})
+_PROMPT_CALL_TYPES: Final = frozenset(
+    {
+        "text_completion",
+        "atext_completion",
+        "image_generation",
+        "aimage_generation",
+        "transcription",
+        "atranscription",
+        "audio_transcription",
+    }
+)
 
 
 def get_formatted_prompt(
@@ -7,10 +20,16 @@ def get_formatted_prompt(
         "acompletion",
         "completion",
         "embedding",
+        "aembedding",
         "image_generation",
+        "aimage_generation",
+        "transcription",
+        "atranscription",
         "audio_transcription",
         "moderation",
+        "amoderation",
         "text_completion",
+        "atext_completion",
     ],
 ) -> str:
     """
@@ -18,8 +37,18 @@ def get_formatted_prompt(
 
     Returns a string.
     """
+    if call_type in _INPUT_CALL_TYPES or call_type in _PROMPT_CALL_TYPES:
+        field: Final = "input" if call_type in _INPUT_CALL_TYPES else "prompt"
+        if field not in data:
+            return ""
+        value: Final = data[field]
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            return "".join(item for item in value if isinstance(item, str))
+        return ""
     prompt = ""
-    if call_type == "acompletion" or call_type == "completion":
+    if call_type in {"acompletion", "completion"}:
         for message in data["messages"]:
             if message.get("content", None) is not None:
                 content = message.get("content")
@@ -34,17 +63,4 @@ def get_formatted_prompt(
                     if "function" in tool_call:
                         function_arguments = tool_call["function"]["arguments"]
                         prompt += function_arguments
-    elif call_type == "text_completion":
-        prompt = data["prompt"]
-    elif call_type == "embedding" or call_type == "moderation":
-        if isinstance(data["input"], str):
-            prompt = data["input"]
-        elif isinstance(data["input"], list):
-            for m in data["input"]:
-                prompt += m
-    elif call_type == "image_generation":
-        prompt = data["prompt"]
-    elif call_type == "audio_transcription":
-        if "prompt" in data:
-            prompt = data["prompt"]
     return prompt
