@@ -4094,6 +4094,61 @@ def test_no_deployment_setting_outside_aws_and_vertex_reaches_the_upstream_trans
     assert re.findall(rb'form-data; name="([^"]+)"', upstream.calls.last.request.content) == [b"model", b"file"]
 
 
+def test_allowed_openai_params_lets_a_named_deployment_setting_reach_the_upstream_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://vllm.internal/v1/chat/completions").respond(200, json=dict(CHAT_REPLY))
+
+    litellm.completion(
+        model="hosted_vllm/some-chat-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://vllm.internal/v1",
+        api_key="test-key",
+        bucket_name="caller-bucket",
+        valkey_password="deployment-valkey-password",
+        allowed_openai_params=["bucket_name"],
+    )
+
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "some-chat-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "bucket_name": "caller-bucket",
+    }
+
+
+CONVERSE_REPLY: Final = MappingProxyType(
+    {
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "metrics": {"latencyMs": 1},
+    }
+)
+
+
+@pytest.mark.parametrize(("route", "reply"), (("converse", CONVERSE_REPLY), ("invoke", ANTHROPIC_REPLY)))
+def test_bedrock_keeps_workspace_id_out_of_the_body_outside_the_claude_platform_route(
+    route: str, reply: Mapping[str, object], respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4-6/{route}"
+    ).respond(200, json=dict(reply))
+    request: Final = {
+        "model": f"bedrock/{route}/anthropic.claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 32,
+        "aws_access_key_id": "bedrock-test-key",
+        "aws_secret_access_key": "bedrock-test-secret",
+        "aws_region_name": "us-east-1",
+    }
+
+    litellm.completion(**request)
+    plain_body: Final = json.loads(upstream.calls.last.request.content)
+    litellm.completion(**request, workspace_id="deployment-workspace")
+
+    assert json.loads(upstream.calls.last.request.content) == plain_body
+
+
 class TestExtraBodyCannotOverrideModel:
     @pytest.mark.parametrize("custom_llm_provider", ["edenai", "openai", "azure"])
     def test_extra_body_model_is_dropped_for_openai_compatible_providers(self, custom_llm_provider: str) -> None:

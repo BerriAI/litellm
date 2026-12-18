@@ -6512,8 +6512,6 @@ def get_optional_params(
     passed_params: Final = locals().copy()
     passed_params.pop("best_effort")
     passed_params.pop("kwargs")
-    kept_out: Final = deployment_settings_kept_out(custom_llm_provider, DEPLOYMENT_SETTINGS_CHAT_HANDLERS_READ)
-    special_params: Final = {k: v for k, v in kwargs.items() if k not in kept_out}
     # Remove base_model from passed_params so it doesn't interfere with
     # non_default_params / _check_valid_arg — it's a routing hint, not an
     # OpenAI param.
@@ -6527,6 +6525,12 @@ def get_optional_params(
             provider=LlmProviders(custom_llm_provider),
             base_model=base_model,
         )
+    kept_out: Final = deployment_settings_kept_out(
+        custom_llm_provider,
+        deployment_settings_read_by_chat_handler(provider_config)
+        | frozenset(allowed_openai_param_names(allowed_openai_params)),
+    )
+    special_params: Final = {k: v for k, v in kwargs.items() if k not in kept_out}
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
         special_params=special_params,
@@ -7173,20 +7177,20 @@ def _is_deployment_setting(name: str) -> bool:
 DEPLOYMENT_SETTINGS: Final = frozenset(filter(_is_deployment_setting, GenericLiteLLMParams.model_fields))
 
 
-DEPLOYMENT_SETTINGS_CHAT_HANDLERS_READ: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {
-        "bedrock": frozenset({"workspace_id"}),
-        "anthropic_google_cloud": frozenset({"workspace_id"}),
-    }
-)
+def deployment_settings_read_by_chat_handler(provider_config: BaseConfig | None) -> frozenset[str]:
+    from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
+    from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+
+    reads_workspace_id: Final = isinstance(provider_config, (AnthropicGoogleCloudConfig, BedrockClaudePlatformConfig))
+    return frozenset({"workspace_id"}) if reads_workspace_id else frozenset()
 
 
 def deployment_settings_kept_out(
-    custom_llm_provider: str, read_by_handler: Mapping[str, frozenset[str]] = MappingProxyType({})
+    custom_llm_provider: str, passed_through: frozenset[str] = frozenset()
 ) -> frozenset[str]:
     if forwards_every_param(custom_llm_provider):
         return frozenset()
-    return DEPLOYMENT_SETTINGS - read_by_handler.get(custom_llm_provider, frozenset())
+    return DEPLOYMENT_SETTINGS - passed_through
 
 
 def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
