@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { DailyData } from "@/components/UsagePage/types";
@@ -39,6 +39,10 @@ interface UsageBreakdownChartProps {
   compact?: boolean;
   colorByModel?: ReadonlyMap<string, string>;
   dimension?: BreakdownDimension;
+  metric?: UsageMetric;
+  onMetricChange?: (metric: UsageMetric) => void;
+  action?: ReactNode;
+  chartClassName?: string;
 }
 
 export default function UsageBreakdownChart({
@@ -47,9 +51,15 @@ export default function UsageBreakdownChart({
   compact = false,
   colorByModel,
   dimension = "model_groups",
+  metric: controlledMetric,
+  onMetricChange,
+  action,
+  chartClassName,
 }: UsageBreakdownChartProps) {
   const { t, i18n } = useTranslation();
-  const [metric, setMetric] = useState<UsageMetric>("spend");
+  const [localMetric, setLocalMetric] = useState<UsageMetric>("spend");
+  const metric = controlledMetric ?? localMetric;
+  const setMetric = onMetricChange ?? setLocalMetric;
   const state: BreakdownState = { metric, dimension };
   const [granularity, setGranularity] = useState<Granularity>("day");
   const [scale, setScale] = useState<StackedUsageScale>("linear");
@@ -78,7 +88,7 @@ export default function UsageBreakdownChart({
         metric: t(METRIC_NOUN[state.metric]),
       })}
       action={
-        <>
+        <div role="group" aria-label={t("usage.overview.trendControls")} className="flex flex-wrap items-center gap-2">
           <BreakdownControls state={state} onChange={(next) => setMetric(next.metric)} showDimension={false} />
           <Segmented
             label={t("usage.breakdownChart.bucketSize")}
@@ -92,13 +102,14 @@ export default function UsageBreakdownChart({
             options={SCALE_OPTIONS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }))}
             onChange={setScale}
           />
-        </>
+          {action}
+        </div>
       }
       bodyClassName="px-0 pt-4 pb-0"
     >
       <div className="px-2 pb-2">
         {loading ? (
-          <ChartSkeleton className={cn("mx-3 w-auto", compact ? "h-56" : "h-[380px]")} />
+          <ChartSkeleton className={cn("mx-3 w-auto", compact ? "h-56" : "h-[380px]", chartClassName)} />
         ) : (
           <StackedUsageChart
             data={series.data}
@@ -110,7 +121,7 @@ export default function UsageBreakdownChart({
             scale={scale}
             format={format}
             totalFor={(date) => totalsByBucket.get(date)}
-            className={compact ? "h-56" : undefined}
+            className={cn(compact && "h-56", chartClassName)}
           />
         )}
       </div>

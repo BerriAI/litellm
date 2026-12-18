@@ -36,7 +36,6 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
-import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import i18n from "@/i18n/i18n";
 import { toast } from "@/lib/toast";
@@ -162,7 +161,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   const [fetchedTags, setFetchedTags] = useState<FetchedForRange<EntityList[]> | null>(null);
   const { data: agentsResponse } = useAgents();
-  const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
   const controlPlane = useControlPlane();
   const canViewErrors = isAdmin && !controlPlane;
@@ -402,6 +400,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     () => overviewTotals(userSpendData.metadata, gatewayActivity),
     [userSpendData.metadata, gatewayActivity],
   );
+  const openModels = () => void setUrlParams(usageTabPatch("models"));
+  const openKeys = () => void setUrlParams(usageTabPatch("keys"));
+  const openUsers = () => void setUrlParams(usageTabPatch("users"));
+  const openErrors = () => void setUrlParams(usageTabPatch("errors"));
   const providerSpend = useMemo(() => providerSpendRows(userSpendData.results), [userSpendData.results]);
   const {
     data: tagSummary,
@@ -512,13 +514,38 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   return (
     <>
-      <PageHeader ref={pageRef}>
-        <PageHeaderTitle>
-          <BarChart3 />
-          {t("usage.viewSelect.title")}
-        </PageHeaderTitle>
-        <PageHeaderDescription>{t("usage.viewSelect.description")}</PageHeaderDescription>
-        <PageHeaderControls>
+      <div ref={pageRef} className="space-y-5">
+        <PageHeader
+          aside={
+            <>
+              {(usageView === "global" || usageView === "my-usage") && (
+                <>
+                  <AriaUsageTrigger />
+                  <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
+                    <Download />
+                    {t("usage.pageView.exportData")}
+                  </Button>
+                </>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("usage.pageView.copyShareLink")}
+                title={t("usage.pageView.copyShareLink")}
+                onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
+              >
+                <Link2 />
+              </Button>
+            </>
+          }
+        >
+          <PageHeaderTitle>
+            <BarChart3 />
+            {t("usage.viewSelect.title")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>{t("usage.overview.description")}</PageHeaderDescription>
+        </PageHeader>
+        <PageHeaderControls className="mt-0">
           <UsageViewSelect
             title={null}
             value={usageView}
@@ -529,7 +556,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
           />
           {isAdmin && usageView === "global" && (
             <div className="flex items-center gap-2">
-              <div className="w-64">
+              <div className="w-56 max-w-full">
                 <UserDropdown value={urlParams.user} onChange={(user) => void setUrlParams({ user })} />
               </div>
               {urlParams.user && <UserRecordLink userId={urlParams.user} />}
@@ -548,15 +575,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
               className="max-w-full flex-wrap"
             />
           )}
-          <Button
-            variant="outline"
-            onClick={() => void copyToClipboard(window.location.href, t("usage.pageView.linkCopied"))}
-          >
-            <Link2 />
-            {t("usage.pageView.copyShareLink")}
-          </Button>
         </PageHeaderControls>
-      </PageHeader>
+      </div>
       <PageContent>
         {aggregatedFailed && (
           <ErrorState
@@ -660,13 +680,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <AriaUsageTrigger />
-                      <Button variant="outline" size="sm" onClick={() => setIsGlobalExportModalOpen(true)}>
-                        <Download />
-                        {t("usage.pageView.exportData")}
-                      </Button>
-                    </div>
                   </div>
                   <TabsContent value="cost" keepMounted>
                     <UsageOverview
@@ -674,7 +687,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       totals={totals}
                       loading={loading}
                       requestCountsPending={requestCountsPending}
-                      budget={currentUser?.max_budget ?? null}
+                      onOpenModels={openModels}
+                      onOpenKeys={openKeys}
+                      onOpenUsers={openUsers}
+                      onOpenErrors={canViewErrors && effectiveUserId === null ? openErrors : undefined}
                       promptCachingAlert={
                         !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <div

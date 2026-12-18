@@ -42,9 +42,7 @@ const overview = () => within(screen.getByRole("tabpanel", { name: "Overview" })
 
 // The Total Requests stat cell: its label, the count, and the "N ok / N failed" line beneath it.
 const totalRequestsCell = (): HTMLElement => {
-  const cell = overview().getByText("Total Requests").parentElement?.parentElement;
-  expect(cell).toBeTruthy();
-  return cell as HTMLElement;
+  return overview().getByRole("group", { name: "Total Requests" });
 };
 
 const modelActivity = (label: string): ModelActivityData => ({
@@ -866,6 +864,58 @@ describe("UsagePage", () => {
     expect(screen.getByText("Top models")).toBeInTheDocument();
     expect(screen.getByText("Top Virtual Keys")).toBeInTheDocument();
     expect(screen.getByText("Top Users by Spend")).toBeInTheDocument();
+  });
+
+  it("keeps summary metric selection and the usage trend in sync", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    const tokenMetric = await overview().findByRole("button", { name: /^Total Tokens/ });
+    const trendControls = within(overview().getByRole("group", { name: "Usage trend controls" }));
+
+    await user.click(tokenMetric);
+    expect(tokenMetric).toHaveAttribute("aria-pressed", "true");
+    expect(trendControls.getByRole("radio", { name: "Tokens" })).toBeChecked();
+    expect(overview().getByText("Daily tokens by model (top 8, rest grouped as Other)")).toBeInTheDocument();
+
+    await user.click(trendControls.getByRole("radio", { name: "Requests" }));
+    expect(overview().getByRole("button", { name: /^Total Requests/ })).toHaveAttribute("aria-pressed", "true");
+    expect(tokenMetric).toHaveAttribute("aria-pressed", "false");
+    expect(overview().getByText("Daily requests by model (top 8, rest grouped as Other)")).toBeInTheDocument();
+  });
+
+  it("opens failure analytics from the request health summary without losing the selected dates", async () => {
+    const user = userEvent.setup();
+    const updates: UrlUpdateEvent[] = [];
+    renderWithProviders(<UsagePage {...defaultProps} />, {
+      searchParams: "?from=2025-01-01&to=2025-01-02",
+      onUrlUpdate: (event) => updates.push(event),
+    });
+
+    await user.click(await overview().findByRole("button", { name: /Investigate 909 failed requests/ }));
+    expect(await screen.findByTestId("usage-errors-tab")).toBeInTheDocument();
+    await waitFor(() => expect(updates.at(-1)?.queryString).toContain("tab=errors"));
+    expect(updates.at(-1)?.queryString).toContain("from=2025-01-01");
+    expect(updates.at(-1)?.queryString).toContain("to=2025-01-02");
+  });
+
+  it.each(["?user=user-001", "?view=my-usage"])(
+    "does not offer deployment failure analytics in a user scope %s",
+    async (searchParams) => {
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams });
+      await waitFor(() => expect(totalRequestsCell()).toHaveTextContent("50 failed"));
+      expect(overview().queryByRole("button", { name: /Investigate .* failed requests/ })).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["View all models", "Model Activity"],
+    ["View all virtual keys", "Key Activity"],
+    ["View all users", "User Activity"],
+  ])("opens the relevant detail tab from %s", async (action, tab) => {
+    const user = userEvent.setup();
+    renderWithProviders(<UsagePage {...defaultProps} />);
+    await user.click(await overview().findByRole("button", { name: action }));
+    expect(screen.getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true");
   });
 
   it("places Top Users by Spend directly below Top Virtual Keys", async () => {
