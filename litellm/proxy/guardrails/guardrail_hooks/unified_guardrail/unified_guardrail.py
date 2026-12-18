@@ -12,6 +12,7 @@ import copy
 import functools
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
@@ -36,9 +37,11 @@ from litellm.llms import get_guardrail_translation_mapping, load_guardrail_trans
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
+    chunk_notes,
     content_is_commentary,
     message_commentary,
     stream_item_field,
+    write_message_commentary,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
@@ -318,6 +321,47 @@ def _choice_releases_held_notes(choice: object, content_is_notes: bool) -> bool:
         or stream_item_field(choice, "finish_reason") is not None
     )
     return message_commentary(delta) is not None or (carries_text and text_may_be_notes)
+
+
+def _choice_notes(items: Sequence[object]) -> Iterator[tuple[object, str]]:
+    for item in items:
+        for index, note in chunk_notes(item).items():
+            if note is not None:
+                yield index, note
+
+
+def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
+    notes: Final = tuple(_choice_notes(items))
+    return MappingProxyType(
+        {
+            index: "\n\n".join(note for at, note in notes if at == index)
+            for index in dict.fromkeys(at for at, _ in notes)
+        }
+    )
+
+
+def _unsent_note(scanned: str, sent: str) -> str:
+    if scanned == sent:
+        return ""
+    return scanned.removeprefix(f"{sent}\n\n") if sent else scanned
+
+
+def _release_scanned_notes(item: object, scanned: Sequence[object], sent: Sequence[object]) -> None:
+    noted_choices: Final = tuple(
+        choice for choice in _chunk_choices(item) if message_commentary(stream_item_field(choice, "delta")) is not None
+    )
+    if not noted_choices:
+        return
+    scanned_notes: Final = _joined_notes(scanned)
+    sent_notes: Final = _joined_notes(sent)
+    for choice in noted_choices:
+        write_message_commentary(
+            stream_item_field(choice, "delta"),
+            _unsent_note(
+                scanned_notes.get(stream_item_field(choice, "index"), ""),
+                sent_notes.get(stream_item_field(choice, "index"), ""),
+            ),
+        )
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -1665,6 +1709,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         withheld_items[:] = original_items
                         continue
                     for original_item in original_items:
+                        _release_scanned_notes(original_item, responses_so_far, responses_yielded)
                         chunks_yielded = True
                         responses_yielded.append(original_item)
                         yield original_item

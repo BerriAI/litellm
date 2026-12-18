@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import gc
 import io
 import itertools
@@ -996,7 +997,7 @@ def _stream_chunk(content, finish_reason=None, index=0):
     )
 
 
-async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions"):
+async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions", as_sent=False):
     async def _mock_stream():
         for chunk in chunks:
             yield chunk
@@ -1009,7 +1010,7 @@ async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/comp
         response=_mock_stream(),
         request_data=request_data,
     ):
-        out.append(item)
+        out.append(copy.deepcopy(item) if as_sent else item)
     return out
 
 
@@ -2438,6 +2439,23 @@ class _MarkerBlockingScanGuardrail(_ScanCountingGuardrail):
         return recorded
 
 
+class _NewestMarkerGuardrail(_ScanCountingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        **kwargs: object,
+    ) -> GenericGuardrailAPIInputs:
+        recorded: Final = await super().apply_guardrail(inputs, request_data, input_type, **kwargs)
+        texts: Final = recorded.get("texts") or []
+        if texts and "BLOCKME" in texts[-1]:
+            raise ModifyResponseException(
+                message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
+            )
+        return {**recorded, "texts": ["[withheld]" if "BLOCKME" in text else text for text in texts]}
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -2994,6 +3012,47 @@ class TestStreamingScanDedup:
         sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
         assert not any("BLOCKME" in text for text in sent)
         assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_note", "later_note", "expected_notes"),
+        [
+            ("Fetching BLOCKME now.", None, "[withheld]"),
+            ("Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
+        ],
+        ids=["note-before-the-answer", "note-after-the-answer-started"],
+    )
+    async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
+        self, first_note: str, later_note: str | None, expected_notes: str
+    ):
+        def noted_chunk(content: str, note: str) -> ModelResponseStream:
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content=content, role="assistant", provider_specific_fields={"commentary": note}),
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            noted_chunk("{", first_note),
+            _stream_chunk('"a"'),
+            noted_chunk(":", later_note) if later_note else _stream_chunk(":"),
+            _stream_chunk("1"),
+            _stream_chunk("}"),
+        ]
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _NewestMarkerGuardrail(sampling_rate=5), chunks, as_sent=True
+        )
+
+        sent_notes: Final = [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out]
+        assert not any("BLOCKME" in item.model_dump_json() for item in out)
+        assert ("\n\n".join(filter(None, sent_notes)), "".join(_delta_text(item) for item in out)) == (
+            expected_notes,
+            '{"a":1}',
+        )
 
     @pytest.mark.asyncio
     async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
