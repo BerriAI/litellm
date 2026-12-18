@@ -126,7 +126,8 @@ def unwrap_custom_tool_arguments(arguments: str) -> str:
     ``{"properties": {"content": {"type": "string"}}}``, so the model returns
     arguments like ``{"content": "*** Begin Patch\\n..."}``. This function
     extracts just the content string. If the arguments are not valid JSON or do
-    not contain a ``content`` key, the original string is returned unchanged.
+    not contain a ``content`` key, the original string is returned unchanged,
+    except that an empty object is an empty input.
     """
     if not arguments:
         return ""
@@ -136,6 +137,8 @@ def unwrap_custom_tool_arguments(arguments: str) -> str:
         parsed: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(arguments)))
         if parsed is not None and "content" in parsed:
             return str(parsed["content"])
+        if parsed is not None and not parsed:
+            return ""
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return arguments

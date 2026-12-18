@@ -3147,7 +3147,12 @@ class LiteLLMCompletionResponsesConfig:
                 type=cast(Literal["function"], _tool_use_definition.get("type") or "function"),
                 function=ChatCompletionToolCallFunctionChunk(
                     name=function.get("name") or "",
-                    arguments=serialize_tool_call_arguments(function.get("arguments"), "{}"),
+                    arguments=serialize_tool_call_arguments(
+                        function.get("arguments"),
+                        json.dumps({"content": ""})
+                        if tool_call_output.get("type") == "custom_tool_call_output"
+                        else "{}",
+                    ),
                 ),
                 index=0,
             )

@@ -1572,22 +1572,49 @@ class TestFunctionCallTransformation:
         """Responses API clients parse a function_call item's arguments as JSON."""
         from litellm.types.utils import Choices, Message, ModelResponse
 
-        items: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
-            chat_completion_response=ModelResponse(
-                choices=[
-                    Choices(
-                        message=Message(
-                            content=None,
-                            tool_calls=[
-                                {"id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}}
-                            ],
+        tool_call_id: Final = "call_returned_without_arguments"
+        try:
+            items: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+                chat_completion_response=ModelResponse(
+                    choices=[
+                        Choices(
+                            message=Message(
+                                content=None,
+                                tool_calls=[
+                                    {
+                                        "id": tool_call_id,
+                                        "type": "function",
+                                        "function": {"name": "list_files", "arguments": ""},
+                                    }
+                                ],
+                            )
                         )
-                    )
-                ]
-            ),
-        )
+                    ]
+                ),
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
 
         assert [json.loads(item.arguments) for item in items] == [{}]
+
+    def test_cached_custom_tool_call_without_input_keeps_its_content_wrapper(self):
+        """A custom tool call the model made with no input is replayed from the cache on the next turn."""
+        tool_call_id: Final = "call_cached_custom_without_input"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "apply_patch", "arguments": ""}},
+        )
+
+        try:
+            messages: Final = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "custom_tool_call_output", "call_id": tool_call_id, "output": "ok"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {"content": ""}
 
     def test_cached_tool_call_without_arguments_is_sent_as_valid_json(self):
         """A tool call the model made with no arguments is replayed from the cache on the next turn."""
