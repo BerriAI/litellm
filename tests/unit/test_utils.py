@@ -4045,9 +4045,17 @@ CLOUDFLARE_AZURE_GATEWAY: Final = "https://gateway.ai.cloudflare.com/v1/account/
             f"{CLOUDFLARE_AZURE_GATEWAY}/some-chat-model/chat/completions",
             CHAT_REPLY,
         ),
+        (
+            litellm.completion,
+            {"model": "azure_ai/some-chat-model", "messages": [{"role": "user", "content": "hi"}]},
+            "https://vllm.internal",
+            "https://vllm.internal/chat/completions",
+            CHAT_REPLY,
+        ),
     ),
 )
 @pytest.mark.parametrize("caller_token", (None, "caller-entra-token"))
+@pytest.mark.parametrize("allowed_openai_params", (None, ["azure_ad_token"]))
 def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_in_the_body(
     call: Callable[..., object],
     request_fields: Mapping[str, object],
@@ -4055,10 +4063,11 @@ def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_i
     url: str,
     reply: Mapping[str, object],
     caller_token: str | None,
+    allowed_openai_params: list[str] | None,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"):
+    for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AZURE_AD_TOKEN", "environment-entra-token")
     upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
@@ -4070,6 +4079,7 @@ def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_i
         azure_ad_token="deployment-entra-token",
         valkey_password="deployment-valkey-password",
         extra_body=None if caller_token is None else {"azure_ad_token": caller_token},
+        allowed_openai_params=allowed_openai_params,
     )
 
     sent: Final = upstream.calls.last.request

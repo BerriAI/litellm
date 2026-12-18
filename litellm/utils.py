@@ -6528,11 +6528,12 @@ def get_optional_params(
     kept_out: Final = deployment_settings_kept_out(
         custom_llm_provider, deployment_settings_read_by_chat_handler(provider_config)
     )
+    unsendable: Final = kept_out - deployment_settings_signed_with(custom_llm_provider)
     refuse_deployment_settings_in_allowed_openai_params(
         frozenset(
             name
             for name in allowed_openai_param_names(allowed_openai_params)
-            if name in kept_out and kwargs.get(name) is not None
+            if name in unsendable and kwargs.get(name) is not None
         ),
         drop_params=drop_params,
         model=model,
@@ -7206,6 +7207,15 @@ def deployment_settings_kept_out(
     if forwards_every_param(custom_llm_provider):
         return frozenset()
     return DEPLOYMENT_SETTINGS - passed_through
+
+
+PROVIDERS_SIGNING_WITH_AZURE_AD_TOKEN: Final = frozenset(("azure", "azure_ai", "azure_text"))
+
+
+def deployment_settings_signed_with(custom_llm_provider: str) -> frozenset[str]:
+    return (
+        frozenset({"azure_ad_token"}) if custom_llm_provider in PROVIDERS_SIGNING_WITH_AZURE_AD_TOKEN else frozenset()
+    )
 
 
 def refuse_deployment_settings_in_allowed_openai_params(
