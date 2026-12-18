@@ -1647,16 +1647,21 @@ def _anthropic_stream_can_be_taken_over(policy: Mapping[str, object]) -> bool:
 
 
 def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], request: Mapping[str, object]) -> bool:
-    holds_for_a_context_window_error_only: Final = (
-        policy.get("can_retry") is not True and policy.get("context_window_takeover") is True
-    )
     return (
-        (policy.get("can_retry") is True or holds_for_a_context_window_error_only)
+        policy.get("can_retry") is True
         and policy.get("can_fall_back") is not True
         and policy.get("refusal_fallback") is not True
-        and (holds_for_a_context_window_error_only or policy.get("context_window_fallback") is not True)
+        and policy.get("context_window_fallback") is not True
         and request.get("thread") is None
     )
+
+
+def _anthropic_stream_error_has_no_takeover(policy: Mapping[str, object], stream_error: Exception) -> bool:
+    """A stream held only for its context window chain is released on any other failure."""
+    if policy.get("can_retry") is True or policy.get("can_fall_back") is True:
+        return False
+    cause: Final = stream_error.original_exception if isinstance(stream_error, MidStreamFallbackError) else stream_error
+    return not isinstance(cause, litellm_exceptions.ContextWindowExceededError)
 
 
 def _is_sse_comment_frame(chunk: object) -> bool:
@@ -2042,8 +2047,11 @@ async def _anthropic_recover_stream_error(
     close_superseded: Callable[[], Awaitable[None]],
 ) -> AsyncGenerator[bytes, None]:
     """Turns a source-iterator failure into a retry, a fallback, or the error reaching the caller."""
-    if isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
+    declines: Final = isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
         progress.has_generated_content, stream_error
+    )
+    if declines or (
+        not progress.has_generated_content and _anthropic_stream_error_has_no_takeover(attempt.policy(), stream_error)
     ):
         for buffered_chunk in progress.buffered:
             yield buffered_chunk

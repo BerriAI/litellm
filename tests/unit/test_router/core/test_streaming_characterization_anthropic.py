@@ -787,7 +787,7 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
     core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
     frames = await collect_bytes(await open_stream(core))
-    assert frames == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "b"]
 
 
