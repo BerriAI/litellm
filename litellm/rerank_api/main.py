@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
@@ -31,7 +33,22 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
-_PROXY_IDENTITY_FIELDS: Final = {"user_api_key", *StandardLoggingUserAPIKeyMetadata.__annotations__}
+_CALLER_TRANSPORT_FIELDS: Final = TypeAdapter(
+    tuple[Literal["api_key", "extra_headers", "headers", "organization", "provider_specific_header"], ...]
+)
+_NON_CREDENTIAL_FIELDS: Final = {
+    "user_api_key",
+    *StandardLoggingUserAPIKeyMetadata.__annotations__,
+    "user_api_key_object_permission_id",
+    "user_api_key_team_object_permission_id",
+    "access_groups",
+    "cache_key",
+    "partition_key",
+    "return_token_count",
+    "sort_key",
+    "token_count",
+    "token_limit",
+}
 
 
 class _RerankCredentialNames(SensitiveDataMasker):
@@ -40,7 +57,7 @@ class _RerankCredentialNames(SensitiveDataMasker):
         key: str,
         excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
     ) -> bool:
-        return super().is_sensitive_key(key, _PROXY_IDENTITY_FIELDS | (excluded_keys or set()))
+        return super().is_sensitive_key(key, _NON_CREDENTIAL_FIELDS | (excluded_keys or set()))
 
 
 _CREDENTIAL_NAMES: Final = _RerankCredentialNames(
@@ -70,14 +87,29 @@ def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, o
     }
 
 
+def _caller_field_names_safe_to_log(request_line: Mapping[str, object]) -> Mapping[str, object]:
+    if "caller_credential_fields" not in request_line:
+        return {}
+    try:
+        return {
+            "caller_credential_fields": _CALLER_TRANSPORT_FIELDS.validate_python(
+                request_line["caller_credential_fields"], strict=True
+            )
+        }
+    except ValidationError:
+        return {}
+
+
 def _request_snapshot_safe_to_log(value: object) -> object:
     snapshot: Final = as_str_mapping(value)
     body: Final = as_str_mapping(snapshot.get("body")) if snapshot is not None else None
     if snapshot is None or body is None:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
     request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
+    safe_line: Final = as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}
     return {
-        **(as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}),
+        **safe_line,
+        **_caller_field_names_safe_to_log(request_line),
         "body": {
             name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
             for name, item in _request_fields_safe_to_log(body).items()

@@ -195,6 +195,8 @@ class AlertType(str, Enum):
     new_model_added = "new_model_added"
     model_deprecation_warnings = "model_deprecation_warnings"
     performance_alerts = "performance_alerts"
+    service_alerts = "service_alerts"
+    spend_alerts = "spend_alerts"
 
     # Outage alerts
     outage_alerts = "outage_alerts"
