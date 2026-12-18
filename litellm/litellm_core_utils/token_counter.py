@@ -188,13 +188,11 @@ def resize_image_high_res(
     max_short_side: Final = MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES
     max_long_side: Final = MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES
 
-    # Return early if no resizing is needed
-    if width <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES and height <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES:
-        return width, height
-
-    # Determine the longer and shorter sides
     longer_side: Final = max(width, height)
     shorter_side: Final = min(width, height)
+
+    if shorter_side <= max_short_side and longer_side <= max_long_side:
+        return width, height
 
     # Calculate the aspect ratio
     aspect_ratio: Final = longer_side / shorter_side
