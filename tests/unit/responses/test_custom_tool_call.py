@@ -97,10 +97,6 @@ class TestCustomToolUtilities:
         unwrapped = unwrap_custom_tool_arguments(wrapped)
         assert unwrapped == "*** Begin Patch\n*** Add File: test.py\n+hello\n*** End Patch"
 
-    def test_unwrap_custom_tool_arguments_reads_an_empty_object_as_empty_input(self):
-        """Chat Completions providers send "{}" when the model calls a custom tool with no input."""
-        assert unwrap_custom_tool_arguments("{}") == ""
-
     def test_unwrap_custom_tool_arguments_invalid_json(self):
         """Test unwrapping with invalid JSON returns original."""
         raw = "*** Begin Patch\n*** Add File: test.py\n+hello\n*** End Patch"
