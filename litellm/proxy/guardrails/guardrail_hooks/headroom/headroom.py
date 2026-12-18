@@ -22,7 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
     get_tool_calls_from_response,
@@ -435,10 +435,15 @@ def _session_affinity(request_data: Mapping[str, object]) -> str | None:
 
 async def _caller_may_use(request_data: Mapping[str, object], model: str) -> bool:
     """Whether the proxy serves ``model`` to this caller, checked as a per-request model alias target is: as the
-    name the router gets, since no alias is applied after this guardrail."""
+    name the router gets, since no alias is applied after this guardrail. The auth, budget and rate-limit hooks
+    already ran on the requested model, so the body is checked as safe for this model (a client ``api_base`` one
+    deployment allows must not carry another's key), and the caller's per-model budgets and limits apply to it too,
+    as for any model the proxy picks in the caller's place."""
+    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
     from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.auth.auth_utils import is_request_body_safe
     from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
-    from litellm.proxy.proxy_server import llm_router
+    from litellm.proxy.proxy_server import current_general_settings, llm_router
 
     auth: Final = request_user_api_key_auth(request_data)
     if llm_router is None or not isinstance(auth, UserAPIKeyAuth):
@@ -453,10 +458,21 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
             valid_token=auth,
             llm_router=llm_router,
         )
+        _ = is_request_body_safe(
+            request_body=request_data,
+            general_settings=current_general_settings(),
+            llm_router=llm_router,
+            model=model,
+            team_id=auth.team_id,
+        )
     except Exception as e:  # noqa: BLE001  # a model the caller may not use, or cannot be checked for, keeps the requested one
         verbose_proxy_logger.debug("Headroom: keeping the requested model; caller may not use %s: %s", model, e)
         return False
-    return True
+    metadata: Final = as_str_mapping(request_data.get("metadata"))
+    verdict: Final = await caller_model_verdict(auth, model, llm_router, metadata)
+    if verdict != "allowed":
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
+    return verdict == "allowed"
 
 
 def _json_or_none(response: HttpxResponse) -> object:

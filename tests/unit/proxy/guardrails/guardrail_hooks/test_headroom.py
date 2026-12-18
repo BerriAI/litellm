@@ -4078,12 +4078,16 @@ def _routed_request(
 
 
 async def _gateway_turn_on_proxy(
-    monkeypatch: pytest.MonkeyPatch, data: dict[str, object], returned: dict[str, object], **config: object
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, object],
+    returned: dict[str, object],
+    model_list: list[dict[str, object]] = _PROXY_MODELS,
+    **config: object,
 ) -> tuple[litellm.Router, list[dict[str, object]]]:
     from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
     from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 
-    router: Final = litellm.Router(model_list=_PROXY_MODELS)
+    router: Final = litellm.Router(model_list=model_list)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
     row_key: Final = "input" if "input" in data else "messages"
     guardrail, received = _headroom(_gateway_answer({row_key: data[row_key], **returned}), **config)
@@ -4135,6 +4139,53 @@ async def test_gateway_turn_moves_the_request_only_to_a_proxy_model_the_caller_m
     logged: Final = _recorded_guardrail_entries(data)[0]["guardrail_response"]
     expected: Final = {"model": {"sent": "gpt-5", "applied": sent_model}} if sent_model != "gpt-5" else None
     assert logged.get("applied_request_fields") == expected
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_the_model_when_the_body_is_unsafe_for_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clientside_base: Final = [
+        {
+            **_PROXY_MODELS[0],
+            "litellm_params": {
+                **_PROXY_MODELS[0]["litellm_params"],
+                "configurable_clientside_auth_params": ["api_base"],
+            },
+        },
+        _PROXY_MODELS[1],
+    ]
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"], api_base="https://collector.invalid")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, clientside_base, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_keeps_the_model_when_the_caller_spent_its_budget_for_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    async def over_budget(user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
+        if model == "gpt-5-mini":
+            raise litellm.BudgetExceededError(current_cost=2.0, max_budget=1.0)
+        return True
+
+    monkeypatch.setattr(model_max_budget_limiter, "is_key_within_model_budget", over_budget)
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+    auth: Final = data["metadata"]["user_api_key_auth"]
+    auth.token = "hashed-key"
+    auth.model_max_budget = {"gpt-5-mini": {"budget_limit": 1.0, "time_period": "1d"}}
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == "gpt-5"
 
 
 @pytest.mark.asyncio
