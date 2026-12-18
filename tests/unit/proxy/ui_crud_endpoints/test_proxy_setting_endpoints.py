@@ -4330,6 +4330,22 @@ class TestPtuCostAttributionUISetting:
         assert response.json()["values"]["enable_ptu_cost_attribution"] is True
         assert response.json()["source"]["enable_ptu_cost_attribution"] == "config"
 
+    @pytest.mark.parametrize(("env_value", "reported", "source"), [(None, False, "default"), ("true", True, "config")])
+    def test_experimental_cost_features_follow_the_env_var(
+        self, mock_auth: None, monkeypatch: pytest.MonkeyPatch, env_value: str | None, reported: bool, source: str
+    ) -> None:
+        if env_value is None:
+            monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", raising=False)
+        else:
+            monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", env_value)
+        self._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["values"]["enable_experimental_cost_features"] is reported
+        assert response.json()["source"]["enable_experimental_cost_features"] == source
+
     def test_reported_config_when_secret_manager_enables_the_flag(
         self, mock_auth: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:

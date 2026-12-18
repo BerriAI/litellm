@@ -1,4 +1,5 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import { useExperimentalCostFeaturesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -250,6 +251,10 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled", () => ({
+  useExperimentalCostFeaturesEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -1773,6 +1778,23 @@ describe("UsagePage", () => {
       expect(screen.getByRole("menuitem", { name: "Endpoint Activity" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
+    });
+
+    it("hides Prompt Caching and Provider Cost Reconciliation while experimental cost features are off", async () => {
+      vi.mocked(useExperimentalCostFeaturesEnabled).mockReturnValue(false);
+      const user = userEvent.setup();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+      await waitFor(() => {
+        expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
+      });
+
+      expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.queryByRole("tab", { name: /Prompt Caching/ })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: /Provider Cost Reconciliation/ })).not.toBeInTheDocument();
+      vi.mocked(useExperimentalCostFeaturesEnabled).mockReturnValue(true);
     });
 
     it("does not render the Wrapped banner on Usage", async () => {

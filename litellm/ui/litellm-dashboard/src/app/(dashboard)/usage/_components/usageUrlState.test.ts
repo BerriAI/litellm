@@ -89,6 +89,14 @@ describe("usage view and tab", () => {
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
 
+  it.each(["prompt-caching", "reconciliation"] as const)(
+    "falls back from the %s tab while experimental cost features are off",
+    (tab) => {
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, false)).toBe("cost");
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, true)).toBe(tab);
+    },
+  );
+
   it.each(["errors", "reconciliation"] as const)(
     "falls back from the admin-only %s tab for an internal user",
     (tab) => {
