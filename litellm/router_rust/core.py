@@ -643,8 +643,14 @@ def retry_after_seconds(error: BaseException) -> float | None:
     return float(min(seconds, _LONGEST_RETRY_AFTER_SECONDS)) if seconds is not None and seconds >= 0 else None
 
 
+def _failure_status(error: BaseException) -> object:
+    """The error's ``status_code``, else its response's: an ``httpx.HTTPStatusError`` from a pass-through
+    route carries the provider's status on the response alone. An error with neither reads as ``""``."""
+    return getattr(error, "status_code", getattr(getattr(error, "response", None), "status_code", ""))
+
+
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = getattr(error, "status_code", None)
+    status: Final = _failure_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -654,7 +660,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "ok": False,
         "kind": failure_kind(error),
         "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-        "status_absent": getattr(error, "status_code", "") == "",
+        "status_absent": status == "",
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,

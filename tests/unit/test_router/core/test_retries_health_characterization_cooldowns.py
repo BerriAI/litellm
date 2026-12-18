@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
@@ -23,6 +24,7 @@ from tests.unit.test_router.core.retries_health_helpers import (
     attempt,
     cooled_down,
     fresh,
+    http_response,
     not_found,
     permission_denied,
     service_unavailable,
@@ -43,6 +45,13 @@ def group(
     *ids: str, **params: object
 ) -> list[dict[str, object]]:  # kwargs-ok: litellm_params  # mutable-ok: a model_list
     return [deployment("g", deployment_id, **params) for deployment_id in ids]
+
+
+def provider_status_error(status: int) -> ErrorBuilder:
+    """What a pass-through route raises for the provider's error response: the status is on the response alone."""
+    return lambda: httpx.HTTPStatusError(
+        f"status {status}", request=http_response(status).request, response=http_response(status)
+    )
 
 
 def unhealthy(*ids: str, age: float = 0.0) -> dict[str, dict[str, object]]:  # mutable-ok: health states
@@ -81,6 +90,18 @@ async def test_a_lone_deployment_cools_down_on_a_401_or_404(
 async def test_a_404_cools_a_group_deployment_down_at_once(make_core: MakeCore, host: ScriptedHost) -> None:
     core: Final = make_core(model_list=group("a", "b"), num_retries=0)
     host.answer("*", fresh(not_found))
+
+    await attempt(core)
+
+    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called("acompletion")
+
+
+@pytest.mark.asyncio
+async def test_a_429_raised_as_an_httpx_status_error_cools_a_group_deployment_down(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=group("a", "b"), num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(429)))
 
     await attempt(core)
 
