@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
@@ -1084,6 +1085,17 @@ def _redact_standard_logging_object(
         else:
             # For other formats (empty dict, None, etc.), use simple text format
             standard_logging_object["response"] = {"text": redacted_str}
+
+    error_information: Final = _as_mapping(standard_logging_object.get("error_information"))
+    if (
+        redact_shared_fields
+        and error_information is not None
+        and (provider_fields := _as_mapping(error_information.get("provider_specific_fields"))) is not None
+    ):
+        standard_logging_object["error_information"] = {
+            **error_information,
+            "provider_specific_fields": redact_prompt_fields_from_provider_error(provider_fields),
+        }
     return standard_logging_object
 
 

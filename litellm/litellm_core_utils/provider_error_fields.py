@@ -10,6 +10,7 @@ from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, REDACTED_BY_LITELM_
 from litellm.litellm_core_utils.core_helpers import http_error_status
 
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
+_OBJECT_ADAPTER: Final = TypeAdapter(object)
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 _NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -53,14 +54,38 @@ def redacted_provider_specific_fields(
     return redacted if _is_json_compliant(redacted) else None
 
 
+def _redact_json_prompt_string(value: str) -> str:
+    stripped: Final = value.strip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return value
+    try:
+        parsed: Final[object] = _OBJECT_ADAPTER.validate_json(value)
+    except ValueError:
+        return value
+    if not isinstance(parsed, (Mapping, list)):
+        return value
+    typed_parsed: Final[object] = (
+        _OBJECT_MAPPING.validate_python(parsed) if isinstance(parsed, Mapping) else _OBJECT_LIST.validate_python(parsed)
+    )
+    redacted: Final = redact_prompt_fields_from_provider_error(typed_parsed)
+    return json.dumps(redacted, default=str) if redacted != typed_parsed else value
+
+
 def redact_prompt_fields_from_provider_error(
     fields: object,
 ) -> object:
-    if not isinstance(fields, Mapping):
+    if not isinstance(fields, (Mapping, list)):
         return fields
-    root: Final[dict[object, object]] = {}  # mutable-ok: populated iteratively from work stack
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: populated iteratively from work stack
+        {} if isinstance(fields, Mapping) else []
+    )
+    initial: Final[object] = (
+        _OBJECT_MAPPING.validate_python(fields)
+        if isinstance(fields, Mapping)
+        else _OBJECT_LIST.validate_python(fields)
+    )
     stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
-        (_OBJECT_MAPPING.validate_python(fields), root)
+        (initial, root)
     ]
     while stack:
         current, target = stack.pop()
@@ -76,6 +101,8 @@ def redact_prompt_fields_from_provider_error(
                     child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
                     target[key] = child_list
                     stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                elif isinstance(item, str):
+                    target[key] = _redact_json_prompt_string(item)
                 else:
                     target[key] = item
         elif isinstance(current, list) and isinstance(target, list):
@@ -88,6 +115,8 @@ def redact_prompt_fields_from_provider_error(
                     child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
                     target.append(child_list_item)
                     stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                elif isinstance(item, str):
+                    target.append(_redact_json_prompt_string(item))
                 else:
                     target.append(item)
     return root
