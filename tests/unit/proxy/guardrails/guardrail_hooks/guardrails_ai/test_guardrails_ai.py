@@ -1,4 +1,6 @@
 import json
+from collections.abc import Mapping
+from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -282,3 +284,98 @@ async def test_guardrails_ai_pre_call_request_returns_the_first_output_text(monk
 
     assert result == "cleaned text"
     assert json.loads(client.posts[0]["data"])["inputs"][0]["data"] == ["raw text"]
+
+
+class _ValidatingGuardrailsClient:
+    def __init__(self, validated_outputs: Mapping[str, str]) -> None:
+        self.validated_outputs = validated_outputs
+        self.llm_outputs: list[str] = []
+
+    async def post(self, **kwargs: object) -> httpx.Response:
+        assert isinstance(kwargs["data"], str)
+        payload = json.loads(kwargs["data"])
+        if "inputs" in payload:
+            text_input = payload["inputs"][0]["data"][0]
+            self.llm_outputs.append(text_input)
+            validated = self.validated_outputs.get(text_input, text_input)
+            return httpx.Response(200, json={"outputs": [{"name": "text", "datatype": "BYTES", "data": [validated]}]})
+        llm_output = payload["llmOutput"]
+        self.llm_outputs.append(llm_output)
+        return httpx.Response(
+            200,
+            json={
+                "callId": "call-1",
+                "rawLlmOutput": llm_output,
+                "validatedOutput": self.validated_outputs.get(llm_output, llm_output),
+                "validationPassed": True,
+            },
+        )
+
+
+_TOOL_CALL_MESSAGE = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("skip_tool_messages", "expected_tool_content", "expected_llm_outputs"),
+    [
+        pytest.param(False, "ssn [REDACTED]", ["summarize it", "ssn 078-05-1120"], id="validated"),
+        pytest.param(True, "ssn 078-05-1120", ["summarize it"], id="skipped"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_guardrails_ai_process_input_writes_the_validated_output_into_the_tool_message(
+    monkeypatch: pytest.MonkeyPatch,
+    skip_tool_messages: bool,
+    expected_tool_content: str,
+    expected_llm_outputs: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "skip_tool_message_in_guardrail", skip_tool_messages)
+    client = _ValidatingGuardrailsClient({"ssn 078-05-1120": "ssn [REDACTED]"})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    data = {
+        "messages": [
+            _TOOL_CALL_MESSAGE,
+            {"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"},
+            {"role": "user", "content": "summarize it"},
+        ]
+    }
+
+    result = await _guardrails_ai().process_input(data, "acompletion")
+
+    assert result["messages"] == [
+        _TOOL_CALL_MESSAGE,
+        {"role": "tool", "tool_call_id": "call_1", "content": expected_tool_content},
+        {"role": "user", "content": "summarize it"},
+    ]
+    assert client.llm_outputs == expected_llm_outputs
+
+
+@pytest.mark.parametrize("input_format", ["llmOutput", "inputs"])
+@pytest.mark.asyncio
+async def test_guardrails_ai_process_input_validates_a_tool_only_turn(
+    monkeypatch: pytest.MonkeyPatch, input_format: Literal["inputs", "llmOutput"]
+) -> None:
+    client = _ValidatingGuardrailsClient({"ssn 078-05-1120": "ssn [REDACTED]"})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    guardrail = GuardrailsAI(
+        guardrail_name="test_guard",
+        api_base="http://guardrails.test",
+        guard_name="gibberish_guard",
+        guardrails_ai_api_input_format=input_format,
+    )
+    data = {
+        "messages": [
+            {"role": "user", "content": "look it up"},
+            _TOOL_CALL_MESSAGE,
+            {"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"},
+        ]
+    }
+
+    result = await guardrail.process_input(data, "acompletion")
+
+    assert result["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "ssn [REDACTED]"}
+    assert client.llm_outputs == ["ssn 078-05-1120"]

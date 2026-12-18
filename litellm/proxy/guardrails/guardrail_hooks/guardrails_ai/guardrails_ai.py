@@ -7,6 +7,7 @@
 
 import json
 import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 from fastapi import HTTPException
@@ -20,8 +21,10 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import effective_skip_tool_message_for_guardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.guardrails_ai import GuardrailsAIGuardrailConfigModel
@@ -37,15 +40,15 @@ class GuardrailsAIResponse(TypedDict):
 
 class InferenceData(TypedDict):
     name: str
-    shape: list[int]
-    data: list
+    shape: Sequence[int]
+    data: Sequence[str]
     datatype: str
 
 
 class GuardrailsAIResponsePreCall(TypedDict):
     modelname: str
     modelversion: str
-    outputs: list[InferenceData]
+    outputs: Sequence[InferenceData]
 
 
 class GuardrailsAI(CustomGuardrail):
@@ -141,9 +144,19 @@ class GuardrailsAI(CustomGuardrail):
         response = _json_response.get("outputs", [])[0].get("data", [])[0]
         return response
 
+    async def _validated_text(self, text: str, request_data: dict[str, object]) -> str:
+        if self.guardrails_ai_api_input_format == "inputs":
+            return await self.make_guardrails_ai_api_request_pre_call_request(
+                text_input=text, request_data=request_data
+            )
+        result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=request_data)
+        return result.get("validatedOutput") or result.get("rawLlmOutput") or text
+
     async def process_input(self, data: dict, call_type: str) -> dict[str, object]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            current_turn_tool_outputs,
             get_last_user_message,
+            messages_with_tool_output_texts,
             set_last_user_message,
         )
 
@@ -154,17 +167,24 @@ class GuardrailsAI(CustomGuardrail):
         if "messages" not in data:  # invalid request
             return data
 
-        text: Final = get_last_user_message(data["messages"])
-        if text is None:
+        messages: Final[Sequence[AllMessageValues]] = data["messages"]
+        text: Final = get_last_user_message(list(messages))
+        updated_text: Final = await self._validated_text(text, data) if text is not None else None
+        tool_outputs: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_outputs(messages)
+        )
+        validated_tool_texts: Final = tuple(
+            [await self._validated_text(tool_output.text, data) for tool_output in tool_outputs]
+        )
+        tool_output_rewrites: Final = {
+            tool_output: validated
+            for tool_output, validated in zip(tool_outputs, validated_tool_texts)
+            if validated != tool_output.text
+        }
+        if updated_text is None and not tool_output_rewrites:
             return data
-        if self.guardrails_ai_api_input_format == "inputs":
-            updated_text = await self.make_guardrails_ai_api_request_pre_call_request(
-                text_input=text, request_data=data
-            )
-        else:
-            _result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=data)
-            updated_text = _result.get("validatedOutput") or _result.get("rawLlmOutput") or text
-        data["messages"] = set_last_user_message(data["messages"], updated_text)
+        rewritten: Final = list(messages_with_tool_output_texts(messages, tool_output_rewrites))
+        data["messages"] = rewritten if updated_text is None else set_last_user_message(rewritten, updated_text)
 
         return data
 

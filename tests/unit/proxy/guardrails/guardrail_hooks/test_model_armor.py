@@ -6768,3 +6768,206 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+_ARMOR_TOOL_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+}
+
+
+def _tool_turn_guardrail(
+    responses: Sequence[dict[str, object] | Exception], event_hook: GuardrailEventHooks, **overrides: object
+) -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=event_hook,
+        async_handler=_FakeArmorHandler(responses),
+        access_token_provider=_async_token_provider,
+        **overrides,
+    )
+
+
+async def _run_request_hook(guardrail: ModelArmorGuardrail, data: dict[str, object]) -> object:
+    if guardrail.event_hook == GuardrailEventHooks.during_call:
+        return await guardrail.async_moderation_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), call_type="acompletion"
+        )
+    return await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="acompletion"
+    )
+
+
+def _scanned_prompt_texts(guardrail: ModelArmorGuardrail) -> list[object]:
+    return [
+        cast(dict[str, object], call["userPromptData"])["text"]
+        for call in cast(_FakeArmorHandler, guardrail.async_handler).calls
+    ]
+
+
+@pytest.mark.parametrize("event_hook", [GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call])
+@pytest.mark.asyncio
+async def test_request_hooks_block_a_flagged_current_turn_tool_output(event_hook: GuardrailEventHooks):
+    guardrail = _tool_turn_guardrail([_flagged_armor_response()], event_hook)
+    data: Final[dict[str, object]] = {
+        "messages": [
+            {"role": "user", "content": "look it up"},
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "flagged tool output"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, data)
+
+    assert exc_info.value.status_code == 400
+    assert _scanned_prompt_texts(guardrail) == ["flagged tool output"]
+    assert data["metadata"]["_model_armor_status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_pre_call_scans_the_user_prompt_and_each_current_turn_tool_output_once():
+    guardrail = _tool_turn_guardrail(
+        [_clean_armor_response(), _clean_armor_response(), _clean_armor_response()], GuardrailEventHooks.pre_call
+    )
+    messages: Final = [
+        _ARMOR_TOOL_CALL,
+        {"role": "tool", "tool_call_id": "call_1", "content": "earlier tool output"},
+        _ARMOR_TOOL_CALL,
+        {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+        {"role": "user", "content": "and then?"},
+    ]
+    data: Final[dict[str, object]] = {"messages": messages, "metadata": {"guardrails": ["model-armor-test"]}}
+
+    result = await _run_request_hook(guardrail, data)
+
+    assert result is data
+    assert data["messages"] is messages
+    assert _scanned_prompt_texts(guardrail) == ["and then?", "first tool output", "second tool output"]
+    metadata = cast(dict[str, object], data["metadata"])
+    assert metadata["applied_guardrails"] == ["model-armor-test"]
+    assert metadata["_model_armor_status"] == "success"
+    assert isinstance(metadata["_model_armor_response"], list)
+    assert len(metadata["_model_armor_response"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("messages", "responses", "expected_messages"),
+    [
+        pytest.param(
+            [
+                _ARMOR_TOOL_CALL,
+                {"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"},
+                {"role": "user", "content": "summarize it"},
+            ],
+            [_clean_armor_response(), _deidentified_armor_response("ssn [REDACTED]")],
+            [
+                _ARMOR_TOOL_CALL,
+                {"role": "tool", "tool_call_id": "call_1", "content": "ssn [REDACTED]"},
+                {"role": "user", "content": "summarize it"},
+            ],
+            id="chat-tool-message",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ssn 078-05-1120"}],
+                },
+            ],
+            [_deidentified_armor_response("ssn [REDACTED]")],
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ssn [REDACTED]"}],
+                },
+            ],
+            id="anthropic-tool-result",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pre_call_masking_writes_the_sanitized_text_into_the_tool_output(
+    messages: list[dict[str, object]],
+    responses: list[dict[str, object]],
+    expected_messages: list[dict[str, object]],
+):
+    guardrail = _tool_turn_guardrail(responses, GuardrailEventHooks.pre_call, mask_request_content=True)
+    data: Final[dict[str, object]] = {"messages": messages, "metadata": {"guardrails": ["model-armor-test"]}}
+
+    await _run_request_hook(guardrail, data)
+
+    assert data["messages"] == expected_messages
+
+
+@pytest.mark.asyncio
+async def test_a_failed_scan_with_fail_on_error_off_still_screens_the_remaining_tool_outputs():
+    guardrail = _tool_turn_guardrail(
+        [ModelArmorAPIError("model armor is down"), httpx.ConnectError("boom"), _flagged_armor_response()],
+        GuardrailEventHooks.pre_call,
+        fail_on_error=False,
+    )
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, data)
+
+    assert exc_info.value.status_code == 400
+    assert _scanned_prompt_texts(guardrail) == ["and then?", "first tool output", "second tool output"]
+
+
+@pytest.mark.parametrize("error", [ModelArmorAPIError("model armor is down"), httpx.ConnectError("boom")])
+@pytest.mark.asyncio
+async def test_a_failed_tool_output_scan_raises_when_fail_on_error_is_on(error: Exception):
+    guardrail = _tool_turn_guardrail([_clean_armor_response(), error], GuardrailEventHooks.pre_call)
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "tool output"},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(type(error)):
+        await _run_request_hook(guardrail, data)
+
+
+@pytest.mark.asyncio
+async def test_skip_tool_message_in_guardrail_keeps_tool_outputs_out_of_model_armor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "skip_tool_message_in_guardrail", True)
+    guardrail = _tool_turn_guardrail([_clean_armor_response()], GuardrailEventHooks.pre_call)
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "tool output"},
+            {"role": "user", "content": "and then?"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    await _run_request_hook(guardrail, data)
+
+    assert _scanned_prompt_texts(guardrail) == ["and then?"]

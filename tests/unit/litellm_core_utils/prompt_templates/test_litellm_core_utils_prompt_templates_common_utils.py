@@ -16,7 +16,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
     TOOL_RESULT_MEDIA_BOUNDARY,
     TOOL_RESULT_MEDIA_PLACEHOLDER,
+    ToolOutput,
     add_system_prompt_to_messages,
+    current_turn_tool_outputs,
     defs_unpacked,
     get_content_from_model_response,
     get_semantic_cache_prompt_from_messages,
@@ -25,6 +27,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     hoist_images_from_tool_messages,
     merge_consecutive_system_messages,
+    messages_with_tool_output_texts,
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
@@ -1574,3 +1577,103 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
     }
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
+
+
+_TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+
+def test_current_turn_tool_outputs_skips_outputs_from_earlier_turns_and_keeps_those_before_a_user_message() -> None:
+    messages: Final = [
+        {"role": "user", "content": "look it up"},
+        {"role": "assistant", "content": None, "tool_calls": [_TOOL_CALL]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "earlier output"},
+        {"role": "assistant", "content": None, "tool_calls": [_TOOL_CALL]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "current output"},
+        {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": "second current output"}]},
+        {"role": "user", "content": "and then?"},
+    ]
+
+    assert current_turn_tool_outputs(messages) == (
+        ToolOutput(message_index=4, block_index=None, text="current output"),
+        ToolOutput(message_index=5, block_index=None, text="second current output"),
+    )
+
+
+def test_current_turn_tool_outputs_counts_every_output_when_no_assistant_message_was_sent() -> None:
+    messages: Final = [
+        {"role": "tool", "tool_call_id": "call_1", "content": "tool output"},
+        {"role": "function", "name": "lookup", "content": "function output"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "   "},
+    ]
+
+    assert current_turn_tool_outputs(messages) == (
+        ToolOutput(message_index=0, block_index=None, text="tool output"),
+        ToolOutput(message_index=1, block_index=None, text="function output"),
+    )
+
+
+def test_current_turn_tool_outputs_reads_anthropic_tool_result_blocks_with_string_and_list_content() -> None:
+    messages: Final = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "string result"},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_2",
+                    "content": [
+                        {"type": "text", "text": "first part"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                        {"type": "text", "text": "second part"},
+                    ],
+                },
+                {"type": "text", "text": "what do these say?"},
+            ],
+        },
+    ]
+
+    assert current_turn_tool_outputs(messages) == (
+        ToolOutput(message_index=1, block_index=0, text="string result"),
+        ToolOutput(message_index=1, block_index=1, text="first part\nsecond part"),
+    )
+
+
+def test_messages_with_tool_output_texts_rewrites_tool_outputs_and_keeps_their_ids_and_the_input() -> None:
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    messages: Final = [
+        {"role": "tool", "tool_call_id": "call_1", "content": "ssn 078-05-1120"},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "text", "text": "ssn 078-05-1120"}, image, {"type": "text", "text": "x"}],
+                },
+                {"type": "text", "text": "what is it?"},
+            ],
+        },
+    ]
+    original: Final = copy.deepcopy(messages)
+    tool_outputs: Final = current_turn_tool_outputs(messages)
+
+    rewritten: Final = messages_with_tool_output_texts(
+        messages, {tool_output: "ssn [REDACTED]" for tool_output in tool_outputs}
+    )
+
+    assert rewritten == (
+        {"role": "tool", "tool_call_id": "call_1", "content": "ssn [REDACTED]"},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "text", "text": "ssn [REDACTED]"}, image],
+                },
+                {"type": "text", "text": "what is it?"},
+            ],
+        },
+    )
+    assert messages == original

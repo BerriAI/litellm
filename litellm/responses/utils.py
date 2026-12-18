@@ -347,6 +347,29 @@ def _as_input_text_part(part: object) -> object:
     return part
 
 
+_MODEL_TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
+_TOOL_OUTPUT_ITEM_TYPES: Final = frozenset({"function_call_output", "custom_tool_call_output"})
+
+
+def _ends_model_turn(item: Mapping[str, object]) -> bool:
+    return item.get("role") == "assistant" or item.get("type") in _MODEL_TOOL_CALL_ITEM_TYPES
+
+
+def _input_text(part: object) -> str | None:
+    match part:
+        case {"type": "input_text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
+def _tool_output_item_text(item: Mapping[str, object]) -> str:
+    output: Final = item.get("output") if item.get("type") in _TOOL_OUTPUT_ITEM_TYPES else None
+    if isinstance(output, str):
+        return output
+    return "\n".join(text for part in as_object_list(output) or () if (text := _input_text(part)) is not None)
+
+
 _RequestInputT = TypeVar("_RequestInputT")
 _StreamEventT = TypeVar("_StreamEventT", bound=BaseModel)
 
@@ -425,6 +448,16 @@ class ResponsesAPIRequestUtils:
         if isinstance(input, str):
             return [{"role": "user", "content": input}]
         return [item for item in input if isinstance(item, dict) and "role" in item]
+
+    @staticmethod
+    def current_turn_tool_output_texts(responses_input: Sequence[object]) -> tuple[str, ...]:
+        items: Final = tuple(as_str_mapping(item) or {} for item in responses_input)
+        turn_start: Final = next(
+            (index + 1 for index in range(len(items) - 1, -1, -1) if _ends_model_turn(items[index])),
+            0,
+        )
+        texts: Final = tuple(_tool_output_item_text(item) for item in items[turn_start:])
+        return tuple(text for text in texts if text.strip())
 
     @staticmethod
     def merge_prompt_management_input(

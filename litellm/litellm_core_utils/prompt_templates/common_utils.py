@@ -1683,6 +1683,115 @@ def set_last_user_message(messages: list[AllMessageValues], content: str) -> lis
     return messages
 
 
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    message_index: int
+    block_index: int | None
+    text: str
+
+
+_TOOL_OUTPUT_ROLES: Final = frozenset({"tool", "function"})
+
+
+def _tool_output_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    return "\n".join(text for part in as_object_list(content) or () if (text := _text_part(part)) is not None)
+
+
+def _tool_output(message_index: int, block_index: int | None, content: object) -> tuple[ToolOutput, ...]:
+    text: Final = _tool_output_text(content)
+    return (ToolOutput(message_index, block_index, text),) if text.strip() else ()
+
+
+def _tool_result_block_output(message_index: int, block_index: int, block: object) -> tuple[ToolOutput, ...]:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") != "tool_result":
+        return ()
+    return _tool_output(message_index, block_index, fields.get("content"))
+
+
+def _message_tool_outputs(message_index: int, message: Mapping[str, object]) -> tuple[ToolOutput, ...]:
+    role: Final = message.get("role")
+    if role in _TOOL_OUTPUT_ROLES:
+        return _tool_output(message_index, None, message.get("content"))
+    if role != "user":
+        return ()
+    blocks: Final = as_object_list(message.get("content")) or ()
+    return tuple(
+        chain.from_iterable(
+            _tool_result_block_output(message_index, block_index, block) for block_index, block in enumerate(blocks)
+        )
+    )
+
+
+def current_turn_tool_outputs(messages: Sequence[object]) -> tuple[ToolOutput, ...]:
+    fields: Final = tuple(as_str_mapping(message) or {} for message in messages)
+    turn_start: Final = next(
+        (index + 1 for index in range(len(fields) - 1, -1, -1) if fields[index].get("role") == "assistant"),
+        0,
+    )
+    return tuple(
+        chain.from_iterable(_message_tool_outputs(index, fields[index]) for index in range(turn_start, len(fields)))
+    )
+
+
+def _content_with_text(content: object, text: str) -> object:
+    parts: Final = as_object_list(content)
+    first_text_index: Final = next(
+        (index for index, part in enumerate(parts or ()) if _text_part(part) is not None),
+        None,
+    )
+    if parts is None or first_text_index is None:
+        return text
+    return [
+        {**(as_str_mapping(part) or {}), "text": text} if index == first_text_index else part
+        for index, part in enumerate(parts)
+        if index == first_text_index or _text_part(part) is None
+    ]
+
+
+def _block_with_content_text(block: object, text: str) -> object:
+    fields: Final = as_str_mapping(block) or {}
+    return {**fields, "content": _content_with_text(fields.get("content"), text)}
+
+
+def _message_with_tool_output_texts(
+    message: AllMessageValues, message_index: int, texts: Mapping[ToolOutput, str]
+) -> AllMessageValues:
+    block_texts: Final = {
+        tool_output.block_index: text
+        for tool_output, text in texts.items()
+        if tool_output.message_index == message_index
+    }
+    if not block_texts:
+        return message
+    fields: Final = as_str_mapping(message) or {}
+    content: Final = fields.get("content")
+    message_text: Final = block_texts.get(None)
+    if message_text is not None:
+        return cast(  # cast-ok: the same message with only its content replaced
+            AllMessageValues, {**fields, "content": _content_with_text(content, message_text)}
+        )
+    blocks: Final = as_object_list(content) or ()
+    return cast(  # cast-ok: the same message with only its tool_result blocks' content replaced
+        AllMessageValues,
+        {
+            **fields,
+            "content": [
+                _block_with_content_text(block, block_texts[index]) if index in block_texts else block
+                for index, block in enumerate(blocks)
+            ],
+        },
+    )
+
+
+def messages_with_tool_output_texts(
+    messages: Sequence[AllMessageValues], texts: Mapping[ToolOutput, str]
+) -> tuple[AllMessageValues, ...]:
+    return tuple(_message_with_tool_output_texts(message, index, texts) for index, message in enumerate(messages))
+
+
 def add_system_prompt_to_messages(
     messages: list[AllMessageValues],
     system_prompt: str,

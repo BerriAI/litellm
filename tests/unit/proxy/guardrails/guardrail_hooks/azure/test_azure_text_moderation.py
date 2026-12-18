@@ -933,3 +933,182 @@ async def test_guardrail_loaded_with_stored_api_version_calls_azure_at(stored_ap
     assert mock_post.call_args.kwargs["url"] == (
         f"https://example.cognitiveservices.azure.com/contentsafety/text:analyze?api-version={expected_api_version}"
     )
+
+
+_TOOL_OUTPUT: Final = "the lookup tool returned this text"
+_ASSISTANT_TOOL_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+}
+
+
+def _threshold_moderation_guardrail() -> AzureContentSafetyTextModerationGuardrail:
+    return AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure_text_moderation",
+        api_key="azure_text_moderation_api_key",
+        api_base="azure_text_moderation_api_base",
+        severity_threshold=4,
+    )
+
+
+@pytest.mark.parametrize(
+    ("call_type", "data"),
+    [
+        pytest.param(
+            "acompletion",
+            {
+                "messages": [
+                    {"role": "user", "content": "look it up"},
+                    _ASSISTANT_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": "call_1", "content": _TOOL_OUTPUT},
+                ]
+            },
+            id="chat-tool-turn",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": [{"type": "text", "text": _TOOL_OUTPUT}],
+                            }
+                        ],
+                    },
+                ]
+            },
+            id="anthropic-tool-result",
+        ),
+        pytest.param(
+            "aresponses",
+            {
+                "input": [
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": _TOOL_OUTPUT},
+                ]
+            },
+            id="responses-function-call-output",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_text_moderation_blocks_a_flagged_current_turn_tool_output(
+    call_type: CallTypesLiteral, data: dict[str, object]
+) -> None:
+    guardrail: Final = _threshold_moderation_guardrail()
+
+    with patch.object(guardrail.async_handler, "post", side_effect=_moderation_flagging(_TOOL_OUTPUT)) as mock_post:
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+                cache=DualCache(),
+                data=data,
+                call_type=call_type,
+            )
+
+    assert exc_info.value.status_code == 400
+    assert [call.kwargs["json"]["text"] for call in mock_post.call_args_list] == [_TOOL_OUTPUT]
+
+
+@pytest.mark.asyncio
+async def test_text_moderation_screens_the_user_prompt_then_each_current_turn_tool_output() -> None:
+    guardrail: Final = _threshold_moderation_guardrail()
+    data: Final[dict[str, object]] = {
+        "messages": [
+            _ASSISTANT_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "earlier tool output"},
+            _ASSISTANT_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+            {"role": "user", "content": "and then?"},
+        ]
+    }
+
+    with patch.object(guardrail.async_handler, "post", side_effect=_moderation_flagging("not sent")) as mock_post:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+            cache=DualCache(),
+            data=data,
+            call_type="acompletion",
+        )
+
+    assert result is None
+    assert [call.kwargs["json"]["text"] for call in mock_post.call_args_list] == [
+        "and then?",
+        "first tool output",
+        "second tool output",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("skip_tool_message_in_guardrail", "expected_texts"),
+    [
+        pytest.param(None, ["and then?", _TOOL_OUTPUT], id="screened"),
+        pytest.param(True, ["and then?"], id="skipped"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_skip_tool_message_in_guardrail_turns_off_tool_output_moderation(
+    skip_tool_message_in_guardrail: bool | None, expected_texts: list[str]
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    registered: Final = handler.initialize_guardrail(
+        guardrail={
+            "guardrail_name": f"azure-text-moderation-skip-tools-{skip_tool_message_in_guardrail}",
+            "litellm_params": {
+                "guardrail": "azure/text_moderations",
+                "mode": "pre_call",
+                "api_key": "azure_text_moderation_api_key",
+                "api_base": "https://example.cognitiveservices.azure.com",
+                "skip_tool_message_in_guardrail": skip_tool_message_in_guardrail,
+            },
+        }
+    )
+    assert registered is not None
+    guardrail: Final = handler.guardrail_id_to_custom_guardrail[registered["guardrail_id"]]
+    assert isinstance(guardrail, AzureContentSafetyTextModerationGuardrail)
+
+    with patch.object(guardrail.async_handler, "post", return_value=_moderation_response(0)) as mock_post:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+            cache=DualCache(),
+            data={
+                "messages": [
+                    _ASSISTANT_TOOL_CALL,
+                    {"role": "tool", "tool_call_id": "call_1", "content": _TOOL_OUTPUT},
+                    {"role": "user", "content": "and then?"},
+                ]
+            },
+            call_type="acompletion",
+        )
+
+    assert [call.kwargs["json"]["text"] for call in mock_post.call_args_list] == expected_texts
+
+
+@pytest.mark.asyncio
+async def test_text_moderation_warns_and_calls_nothing_without_a_user_prompt_or_tool_output(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    guardrail: Final = _threshold_moderation_guardrail()
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        with patch.object(guardrail.async_handler, "post") as mock_post:
+            result: Final = await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
+                cache=DualCache(),
+                data={"messages": [{"role": "assistant", "content": "hello"}]},
+                call_type="acompletion",
+            )
+
+    assert result is None
+    mock_post.assert_not_called()
+    assert "Azure Text Moderation: No text found" in caplog.messages
