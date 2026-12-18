@@ -216,6 +216,7 @@ from litellm.router_rust.surface.health import (
     failure_status,
     first_cooldown,
     logged_call,
+    raised_status,
 )
 from litellm.router_rust.surface.health_routing import (
     HealthRouting,
@@ -644,7 +645,7 @@ def retry_after_seconds(error: BaseException) -> float | None:
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = getattr(error, "status_code", None)
+    status: Final = raised_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -654,7 +655,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "ok": False,
         "kind": failure_kind(error),
         "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-        "status_absent": getattr(error, "status_code", "") == "",
+        "status_absent": status == "",
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
@@ -5185,7 +5186,7 @@ class _Driver:
         with contextlib.suppress(RuntimeError):
             fire(
                 deployment_id,
-                getattr(self._last_error, "status_code", ""),
+                raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
             )
 
