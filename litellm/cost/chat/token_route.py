@@ -162,7 +162,7 @@ def token_cost(
         usage=request.usage,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
         custom_llm_provider=custom_llm_provider,
-        deployment_row=deployment_row,
+        deployment_row=request.deployment_model_info,
     ) + anthropic_advisor_cost(
         request.usage,
         candidate_provider,

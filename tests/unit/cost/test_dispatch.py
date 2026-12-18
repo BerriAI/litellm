@@ -80,6 +80,7 @@ from litellm.types.utils import (
     ModelResponse,
     PromptTokensDetails,
     PromptTokensDetailsWrapper,
+    ServerToolUse,
     StandardBuiltInToolsParams,
     Usage,
 )
@@ -3733,6 +3734,10 @@ def test_a_transcription_reporting_tokens_bills_audio_token_prices_when_the_depl
 _CLAUDE_USED_AS_ID: Final = "claude-used-as-id"
 
 
+def _search_fee_per_query(fee: float) -> dict[str, float]:
+    return {f"search_context_size_{size}": fee for size in ("low", "medium", "high")}
+
+
 def _cost_on_a_deployment_of_a_catalog_model(
     deployment_id: str,
     call_provider: str,
@@ -3800,6 +3805,37 @@ def _cost_on_a_deployment_of_a_catalog_model(
             {"input_cost_per_character": 1e-4, "output_cost_per_character": 2e-4},
             lambda: ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
             id="another-providers-catalog-row-and-prices-the-call-does-not-use",
+        ),
+        pytest.param(
+            "vertex_ai",
+            _CLAUDE_USED_AS_ID,
+            {
+                _CLAUDE_USED_AS_ID: {
+                    **_CATALOG_ROW,
+                    "litellm_provider": "anthropic",
+                    "search_context_cost_per_query": _search_fee_per_query(0.01),
+                },
+                f"vertex_ai/{_CLAUDE_USED_AS_ID}": {
+                    **_CATALOG_ROW,
+                    "litellm_provider": "vertex_ai-anthropic_models",
+                    "search_context_cost_per_query": _search_fee_per_query(0.01),
+                },
+            },
+            {
+                "input_cost_per_token": 1e-3,
+                "output_cost_per_token": 2e-3,
+                "search_context_cost_per_query": _search_fee_per_query(0.25),
+            },
+            lambda: ModelResponse(
+                model=_CLAUDE_USED_AS_ID,
+                usage=Usage(
+                    prompt_tokens=1000,
+                    completion_tokens=200,
+                    total_tokens=1200,
+                    server_tool_use=ServerToolUse(web_search_requests=2),
+                )
+            ),
+            id="another-providers-catalog-row-and-a-web-search-fee-of-its-own",
         ),
     ),
 )
