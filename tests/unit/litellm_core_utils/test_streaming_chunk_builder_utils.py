@@ -1245,7 +1245,6 @@ def test_the_rebuilt_response_keeps_the_upstream_cost_a_stamped_usage_chunk_save
     )
 
 
-
 def _perplexity_usage_chunk(cost: Mapping[str, float], finish_reason: str | None) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-pplx",
@@ -1285,6 +1284,7 @@ def test_a_provider_usage_key_named_like_the_dropped_cost_flag_keeps_the_stream_
 
     assert response is not None
     assert getattr(response.usage, "cost", None) == 0.00371
+
 
 def test_stream_chunk_builder_tolerates_trailing_chunk_without_choices():
     """Regression for https://github.com/BerriAI/litellm/issues/32051
@@ -1786,6 +1786,151 @@ def test_get_combined_tool_content_joins_many_custom_tool_input_fragments_in_ord
     assert isinstance(combined[1], ChatCompletionMessageCustomToolCall)
     assert combined[1].custom.name == "run_script"
     assert combined[1].custom.input == "".join(object_fragments)
+
+
+@pytest.mark.parametrize(
+    ("name_deltas", "expected_name"),
+    [
+        pytest.param(("get_", "weather"), "get_weather", id="name split across deltas"),
+        pytest.param(("get_", "wea", "ther"), "get_weather", id="name split across three deltas"),
+        pytest.param(("get_weather", "get_weather", "get_weather"), "get_weather", id="whole name repeated per delta"),
+        pytest.param(("go", "go", "_tool"), "gogo_tool", id="name whose first two pieces are equal"),
+    ],
+)
+def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_keeps_a_repeated_name_once(
+    name_deltas: tuple[str, ...], expected_name: str
+) -> None:
+    from itertools import chain
+    from types import SimpleNamespace
+
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    ids: Final = ("call_dict", "call_dict_fn", "call_object", "call_custom", "call_custom_object")
+
+    def tool_calls_for(name: str, *, first: bool) -> list[dict[str, object] | ChatCompletionDeltaToolCall | object]:
+        header: Final = [{"id": call_id} if first else {} for call_id in ids]
+        return [
+            {"index": 0, **header[0], "function": {"name": name, "arguments": ""}},
+            {"index": 1, **header[1], "function": Function(name=name, arguments="")},
+            ChatCompletionDeltaToolCall(index=2, **header[2], function=Function(name=name, arguments="")),
+            {"index": 3, **header[3], "custom": {"name": name, "input": ""}},
+            SimpleNamespace(index=4, **header[4], custom=SimpleNamespace(name=name, input="")),
+        ]
+
+    tool_calls: Final = chain.from_iterable(
+        tool_calls_for(name, first=position == 0) for position, name in enumerate(name_deltas)
+    )
+    chunks: Final = [_tool_call_delta_chunk(tool_call) for tool_call in tool_calls]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [tool_call.id for tool_call in combined] == list(ids)
+    assert [tool_call.function.name for tool_call in combined[:3]] == [expected_name] * 3
+    assert [tool_call.custom.name for tool_call in combined[3:]] == [expected_name] * 2
+
+
+def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_an_index_for_another_call() -> None:
+    from types import SimpleNamespace
+
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    names: Final = ("get_weather", "get_local_time")
+
+    def tool_calls_for(position: int, name: str) -> list[dict[str, object] | ChatCompletionDeltaToolCall | object]:
+        return [
+            {"index": 0, "id": f"call_dict_{position}", "function": {"name": name, "arguments": ""}},
+            ChatCompletionDeltaToolCall(index=1, id=f"call_object_{position}", function=Function(name=name)),
+            {"index": 2, "id": f"call_custom_{position}", "custom": {"name": name, "input": ""}},
+            SimpleNamespace(index=3, id=f"call_custom_object_{position}", custom=SimpleNamespace(name=name, input="")),
+        ]
+
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call) for tool_call in (*tool_calls_for(0, names[0]), *tool_calls_for(1, names[1]))
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [tool_call.id for tool_call in combined] == [
+        "call_dict_1",
+        "call_object_1",
+        "call_custom_1",
+        "call_custom_object_1",
+    ]
+    assert [tool_call.function.name for tool_call in combined[:2]] == ["get_local_time"] * 2
+    assert [tool_call.custom.name for tool_call in combined[2:]] == ["get_local_time"] * 2
+
+
+def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_placeholder", "function": {"name": "get_weather", "arguments": ""}},
+            {"index": 0, "id": "call_final", "function": {"arguments": "{}"}},
+            ChatCompletionDeltaToolCall(index=1, id="call_placeholder", function=Function(name="get_weather")),
+            ChatCompletionDeltaToolCall(index=1, id="call_final", function=Function(arguments="{}")),
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_final", "get_weather")] * 2
+
+
+def test_get_combined_tool_content_keeps_a_call_whose_upstream_sends_a_numeric_id() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk({"index": 0, "id": 123, "function": {"name": "get_weather", "arguments": "{}"}}),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [tool_call.function.name for tool_call in combined] == ["get_weather"]
+
+
+def test_get_combined_tool_content_returns_the_later_kind_of_call_when_an_upstream_reuses_an_index() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_custom", "type": "custom", "custom": {"name": "run_script", "input": ""}},
+            {"index": 0, "id": "call_function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"index": 1, "id": "call_function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"index": 1, "id": "call_custom", "custom": {"name": "run_script", "input": ""}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.type) for tool_call in combined] == [
+        ("call_function", "function"),
+        ("call_custom", "custom"),
+    ]
+    assert isinstance(combined[0], ChatCompletionMessageToolCall)
+    assert combined[0].function.name == "get_weather"
+
+
+def test_stream_chunk_builder_joins_a_tool_name_split_across_deltas() -> None:
+    chunks: Final = (
+        _legacy_stream_chunk(
+            "openai/gpt-4o",
+            tool_calls=(
+                ChatCompletionDeltaToolCall(
+                    id="call_s", index=0, type="function", function=Function(name="get_", arguments='{"city":')
+                ),
+            ),
+        ),
+        _legacy_stream_chunk(
+            "openai/gpt-4o",
+            tool_calls=(ChatCompletionDeltaToolCall(index=0, function=Function(name="weather", arguments=' "SF"}')),),
+            finish_reason="tool_calls",
+        ),
+    )
+
+    response: Final = stream_chunk_builder(chunks=chunks)
+
+    assert response is not None
+    assert [tool_call.to_dict() for tool_call in response.choices[0].message.tool_calls] == [
+        {"function": {"arguments": '{"city": "SF"}', "name": "get_weather"}, "id": "call_s", "type": "function"}
+    ]
 
 
 def _reasoning_stream_chunk() -> ModelResponseStream:
@@ -2925,7 +3070,9 @@ def test_stream_chunk_builder_carries_the_bedrock_guardrail_trace_and_records_it
     assert entry["guardrail_cost"] == pytest.approx(2 * 0.00015)
 
 
-def _vllm_chat_chunk(index: int, content: str, finish_reason: str | None = None, **fields: object) -> ModelResponseStream:
+def _vllm_chat_chunk(
+    index: int, content: str, finish_reason: str | None = None, **fields: object
+) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-1",
         created=1,
@@ -2979,14 +3126,13 @@ def test_stream_chunk_builder_keeps_null_vllm_fields_and_adds_none_for_other_pro
             _vllm_chat_chunk(0, "", "stop", stop_reason=None, token_ids=None),
         ]
     )
-    other_built: Final = stream_chunk_builder(
-        chunks=[_vllm_chat_chunk(0, "hi"), _vllm_chat_chunk(0, "", "stop")]
-    )
+    other_built: Final = stream_chunk_builder(chunks=[_vllm_chat_chunk(0, "hi"), _vllm_chat_chunk(0, "", "stop")])
 
     assert vllm_built is not None and other_built is not None
-    assert {
-        field: vllm_built.model_dump()["choices"][0][field] for field in ("stop_reason", "token_ids")
-    } == {"stop_reason": None, "token_ids": None}
+    assert {field: vllm_built.model_dump()["choices"][0][field] for field in ("stop_reason", "token_ids")} == {
+        "stop_reason": None,
+        "token_ids": None,
+    }
     assert {"stop_reason", "token_ids"}.isdisjoint(other_built.model_dump()["choices"][0])
 
 
@@ -3177,7 +3323,9 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
 
     def _refusal_cost(iterations: list[dict[str, object]]) -> float:
-        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage: Final = Usage(
+            completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations)
+        )
         usage.iterations = iterations
         chunk: Final = ModelResponseStream(
             id="chatcmpl-1",
@@ -3203,3 +3351,61 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+def _provider_fields_chunk(provider_specific_fields: dict[str, object]) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-1",
+        created=1,
+        model="gemini-4-argon",
+        choices=[
+            StreamingChoices(
+                index=0, delta=Delta(role="assistant", content="", provider_specific_fields=provider_specific_fields)
+            )
+        ],
+    )
+
+
+def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_tool_invocation():
+    """Live on 2026-12-17, Gemini answered a replayed stream with 400 "Corrupted tool call context" when the
+    rebuilt message kept only the last chunk's signature and the toolResponse half of the invocation."""
+    rebuilt = stream_chunk_builder(
+        chunks=[
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["call-signature"],
+                    "server_side_tool_invocations": [
+                        {"id": "call_1", "tool_type": "MEDIA_PROCESSING", "args": None, "thought_signature": "call-sig"}
+                    ],
+                }
+            ),
+            _provider_fields_chunk(
+                {
+                    "thought_signatures": ["response-signature"],
+                    "server_side_tool_invocations": [
+                        {
+                            "id": "call_1",
+                            "tool_type": None,
+                            "response": None,
+                            "response_thought_signature": "response-sig",
+                        }
+                    ],
+                }
+            ),
+            _provider_fields_chunk({"thought_signatures": ["answer-signature"]}),
+        ]
+    )
+
+    assert rebuilt.choices[0].message.provider_specific_fields == {
+        "thought_signatures": ["call-signature", "response-signature", "answer-signature"],
+        "server_side_tool_invocations": [
+            {
+                "id": "call_1",
+                "tool_type": "MEDIA_PROCESSING",
+                "args": None,
+                "thought_signature": "call-sig",
+                "response": None,
+                "response_thought_signature": "response-sig",
+            }
+        ],
+    }

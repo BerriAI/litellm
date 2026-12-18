@@ -78,6 +78,53 @@ def test_an_output_just_past_the_ark_tier_cutoff_bills_the_higher_tier(size: str
     assert cost == expected_cost
 
 
+# Top tier starts above 2048^2 x 1.05^2 pixels per https://docs.byteplus.com/en/docs/ModelArk/1544106 (fetched 2026-12-16)
+@pytest.mark.parametrize(("size", "expected_cost"), [("2150x2150", 2.0), ("2151x2151", 4.0), ("2560x2560", 4.0)])
+def test_an_output_past_the_second_ark_tier_cutoff_bills_the_top_tier(size: str, expected_cost: float) -> None:
+    model_info: Final[ModelInfo] = {
+        "output_cost_per_image": 2.0,
+        "output_cost_per_image_1K": 1.0,
+        "output_cost_per_image_2K": 2.0,
+        "provider_specific_entry": {"volcengine_image": {"output_cost_per_image_4K": 4.0}},
+    }
+
+    cost: Final = cost_calculator(
+        model="doubao-seedream-5-5-261028",
+        image_response=_response((size,)),
+        model_info=model_info,
+    )
+
+    assert cost == expected_cost
+
+
+def test_a_model_without_a_top_tier_price_bills_its_largest_outputs_at_the_second_tier() -> None:
+    model_info: Final[ModelInfo] = {
+        "output_cost_per_image": 9.0,
+        "output_cost_per_image_2K": 2.0,
+        "provider_specific_entry": {"volcengine_image": {"layer_output_cost_per_image_2K": 1.5}},
+    }
+
+    flat_cost: Final = cost_calculator(
+        model="doubao-seedream-5-0-pro-260628",
+        image_response=_response(("2560x2560",)),
+        model_info=model_info,
+    )
+    layer_cost: Final = cost_calculator(
+        model="doubao-seedream-5-0-pro-260628",
+        image_response=_response(("2560x2560",), layers=(1,)),
+        model_info=model_info,
+    )
+
+    assert (flat_cost, layer_cost) == (2.0, 1.5)
+
+
+def test_the_cost_map_prices_the_seedream_5_5_top_tier_above_the_second_tier() -> None:
+    def cost(size: str) -> float:
+        return cost_calculator(model="dola-seedream-5-5-261028", image_response=_response((size,)))
+
+    assert cost("2560x2560") > cost("2048x2048") > cost("1024x1024")
+
+
 def test_layer_decomposition_outputs_bill_at_the_layer_rate() -> None:
     model_info: Final[ModelInfo] = {
         "output_cost_per_image": 2.0,

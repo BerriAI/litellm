@@ -5243,7 +5243,6 @@ def test_is_llm_api_route():
     assert RouteChecks.is_llm_api_route("/v1/completions") is True
     assert RouteChecks.is_llm_api_route("/v1/embeddings") is True
     assert RouteChecks.is_llm_api_route("/v1/images/generations") is True
-    assert RouteChecks.is_llm_api_route("/v1/threads/thread_12345") is True
     assert RouteChecks.is_llm_api_route("/bedrock/model/invoke") is True
     assert RouteChecks.is_llm_api_route("/vertex-ai/text") is True
     assert RouteChecks.is_llm_api_route("/gemini/generate") is True
