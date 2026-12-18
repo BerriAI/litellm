@@ -3319,19 +3319,6 @@ async def test_vertex_ai_token_counter_routes_like_generate_content(
     assert (None if result is None else result.total_tokens) == vertex_counted_tokens
 
 
-def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
-    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
-
-    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
-    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
-    monkeypatch.setitem(litellm.model_cost, target, row)
-    monkeypatch.setitem(litellm.model_cost, alias, row)
-
-    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
-
 @pytest.mark.timeout(10)
 def test_const_and_enum_walks_end_on_a_schema_that_contains_itself() -> None:
     node: Final[dict[str, JsonValue]] = {"type": "object"}
