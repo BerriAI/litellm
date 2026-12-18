@@ -1857,6 +1857,13 @@ def test_response_cache_accepts_large_tool_schema_with_role_property() -> None:
             },
         ),
         ("container", {"type": "auto", "file_ids": ["file_1"]}, {"file_ids": ["file_1"], "type": "auto"}),
+        ("image_config", {"aspect_ratio": "16:9", "image_size": "2K"}, {"image_size": "2K", "aspect_ratio": "16:9"}),
+        ("compaction", {"type": "summarize", "instructions": "short"}, {"instructions": "short", "type": "summarize"}),
+        (
+            "chunking_strategy",
+            {"type": "server_vad", "prefix_padding_ms": 300, "silence_duration_ms": 200},
+            {"silence_duration_ms": 200, "prefix_padding_ms": 300, "type": "server_vad"},
+        ),
     ),
 )
 def test_cache_reuses_reordered_structured_parameters(
@@ -1873,6 +1880,20 @@ def test_cache_reuses_reordered_structured_parameters(
     assert cache.get_cache(**{**request, "model": "another-model"}) is None
     assert cache.get_cache(**{**request, param: None}) is None
     assert json.dumps(request) == serialized
+
+
+def test_responses_prompt_with_reordered_fields_and_variables_gets_the_saved_answer() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    prompt: Final = {"id": "pmpt_1", "version": "2", "variables": {"city": "Paris", "day": "Monday"}}
+    request: Final = {"model": "model", "input": "hello", "prompt": prompt}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    reordered: Final = {"variables": {"day": "Monday", "city": "Paris"}, "version": "2", "id": "pmpt_1"}
+    assert cache.get_cache(**{**request, "prompt": reordered}) == response
+    assert cache.get_cache(**{**request, "prompt": {**prompt, "variables": {"city": "Rome", "day": "Monday"}}}) is None
+    assert cache.get_cache(**{**request, "prompt": {**prompt, "version": "3"}}) is None
 
 
 @pytest.mark.parametrize(

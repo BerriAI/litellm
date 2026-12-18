@@ -30,7 +30,7 @@ from litellm.caching.caching_handler import (
 )
 from litellm.caching import DualCache, InMemoryCache
 from litellm.caching.caching import LiteLLMCacheType
-from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
+from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG, CACHED_STREAM_EVENTS_KEY
 from litellm.types.utils import CallTypes
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
@@ -4675,3 +4675,91 @@ async def test_a_messages_call_after_a_chat_call_with_the_same_parameters_gets_a
     assert "choices" not in message
     assert message["type"] == "message"
     assert [block["text"] for block in message["content"]] == ["hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC))
+@pytest.mark.parametrize("chat_first", (True, False), ids=("chat-first", "responses-first"))
+async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_own_answer_from_a_semantic_cache(
+    cache_type: LiteLLMCacheType, chat_first: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-upstream",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_upstream",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-4o-mini",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_upstream",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    prompt: Final = _unique_messages()[0]["content"]
+    settings: Final = {"model": "openai/gpt-4o-mini", "temperature": 0, "top_p": 1, "api_key": "sk-test"}
+
+    async def chat_id() -> str:
+        reply: Final = await litellm.acompletion(**settings, messages=[{"role": "user", "content": prompt}])
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.choices[0].message.content == "hello"
+        return reply.id
+
+    async def responses_id() -> str:
+        reply: Final = await litellm.aresponses(**settings, input=prompt)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.object == "response"
+        assert [part.text for item in reply.output for part in item.content] == ["hello"]
+        return reply.id
+
+    calls: Final = (chat_id, responses_id) if chat_first else (responses_id, chat_id)
+    first_round: Final = [await call() for call in calls]
+    repeated_round: Final = [await call() for call in calls]
+
+    assert repeated_round == first_round
+    assert "chatcmpl-upstream" in first_round
+    assert (chat_route.call_count, responses_route.call_count) == (1, 1)
+
+
+def test_a_chat_call_that_sends_the_internal_endpoint_marker_still_gets_the_saved_chat_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {"model": "gpt-4o-mini", "messages": _unique_messages(), "max_tokens": 8}
+    completion(**request, caching=True, mock_response="saved answer")
+
+    served: Final = completion(
+        **request,
+        caching=True,
+        mock_response="fresh answer",
+        **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages.value},
+    )
+
+    assert served.choices[0].message.content == "saved answer"

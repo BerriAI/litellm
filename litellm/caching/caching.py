@@ -192,10 +192,13 @@ _STRUCTURED_CACHE_PARAMS: Final = frozenset(
     {
         "audio",
         "cache_control",
+        "chunking_strategy",
+        "compaction",
         "container",
         "context_management",
         "function_call",
         "functions",
+        "image_config",
         "input",
         "logit_bias",
         "mcp_servers",
@@ -203,6 +206,7 @@ _STRUCTURED_CACHE_PARAMS: Final = frozenset(
         "output_config",
         "output_format",
         "prediction",
+        "prompt",
         "reasoning",
         "response_format",
         "stream_options",
@@ -231,6 +235,7 @@ _ORDERED_WRAPPER_FIELDS: Final = frozenset(
         "keep",
         "clear_at_least",
         "tool_configuration",
+        "variables",
     }
 )
 _ORDERED_MESSAGE_FIELDS: Final = _ORDERED_WRAPPER_FIELDS | {"content", "tool_calls", "function_call"}
