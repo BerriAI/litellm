@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, Mock
 
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp import MCPError
@@ -571,3 +572,84 @@ async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_ta
         await subscriptions._targets(prepare_context(caller_granted("ghost")))
 
     assert refused.value.status_code == 500
+
+
+class StartupPeers:
+    def __init__(self, listeners: int) -> None:
+        self.listeners = listeners
+        self.arrived = asyncio.Event()
+        self.release = asyncio.Event()
+        self.reads = asyncio.Queue[tuple[str, str]]()
+        self.peer = ProfileUpstream()
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        import json
+
+        response: Final = self.peer(request)
+        if request.method != "POST":
+            return response
+        method: Final = json.loads(request.content)["method"]
+        if method.endswith("/list"):
+            await self.reads.put((request.url.host, method))
+            self.arrived.set()
+            await self.release.wait()
+        if method == "initialize" and int(request.url.host.split(".")[0][1:]) < self.listeners:
+            body: Final = response.json()
+            capabilities: Final = {kind: {"listChanged": True} for kind in ("tools", "prompts", "resources")}
+            return httpx2.Response(200, json={**body, "result": {**body["result"], "capabilities": capabilities}})
+        return response
+
+
+def startup_catalog(monkeypatch: pytest.MonkeyPatch, peers: StartupPeers, count: int) -> OperationContext:
+
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from tests._support.mcp_auth_profiles import plain_server
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(peers))
+    manager.config_mcp_servers = {
+        name: plain_server().model_copy(
+            update={"server_id": name, "name": name, "alias": name, "url": f"https://{name}.example.com/mcp"}
+        )
+        for name in (f"p{i}" for i in range(count))
+    }
+    install_profile_manager(monkeypatch, manager)
+    return prepare_context(caller_granted(None), protocol_version="2025-11-25")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listeners", [0, 1, 2])
+async def test_default_legacy_startup_waits_for_each_supported_catalog(
+    monkeypatch: pytest.MonkeyPatch, listeners: int
+) -> None:
+    from collections import Counter
+    from itertools import product
+
+    import anyio
+
+    peers: Final = StartupPeers(listeners)
+    initial: Final = startup_catalog(monkeypatch, peers, 2)
+
+    async def authorize() -> OperationContext:
+        return initial
+
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = object()
+    ctx: Final = context(session, "2025-11-25")
+    service: Final = subscriptions.GatewaySubscriptions()
+    auth: Final = subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice")
+    async with service.initializing(ctx), anyio.create_task_group() as group:
+        group.start_soon(service.legacy_session, ctx, auth)
+        with anyio.fail_after(10):
+            if listeners:
+                await peers.arrived.wait()
+                waiter: Final = asyncio.create_task(service.wait_initialized(ctx))
+                await anyio.lowlevel.checkpoint()
+                assert not waiter.done()
+                peers.release.set()
+                await waiter
+            await service.wait_initialized(ctx)
+        assert len(peers.peer.authorizations("initialize")) >= 2
+        pairs: Final = product(("p0.example.com", "p1.example.com"), ("tools/list", "prompts/list", "resources/list"))
+        reads: Final = Counter(peers.reads.get_nowait() for _ in range(peers.reads.qsize()))
+        assert reads == {pair: 2 * listeners for pair in pairs if listeners}
+        group.cancel_scope.cancel()
