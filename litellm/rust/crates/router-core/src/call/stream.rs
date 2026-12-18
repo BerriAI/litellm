@@ -733,12 +733,13 @@ fn regular_fallback_available(
 }
 
 /// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
-/// and a target other than the group that just failed is left.
+/// and a target is left that is not the bare name of a group already tried. A dict target that
+/// carries more than its `model` is its own attempt, so it counts in the failed group too.
 fn chain_is_runnable(
     snapshot: &RouterStateSnapshot,
     request: &RouterRequest,
     origin: &StreamOrigin,
-    chain: Option<Vec<String>>,
+    chain: Vec<FallbackTarget>,
 ) -> bool {
     let max_fallbacks = request
         .max_fallbacks
@@ -751,12 +752,15 @@ fn chain_is_runnable(
         .routed
         .as_deref()
         .unwrap_or(&origin.target.group);
-    let others: Vec<String> = chain
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|target| target != failed)
-        .collect();
-    !others.is_empty() && origin.has_unattempted(request, Some(others))
+    chain
+        .iter()
+        .map(FallbackTarget::identity)
+        .any(|identity| match identity {
+            FallbackTarget::Params(_) => true,
+            FallbackTarget::Name(name) => {
+                name != failed && origin.has_unattempted(request, Some(vec![name]))
+            }
+        })
 }
 
 /// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a
@@ -775,7 +779,7 @@ fn context_window_takeover_available(
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys));
     let chain = match matched {
-        Some(chain) => names(Some(chain)),
+        Some(chain) => chain,
         None => {
             if has_higher_order_level(snapshot, request, origin) {
                 return origin.depth
@@ -784,12 +788,23 @@ fn context_window_takeover_available(
                         .unwrap_or(snapshot.settings.max_fallbacks);
             }
             match lists.fallbacks {
-                Some(list) if list.is_client_side(lists.keys) => names(Some(list.as_chain())),
-                _ => regular_targets(snapshot, request, &lists, &lookup),
+                Some(list) if list.is_client_side(lists.keys) => list.as_chain(),
+                Some(list) => list
+                    .lookup_groups(&lookup, lists.keys)
+                    .unwrap_or_else(|| default_targets(snapshot, request)),
+                None => default_targets(snapshot, request),
             }
         }
     };
     chain_is_runnable(snapshot, request, origin, chain)
+}
+
+fn default_targets(snapshot: &RouterStateSnapshot, request: &RouterRequest) -> Vec<FallbackTarget> {
+    folded_defaults(snapshot, request)
+        .iter()
+        .cloned()
+        .map(FallbackTarget::Name)
+        .collect()
 }
 
 fn context_window_fallback_available(

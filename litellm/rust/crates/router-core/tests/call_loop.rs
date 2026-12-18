@@ -3590,6 +3590,21 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
     false,
     false
 )]
+#[case::a_context_window_dict_target_for_another_order_of_the_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
+#[case::a_context_window_dict_target_carrying_only_the_group_itself(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary"}]}]}),
+    false,
+    false
+)]
+#[case::a_regular_dict_target_for_another_order_of_the_group(
+    json!({"fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
 #[case::regular_fallbacks_naming_only_the_group_itself(json!({"fallbacks": [{"primary": ["primary"]}]}), false, false)]
 #[case::max_fallbacks_of_zero(json!({"context_window_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}), false, false)]
 #[case::weighted_failover_only(json!({"enable_weighted_failover": true}), false, false)]
