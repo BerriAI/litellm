@@ -64,8 +64,9 @@ async def granted_key_writer(
     fields: Mapping[str, object],
     grants: Mapping[str, str],
     team: "LiteLLM_TeamTable | None",
+    owner_role: str | None,
 ) -> GrantedKeyWriter:
-    from litellm.proxy.auth.auth_checks import personal_key_team_model_access_applies
+    from litellm.proxy.auth.auth_checks import effective_user_role, personal_key_team_model_access_applies
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
@@ -76,7 +77,7 @@ async def granted_key_writer(
         raise HTTPException(status_code=400, detail="List each MCP grant's server ID in mcp_servers.")
     permission: Final = await prepare_object_permission_upsert(fields, None, client)
     holder: Final = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.INTERNAL_USER,
+        user_role=effective_user_role(owner_role),
         user_id=data.user_id,
         team_id=data.team_id,
         org_id=data.organization_id or (team.organization_id if team else None),
@@ -106,6 +107,7 @@ async def granted_key_writer(
         selected: Final = select_auth_profile(server, (grants,))
         if selected is None:
             return RESERVED_PROFILE_ID
+        # The YAML loader accepts only client credentials. Static profiles belong to stored servers.
         if isinstance(selected, ClientCredentialsAuthProfile):
             return selected.id
         raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
