@@ -22569,6 +22569,7 @@ async def get_config(
             "alerts": alerting_data,
             "alert_types": _alerting_types,
             "active_alerting_destinations": tuple(_alerting),
+            "alerting_set_in_config": proxy_config.settings.owned_by_config("alerting"),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
         }

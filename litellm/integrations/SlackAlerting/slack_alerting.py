@@ -112,10 +112,23 @@ def _destination_digest(value: str) -> str:
 _JOINED_WEBHOOKS: Final = re.compile(r",\s*(?=https?://)")
 
 
+def _split_joined_webhooks(text: str) -> tuple[str, ...]:
+    before_query, query_mark, query = text.partition("?")
+    parts: Final = tuple(_JOINED_WEBHOOKS.split(before_query))
+    return (*parts[:-1], parts[-1] + query_mark + query)
+
+
+def _is_http_url(url: str) -> bool:
+    try:
+        return urlparse(url).scheme in ("http", "https")
+    except ValueError:
+        return False
+
+
 def _usable_webhooks(configured: str | Sequence[str] | None) -> tuple[str, ...]:
-    candidates: Final = _JOINED_WEBHOOKS.split(configured) if isinstance(configured, str) else configured or ()
+    candidates: Final = _split_joined_webhooks(configured) if isinstance(configured, str) else configured or ()
     stripped: Final = (url.strip() for url in candidates)
-    return tuple(url for url in stripped if urlparse(url).scheme in ("http", "https"))
+    return tuple(url for url in stripped if _is_http_url(url))
 
 
 class _SupportsLookup(Protocol):
@@ -1800,6 +1813,9 @@ Model Info:
                     url=url, headers={"Content-type": "application/json"}, payload=payload, alert_type=alert_type
                 )
             )
+
+    def has_slack_webhook(self, alert_type: AlertType) -> bool:
+        return self._slack_webhook_url(alert_type) is not None
 
     def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
         urls: Final = _usable_webhooks((self.alert_to_webhook_url or {}).get(alert_type))

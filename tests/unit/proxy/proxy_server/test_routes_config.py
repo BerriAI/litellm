@@ -1376,6 +1376,7 @@ _CALLBACK_ENV_FIXTURE = {
 
 def _install_callbacks_config(monkeypatch, mock_prisma):
     from litellm.proxy import proxy_server as ps
+    from litellm.proxy.config_resolvers import SettingsStore
 
     _install_litellm_config(mock_prisma)
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
@@ -1389,6 +1390,7 @@ def _install_callbacks_config(monkeypatch, mock_prisma):
             "environment_variables": dict(_CALLBACK_ENV_FIXTURE),
         }
     )
+    fake_proxy_config.settings = SettingsStore("general_settings")
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
 
@@ -1606,6 +1608,32 @@ def test_get_config_callbacks_returns_alert_types_before_slack_alerting_is_set_u
 
     assert body["alert_types"] == ["llm_exceptions", "spend_reports", "model_deprecation_warnings"]
     assert "slack" not in {alert["name"] for alert in body["alerts"]}
+
+
+@pytest.mark.parametrize(
+    ("yaml_general_settings", "set_in_config"),
+    [({"alerting": []}, True), ({"alerting": ["ms_teams"]}, True), ({"master_key": "sk-1234"}, False)],
+    ids=["config-turns-alerting-off", "config-sets-ms-teams", "config-leaves-alerting-to-the-database"],
+)
+def test_get_config_callbacks_says_whether_config_yaml_sets_the_alert_destinations(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    yaml_general_settings: dict[str, list[str] | str],
+    set_in_config: bool,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    _install_callbacks_config(monkeypatch, mock_prisma)
+    ps.proxy_config.settings.load_yaml(yaml_general_settings)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+
+    assert response.status_code == 200
+    assert response.json()["alerting_set_in_config"] is set_in_config
 
 
 def test_get_config_callbacks_returns_saved_webhook_env_references_instead_of_their_values(

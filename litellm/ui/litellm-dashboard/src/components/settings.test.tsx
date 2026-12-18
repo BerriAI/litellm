@@ -239,6 +239,14 @@ describe("Settings", () => {
   it.each([
     ["os.environ/HOOK_A, os.environ/HOOK_B", ["os.environ/HOOK_A", "os.environ/HOOK_B"]],
     ["https://example.invalid/a,", "https://example.invalid/a"],
+    [
+      "https://example.invalid/relay?targets=https://example.invalid/a,https://example.invalid/b",
+      "https://example.invalid/relay?targets=https://example.invalid/a,https://example.invalid/b",
+    ],
+    [
+      "https://example.invalid/a, https://example.invalid/b?thread=1,2",
+      ["https://example.invalid/a", "https://example.invalid/b?thread=1,2"],
+    ],
   ])("saves the webhook text %s as %j", async (typed, saved) => {
     mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: "https://example.invalid/x" }));
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
@@ -282,6 +290,20 @@ describe("Settings", () => {
     await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
     const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
     expect(payload.general_settings.alerting).toEqual(["slack"]);
+  });
+
+  it("saves the alert types without turning Slack on when config.yaml sets the alert destinations", async () => {
+    mockGetCallbacksCall.mockResolvedValue({ ...callbacksWithoutSlackAlerting, alerting_set_in_config: true });
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    await user.click(await findAlertSwitch("Model Deprecation Warnings", true));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
+    expect(payload.general_settings).not.toHaveProperty("alerting");
+    expect(new Set(payload.general_settings.alert_types)).toEqual(new Set(["llm_exceptions", "spend_reports"]));
   });
 
   it("leaves Slack off with a save when MS Teams was turned on after the page loaded", async () => {

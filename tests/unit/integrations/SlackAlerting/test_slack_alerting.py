@@ -925,8 +925,16 @@ async def test_send_alert_drops_the_alert_without_raising_when_no_webhook_url_is
             ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b"],
         ),
         (["https://chat.example.com/hooks/a", ""], ["https://chat.example.com/hooks/a"]),
+        (
+            "https://relay.example/hook?targets=https://a.example/x,https://b.example/y",
+            ["https://relay.example/hook?targets=https://a.example/x,https://b.example/y"],
+        ),
+        (
+            "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b?thread=1,2",
+            ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b?thread=1,2"],
+        ),
     ],
-    ids=["comma-joined", "list-with-empty-entry"],
+    ids=["comma-joined", "list-with-empty-entry", "url-in-query-string", "query-on-last-url"],
 )
 async def test_send_alert_posts_to_each_url_in_a_saved_webhook(
     monkeypatch: pytest.MonkeyPatch, saved_webhook: list[str] | str, expected_urls: list[str]
@@ -943,7 +951,9 @@ async def test_send_alert_posts_to_each_url_in_a_saved_webhook(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved_webhook", ["", "http***********************hall"], ids=["empty", "masked"])
+@pytest.mark.parametrize(
+    "saved_webhook", ["", "http***********************hall", "https://[bad"], ids=["empty", "masked", "malformed"]
+)
 async def test_send_alert_uses_the_default_webhook_for_an_alert_type_saved_without_a_usable_webhook(
     monkeypatch: pytest.MonkeyPatch, saved_webhook: str
 ) -> None:
