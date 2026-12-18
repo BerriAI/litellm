@@ -16,7 +16,7 @@ from typing import Final
 
 import click
 import requests
-from dotenv import dotenv_values
+from dotenv.main import DotEnv
 from pydantic import TypeAdapter, ValidationError
 
 from ..up import UpError, secure_create
@@ -144,9 +144,14 @@ def _start_folder() -> Path | None:
         return None
 
 
+def _holds_dotenv(folder: Path) -> bool:
+    dotenv_path: Final = folder / ".env"
+    return dotenv_path.is_file() or dotenv_path.is_fifo()
+
+
 def _search_reaches_home_dotenv(start_folder: Path) -> bool:
     nearest: Final = next(
-        (folder / ".env" for folder in (start_folder, *start_folder.parents) if os.path.isfile(folder / ".env")), None
+        (folder / ".env" for folder in (start_folder, *start_folder.parents) if _holds_dotenv(folder)), None
     )
     return nearest is not None and nearest.resolve() == (Path.home() / ".env").resolve()
 
@@ -166,7 +171,7 @@ def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
     return MappingProxyType(
         {
             name: value
-            for name, value in dotenv_values(Path.home() / ".env").items()
+            for name, value in DotEnv(Path.home() / ".env", override=False).dict().items()
             if value is not None and not name.startswith("PYTHON")
         }
     )

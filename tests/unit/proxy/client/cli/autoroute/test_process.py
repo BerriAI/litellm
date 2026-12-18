@@ -3,6 +3,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from typing import Optional
 from unittest.mock import patch
 
@@ -249,6 +250,32 @@ class TestLaunchProxy:
 
         proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
         assert proxy_settings["LITELLM_LOG"] == "INFO"
+
+    def test_references_in_home_dotenv_read_the_callers_exported_value_first(self, monkeypatch, home):
+        _write_home_dotenv(home, monkeypatch, {"DOCS_FLAG": "True", "NO_DOCS": "${DOCS_FLAG}"})
+        monkeypatch.setenv("DOCS_FLAG", "False")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings["NO_DOCS"] == "False"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need a POSIX system")
+    def test_a_home_dotenv_served_through_a_named_pipe_still_reaches_the_proxy(self, monkeypatch, home):
+        monkeypatch.delenv("FROM_HOME_DOTENV", raising=False)
+        os.mkfifo(home / ".env")
+        threading.Thread(
+            target=(home / ".env").write_text, args=("FROM_HOME_DOTENV=home\n",), daemon=True
+        ).start()
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
 
     def test_a_proxy_server_in_home_dotenv_reaches_the_proxy_but_not_lites_health_check(self, monkeypatch, home):
         for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
