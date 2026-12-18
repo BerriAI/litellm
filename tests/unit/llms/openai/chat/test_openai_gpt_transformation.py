@@ -2026,8 +2026,8 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
         ),
         pytest.param(
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890",
-            _DOWNLOADED_PDF_PART,
-            id="vertex_ai_self_deployed_model_endpoint",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_tuned_model_endpoint",
         ),
         pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
         pytest.param(
@@ -2054,6 +2054,36 @@ def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_googles_open
     sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
     assert sent_turn["role"] == "user"
     assert sent_turn["content"][-1] == sent_pdf_part
+
+
+def test_hosted_vllm_keeps_sending_videos_as_video_url_on_a_vertex_ai_host(respx_mock: respx.MockRouter) -> None:
+    vertex_endpoint: Final = (
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890"
+    )
+    video_data_url: Final = f"data:video/mp4;base64,{base64.b64encode(b'not really a video').decode()}"
+    route: Final = respx_mock.post(f"{vertex_endpoint}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="hosted_vllm/qwen3-vl",
+        api_base=vertex_endpoint,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where was this clip filmed?"},
+                    {"type": "file", "file": {"file_data": video_data_url}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"][-1] == {
+        "type": "video_url",
+        "video_url": {"url": video_data_url},
+    }
 
 
 def test_completion_finds_googles_endpoint_through_openai_base_url(

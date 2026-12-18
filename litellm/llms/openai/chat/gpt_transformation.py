@@ -140,24 +140,19 @@ def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: st
 GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
 VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
 VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
-VERTEX_AI_OPENAPI_ENDPOINT: Final = ("endpoints", "openapi")
+GENERIC_OPENAI_COMPATIBLE_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
 
 
-def _is_vertex_ai_openapi_endpoint(hostname: str, path: str) -> bool:
-    if hostname != VERTEX_AI_GLOBAL_HOST and not hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX):
+def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
         return False
-    segments: Final = tuple(segment for segment in path.split("/") if segment)
-    return VERTEX_AI_OPENAPI_ENDPOINT in zip(segments, segments[1:])
-
-
-def _targets_google_openai_compatible_endpoint(api_base: str | None) -> bool:
     resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return False
-    url: Final = urlparse(resolved_api_base)
-    if url.hostname is None:
+    hostname: Final = urlparse(resolved_api_base).hostname
+    if hostname is None:
         return False
-    return url.hostname == GEMINI_API_HOST or _is_vertex_ai_openapi_endpoint(url.hostname, url.path)
+    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -860,7 +855,10 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
         endpoint_messages: Final = (
             list(messages_with_file_parts_as_image_urls(messages))
-            if _targets_google_openai_compatible_endpoint(_litellm_params_str(request_litellm_params, "api_base"))
+            if _targets_google_openai_compatible_endpoint(
+                _litellm_params_str(request_litellm_params, "custom_llm_provider"),
+                _litellm_params_str(request_litellm_params, "api_base"),
+            )
             else messages
         )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
