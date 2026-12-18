@@ -11970,7 +11970,7 @@ class ProxyStartupEvent:
 
             slack: Final = proxy_logging_obj.slack_alerting_instance
             email_connected: Final = bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_SENDER_EMAIL"))
-            if not email_connected and not slack.performance_alert_webhooks():
+            if not email_connected and not slack.alert_summary_webhooks():
                 return
             if current_general_settings().get("performance_alerts_enabled", True) is not True:
                 return

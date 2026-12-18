@@ -451,15 +451,28 @@ async def test_a_dismissed_prompt_cache_incident_stays_the_only_one_for_its_conf
 
 
 @pytest.mark.asyncio
-async def test_daily_summaries_carry_only_latency_and_reliability_alerts(alerts: Alerts) -> None:
-    for kind in ("latency", "reliability"):
+async def test_each_daily_summary_carries_only_its_own_alert_types(alerts: Alerts) -> None:
+    expected: Final = {
+        "all": {"spend", "traffic", "latency", "reliability", "prompt_cache"},
+        "service": {"traffic", "latency", "reliability"},
+        "spend": {"spend", "prompt_cache"},
+    }
+    for kind in ("spend", "traffic", "latency", "reliability", "prompt_cache", "model_deprecation"):
         sent: Final = await alerts.repository.record(alerts.detection(kind))
-        assert [summary.id for summary in await alerts.repository.summaries(int(sent.id) - 1, int(sent.id))] == [
-            sent.id
-        ], kind
-    for kind in ("spend", "traffic", "prompt_cache"):
-        left_out: Final = await alerts.repository.record(alerts.detection(kind))
-        assert await alerts.repository.summaries(int(left_out.id) - 1, int(left_out.id)) == (), kind
+        for group, kinds in expected.items():
+            found: Final = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), group)
+            assert [summary.id for summary in found] == ([sent.id] if kind in kinds else []), (kind, group)
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_summary_names_the_model_and_the_miss_count(alerts: Alerts) -> None:
+    sent: Final = await alerts.repository.record(alerts.detection("prompt_cache"))
+    (found,) = await alerts.repository.summaries(int(sent.id) - 1, int(sent.id), "spend")
+    assert (found.resource_name, found.misses, found.evidence) == (
+        PROMPT_CACHE_EVIDENCE["provider_model"],
+        PROMPT_CACHE_EVIDENCE["consecutive_misses"],
+        None,
+    )
 
 
 @pytest.mark.asyncio

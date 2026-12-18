@@ -432,6 +432,8 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
     region_outage_alerts: "loggingAndAlerts.alertTypes.labels.regionOutageAlerts",
     model_deprecation_warnings: "loggingAndAlerts.alertTypes.labels.modelDeprecationWarnings",
     performance_alerts: "loggingAndAlerts.alertTypes.labels.performanceAlerts",
+    service_alerts: "loggingAndAlerts.alertTypes.labels.serviceAlerts",
+    spend_alerts: "loggingAndAlerts.alertTypes.labels.spendAlerts",
   } satisfies Partial<Record<AlertType, ParseKeys>>;
   const slackAlertTypes = Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[];
 
