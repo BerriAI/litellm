@@ -507,10 +507,22 @@ class OssTelemetryRuntime:
     async def send_milestone(self, milestone: str) -> None:
         await self._send_event("feature_milestone", {"milestone": milestone})
 
+    async def _is_still_consented(self) -> bool:
+        database: Final = self._db()
+        if database is None:
+            return True
+        db_consent: Final = await self._load_db_consent(database)
+        if not oss_telemetry_enabled(self._env, is_enterprise=self._is_enterprise(), db_consent=db_consent):
+            self._enabled = False
+            return False
+        return True
+
     async def send_heartbeat(self) -> None:
         if not self.active:
             return
         try:
+            if not await self._is_still_consented():
+                return
             runtime_props: Final = detect_runtime_environment(self._litellm_version).to_properties()
             snapshot: Final = self._snapshot_provider()
             self._last_callback_types = snapshot.callback_types
@@ -525,14 +537,22 @@ class OssTelemetryRuntime:
                 "endpoint_volume_buckets": dict(window.endpoint_volume_buckets),
                 "used_in_last_24h": window.used_in_last_24h,
             }
-            await self._send_event("deployment_heartbeat", properties)
+            await self._send_event("deployment_heartbeat", properties, skip_consent_check=True)
         except Exception:  # noqa: BLE001 -- OSS telemetry must always fail silently
             verbose_proxy_logger.debug("oss_telemetry: failed to build/send heartbeat", exc_info=True)
 
-    async def _send_event(self, event: OssEventName, properties: Mapping[str, JsonValue]) -> None:
+    async def _send_event(
+        self,
+        event: OssEventName,
+        properties: Mapping[str, JsonValue],
+        *,
+        skip_consent_check: bool = False,
+    ) -> None:
         if not self.active:
             return
         try:
+            if not skip_consent_check and not await self._is_still_consented():
+                return
             payload: Final = build_event_payload(
                 event=event,
                 surface="gateway",

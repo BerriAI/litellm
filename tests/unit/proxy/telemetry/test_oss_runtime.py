@@ -168,6 +168,14 @@ async def test_oss_runtime_login_consent_prompt_and_live_toggle() -> None:
         assert runtime.active is False
         assert await runtime.should_prompt_login_consent() is False
         assert await runtime.consent_status() == (False, False, False)
+
+        # Another worker flipping DB consent to False deactivates this worker on next heartbeat
+        assert await runtime.set_consent(True) is True
+        count_before = len(captured)
+        db.rows["oss_telemetry_consent"] = {"enabled": False}
+        await runtime.send_heartbeat()
+        assert runtime.active is False
+        assert len(captured) == count_before
     finally:
         await runtime.stop()
         await client.aclose()
