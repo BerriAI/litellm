@@ -515,6 +515,7 @@ describe("control plane dashboard mode", () => {
       "true",
     );
     expect(screen.getByRole("tab", { name: "Errors" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("tab", { name: /^Prompt Caching.*Beta$/ })).toBeVisible();
     await waitFor(() =>
       expect(fetcher.mock.calls.some(([url]) => url.includes("/dataplanes/east/proxy/spend/capture_rate?"))).toBe(true),
     );

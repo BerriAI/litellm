@@ -568,6 +568,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                               })}
                             </Badge>
                           )}
+                          <BetaBadge />
                         </span>
                       </TabsTrigger>
                       <TabsTrigger value="keys" className="flex-none px-3">
