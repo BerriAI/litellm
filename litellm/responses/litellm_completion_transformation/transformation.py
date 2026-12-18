@@ -1735,7 +1735,7 @@ class LiteLLMCompletionResponsesConfig:
             native_compaction=native_compaction,
             only_since_compaction=not native_compaction,
             replay_tool_search=holds_tool_search_items(request_input)
-            and request_replays_tool_search(request_tools or (), model, custom_llm_provider),
+            and request_replays_tool_search(request_tools or (), tools, model, custom_llm_provider),
             caller_input=numbered_input,
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)

@@ -72,7 +72,19 @@ class _ToolSearchFields(LiteLLMBaseModel):
 
     type: str = ""
     execution: object = None
+
+
+class _ChatFunctionName(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     name: object = None
+
+
+class _ChatToolName(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: object = None
+    function: _ChatFunctionName | None = None
 
 
 def is_server_tool_search_tool(tool: object) -> bool:
@@ -107,16 +119,15 @@ def has_client_tool_search(tools: Sequence[object] | None) -> bool:
     return any(is_client_tool_search_tool(tool) for tool in tools or ())
 
 
-def _runs_its_own_tool_search(tool: object) -> bool:
+def _calls_a_tool_named_tool_search(chat_tool: object) -> bool:
     from litellm.llms.anthropic.chat.transformation import basic_sanitize_anthropic_tool_name
 
     try:
-        parsed: Final = _ToolSearchFields.model_validate(tool)
+        parsed: Final = _ChatToolName.model_validate(chat_tool)
     except ValidationError:
         return False
-    sent_name: Final = basic_sanitize_anthropic_tool_name(parsed.name) if isinstance(parsed.name, str) else None
-    runs_client_search: Final = parsed.type == "tool_search" and parsed.execution == "client"
-    return runs_client_search or sent_name == CLIENT_TOOL_SEARCH_FUNCTION_NAME
+    name: Final = parsed.function.name if parsed.function is not None else parsed.name
+    return isinstance(name, str) and basic_sanitize_anthropic_tool_name(name) == CLIENT_TOOL_SEARCH_FUNCTION_NAME
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,12 +254,14 @@ def route_runs_tool_search(model: str, custom_llm_provider: str | None) -> bool:
     ) and provider_builds_anthropic_request(model, custom_llm_provider)
 
 
-def request_replays_tool_search(tools: Sequence[object], model: str, custom_llm_provider: str | None) -> bool:
+def request_replays_tool_search(
+    tools: Sequence[object], chat_tools: Sequence[object], model: str, custom_llm_provider: str | None
+) -> bool:
     if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools):
         return provider_builds_anthropic_request(model, custom_llm_provider)
-    return (has_server_tool_search(tools) or not any(map(_runs_its_own_tool_search, tools))) and route_runs_tool_search(
-        model, custom_llm_provider
-    )
+    return (
+        has_server_tool_search(tools) or not any(map(_calls_a_tool_named_tool_search, chat_tools))
+    ) and route_runs_tool_search(model, custom_llm_provider)
 
 
 def chat_config_builds_anthropic_request(chat_config: object) -> bool:

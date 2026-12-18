@@ -1861,15 +1861,22 @@ def test_stateless_follow_up_returns_the_search_claude_runs_again_so_the_next_tu
     ]
 
 
-@pytest.mark.parametrize("function_name", ["tool_search", "tool search", "tool.search"])
+_QUERY_PARAMETERS: Final = {"type": "object", "properties": {"query": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    "app_tool_search",
+    [
+        {"type": "function", "name": "tool_search", "parameters": _QUERY_PARAMETERS},
+        {"type": "function", "name": "tool search", "parameters": _QUERY_PARAMETERS},
+        {"type": "function", "name": "tool.search", "parameters": _QUERY_PARAMETERS},
+        {"type": "namespace", "name": "tool.search", "description": "Search", "parameters": _QUERY_PARAMETERS},
+    ],
+    ids=["function", "function with a space", "function with a dot", "namespace without members"],
+)
 def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_its_own_tool_search_function(
-    respx_mock: respx.MockRouter, function_name: str
+    respx_mock: respx.MockRouter, app_tool_search: Mapping[str, object]
 ) -> None:
-    app_tool_search: Final = {
-        "type": "function",
-        "name": function_name,
-        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
-    }
     loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         side_effect=[
@@ -1899,6 +1906,41 @@ def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_it
         "tool_search",
         "get_weather",
     ]
+
+
+def test_stateless_follow_up_keeps_a_replayed_search_when_only_a_namespace_is_named_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _anthropic_message({"type": "text", "text": "I have no air quality tool."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *_WEATHER_QUESTION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            _WEATHER_ANSWER,
+            {"role": "user", "content": "And the air quality?"},
+        ],
+        tools=[_deferred_namespace("tool.search", "air_quality"), loaded_weather_tool],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert _sent_search_blocks(route) == [
+        ("server_tool_use", "srvtoolu_01Search"),
+        ("tool_search_tool_result", "srvtoolu_01Search"),
+    ]
+    sent_names: Final = [tool["name"] for tool in json.loads(route.calls.last.request.content)["tools"]]
+    assert "tool_search__air_quality" in sent_names and "tool_search" not in sent_names
 
 
 def test_stateless_follow_up_keeps_a_replayed_search_when_the_hosted_search_is_offered_beside_a_tool_search_function(
