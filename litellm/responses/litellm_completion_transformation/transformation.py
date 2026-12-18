@@ -2863,7 +2863,10 @@ class LiteLLMCompletionResponsesConfig:
                 if len(errors) != 1 or errors[0]["type"] != "missing" or errors[0]["loc"] != ("action",):
                     fields: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in errors)
                     raise BadRequestError(
-                        message=f"Invalid web_search_call input item. {'; '.join(fields)}", model="", llm_provider=""
+                        message=f"Invalid web_search_call input item. {'; '.join(fields)}",
+                        model="",
+                        llm_provider="",
+                        body={"param": ".".join(map(str, errors[0]["loc"]))},
                     ) from exc
                 replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [

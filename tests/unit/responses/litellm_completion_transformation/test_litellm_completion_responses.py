@@ -6228,7 +6228,7 @@ class TestHostedWebSearchReplay:
         assert error.value.status_code == 400
 
     def test_names_the_missing_search_id_in_the_error(self) -> None:
-        with pytest.raises(litellm.BadRequestError, match="id: Field required"):
+        with pytest.raises(litellm.BadRequestError, match="id: Field required") as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[
                     {
@@ -6239,6 +6239,8 @@ class TestHostedWebSearchReplay:
                 ],
                 responses_api_request={},
             )
+
+        assert error.value.param == "id"
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))

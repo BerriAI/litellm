@@ -7214,6 +7214,27 @@ class TestResponsesInputTokens:
         }
         counter.assert_not_awaited()
 
+    def test_web_search_call_without_id_returns_400_naming_id(self):
+        response, counter = self._post_input_tokens(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+            }
+        )
+
+        assert response.status_code == 400, response.text
+        error = response.json()["error"]
+        assert (error["type"], error["param"]) == ("invalid_request_error", "id")
+        assert "id: Field required" in error["message"]
+        assert "token counting" not in error["message"]
+        counter.assert_not_awaited()
+
     def test_invalid_tools_returns_openai_400(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "hi", "tools": "not-a-list"})
 
