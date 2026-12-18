@@ -4,7 +4,6 @@
 
 import sys, os, asyncio, time, random
 import locale
-import subprocess
 from pathlib import Path
 from typing import Final
 from datetime import datetime
@@ -185,31 +184,17 @@ async def test_a_streamed_refusal_without_a_banned_keyword_passes_through_the_pr
     assert served is chunk
 
 
-def test_a_utf8_keywords_file_is_enforced_when_the_locale_encoding_is_not_utf8(tmp_path: Path) -> None:
+def test_a_utf8_keywords_file_is_enforced_when_the_locale_encoding_is_not_utf8(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     keyword_file: Final = tmp_path / "keywords.txt"
     keyword_file.write_text("敏感词\n", encoding="utf-8")
-    script: Final = (
-        "import sys\n"
-        "sys.path.insert(0, sys.argv[2])\n"
-        "import litellm\n"
-        "from fastapi import HTTPException\n"
-        "from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords\n"
-        "litellm.banned_keywords_list = sys.argv[1]\n"
-        "try:\n"
-        "    ENTERPRISE_BannedKeywords().test_violation('\\u8fd9\\u91cc\\u6709\\u654f\\u611f\\u8bcd')\n"
-        "except HTTPException as blocked:\n"
-        "    sys.stdout.write(ascii(blocked.detail))\n"
-    )
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "ascii")
+    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
 
-    result: Final = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8=0", "-c", script, str(keyword_file), str(Path(litellm.__file__).parents[1])],
-        env={**os.environ, "LC_ALL": "C"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.stdout == ascii({"error": "Keyword banned. Keyword=敏感词"}), result.stderr
+    with pytest.raises(HTTPException) as blocked:
+        ENTERPRISE_BannedKeywords().test_violation("这里有敏感词")
+    assert blocked.value.detail == {"error": "Keyword banned. Keyword=敏感词"}
 
 
 def test_a_byte_order_mark_in_the_keywords_file_is_not_part_of_the_first_keyword(

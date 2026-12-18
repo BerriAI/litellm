@@ -8,6 +8,7 @@
 
 
 import locale
+from itertools import chain
 from typing import Final, Literal
 import litellm
 from litellm.caching.caching import DualCache
@@ -41,7 +42,7 @@ def _read_keyword_file(path: str) -> list[str]:
     ]
     if not readings:
         raise ValueError(f"the file is not valid UTF-8 or {locale_encoding}")
-    return list(dict.fromkeys(line for text in readings for line in text.split("\n")))
+    return list(dict.fromkeys(chain.from_iterable(text.split("\n") for text in readings)))
 
 
 class ENTERPRISE_BannedKeywords(CustomLogger):
