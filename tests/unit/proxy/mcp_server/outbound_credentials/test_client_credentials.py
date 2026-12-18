@@ -563,7 +563,7 @@ async def test_token_exchange_failure_diagnostics(mode, monkeypatch, caplog):
     from litellm.proxy.mcp_server.outbound_credentials.client_credentials import post_client_credentials_grant
 
     class Poster:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, follow_redirects=None):
             request = httpx.Request("POST", url, headers=headers, data=data)
             if mode == "timeout":
                 raise httpx.ReadTimeout("private-transport-message", request=request)
@@ -638,3 +638,31 @@ def test_subscription_identity_requires_managed_grant_metadata():
 
     auth = ClientCredentialsBearerAuth("token", refetch, HeaderCarrier(), granted_scopes=("read",))
     assert auth.subscription_identity is None
+
+
+@pytest.mark.asyncio
+async def test_post_client_credentials_grant_blocks_ssrf_and_disables_redirects(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.client_credentials import (
+        TokenEndpointSuccess,
+        TokenEndpointUnreachable,
+        post_client_credentials_grant,
+    )
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **kwargs: mock_client)
+
+    blocked = await post_client_credentials_grant("http://169.254.169.254/latest/meta-data/", {}, {})
+    assert isinstance(blocked, TokenEndpointUnreachable)
+    assert blocked.detail == "SSRFError"
+    mock_client.post.assert_not_called()
+
+    ok_resp = httpx.Response(200, content=b'{"access_token":"cc-tok","expires_in":60}')
+    mock_client.post.return_value = ok_resp
+
+    allowed = await post_client_credentials_grant("https://idp.example.com/oauth/token", {}, {})
+    assert isinstance(allowed, TokenEndpointSuccess)
+    assert allowed.body == {"access_token": "cc-tok", "expires_in": 60}
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
