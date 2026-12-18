@@ -85504,7 +85504,7 @@
         "litellm_provider": "bivia",
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.articul8.ai/bivia/",
+        "source": "https://app.articul8.ai/plan",
         "supported_endpoints": [
             "/v1/decisions",
             "/v1/systemone"
@@ -85518,7 +85518,7 @@
         "litellm_provider": "bivia",
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "source": "https://docs.articul8.ai/bivia/",
+        "source": "https://app.articul8.ai/plan",
         "supported_endpoints": [
             "/v1/decisions",
             "/v1/systemone"

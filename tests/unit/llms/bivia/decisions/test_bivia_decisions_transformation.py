@@ -1,9 +1,14 @@
+import base64
 import json
+import re
 from collections.abc import Mapping
+from typing import Final
 
 import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
 from litellm.types.decisions import (
     DecisionsBase64Image,
@@ -17,6 +22,8 @@ from litellm.types.decisions import (
     DecisionsIRScoreLevel,
     DecisionsIRScoreQuestion,
     DecisionsIRState,
+    DecisionsResponse,
+    OpenAIDecisionResponse,
 )
 
 
@@ -66,7 +73,7 @@ def test_requests_go_to_v1_systemone_whether_or_not_the_base_ends_in_v1(api_base
 
 
 def test_transform_request_maps_score_levels_and_media_refs() -> None:
-    request = DecisionsIRRequest(
+    request: Final = DecisionsIRRequest(
         input=DecisionsIRState(
             state="I was double-charged and support never replied.",
             images=(
@@ -97,7 +104,7 @@ def test_transform_request_maps_score_levels_and_media_refs() -> None:
         ),
     )
 
-    body = BiviaDecisionsConfig().transform_decisions_request(
+    body: Final = BiviaDecisionsConfig().transform_decisions_request(
         model="dec-1",
         request=request,
         custom_llm_provider="bivia",
@@ -111,16 +118,16 @@ def test_transform_request_maps_score_levels_and_media_refs() -> None:
     ]
     assert body["audio"] == [{"url": "https://example.com/call.wav"}]
 
-    questions = body["questions"]
+    questions: Final = body["questions"]
     assert isinstance(questions, Mapping)
-    score_q = questions["risk"]
+    score_q: Final = questions["risk"]
     assert isinstance(score_q, Mapping)
     assert score_q["levels"] == ["low", "high"]
     assert "criteria" not in score_q
 
 
 def test_transform_response_parses_bivia_answers_and_abstention() -> None:
-    request = DecisionsIRRequest(
+    request: Final = DecisionsIRRequest(
         input=DecisionsIRState(state="Double charged."),
         questions=(
             DecisionsIRPredicateQuestion(name="urgent", instructions="Is this urgent?"),
@@ -143,7 +150,7 @@ def test_transform_response_parses_bivia_answers_and_abstention() -> None:
         ),
     )
 
-    payload = {
+    payload: Final = {
         "model": "dec-1",
         "model_version": "0.2.0",
         "answers": {
@@ -185,13 +192,13 @@ def test_transform_response_parses_bivia_answers_and_abstention() -> None:
         },
     }
 
-    raw_response = httpx.Response(
+    raw_response: Final = httpx.Response(
         status_code=200,
         content=json.dumps(payload).encode(),
         request=httpx.Request("POST", "https://api.articul8.ai/bivia/v1/systemone"),
     )
 
-    parsed = BiviaDecisionsConfig().transform_decisions_response(
+    parsed: Final = BiviaDecisionsConfig().transform_decisions_response(
         model="dec-1",
         custom_llm_provider="bivia",
         raw_response=raw_response,
@@ -205,15 +212,15 @@ def test_transform_response_parses_bivia_answers_and_abstention() -> None:
     assert isinstance(parsed.answers[2], DecisionsIRScoreAnswer)
     assert parsed.answers[2].score == pytest.approx(0.85)
     assert parsed.usage is not None
-    assert parsed.usage.input_tokens == 48
+    assert parsed.usage.input_tokens == 1000
     assert parsed.usage.output_tokens == 0
 
 
 def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> None:
-    cfg = BiviaDecisionsConfig()
+    cfg: Final = BiviaDecisionsConfig()
     assert cfg.max_images == 16
 
-    request = DecisionsIRRequest(
+    request: Final = DecisionsIRRequest(
         input=DecisionsIRState(
             state="Check this image.",
             images=(
@@ -229,15 +236,15 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
         ),
     )
 
-    body = cfg.transform_decisions_request(model="dec-1", request=request, custom_llm_provider="bivia")
+    body: Final = cfg.transform_decisions_request(model="dec-1", request=request, custom_llm_provider="bivia")
     assert isinstance(body, Mapping)
     assert body["images"] == [{"b64": "abc+123/xyz==", "mime": "image/png"}]
-    questions = body["questions"]
+    questions: Final = body["questions"]
     assert isinstance(questions, Mapping)
     assert questions["has_pii"]["type"] == "noul"
     assert questions["has_pii"]["instructions"] == "true: Contains SSN or email; false: No PII"
 
-    raw_response = httpx.Response(
+    raw_response: Final = httpx.Response(
         status_code=200,
         content=json.dumps(
             {
@@ -257,7 +264,7 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
         ).encode(),
         request=httpx.Request("POST", "https://api.articul8.ai/bivia/v1/systemone"),
     )
-    parsed = cfg.transform_decisions_response(
+    parsed: Final = cfg.transform_decisions_response(
         model="dec-1", custom_llm_provider="bivia", raw_response=raw_response, request=request
     )
     assert isinstance(parsed.answers[0], DecisionsIRRefusal)
@@ -269,7 +276,7 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
     ids=("text_instructions", "json_instructions"),
 )
 def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions: str | dict[str, str]) -> None:
-    request = DecisionsIRRequest(
+    request: Final = DecisionsIRRequest(
         input=DecisionsIRState(state="Please refund my order."),
         questions=(
             DecisionsIRPredicateQuestion(
@@ -280,7 +287,7 @@ def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions
         ),
     )
 
-    body = BiviaDecisionsConfig().transform_decisions_request(
+    body: Final = BiviaDecisionsConfig().transform_decisions_request(
         model="dec-1", request=request, custom_llm_provider="bivia"
     )
 
@@ -288,85 +295,161 @@ def test_bivia_noul_criteria_never_replace_the_callers_instructions(instructions
     assert body["questions"]["refund"]["instructions"] == instructions
 
 
-@pytest.mark.parametrize(
-    ("raw_score", "probabilities", "expected_score"),
-    (
-        (0.75, {"0": 0.0, "1": 0.0, "2": 0.25, "3": 0.5, "4": 0.25}, 3.0),
-        (3.2, {"0": 0.0, "1": 0.0, "2": 0.1, "3": 0.6, "4": 0.3}, 3.2),
-    ),
-    ids=("unit_interval_rescaled_to_level_index", "already_scaled_level_index_preserved"),
-)
-def test_bivia_score_normalizes_unit_interval_for_multi_level_rubrics(
-    raw_score: float,
-    probabilities: dict[str, float],
-    expected_score: float,
-) -> None:
-    cfg = BiviaDecisionsConfig()
-    request = DecisionsIRRequest(
-        input=DecisionsIRState(state="Customer satisfaction survey."),
-        questions=(
-            DecisionsIRScoreQuestion(
-                name="rating",
-                instructions="Rate satisfaction",
-                levels=tuple(DecisionsIRScoreLevel(label=f"L{i}", description=None) for i in range(5)),
-            ),
-        ),
-    )
-    raw_response = httpx.Response(
-        status_code=200,
-        content=json.dumps(
-            {
-                "model": "dec-1",
-                "answers": {
-                    "rating": {
-                        "type": "score",
-                        "score": raw_score,
-                        "confidence": 0.8,
-                        "legend": {str(i): f"L{i}" for i in range(5)},
-                        "probabilities": probabilities,
-                        "abstain": False,
-                        "abstained": False,
-                    }
-                },
-                "usage": {"input_tokens": 30, "output_tokens": 0, "billable_tokens": 1000},
-            }
-        ).encode(),
-        request=httpx.Request("POST", "https://api.articul8.ai/bivia/v1/systemone"),
-    )
-    parsed = cfg.transform_decisions_response(
-        model="dec-1", custom_llm_provider="bivia", raw_response=raw_response, request=request
-    )
-    assert isinstance(parsed.answers[0], DecisionsIRScoreAnswer)
-    assert parsed.answers[0].score == pytest.approx(expected_score)
-
-
-def test_bivia_serializes_json_state_and_uses_billable_tokens_cost() -> None:
-    cfg = BiviaDecisionsConfig()
-    request = DecisionsIRRequest(
+def test_bivia_serializes_json_state() -> None:
+    cfg: Final = BiviaDecisionsConfig()
+    request: Final = DecisionsIRRequest(
         input=DecisionsIRState(state={"ticket": 42, "urgent": True}),
         questions=(DecisionsIRPredicateQuestion(name="urgent", instructions="Is this urgent?"),),
     )
-    body = cfg.transform_decisions_request(model="dec-1", request=request, custom_llm_provider="bivia")
+    body: Final = cfg.transform_decisions_request(model="dec-1", request=request, custom_llm_provider="bivia")
     assert isinstance(body, Mapping)
     assert isinstance(body["state"], str)
     assert json.loads(body["state"]) == {"ticket": 42, "urgent": True}
 
-    raw_response = httpx.Response(
-        status_code=200,
-        content=json.dumps(
+
+_SYSTEMONE_URL: Final = "https://api.articul8.ai/bivia/v1/systemone"
+_PNG_DATA_URL: Final = "data:image/png;base64,AA=="
+_URGENT: Final = {"urgent": {"type": "noul", "instructions": "Is this urgent?"}}
+_ANSWERED: Final = {
+    "model": "dec-1",
+    "answers": {"urgent": {"type": "noul", "noul": 0.95}},
+    "usage": {"input_tokens": 20, "output_tokens": 0, "billable_tokens": 1000},
+}
+
+
+def _png_assets(count: int, decoded_bytes: int) -> Mapping[str, Mapping[str, str]]:
+    data: Final = base64.b64encode(bytes(decoded_bytes)).decode()
+    return {f"photo-{index}": {"format": "png", "data_base64": data} for index in range(count)}
+
+
+@pytest.mark.parametrize(("image_count", "asset_count"), ((0, 17), (16, 1)), ids=("assets_only", "images_and_assets"))
+def test_bivia_counts_assets_toward_its_16_images_before_any_http(
+    image_count: int, asset_count: int, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+
+    with pytest.raises(litellm.BadRequestError, match="bivia takes at most 16 images per request, got 17") as caught:
+        litellm.systemone(
+            model="bivia/dec-1",
+            state="Compare the photos.",
+            questions=_URGENT,
+            images=[_PNG_DATA_URL] * image_count,
+            assets=_png_assets(asset_count, 1),
+            api_key="a8-test-key",
+        )
+
+    assert caught.value.status_code == 400
+    assert not route.called
+
+
+def test_bivia_takes_16_images_split_between_images_and_assets(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+
+    litellm.systemone(
+        model="bivia/dec-1",
+        state="Compare the photos.",
+        questions=_URGENT,
+        images=[_PNG_DATA_URL] * 8,
+        assets=_png_assets(8, 1),
+        api_key="a8-test-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert len(sent["images"]) + len(sent["assets"]) == 16
+
+
+def test_bivia_refuses_an_asset_over_25_mib_before_any_http(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+    refusal: Final = "bivia takes images of at most 26,214,400 bytes (25 MiB) each, got one of 26,214,401 bytes"
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(refusal)) as caught:
+        litellm.systemone(
+            model="bivia/dec-1",
+            state="Check the photo.",
+            questions=_URGENT,
+            assets=_png_assets(1, 25 * 1024 * 1024 + 1),
+            api_key="a8-test-key",
+        )
+
+    assert caught.value.status_code == 400
+    assert not route.called
+
+
+_OPENAI_URGENT: Final = (
+    {"type": "predicate", "name": "urgent", "instructions": "Is this urgent?"},
+)
+
+
+def _bivia_call(route: str, **kwargs: object) -> DecisionsResponse | OpenAIDecisionResponse:
+    if route == "systemone":
+        return litellm.systemone(
+            model="bivia/dec-1", state="The package arrived broken.", questions=_URGENT, api_key="a8-test-key", **kwargs
+        )
+    return litellm.decisions(
+        model="bivia/dec-1",
+        input="The package arrived broken.",
+        questions=list(_OPENAI_URGENT),
+        api_key="a8-test-key",
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+def test_bivia_bills_its_billable_tokens_at_the_cost_map_rate(route: str, respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+
+    response: Final = _bivia_call(route)
+
+    rate: Final = float(litellm.model_cost["bivia/dec-1"]["input_cost_per_token"])
+    assert response.usage.input_tokens == 1000
+    assert response._hidden_params["response_cost"] == pytest.approx(1000 * rate)
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+async def test_bivia_bills_its_billable_tokens_at_a_deployment_price(
+    route: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+    router: Final = litellm.Router(
+        model_list=[
             {
-                "model": "dec-1",
-                "answers": {"urgent": {"type": "noul", "noul": 0.95}},
-                "usage": {"input_tokens": 42, "output_tokens": 0, "billable_tokens": 1000},
+                "model_name": "bivia",
+                "litellm_params": {
+                    "model": "bivia/dec-1",
+                    "api_key": "a8-test-key",
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 0.0,
+                },
             }
-        ).encode(),
-        request=httpx.Request("POST", "https://api.articul8.ai/bivia/v1/systemone"),
+        ]
     )
-    parsed = cfg.transform_decisions_response(
-        model="dec-1", custom_llm_provider="bivia", raw_response=raw_response, request=request
+
+    response: Final = await (
+        router.asystemone(model="bivia", state="The package arrived broken.", questions=_URGENT)
+        if route == "systemone"
+        else router.adecisions(model="bivia", input="The package arrived broken.", questions=list(_OPENAI_URGENT))
     )
-    import litellm
 
-    expected_rate = float(litellm.model_cost["bivia/dec-1"]["input_cost_per_token"])
-    assert cfg.provider_reported_cost(parsed) == pytest.approx(1000 * expected_rate)
+    assert response._hidden_params["response_cost"] == pytest.approx(1000 * 1e-06)
 
+
+_BIVIA_REQUEST_OPTIONS: Final = {
+    "mode": "deep",
+    "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+    "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+}
+
+
+@pytest.mark.parametrize("route", ("systemone", "decisions"))
+def test_bivia_forwards_its_documented_request_options(route: str, respx_mock: respx.MockRouter) -> None:
+    sent: Final = respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+
+    _bivia_call(route, **_BIVIA_REQUEST_OPTIONS)
+    with_options: Final = json.loads(sent.calls.last.request.content)
+    _bivia_call(route)
+    without_options: Final = json.loads(sent.calls.last.request.content)
+
+    assert {name: with_options[name] for name in _BIVIA_REQUEST_OPTIONS} == _BIVIA_REQUEST_OPTIONS
+    assert not _BIVIA_REQUEST_OPTIONS.keys() & without_options.keys()

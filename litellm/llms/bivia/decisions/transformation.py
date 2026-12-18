@@ -5,16 +5,13 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
-from litellm.types.decisions import DecisionsIRRequest, DecisionsIRResponse, UnsupportedDecisionsRequest
+from litellm.types.decisions import DecisionsIRRequest, UnsupportedDecisionsRequest
 
 _DATA_URL_PREFIX: Final = "data:"
 _DEFAULT_API_BASE: Final = "https://api.articul8.ai/bivia"
-_FALLBACK_PRICED_MODEL: Final = "bivia/dec-1"
 _MAX_IMAGES: Final = 16
 _MAX_IMAGE_BYTES: Final = 25 * 1024 * 1024
-_MIN_RESCALED_LEVELS: Final = 3
 _URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
 _MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _ENTRIES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
@@ -99,40 +96,14 @@ def _is_abstained(answer: object) -> bool:
     return any(fields.get(name) is None for name in required)
 
 
-def _expected_level_index(probabilities: Mapping[str, object]) -> float | None:
-    weights: Final = tuple(
-        (int(level), float(weight))
-        for level, weight in probabilities.items()
-        if level.isdigit() and isinstance(weight, (int, float))
-    )
-    if len(weights) != len(probabilities):
-        return None
-    return sum(level * weight for level, weight in weights)
-
-
-def _score_on_level_index_scale(answer: object) -> object:
-    fields: Final = _as_mapping(answer)
-    score: Final = fields.get("score") if fields is not None else None
-    probabilities: Final = _as_mapping(fields.get("probabilities")) if fields is not None else None
-    if fields is None or fields.get("type") != "score" or probabilities is None:
-        return answer
-    if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0.0 <= score <= 1.0:
-        return answer
-    expected: Final = _expected_level_index(probabilities)
-    if expected is None or len(probabilities) < _MIN_RESCALED_LEVELS:
-        return answer
-    top_level: Final = len(probabilities) - 1
-    if abs(score * top_level - expected) >= abs(score - expected):
-        return answer
-    return {**fields, "score": expected}
-
-
-def _input_cost_per_token(model_key: str) -> float | None:
-    entry: Final = raw_cost_map_entry(model_key)
-    rate: Final = entry.get("input_cost_per_token") if entry is not None else None
-    if not isinstance(rate, (int, float)) or isinstance(rate, bool):
-        return None
-    return float(rate)
+def _billed_usage(usage: object) -> object:
+    fields: Final = _as_mapping(usage)
+    if fields is None:
+        return usage
+    billable: Final = fields.get("billable_tokens")
+    if not isinstance(billable, int) or isinstance(billable, bool) or billable <= 0:
+        return usage
+    return {**fields, "input_tokens": billable}
 
 
 class BiviaDecisionsConfig(BaseDecisionsConfig):
@@ -141,22 +112,13 @@ class BiviaDecisionsConfig(BaseDecisionsConfig):
     supports_images = True
     max_images = _MAX_IMAGES
     max_image_bytes = _MAX_IMAGE_BYTES
+    provider_request_fields = ("mode", "documents", "signals")
 
     def get_default_api_base(self) -> str | None:
         return _DEFAULT_API_BASE
 
     def supports_assets(self, headers: Mapping[str, str]) -> bool:
         return True
-
-    def provider_reported_cost(self, response: DecisionsIRResponse) -> float | None:
-        billable: Final = response.usage.extra.get("billable_tokens") if response.usage is not None else None
-        if not isinstance(billable, int) or isinstance(billable, bool) or billable <= 0:
-            return None
-        returned_model_rate: Final = _input_cost_per_token(f"bivia/{response.model}")
-        rate: Final = (
-            returned_model_rate if returned_model_rate is not None else _input_cost_per_token(_FALLBACK_PRICED_MODEL)
-        )
-        return None if rate is None else billable * rate
 
     def transform_decisions_request(
         self,
@@ -172,6 +134,7 @@ class BiviaDecisionsConfig(BaseDecisionsConfig):
         images: Final = _as_entries(transformed.get("images"))
         audio: Final = _as_entries(transformed.get("audio"))
         return {
+            **request.provider_fields,
             **transformed,
             **({"state": json.dumps(state)} if state is not None and not isinstance(state, str) else {}),
             **({"questions": {name: _bivia_question(q) for name, q in questions.items()}} if questions else {}),
@@ -184,7 +147,9 @@ class BiviaDecisionsConfig(BaseDecisionsConfig):
         answers: Final = _as_mapping(response.get("answers")) if response is not None else None
         if response is None or answers is None:
             return payload
-        kept_answers: Final = {
-            name: _score_on_level_index_scale(answer) for name, answer in answers.items() if not _is_abstained(answer)
+        kept_answers: Final = {name: answer for name, answer in answers.items() if not _is_abstained(answer)}
+        return {
+            **response,
+            "answers": kept_answers,
+            **({"usage": _billed_usage(response["usage"])} if "usage" in response else {}),
         }
-        return {**response, "answers": kept_answers}

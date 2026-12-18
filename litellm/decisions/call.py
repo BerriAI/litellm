@@ -346,6 +346,12 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
 
 
+def _provider_fields(provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {name: kwargs[name] for name in provider_config.provider_request_fields if kwargs.get(name) is not None}
+    )
+
+
 def _ir_request(
     request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
 ) -> DecisionsIRRequest:
@@ -889,7 +895,7 @@ def prepare_call(
         custom_llm_provider=provider,
         provider_config=provider_config,
         request=request,
-        ir_request=ir_request,
+        ir_request=replace(ir_request, provider_fields=_provider_fields(provider_config, kwargs)),
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
@@ -1013,7 +1019,7 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
 
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
-    image_count: Final = len(input_images(call.ir_request.input))
+    image_count: Final = len(input_images(call.ir_request.input)) + len(call.ir_request.assets)
     if max_images is None or image_count <= max_images:
         return call
     raise litellm.BadRequestError(
@@ -1023,11 +1029,22 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _decoded_base64_bytes(data: str) -> int:
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
-        return len(image.base64.rstrip("=")) * 3 // 4
+        return _decoded_base64_bytes(image.base64)
     marker_at: Final = image.lower().find(_BASE64_MARKER)
-    return 0 if marker_at < 0 else len(image[marker_at + len(_BASE64_MARKER) :].rstrip("=")) * 3 // 4
+    return 0 if marker_at < 0 else _decoded_base64_bytes(image[marker_at + len(_BASE64_MARKER) :])
+
+
+def _image_sizes(request: DecisionsIRRequest) -> tuple[int, ...]:
+    return (
+        *(_decoded_image_bytes(image) for image in input_images(request.input)),
+        *(_decoded_base64_bytes(asset.data_base64) for asset in request.assets.values()),
+    )
 
 
 def _byte_limit(limit: int) -> str:
@@ -1035,7 +1052,7 @@ def _byte_limit(limit: int) -> str:
 
 
 def _image_size_error(call: DecisionsCall) -> str | None:
-    sizes: Final = tuple(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
+    sizes: Final = _image_sizes(call.ir_request)
     largest: Final = max(sizes, default=0)
     per_image: Final = call.provider_config.max_image_bytes
     total: Final = call.provider_config.max_total_image_bytes

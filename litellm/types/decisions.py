@@ -664,6 +664,7 @@ class DecisionsIRRequest:
     audio: tuple[DecisionsAudio, ...] = ()
     videos: tuple[DecisionsVideo, ...] = ()
     drop_params: bool = False
+    provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 
 
 @dataclass(frozen=True, slots=True)
