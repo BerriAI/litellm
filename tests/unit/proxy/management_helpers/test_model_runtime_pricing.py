@@ -30,6 +30,14 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
             "cache_read_input_token_cost": CATALOG_CACHE_READ,
         },
         "acme-image": {"litellm_provider": "openai", "mode": "image_generation", "output_cost_per_image": 0.01},
+        "acme-batch": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": CATALOG_INPUT,
+            "output_cost_per_token": CATALOG_OUTPUT,
+            "input_cost_per_token_batches": CATALOG_INPUT * 0.8,
+            "output_cost_per_token_batches": CATALOG_OUTPUT * 0.7,
+        },
         "chatgpt/acme-sub": {"litellm_provider": "chatgpt", "mode": "chat"},
         "acme-sub": {
             "litellm_provider": "openai",
@@ -309,6 +317,38 @@ def test_a_row_with_no_batch_rate_lists_the_half_rates_a_batch_bills(
         f"{field}_batches": source for field, (_, source) in standard.items()
     }
     assert row["model_info"]["input_cost_per_token_batches"] == batch["input_cost_per_token_batches"][0]
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "input_source", "output_source"),
+    [
+        ({"input_cost_per_token": 0.001}, "litellm_params", "cost_map"),
+        ({"output_cost_per_token": 0.002}, "cost_map", "litellm_params"),
+        ({"input_cost_per_token_priority": 0.003}, "cost_map", "cost_map"),
+    ],
+)
+def test_a_side_the_row_leaves_unset_lists_the_cost_map_batch_rate_a_batch_bills(
+    catalog: None, litellm_params: Mapping[str, object], input_source: str, output_source: str
+) -> None:
+    row: Final = _listed(litellm_params, {"id": "rp-published-batch"}, model="openai/acme-batch")
+    billed: Final = sum(
+        batch_cost_calculator(
+            usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+            model="acme-batch",
+            custom_llm_provider="openai",
+            model_info=deployment_pricing_model_info(
+                model_id="rp-published-batch", deployment_model="openai/acme-batch"
+            ),
+        )
+    )
+
+    batch: Final = _batch_sources(row)
+    listed: Final = 1000 * batch["input_cost_per_token_batches"][0] + 100 * batch["output_cost_per_token_batches"][0]
+
+    assert listed == pytest.approx(billed)
+    assert billed > 0
+    assert batch["input_cost_per_token_batches"][1] == input_source
+    assert batch["output_cost_per_token_batches"][1] == output_source
 
 
 def test_a_batch_rate_the_row_sets_is_listed_as_set(catalog: None) -> None:
