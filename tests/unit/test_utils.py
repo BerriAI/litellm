@@ -4181,11 +4181,37 @@ def test_allowed_openai_params_never_sends_a_deployment_secret_while_extra_body_
     assert "deployment-valkey-password" not in str(refused.value)
 
     litellm.completion(**request, drop_params=True)
+    litellm.completion(**request, additional_drop_params=["azure_ad_token", "valkey_password"])
+
+    assert [json.loads(call.request.content) for call in upstream.calls] == [
+        {
+            "model": "some-chat-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "bucket_name": "caller-bucket",
+        }
+    ] * 2
+
+
+def test_allowed_openai_params_sends_a_listed_deployment_setting_that_is_no_credential(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://vllm.internal/v1/chat/completions").respond(200, json=dict(CHAT_REPLY))
+
+    litellm.completion(
+        model="openai/some-chat-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://vllm.internal/v1",
+        api_key="test-key",
+        workspace_id="deployment-workspace",
+        bucket_name="deployment-bucket",
+        azure_ad_token="deployment-entra-token",
+        allowed_openai_params=["workspace_id"],
+    )
 
     assert json.loads(upstream.calls.last.request.content) == {
         "model": "some-chat-model",
         "messages": [{"role": "user", "content": "hi"}],
-        "bucket_name": "caller-bucket",
+        "workspace_id": "deployment-workspace",
     }
 
 

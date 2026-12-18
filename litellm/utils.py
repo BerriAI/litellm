@@ -149,7 +149,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
-from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
     MalformedField,
@@ -6525,16 +6525,16 @@ def get_optional_params(
             provider=LlmProviders(custom_llm_provider),
             base_model=base_model,
         )
+    listed: Final = frozenset(allowed_openai_param_names(allowed_openai_params))
     kept_out: Final = deployment_settings_kept_out(
-        custom_llm_provider, deployment_settings_read_by_chat_handler(provider_config)
+        custom_llm_provider,
+        deployment_settings_read_by_chat_handler(provider_config) | (listed - DEPLOYMENT_CREDENTIALS),
     )
-    unsendable: Final = kept_out - deployment_settings_signed_with(custom_llm_provider)
+    unsendable: Final = (
+        kept_out - deployment_settings_signed_with(custom_llm_provider) - frozenset(additional_drop_params or ())
+    )
     refuse_deployment_settings_in_allowed_openai_params(
-        frozenset(
-            name
-            for name in allowed_openai_param_names(allowed_openai_params)
-            if name in unsendable and kwargs.get(name) is not None
-        ),
+        frozenset(name for name in listed & unsendable if kwargs.get(name) is not None),
         drop_params=drop_params,
         model=model,
         custom_llm_provider=custom_llm_provider,
@@ -7184,6 +7184,7 @@ def _is_deployment_setting(name: str) -> bool:
 
 
 DEPLOYMENT_SETTINGS: Final = frozenset(filter(_is_deployment_setting, GenericLiteLLMParams.model_fields))
+DEPLOYMENT_CREDENTIALS: Final = frozenset(filter(SensitiveDataMasker().is_sensitive_key, DEPLOYMENT_SETTINGS))
 
 
 def deployment_settings_read_by_chat_handler(provider_config: BaseConfig | None) -> frozenset[str]:
@@ -7229,8 +7230,8 @@ def refuse_deployment_settings_in_allowed_openai_params(
     raise UnsupportedParamsError(
         status_code=400,
         message=(
-            f"allowed_openai_params lists {sorted(listed)}, LiteLLM deployment settings that are never sent to "
-            f"{custom_llm_provider} in the request body. Send them in extra_body instead, or set "
+            f"allowed_openai_params lists {sorted(listed)}, deployment credentials LiteLLM never sends to "
+            f"{custom_llm_provider} in the request body. Send them inside a nested extra_body object instead, or set "
             "`litellm.drop_params = True` to drop them."
         ),
     )
