@@ -21,10 +21,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import litellm
+import openai
 from litellm.exceptions import AuthenticationError, BadRequestError, RateLimitError, ServiceUnavailableError
 from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
 from litellm.llms.github_copilot import app_auth
 from litellm.llms.github_copilot.app_auth import APP_FIELDS, AppConfig, AppTokenManager, app_config
+from litellm.llms.github_copilot.common_utils import get_copilot_default_headers
 from litellm.llms.github_copilot.per_user_auth import (
     GithubCopilotUserSession,
     is_github_copilot_per_user_request,
@@ -544,19 +546,23 @@ def test_app_session_is_deployment_owned_and_shares_the_response_cache() -> None
 
 @pytest.mark.parametrize("async_call", [False, True])
 @pytest.mark.parametrize("app", [False, True])
+@pytest.mark.parametrize("base_llm_http_handler", [False, True])
 async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_app_identity(
     private_key: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     tmp_path: Path,
+    base_llm_http_handler: bool,
     app: bool,
     async_call: bool,
 ) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_llm_http_handler))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(app_auth, "APP_TOKEN_MANAGER", AppTokenManager())
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
     monkeypatch.setenv("TEST_APP_KEY", private_key)
-    _ = (tmp_path / "access-token").write_text("gho_device_token")
+    device_token: Final = "device-login-token"
+    _ = (tmp_path / "access-token").write_text(device_token)
     _ = respx_mock.post(_CONFIG.token_url).respond(201, json=token_payload())
     upstream: Final = respx_mock.post(host="api.githubcopilot.com").respond(200, json=_model_payload("chat"))
     app_fields: Final = {
@@ -568,19 +574,28 @@ async def test_caller_headers_keep_device_login_wire_headers_and_cannot_unpin_ap
     args: Final = {
         "model": "github_copilot/claude-sonnet-5.5",
         "messages": [{"role": "user", "content": "hi"}],
-        "headers": {"x-forwarded": "client", "Copilot-Integration-ID": "client-integration"},
+        "headers": {
+            "x-forwarded": "client",
+            "Copilot-Integration-ID": "client-integration",
+            "x-trace": "headers",
+            "authorization": " ".join(("Bearer", "caller")),
+        },
+        "extra_headers": {"X-Trace": "extra-headers", "x-omitted": openai.Omit(), "User-Agent": openai.Omit()},
         **(app_fields if app else {}),
     }
     _ = await litellm.acompletion(**args) if async_call else litellm.completion(**args)
     sent: Final = upstream.calls.last.request.headers
     assert sent["x-forwarded"] == "client"
+    assert sent.get_list("x-trace") == ["extra-headers"]
+    assert "x-omitted" not in sent
+    assert base_llm_http_handler or "OpenAI/" not in sent["user-agent"]
     if app:
-        assert sent["authorization"] == "Bearer installation-token"
+        assert sent.get_list("authorization") == ["Bearer installation-token"]
         assert sent.get_list("copilot-integration-id") == ["copilot-developer-cli"]
-        assert "editor-version" in sent
     else:
+        assert sent.get_list("authorization") == [f"Bearer {device_token}"]
         assert sent.get_list("copilot-integration-id") == ["client-integration"]
-        assert "editor-version" not in sent
+    assert sent["editor-version"] == get_copilot_default_headers("")["editor-version"]
 
 
 @pytest.mark.parametrize("async_call", [False, True])

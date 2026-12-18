@@ -297,6 +297,7 @@ DEFAULT_MCP_SEMANTIC_FILTER_SIMILARITY_THRESHOLD: Final = get_env_float(
 MAX_MCP_SEMANTIC_FILTER_TOOLS_HEADER_LENGTH: Final = get_env_int("MAX_MCP_SEMANTIC_FILTER_TOOLS_HEADER_LENGTH", 150)
 MAX_LITELLM_CALL_ID_LENGTH: Final = 256
 MAX_GUARDRAIL_SCAN_METADATA_HEADER_LENGTH: Final = 2048
+MAX_MODEL_NAME_HEADER_LENGTH: Final = 2048
 
 DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS: Final = 2000
 
@@ -2410,7 +2411,7 @@ DEFAULT_COMPETITOR_DISCOVERY_MODEL: Final = "gpt-4o-mini"
 # Advisor tool orchestration
 # Providers that support advisor_20260301 natively (no LiteLLM orchestration needed).
 # Add vertex_ai here once verified.
-ADVISOR_NATIVE_PROVIDERS: Final[frozenset] = frozenset({"anthropic"})
+ADVISOR_NATIVE_PROVIDERS: Final[frozenset[str]] = frozenset({"anthropic", "anthropic_google_cloud"})
 # Hard cap on advisor iterations per request to prevent runaway loops.
 ADVISOR_MAX_USES: Final[int] = 5
 # Generic-router call types (non chat-completion) that are safe to mirror to a

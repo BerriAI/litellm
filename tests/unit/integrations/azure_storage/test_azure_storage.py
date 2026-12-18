@@ -1133,6 +1133,111 @@ async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(m
     assert (found, store.asked_for) == (None, ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"])
 
 
+class _MovableClock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _AgingDataLake:
+    """The SDK surface the account key paths use, one client per `DataLakeServiceClient(...)`. A closed client fails
+    every later call the way the SDK's closed transport does, and an append waits until `append_released` is set"""
+
+    def __init__(self) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+        self.clients: Final[list[_AgingClient]] = []
+        self.append_started: Final = asyncio.Event()
+        self.append_released: Final = asyncio.Event()
+
+    def __call__(self, **_: object) -> "_AgingClient":
+        client: Final = _AgingClient(self)
+        self.clients.append(client)
+        return client
+
+
+class _AgingClient:
+    def __init__(self, lake: _AgingDataLake) -> None:
+        self.lake: Final = lake
+        self.closed = False
+        self.appended = b""
+
+    def get_file_system_client(self, *, file_system: str) -> "_AgingClient":
+        return self
+
+    def get_file_client(self, file_path: str) -> "_AgingFile":
+        return _AgingFile(self, file_path)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _AgingFile:
+    def __init__(self, client: _AgingClient, file_path: str) -> None:
+        self.client: Final = client
+        self.file_path: Final = file_path
+
+    def _open_transport(self) -> None:
+        if self.client.closed:
+            raise ValueError("HTTP transport has already been closed")
+
+    async def create_file(self) -> None:
+        self._open_transport()
+
+    async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
+        self._open_transport()
+        self.client.lake.append_started.set()
+        await self.client.lake.append_released.wait()
+        self._open_transport()
+        self.client.appended = data
+
+    async def flush_data(self, *, position: int, offset: int) -> None:
+        self._open_transport()
+        self.client.lake.files[self.file_path] = self.client.appended
+
+    async def download_file(self) -> "_AgingFile":
+        self._open_transport()
+        return self
+
+    async def readall(self) -> bytes:
+        self._open_transport()
+        return self.client.lake.files[self.file_path]
+
+
+@pytest.mark.asyncio
+async def test_a_read_once_the_client_is_an_hour_old_leaves_the_upload_in_flight_to_land(mock_env_vars, monkeypatch):
+    """The uploader replaces its client once the client is an hour old. A Logs page read at that moment, while an
+    upload is still using the old client, gets its log, the upload still lands, and later reads reuse one client"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    lake: Final = _AgingDataLake()
+    earlier: Final = _logged_request(payload_id="resp_earlier")
+    lake.files["2026-12-01/earlier.json"] = json.dumps(earlier).encode()
+    clock: Final = _MovableClock()
+    uploading: Final = _logged_request()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lake)}):
+        logger: Final = AzureBlobStorageLogger(clock=clock)
+        upload: Final = asyncio.create_task(_log_and_flush(logger, (_success_event(uploading),)))
+        await asyncio.wait_for(lake.append_started.wait(), timeout=5)
+        clock.now += _DEFAULT_TTL_FOR_HTTPX_CLIENTS + 1
+        read: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key("2026-12-01/earlier.json")
+        lake.append_released.set()
+        await asyncio.wait_for(upload, timeout=5)
+        read_again: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(
+            "2026-12-01/earlier.json"
+        )
+
+    assert read == read_again == earlier
+    assert json.loads(lake.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"]) == uploading
+    assert len(lake.clients) == 2, "reads reuse one client of their own rather than opening one per read"
+    assert not any(client.closed for client in lake.clients), "a read closed a client still in use"
+
+
 class _LockThatSeesEveryReadArrive(asyncio.Lock):
     def __init__(self, reads: int) -> None:
         super().__init__()
