@@ -4169,6 +4169,9 @@ def test_original_only_models_size_only_an_explicit_original_image(model: str) -
     assert {estimate_image_tokens(model, image, detail) for detail in ("auto", "high", "low")} == {
         estimate_image_tokens("model-without-image-sizing", image)
     }
+    assert estimate_image_tokens(model, "https://example.com/image.png", "original") == estimate_image_tokens(
+        model, "https://example.com/image.png", "auto"
+    )
 
 
 def test_original_detail_image_past_the_inline_decode_bound_is_still_sized_from_its_header(

@@ -822,12 +822,17 @@ def estimate_image_tokens(
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
     inline: Final = data.startswith("data:")
-    return max(
-        (
-            *(_patch_image_tokens(dimensions, *policy) for policy in original_only),
-            *(_image_policy_tokens(family, dimensions, detail, inline) for family in families),
+    sized_original: Final = (
+        ()
+        if dimensions is None
+        else tuple(
+            math.ceil(_image_patch_count(*dimensions, max_dimension, budget) * multiplier)
+            for max_dimension, budget, multiplier in original_only
         )
     )
+    if all(family is None for family in families):
+        return max(sized_original, default=DEFAULT_IMAGE_TOKEN_COUNT)
+    return max((*sized_original, *(_image_policy_tokens(family, dimensions, detail, inline) for family in families)))
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
