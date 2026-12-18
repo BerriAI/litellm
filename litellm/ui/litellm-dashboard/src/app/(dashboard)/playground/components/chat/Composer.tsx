@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { DraftAttachments } from "./ComposerControls";
 import type { DraftFile } from "./composerFiles";
 import { ACCEPT_FOR, ATTACH_LABEL, type Capabilities } from "./endpointCapabilities";
+import { isSubmitEnterKey } from "@/utils/keyboardUtils";
 import { ChecklistMenu, type OptionGroup } from "./Pickers";
 
 export type ChecklistProps = Readonly<{
@@ -138,7 +139,7 @@ export function Composer({
     draft.attach(Array.from(event.dataTransfer.files));
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (!isSubmitEnterKey(event)) return;
     event.preventDefault();
     if (!sendDisabled) void draft.send();
   };

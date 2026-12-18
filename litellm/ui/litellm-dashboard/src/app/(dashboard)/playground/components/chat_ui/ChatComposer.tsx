@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cva.config";
+import { isSubmitEnterKey } from "@/utils/keyboardUtils";
 
 interface ChatComposerProps {
   value: string;
@@ -47,7 +48,7 @@ export function ChatComposer({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (isSubmitEnterKey(event)) {
       event.preventDefault();
       submitIfAllowed();
     }
