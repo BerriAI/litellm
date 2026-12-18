@@ -21191,6 +21191,15 @@
       },
       "team": {
         "label": "团队"
+      },
+      "longContextInputCost": {
+        "label": "超过 {{threshold}} Token 的输入成本（每百万 Token）"
+      },
+      "longContextOutputCost": {
+        "label": "超过 {{threshold}} Token 的输出成本（每百万 Token）"
+      },
+      "longContextCost": {
+        "placeholder": "留空则使用成本表"
       }
     },
     "validation": {
@@ -21206,6 +21215,14 @@
     "actions": {
       "cancel": "取消",
       "saveChanges": "保存更改"
+    },
+    "customPricing": {
+      "label": "自定义定价",
+      "onDescription": "此处设置的价格会覆盖该模型的模型成本表。关闭并保存即可清除。",
+      "offDescription": "该模型使用模型成本表。开启后可设置自己的价格。",
+      "warningTitle": "不建议使用自定义定价",
+      "warning": "设置自定义定价有风险，后果自负。我们建议改用模型成本表并定期刷新。如果您的网络不允许出站访问，请参阅 <docs/>。自定义设置的价格在成本表刷新后保持不变。",
+      "customBadge": "自定义"
     }
   },
   "modelInfoView": {
@@ -21338,6 +21355,24 @@
       "cancel": "取消",
       "schedule": "设置计划"
     }
+  },
+  "modelRuntimePricing": {
+    "title": "运行时定价",
+    "description": "此代理为该模型的调用计费所用的价格，读取自其正在运行的成本计算。",
+    "billedFromDeployment": "此模型设置了自己的价格。未设置的字段取自 {{row}} 的成本表条目，此表中缺失的费率按 $0 计费。",
+    "billedFromPtu": "此模型按其预置吞吐量（PTU）收取固定的每小时费用，因此按 Token 计的价格不适用。Azure 溢出到即用即付容量的调用仍按 token 计费。",
+    "ptuHourlyRate": "每 PTU 每小时 {{cost}} 美元",
+    "ptuNotBilled": "此模型设置了 PTU 字段，但它们不参与计费：PTU 成本归属已关闭或 PTU 配置不完整。以下按 Token 计的价格适用。",
+    "billedFromCostMap": "按成本表条目 {{row}} 计费。",
+    "requestDependent": "该条目可能随提供商在响应中返回的模型、区域或服务层级而变化。",
+    "providerCostBeatsCustomPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费，图像和视频调用除外。在 litellm_settings 下设置 custom_pricing_overrides_provider_returned_cost: true 可改为按这些价格计费。",
+    "unresolved": "在调用之前无法确定此模型的价格。其调用按响应所指的成本表条目计费，若没有条目为其定价则按 $0 计费。",
+    "baseModel": "base_model: {{value}}",
+    "pricingProvider": "pricing_provider: {{value}}",
+    "field": "字段",
+    "price": "价格",
+    "source": "来源",
+    "sourceCostMap": "成本表（{{row}}）"
   },
   "modelPricingSummary": {
     "followsCostMap": "沿用模型定价表",
