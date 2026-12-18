@@ -4115,6 +4115,46 @@ class TestPtuCostAttributionUISetting:
         assert response.json()["values"]["enable_ptu_cost_attribution"] is True
         assert response.json()["source"]["enable_ptu_cost_attribution"] == "config"
 
+    @pytest.mark.parametrize(
+        ("enabled_env_var", "values", "sources"),
+        [
+            (
+                None,
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_SPEND_RECONCILIATION",
+                {"enable_spend_reconciliation": True, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "config", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_PROMPT_CACHE_ALERTS",
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": True},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "config"},
+            ),
+        ],
+    )
+    def test_each_experimental_cost_feature_follows_only_its_own_env_var(
+        self,
+        mock_auth: None,
+        monkeypatch: pytest.MonkeyPatch,
+        enabled_env_var: str | None,
+        values: dict[str, bool],
+        sources: dict[str, str],
+    ) -> None:
+        monkeypatch.delenv("LITELLM_ENABLE_SPEND_RECONCILIATION", raising=False)
+        monkeypatch.delenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", raising=False)
+        if enabled_env_var is not None:
+            monkeypatch.setenv(enabled_env_var, "true")
+        self._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert {key: response.json()["values"][key] for key in values} == values
+        assert {key: response.json()["source"][key] for key in sources} == sources
+
     def test_reported_config_when_secret_manager_enables_the_flag(
         self, mock_auth: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
