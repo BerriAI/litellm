@@ -74,6 +74,7 @@ async def granted_key_writer(
         raise HTTPException(status_code=400, detail="List each MCP grant's server ID in mcp_servers.")
     permission: Final = await prepare_object_permission_upsert(fields, None, client)
     holder: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER,
         user_id=data.user_id,
         team_id=data.team_id,
         org_id=data.organization_id or team_org_id,
@@ -81,12 +82,13 @@ async def granted_key_writer(
         object_permission=LiteLLM_ObjectPermissionTable.model_validate(
             {**fields, "object_permission_id": permission.object_permission_id}
         ),
-    ).model_copy(update={"requires_fresh_policy": True})
+    ).model_copy(update={"requires_fresh_policy": True, "via_virtual_key": True})
     access: Final = await MCPRequestHandler.get_mcp_server_access(holder, require_readable_team_policy=True)
+    allowed: Final = await global_mcp_server_manager.get_allowed_mcp_servers(holder, access=access)
 
     def profile_id(server_id: str) -> str:
         server: Final = global_mcp_server_manager.config_mcp_servers.get(server_id)
-        if server is None or server_id in global_mcp_server_manager.registry or server_id not in access.server_ids:
+        if server is None or server_id in global_mcp_server_manager.registry or server_id not in allowed:
             raise HTTPException(status_code=400, detail="MCP grants require an accessible config server ID.")
         selected: Final = select_auth_profile(server, (grants,))
         if selected is None:
