@@ -87,6 +87,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     log_guardrail_information,
 )
@@ -929,6 +930,7 @@ async def inject_mcp_jwt_headers_for_upstream(
     raw_headers: dict[str, str] | None = None,
     *,
     for_list_tools: bool = False,
+    server_guardrails: tuple[str, ...] = (),
     mcp_tool_name: str = "",
 ) -> dict[str, str]:
     """
@@ -940,6 +942,25 @@ async def inject_mcp_jwt_headers_for_upstream(
     signer: Final = get_mcp_jwt_signer()
     if signer is None or user_api_key_dict is None:
         return merged
+
+    if for_list_tools:
+        from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
+
+        request_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
+            MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
+            "metadata": {
+                "user_api_key_metadata": (
+                    user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
+                ),
+                "user_api_key_team_metadata": user_api_key_dict.team_metadata,
+                "user_api_key_team_id": user_api_key_dict.team_id,
+            },
+        }
+        add_guardrails_from_auth_metadata(user_api_key_dict, request_data, "metadata")
+        if not signer.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+            data=request_data, event_type=GuardrailEventHooks.pre_mcp_call
+        ):
+            return merged
 
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 

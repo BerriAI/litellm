@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import anyio
 import httpx
 import httpx2
+import jwt
 import pytest
 from fastapi import HTTPException
 from mcp import ClientSession, MCPError, ReadResourceResult, Resource
@@ -17128,6 +17129,24 @@ def _discovery_server() -> MCPServer:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrails", "signed"),
+    ((None, False), ((), False), (("other",), False), (("signer",), True), (("other", "signer"), True)),
+    ids=("absent", "empty", "unrelated", "attached", "multiple"),
+)
+async def test_listing_signs_only_for_attached_servers(guardrails: tuple[str, ...] | None, signed: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import MCPJWTSigner
+
+    MCPJWTSigner(guardrail_name="signer", event_hook="pre_mcp_call", default_on=False)
+    upstream: Final = _DiscoveryUpstream()
+    server: Final = _discovery_server().model_copy(update={"guardrails": guardrails})
+    with _mcp_upstream(upstream.respond):
+        await _list_discovery_tools(MCPServerManager(), server=server, user_api_key_auth=UserAPIKeyAuth(user_id="alice"))
+
+    assert [bool(auth) for method, auth in upstream.requests if method == "tools/list"] == [signed]
+
+
+@pytest.mark.asyncio
 async def test_per_user_authorization_server_lists_without_static_credential() -> None:
     upstream: Final = _DiscoveryUpstream()
     upstream.tools = ({"name": "search", "inputSchema": {"type": "object"}},)
@@ -17762,19 +17781,17 @@ async def test_tools_list_for_a_pin_snapshot_reads_the_upstream_while_a_listing_
     assert (sorted(before), sorted(after)) == (["example"], ["renamed"])
 
 
+@pytest.fixture
+def gateway_signing_key() -> jwt.PyJWK:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import MCPJWTSigner
+
+    signer: Final = MCPJWTSigner(guardrail_name="signer", event_hook="pre_mcp_call", default_on=True, audience="mcp")
+    return jwt.PyJWK.from_dict(dict(signer.get_jwks()["keys"][0]))
+
+
 @pytest.mark.asyncio
-async def test_tools_list_signed_by_the_gateway_jwt_signer_is_fetched_every_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
-
-    class _Signer:
-        async def async_pre_call_hook(
-            self, user_api_key_dict: UserAPIKeyAuth | None, cache: object, data: object, call_type: str
-        ) -> Mapping[str, object]:
-            return {"extra_headers": {"Authorization": "Bearer signed-by-the-gateway"}}
-
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
+@pytest.mark.usefixtures("gateway_signing_key")
+async def test_tools_list_signed_by_the_gateway_jwt_signer_is_fetched_every_time() -> None:
     manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
     upstream: Final = _DiscoveryUpstream()
     server: Final = _server_with_tools_list_ttl(300)
@@ -17824,21 +17841,12 @@ def test_a_sigv4_server_token_leaves_authorization_free_for_the_jwt_signer(token
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("auth_type", "key", "token_header", "expected_authorization"), _SERVER_KEY_CASES)
 async def test_tools_list_keeps_the_server_key_in_authorization_when_the_jwt_signer_is_on(
-    monkeypatch: pytest.MonkeyPatch,
+    gateway_signing_key: jwt.PyJWK,
     auth_type: MCPAuth,
     key: str | None,
     token_header: str | None,
     expected_authorization: str,
 ) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
-
-    class _Signer:
-        async def async_pre_call_hook(
-            self, user_api_key_dict: UserAPIKeyAuth | None, cache: object, data: object, call_type: str
-        ) -> Mapping[str, object]:
-            return {"extra_headers": {"Authorization": _GATEWAY_JWT}}
-
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
     upstream: Final = _DiscoveryUpstream()
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller", user_id="caller")
     with _mcp_upstream(upstream.respond):
@@ -17847,7 +17855,13 @@ async def test_tools_list_keeps_the_server_key_in_authorization_when_the_jwt_sig
             server=_keyed_server(_server_with_tools_list_ttl(300), auth_type, key, token_header),
             user_api_key_auth=caller,
         )
-    assert {auth for method, auth in upstream.requests if method == "tools/list"} == {expected_authorization}
+    (authorization,) = (auth for method, auth in upstream.requests if method == "tools/list")
+    if expected_authorization == _GATEWAY_JWT:
+        assert authorization.startswith("Bearer ")
+        claims: Final = jwt.decode(authorization.removeprefix("Bearer "), gateway_signing_key, audience="mcp")
+        assert claims["scope"] == "mcp:tools/list"
+    else:
+        assert authorization == expected_authorization
 
 
 async def _tools_call_authorizations(
