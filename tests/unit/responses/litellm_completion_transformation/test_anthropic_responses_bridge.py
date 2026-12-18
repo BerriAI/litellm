@@ -1861,12 +1861,13 @@ def test_stateless_follow_up_returns_the_search_claude_runs_again_so_the_next_tu
     ]
 
 
+@pytest.mark.parametrize("function_name", ["tool_search", "tool search", "tool.search"])
 def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_its_own_tool_search_function(
-    respx_mock: respx.MockRouter,
+    respx_mock: respx.MockRouter, function_name: str
 ) -> None:
     app_tool_search: Final = {
         "type": "function",
-        "name": "tool_search",
+        "name": function_name,
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
     }
     loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}

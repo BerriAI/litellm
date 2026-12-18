@@ -6082,22 +6082,22 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
 
 def test_basic_sanitize_anthropic_tool_name_replaces_invalid_chars():
     from litellm.llms.anthropic.chat.transformation import (
-        _basic_sanitize_anthropic_tool_name,
+        basic_sanitize_anthropic_tool_name,
     )
 
     assert (
-        _basic_sanitize_anthropic_tool_name("github_openapi_mcp-actions/download-job-logs-for-workflow-run")
+        basic_sanitize_anthropic_tool_name("github_openapi_mcp-actions/download-job-logs-for-workflow-run")
         == "github_openapi_mcp-actions_download-job-logs-for-workflow-run"
     )
     # other punctuation
-    assert _basic_sanitize_anthropic_tool_name("foo.bar:baz qux") == "foo_bar_baz_qux"
+    assert basic_sanitize_anthropic_tool_name("foo.bar:baz qux") == "foo_bar_baz_qux"
     # already valid -> unchanged
-    assert _basic_sanitize_anthropic_tool_name("plain_tool-1") == "plain_tool-1"
+    assert basic_sanitize_anthropic_tool_name("plain_tool-1") == "plain_tool-1"
     # empty
-    assert _basic_sanitize_anthropic_tool_name("") == ""
+    assert basic_sanitize_anthropic_tool_name("") == ""
     # 128-char cap
     long = "a/" * 200
-    out = _basic_sanitize_anthropic_tool_name(long)
+    out = basic_sanitize_anthropic_tool_name(long)
     assert len(out) <= 128
 
 

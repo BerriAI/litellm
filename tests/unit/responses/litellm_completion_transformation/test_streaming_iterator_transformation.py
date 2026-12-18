@@ -802,6 +802,104 @@ async def test_thinking_after_a_tool_search_streams_in_its_own_reasoning_item(sy
     ] == [["Look for a weather tool."], ["Nothing matched, answer without it."]] * 2
 
 
+
+def _streamed_tool_search(index: int, search_id: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "server_tool_use", "id": search_id, "name": "tool_search_tool_regex"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": '{"pattern": "weather"}'},
+        },
+        {"type": "content_block_stop", "index": index},
+        {
+            "type": "content_block_start",
+            "index": index + 1,
+            "content_block": {
+                "type": "tool_search_tool_result",
+                "tool_use_id": search_id,
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+            },
+        },
+        {"type": "content_block_stop", "index": index + 1},
+    )
+
+
+def _streamed_redacted_thinking(index: int, data: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "redacted_thinking", "data": data}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_weather_call(index: int, call_id: str, city: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "tool_use", "id": call_id, "name": "get_weather", "input": {}},
+        },
+        {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": city}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+_STREAMED_REDACTED_THINKING_AFTER_A_SECOND_SEARCH: Final[tuple[dict[str, object], ...]] = (
+    _STREAMED_WEB_FETCH_CALL[0],
+    *_streamed_thinking(0, "Look for a weather tool."),
+    *_streamed_text(1, "Searching. "),
+    *_streamed_tool_search(2, "srvtoolu_01First"),
+    *_streamed_thinking(4, "Search once more."),
+    *_streamed_text(5, "Searching again. "),
+    *_streamed_tool_search(6, "srvtoolu_01Second"),
+    *_streamed_redacted_thinking(8, "redacted-one"),
+    *_streamed_redacted_thinking(9, "redacted-two"),
+    *_streamed_weather_call(10, "toolu_01Paris", '{"city": "Paris"}'),
+    *_streamed_weather_call(11, "toolu_01Lyon", '{"city": "Lyon"}'),
+    {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+    {"type": "message_stop"},
+)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_redacted_thinking_after_a_closed_reasoning_item_streams_in_its_own_reasoning_item(
+    sync_mode: bool,
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_REDACTED_THINKING_AFTER_A_SECOND_SEARCH]
+        ),
+        request_input="What is the weather in Paris and Lyon?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "server"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]
+
+    output: Final = events[-1]["response"]["output"]
+    assert [
+        [
+            (block["type"], block.get("thinking") or block.get("data"))
+            for block in decode_thinking_blocks(item["encrypted_content"]) or ()
+        ]
+        for item in output
+        if item["type"] == "reasoning"
+    ] == [
+        [("thinking", "Look for a weather tool.")],
+        [("thinking", "Search once more.")],
+        [("redacted_thinking", "redacted-one"), ("redacted_thinking", "redacted-two")],
+    ]
+
+
 _STREAMED_PAUSED_WEB_SEARCH: Final[tuple[dict[str, object], ...]] = (
     _STREAMED_WEB_FETCH_CALL[0],
     {

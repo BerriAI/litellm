@@ -108,13 +108,15 @@ def has_client_tool_search(tools: Sequence[object] | None) -> bool:
 
 
 def _runs_its_own_tool_search(tool: object) -> bool:
+    from litellm.llms.anthropic.chat.transformation import basic_sanitize_anthropic_tool_name
+
     try:
         parsed: Final = _ToolSearchFields.model_validate(tool)
     except ValidationError:
         return False
-    return (
-        parsed.type == "tool_search" and parsed.execution == "client"
-    ) or parsed.name == CLIENT_TOOL_SEARCH_FUNCTION_NAME
+    sent_name: Final = basic_sanitize_anthropic_tool_name(parsed.name) if isinstance(parsed.name, str) else None
+    runs_client_search: Final = parsed.type == "tool_search" and parsed.execution == "client"
+    return runs_client_search or sent_name == CLIENT_TOOL_SEARCH_FUNCTION_NAME
 
 
 @dataclass(frozen=True, slots=True)

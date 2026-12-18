@@ -1462,7 +1462,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def _open_reasoning_item_for_late_reasoning(self, chunk: ModelResponseStream) -> None:
-        if self._reasoning_active or not getattr(_first_delta(chunk), "reasoning_content", None):
+        if self._reasoning_active or not _delta_opens_reasoning(_first_delta(chunk)):
             return
         self._reasoning_output_index = self._allocate_output_index()
         self._cached_reasoning_item_id = mint_reasoning_item_id()

@@ -747,7 +747,7 @@ def _described_with_note(description: object, note: str) -> object:
 ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY: Final = "_anthropic_tool_name_map"
 
 
-def _basic_sanitize_anthropic_tool_name(name: str) -> str:
+def basic_sanitize_anthropic_tool_name(name: str) -> str:
     """Lossy: replace [^a-zA-Z0-9_-] with '_' and truncate to 128.
 
     Used as a candidate generator for the per-request forward map.
@@ -789,7 +789,7 @@ def build_anthropic_tool_name_maps(
     for original in original_names:
         if not isinstance(original, str) or not original:
             continue
-        candidate = _basic_sanitize_anthropic_tool_name(original)
+        candidate = basic_sanitize_anthropic_tool_name(original)
         if candidate == original:
             used.add(candidate)
 
@@ -797,7 +797,7 @@ def build_anthropic_tool_name_maps(
     for original in original_names:
         if not isinstance(original, str) or not original:
             continue
-        candidate = _basic_sanitize_anthropic_tool_name(original)
+        candidate = basic_sanitize_anthropic_tool_name(original)
         if candidate == original:
             continue
         # Skip duplicates of the same original name. Without this guard the
