@@ -6099,6 +6099,52 @@ async def test_a_guardrail_that_cannot_check_a_client_message_ends_the_session_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "error", "backend_frames"),
+    [
+        pytest.param(
+            _SecretProjectGuardrail,
+            {
+                "type": "guardrail_violation",
+                "message": "secret project is not allowed",
+                "code": "content_policy_violation",
+            },
+            ["setup", "clientContent"],
+            id="blocked",
+        ),
+        pytest.param(
+            _UnreachableGuardrail,
+            {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE},
+            [],
+            id="guardrail down",
+        ),
+    ],
+)
+async def test_gemini_reports_the_guardrail_result_for_a_session_update_it_cannot_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail: type[CustomGuardrail],
+    error: Mapping[str, str],
+    backend_frames: list[str],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [guardrail(guardrail_name="screen", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    unrewritable_update: Final = json.dumps(
+        {"type": "session.update", "session": {"instructions": _SECRET_INSTRUCTIONS, "modalities": 5}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [unrewritable_update, _TEXT_ITEM_CREATE], model="gemini-live-2.5-flash"
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == [error]
+    assert [next(iter(json.loads(call.args[0]))) for call in backend_ws.send.await_args_list] == backend_frames
+
+
+@pytest.mark.asyncio
 async def test_upstream_refusal_after_a_synthetic_session_created_still_logs_a_failure():
     """LIT-6973: deferred Gemini Live setup stores a synthetic ``session.created`` before
     the relay starts. It is not an upstream frame, so a refusal after it is still a refusal."""

@@ -1284,7 +1284,7 @@ class RealTimeStreaming:
             return (
                 self._refuses_session_update is not None and self._refuses_session_update(forwarded)
             ) or self._setup_update_rejection(forwarded) is not None
-        except AttributeError:
+        except (AttributeError, TypeError):
             return False
 
     def _forwarded_session_update(self, client_event: Mapping[str, object]) -> tuple[Mapping[str, object], bool]:
