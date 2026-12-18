@@ -164,6 +164,8 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
 
 
 class AzureBlobStorageLogger(CustomBatchLogger):
+    preserve_events_added_during_flush = True
+
     def __init__(
         self,
         build_credential_chain_token_provider: Callable[
@@ -311,9 +313,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def get_proxy_server_request_from_cold_storage_with_object_key(
         self, object_key: str
     ) -> dict[str, object] | None:  # mutable-ok: return type set by CustomLogger
-        """The log this logger wrote for the spend log row that records `object_key`, or None when the file
-        cannot be read in time"""
+        """The log this logger wrote for the spend log row that records `object_key`, or None when signing in
+        fails or the file cannot be read in time"""
         try:
+            await self._wait_for_read_token()
             content: Final = await asyncio.wait_for(
                 self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
@@ -322,6 +325,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             verbose_logger.warning("AzureBlobStorageLogger: could not read the log file %s: %r", object_key, e)
             return None
         return None if logged is None else dict(logged)
+
+    async def _wait_for_read_token(self) -> None:
+        if self.azure_storage_account_key:
+            return
+        async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
+            await self.set_valid_azure_ad_token()
 
     async def _download_file(self, file_path: str) -> bytes:
         if self.azure_storage_account_key:
@@ -332,8 +341,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             )
             return await (await file_client.download_file()).readall()
 
-        async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
-            await self.set_valid_azure_ad_token()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
             self._file_url(file_path),
@@ -372,7 +379,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 len(self.log_queue),
             )
 
-            for item in self.log_queue:
+            for item in tuple(self.log_queue):
                 await self.async_upload_payload_to_azure_blob_storage(
                     payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
                 )

@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -1127,16 +1128,23 @@ async def test_cold_storage_read_of_a_missing_or_unreadable_file_is_empty_and_ne
     assert "prompt-kept-out-of-postgres" not in repr(warning.call_args_list)
 
 
+_STORED_LOG: Final = {"response": {"id": "resp_YWJjZA=="}}
+
+
+def _store_holding_the_log(monkeypatch) -> _DataLakeOverRest:
+    store: Final = _DataLakeOverRest()
+    store.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"] = json.dumps(_STORED_LOG).encode()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    return store
+
+
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
 @pytest.mark.asyncio
-async def test_cold_storage_reads_that_give_up_on_a_silent_identity_wait_on_one_token_request(
+async def test_cold_storage_reads_whose_callers_give_up_on_a_silent_identity_wait_on_one_token_request(
     auth_env_vars, request, monkeypatch
 ):
     request.getfixturevalue(auth_env_vars)
-    store: Final = _DataLakeOverRest()
-    store.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"] = b'{"response": {"id": "resp_YWJjZA=="}}'
-    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
-    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.1)
+    _store_holding_the_log(monkeypatch)
     first_asked: Final = threading.Event()
     identity_answers: Final = threading.Event()
     counting: Final = threading.Lock()
@@ -1153,22 +1161,94 @@ async def test_cold_storage_reads_that_give_up_on_a_silent_identity_wait_on_one_
     monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: silent_identity)
     logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: silent_identity)
 
-    first_open: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+    async def open_then_give_up() -> object:
+        try:
+            return await asyncio.wait_for(
+                logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=0.1
+            )
+        except TimeoutError:
+            return "gave up"
+
+    first_open: Final = await open_then_give_up()
     await asyncio.to_thread(first_asked.wait, 30)
-    later_opens: Final = [
-        await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(4)
-    ]
+    later_opens: Final = [await open_then_give_up() for _ in range(4)]
     with counting:
         identity_answers.set()
-    await asyncio.wait_for(logger.set_valid_azure_ad_token(), timeout=5)
-    reopened: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+    reopened: Final = await asyncio.wait_for(
+        logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
+    )
 
     assert (first_open, later_opens, len(asked_while_silent), reopened) == (
-        None,
-        [None] * 4,
+        "gave up",
+        ["gave up"] * 4,
         1,
-        {"response": {"id": "resp_YWJjZA=="}},
+        _STORED_LOG,
     )
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_cold_storage_reads_during_a_sign_in_slower_than_the_read_limit_return_the_log(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.1)
+
+    def slow_identity() -> str:
+        time.sleep(0.3)
+        return "slow-token"
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: slow_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: slow_identity)
+
+    opens: Final = await asyncio.wait_for(
+        asyncio.gather(
+            *(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(5))
+        ),
+        timeout=10,
+    )
+
+    assert opens == [_STORED_LOG] * 5
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_log_queued_while_an_upload_waits_on_a_failing_sign_in_is_uploaded_by_the_next_flush(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    store: Final = _DataLakeOverRest()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    first_asked: Final = threading.Event()
+    refuse_now: Final = threading.Event()
+    attempts: Final[list[int]] = []
+
+    def identity_that_refuses_once() -> str:
+        attempts.append(1)
+        if len(attempts) > 1:
+            return "token"
+        first_asked.set()
+        refuse_now.wait(timeout=30)
+        raise RuntimeError("Entra ID refused the sign-in")
+
+    monkeypatch.setattr(
+        azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: identity_that_refuses_once
+    )
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: identity_that_refuses_once)
+    before_kwargs, before = _success_event(_logged_request(payload_id="chatcmpl-before-the-flush"))
+    during_kwargs, during = _success_event(_logged_request(payload_id="chatcmpl-during-the-sign-in"))
+
+    await logger.async_log_success_event(before_kwargs, {"id": before["id"]}, None, None)
+    flushing: Final = asyncio.create_task(logger.flush_queue())
+    await asyncio.to_thread(first_asked.wait, 30)
+    await logger.async_log_success_event(during_kwargs, {"id": during["id"]}, None, None)
+    refuse_now.set()
+    await asyncio.wait_for(flushing, timeout=5)
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+
+    assert json.loads(store.files["chatcmpl-during-the-sign-in.json"])["id"] == "chatcmpl-during-the-sign-in"
 
 
 @pytest.mark.asyncio
