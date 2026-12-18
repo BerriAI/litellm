@@ -140,9 +140,7 @@ def _build_call(
 
 def _logger(reader, *, enable_metrics: bool):
     return OpenTelemetryV2(
-        config=OpenTelemetryV2Config(
-            exporter="in_memory", enable_metrics=enable_metrics
-        ),
+        config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=enable_metrics),
         meter_provider=MeterProvider(metric_readers=[reader]),
     )
 
@@ -166,9 +164,7 @@ def _drive_success(reader, callback_settings_attributes=None, **call_overrides):
     logger = _logger(reader, enable_metrics=True)
     previous = litellm.callback_settings
     if callback_settings_attributes is not None:
-        litellm.callback_settings = {
-            "otel": {"attributes": callback_settings_attributes}
-        }
+        litellm.callback_settings = {"otel": {"attributes": callback_settings_attributes}}
     try:
         kwargs, response_obj, start, end = _build_call(**call_overrides)
         asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
@@ -220,6 +216,36 @@ def test_cost_metric_is_skipped_when_the_cost_is_unknown():
     metrics = _metrics_by_name(reader)
     assert TOKEN_COST not in metrics
     assert OPERATION_DURATION in metrics
+
+
+_UNFINISHED_BATCH_POLL: Final = {
+    "call_type": "aretrieve_batch",
+    "polled_batch_id": "batch_1",
+    "polled_batch_cost_is_final": False,
+}
+_FINISHED_BATCH_POLL: Final = {**_UNFINISHED_BATCH_POLL, "polled_batch_cost_is_final": True}
+
+
+@pytest.mark.parametrize("call", [{"call_type": "aget_responses"}, _UNFINISHED_BATCH_POLL])
+def test_cost_metric_is_skipped_when_zero_stands_for_a_cost_charged_elsewhere(call: dict[str, object]):
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(call, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics = _metrics_by_name(reader)
+    assert TOKEN_COST not in metrics
+    assert OPERATION_DURATION in metrics
+
+
+def test_cost_metric_records_the_batch_poll_that_settles_the_cost():
+    reader = InMemoryMetricReader()
+    kwargs, response_obj, start, end = _build_call()
+    kwargs.update(_FINISHED_BATCH_POLL, response_cost=0.0)
+    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
+
+    cost_points = _metrics_by_name(reader).get(TOKEN_COST, [])
+    assert [(dp.count, dp.sum) for dp in cost_points] == [(1, 0.0)]
 
 
 def test_time_to_first_token_is_streaming_only():
@@ -348,9 +374,7 @@ def test_a_metric_ineligible_filter_name_is_reported_not_silently_dropped(caplog
     with caplog.at_level("WARNING"):
         _drive_success(
             InMemoryMetricReader(),
-            callback_settings_attributes={
-                "include_list": [MODEL_KEY, "metadata.requester_ip_address"]
-            },
+            callback_settings_attributes={"include_list": [MODEL_KEY, "metadata.requester_ip_address"]},
         )
 
     reported = [
@@ -450,6 +474,8 @@ def test_success_attributes_are_capped_at_the_ceiling():
         for dp in metrics[name]:
             leaked = set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE}
             assert not leaked, f"{name} leaked {leaked}"
+
+
 def test_provider_is_labelled_with_semconv_provider_name():
     """Every recorded point carries gen_ai.provider.name holding the semconv
     provider value (bedrock -> aws.bedrock), the key the GenAI convention and the
@@ -611,9 +637,7 @@ def test_metrics_reach_operator_configured_global_provider(monkeypatch):
 def test_resolve_meter_provider_prefers_injected():
     """An injected provider is used verbatim, never replaced by the global."""
     injected = MeterProvider(metric_readers=[InMemoryMetricReader()])
-    resolved = resolve_meter_provider(
-        OpenTelemetryV2Config(exporter="in_memory"), injected
-    )
+    resolved = resolve_meter_provider(OpenTelemetryV2Config(exporter="in_memory"), injected)
     assert resolved is injected
     injected.shutdown()
 
@@ -659,7 +683,7 @@ def test_token_type_rejected_from_either_list(attributes, monkeypatch):
     recorder rather than silently ignored, so the misconfig is caught at all."""
     recorder = _recorder(monkeypatch, attributes)
     kwargs, response_obj, start, end = _build_call()
-    with pytest.raises(ValueError, match='otel\\.attributes: gen_ai\\.token\\.type is a structural') as exc_info:
+    with pytest.raises(ValueError, match="otel\\.attributes: gen_ai\\.token\\.type is a structural") as exc_info:
         recorder.record(kwargs, response_obj, start, end)
     # The dedicated discriminator guard, not the generic unknown-name path: assert
     # the specific reason so dropping that guard (and falling through to "unknown
