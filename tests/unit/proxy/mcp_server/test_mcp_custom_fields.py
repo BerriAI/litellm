@@ -107,6 +107,26 @@ class TestMCPCustomFields:
         assert mcp_info["metadata"] == {"source": "database"}
         assert mcp_info["version"] == "1.0.0"
 
+    async def test_updated_description_is_listed_when_mcp_info_description_is_null(
+        self, config_only_mcp_manager_factory
+    ):
+        manager = config_only_mcp_manager_factory()
+        server = LiteLLM_MCPServerTable(
+            server_id="test-server-id",
+            server_name="Test Server",
+            description=None,
+            url="http://localhost:3000",
+            transport="http",
+            auth_type=MCPAuth.none,
+            mcp_info={"server_name": "Test Server", "description": None},
+        )
+
+        await manager.add_server(server)
+        await manager.update_server(server.model_copy(update={"description": "Updated description"}))
+
+        listed_servers = await manager.get_all_mcp_servers_unfiltered()
+        assert [listed.description for listed in listed_servers] == ["Updated description"]
+
     async def test_empty_mcp_info_handled_gracefully(self, config_only_mcp_manager_factory):
         """Test that empty or missing mcp_info is handled gracefully."""
         manager = config_only_mcp_manager_factory()
@@ -179,6 +199,25 @@ class TestMCPCustomFields:
         # Should use config level description as fallback
         assert mcp_info["description"] == "Config level description"
         assert mcp_info["custom_field"] == "custom_value"
+
+    async def test_config_description_fallback_when_mcp_info_description_is_null(
+        self, config_only_mcp_manager_factory
+    ):
+        manager = config_only_mcp_manager_factory()
+
+        await manager.load_servers_from_config(
+            {
+                "test_server": {
+                    "url": "http://localhost:3000",
+                    "transport": "http",
+                    "description": "Config level description",
+                    "mcp_info": {"description": None},
+                }
+            }
+        )
+
+        descriptions = [server.mcp_info.get("description") for server in manager.config_mcp_servers.values()]
+        assert descriptions == ["Config level description"]
 
     async def test_mcp_info_description_takes_precedence(self, config_only_mcp_manager_factory):
         """Test that description in mcp_info takes precedence over config level."""
