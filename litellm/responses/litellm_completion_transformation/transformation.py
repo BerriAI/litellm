@@ -161,8 +161,8 @@ from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStatus,
-    ToolChoice,
     ToolMessageContentPart,
     ValidChatCompletionMessageContentTypesLiteral,
 )
@@ -376,7 +376,9 @@ _InputItemT = TypeVar("_InputItemT")
 _CACHED_CONTENT_ADAPTER: Final = TypeAdapter(ChatCompletionCachedContent)
 _DICT_ITEMS_LIST_ADAPTER: Final = TypeAdapter(list[dict[object, object]])
 _TEXT_ADAPTER: Final = TypeAdapter(str)
-_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ToolChoice]] = TypeAdapter(ToolChoice)
+_RESPONSES_API_TOOL_CHOICE_ADAPTER: Final[TypeAdapter[ResponsesAPIResponseToolChoice]] = TypeAdapter(
+    ResponsesAPIResponseToolChoice
+)
 
 
 def _tool_mapping(entry: object) -> Mapping[str, object] | None:
@@ -1503,7 +1505,7 @@ class LiteLLMCompletionResponsesConfig:
         return tool_choice
 
     @staticmethod
-    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ToolChoice:
+    def transform_tool_choice_for_responses_api_response(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         if tool_choice is None:
             return "auto"
         try:
@@ -1514,7 +1516,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_tool_choice_for_responses_api_response = transform_tool_choice_for_responses_api_response
 
     @staticmethod
-    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ToolChoice:
+    def _chat_tool_choice_as_responses_api_tool_choice(tool_choice: object) -> ResponsesAPIResponseToolChoice:
         match tool_choice, LiteLLMCompletionResponsesConfig._transform_tool_choice(tool_choice):
             case {"type": "custom"}, {"function": {"name": str(custom_name)}}:
                 return ToolChoiceCustomParam(type="custom", name=custom_name)

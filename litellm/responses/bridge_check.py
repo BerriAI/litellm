@@ -496,8 +496,8 @@ def responses_api_bridge_check(
     base_model: str | None = None,
     model_is_provider_local: bool = False,
 ) -> tuple[dict[str, object], str]:
-    """``model_is_provider_local`` says the provider prefix is already stripped, which lets a Perplexity id be told
-    apart by its shape alone, where ``perplexity/sonar`` is an Agent API model and ``sonar`` a chat one."""
+    """``model_is_provider_local`` says the provider prefix is already stripped. On Perplexity's API,
+    ``perplexity/sonar`` is then an Agent API model and ``sonar`` a chat one."""
     model_info: dict[str, object] = {}
 
     # Global flag: route ALL OpenAI chat completions through Responses API.
@@ -525,10 +525,13 @@ def responses_api_bridge_check(
     elif pinned_mode == "chat" and backend_serves_chat_completions(model_info):
         model_info["mode"] = "chat"
 
+    # get_llm_provider resolves PERPLEXITY_API_BASE. Custom gateways can use namespaced
+    # chat IDs, so leave their routing to the deployment pin and cost map above.
     is_perplexity_agent_api_id: Final = (
         model_is_provider_local
         and custom_llm_provider == LlmProviders.PERPLEXITY.value
         and is_perplexity_agent_api_model(model)
+        and (not api_base or urlsplit(api_base).hostname == "api.perplexity.ai")
     )
     if is_perplexity_agent_api_id and pinned_mode != "chat":
         model_info["mode"] = "responses"
