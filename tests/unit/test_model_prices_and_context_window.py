@@ -680,6 +680,11 @@ AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
 AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
     ("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex", "azure/eu/gpt-5.2-pro", "azure/us/gpt-5.2-pro")
 )
+# TODO: align these once the Codex catalog lists only the efforts Azure's Responses API takes. Aligning them today
+# lists minimal there, which that API refuses, while refusing minimal breaks chat requests Azure accepts
+AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION: Final = frozenset(
+    f"azure/{zone}/{model}" for zone, model in product(("eu", "us"), ("gpt-5.2", "gpt-5.4-mini", "gpt-5.4-nano"))
+)
 
 
 def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
@@ -694,7 +699,7 @@ def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
     return tuple(
         (name, global_row)
         for name in prices
-        if name not in AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
+        if name not in AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
         and (global_row := _azure_data_zone_global_row(name, prices)) is not None
     )
 
