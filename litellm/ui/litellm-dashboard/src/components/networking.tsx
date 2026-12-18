@@ -241,6 +241,9 @@ export const getProxyBaseUrl = (): string => {
   return browserLocation?.origin ?? "";
 };
 
+export const getServingProxyBaseUrl = (): string =>
+  controlPlaneProxyOrigin() ?? discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "";
+
 export const getRuntimeBackendBaseUrl = (): string | null => runtimeBackendBaseUrl;
 
 export const getUiPageUrl = (url: string, relativePath = false): string => {

@@ -18,7 +18,11 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
+    ChunkProcessor,
+    _ThinkingChunk,  # pyright: ignore[reportPrivateUsage]  # the chunk shape get_combined_thinking_content reads
+    should_skip_partial_stream_rebuild,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_call_fields,
     anthropic_server_tool_calls,
@@ -35,7 +39,10 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
     is_custom_tool_call,
     serialize_tool_call_arguments,
 )
-from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    encode_thinking_blocks,
+    mint_reasoning_item_id,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
@@ -1217,6 +1224,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             ),
         )
 
+    def _streamed_encrypted_reasoning(self) -> str | None:
+        chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
+            "list[_ThinkingChunk]", [chunk for chunk in self.collected_chat_completion_chunks if chunk.get("choices")]
+        )
+        if not chunks:
+            return None
+        return encode_thinking_blocks(ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ())
+
     def create_reasoning_output_item_done_event(
         self,
         reasoning_item_id: str,
@@ -1237,10 +1252,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         "type": "summary_text",
                         "text": "**Clarifying the first humans**..."
                     }
-                ]
+                ],
+                "encrypted_content": "[{\"type\":\"thinking\",...}]"
             }
         }
         """
+        encrypted_content: Final = self._streamed_encrypted_reasoning()
         return OutputItemDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
             output_index=self._reasoning_index(),
@@ -1254,6 +1271,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "text": reasoning_content,
                         }
                     ],
+                    **({"encrypted_content": encrypted_content} if encrypted_content else {}),
                 }
             ),
         )

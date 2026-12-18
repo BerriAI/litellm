@@ -6053,6 +6053,11 @@
           "description": "对所有用户（包括管理员）隐藏导航栏、用量页面中的 Aria 及其工作区。已打开的仪表板每 30 秒检查一次变更。",
           "managedByConfig": "由部署配置管理。"
         },
+        "disableBlogPosts": {
+          "label": "对所有人隐藏博客文章",
+          "description": "对所有用户（包括管理员）隐藏“最新动态”卡片、“动态”信息流和导航中的博客链接。",
+          "managedByConfig": "由部署配置管理。"
+        },
         "disableModelAdd": {
           "label": "禁止内部用户添加模型"
         },
@@ -6923,7 +6928,7 @@
       "deprecations": "模型弃用",
       "deprecationsDescription": "显示停用告警，并发送已配置的邮件和 Slack 提醒。",
       "adminOnly": "只有网关管理员可以更改这些设置。",
-      "notifications": "在邮件或 Slack 设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
+      "notifications": "在 Slack 设置中开启全部、服务或支出告警，或在邮件设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
       "connections": "管理邮件和 Slack 连接",
       "freeNote": "模型弃用告警不限数量。性能监控包含 5 条免费告警，之后需要企业版。",
       "enterpriseNote": "企业版提供不限数量的模型弃用告警和性能告警。",
@@ -7376,6 +7381,7 @@
       "empty": {
         "models": "此访问组尚未分配模型",
         "mcpServers": "此访问组尚未分配 MCP 服务器",
+        "mcpServersBlocked": "此访问组授予的 MCP 服务器均已删除，在添加新的服务器之前不会授予任何 MCP 服务器",
         "agents": "此访问组尚未分配智能体",
         "skills": "此访问组尚未分配技能",
         "vectorStores": "此访问组尚未分配向量存储"
@@ -7477,7 +7483,9 @@
         "outageAlerts": "服务中断告警",
         "regionOutageAlerts": "区域中断告警",
         "modelDeprecationWarnings": "模型弃用警告",
-        "performanceAlerts": "性能告警"
+        "performanceAlerts": "全部告警（服务与支出告警的每日摘要）",
+        "serviceAlerts": "服务告警（流量激增、失败请求和响应变慢的每日摘要）",
+        "spendAlerts": "支出告警（支出激增和提示缓存未命中的每日摘要）"
       },
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
@@ -15414,6 +15422,7 @@
         "copied": "已复制！",
         "errorCode": "错误码：",
         "errorMessage": "消息：",
+        "providerSpecificFields": "提供商详情：",
         "tags": "标签",
         "maskedCount": "已脱敏 {{count}} 项"
       },
@@ -16556,6 +16565,7 @@
         "claudeCode": "Anthropic 编程智能体",
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
+        "moyai": "智能体工作区与编排",
         "opencode": "开源终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
