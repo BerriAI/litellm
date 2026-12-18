@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 from collections.abc import Callable
@@ -104,6 +105,25 @@ def test_an_upgrade_lock_lite_cannot_open_leaves_the_original_import_error(tmp_p
     lock_path.mkdir()
     with pytest.raises(ModuleNotFoundError):
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+
+
+def test_an_upgrade_lock_that_turns_unusable_while_lite_waits_leaves_the_original_import_error(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    unusable_lock: Final = tmp_path / "unusable.lock"
+    unusable_lock.symlink_to(tmp_path)
+    stop: Final = threading.Event()
+    holder, _ = _hold_upgrade_lock(lock_path, stop)
+
+    def load_while_the_upgrade_runs() -> Callable[[], None]:
+        threading.Timer(0.5, os.replace, (unusable_lock, lock_path)).start()
+        return _lite_missing_a_module()
+
+    try:
+        with pytest.raises(ModuleNotFoundError):
+            run_lite(load_while_the_upgrade_runs, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+    finally:
+        stop.set()
+        holder.join()
 
 
 def test_a_command_that_fails_on_an_import_after_it_started_is_never_run_again(tmp_path: Path):

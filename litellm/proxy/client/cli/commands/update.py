@@ -249,9 +249,10 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
     )
 
 
-def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+def _run_quietly(command: tuple[str, ...], env: Mapping[str, str], cwd: Path | None = None) -> int:
     return subprocess.run(
         command,
+        cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -264,12 +265,12 @@ def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> int:
 def compile_command(prefix: Path, environ: Mapping[str, str]) -> tuple[str, ...] | None:
     """Writes the bytecode Python would otherwise write on the first import after an upgrade, which can make that first
     proxy boot outlast `lite autoroute start`'s health wait. uv's own compile option is not used, since uv saves it in
-    the install's receipt, where it overrides the user's `UV_COMPILE_BYTECODE` on every later upgrade. `-I` keeps `-m`
-    from loading a `compileall.py` in the directory `lite update` was run from"""
+    the install's receipt, where it overrides the user's `UV_COMPILE_BYTECODE` on every later upgrade. Like the background
+    updater, it runs from lite's own directory, since `-m` puts the working directory first on sys.path"""
     if environ.get("PYTHONDONTWRITEBYTECODE"):
         return None
     site_packages: Final = sysconfig.get_path("purelib", vars={"base": str(prefix)})
-    return (sys.executable, "-I", "-m", "compileall", "-q", "-j", "0", site_packages)
+    return (sys.executable, "-m", "compileall", "-q", "-j", "0", site_packages)
 
 
 def claim_daily_check(state_path: Path, now: float) -> bool:
@@ -380,7 +381,8 @@ def update() -> None:
     command: Final = upgrade_command(prefix)
     if command is None:
         raise click.ClickException(manual_upgrade_help(prefix))
-    lock: Final = upgrade_lock(lite_state_dir())
+    state_dir: Final = lite_state_dir()
+    lock: Final = upgrade_lock(state_dir)
     try:
         lock.acquire()
     except Timeout:
@@ -391,7 +393,7 @@ def update() -> None:
         returncode: Final = subprocess.run(command, env=package_manager_env(os.environ, prefix), check=False).returncode
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
-            _run_quietly(compile_files, _without_proxy_credentials(os.environ))
+            _run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=state_dir)
     finally:
         lock.release()
     sys.exit(returncode)

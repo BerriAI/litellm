@@ -259,7 +259,7 @@ def waited_for_upgrade(lock_path: Path, timeout: float) -> bool:
     try:
         with FileLock(str(lock_path), timeout=timeout):
             return True
-    except Timeout:
+    except (Timeout, OSError):
         return False
 
 

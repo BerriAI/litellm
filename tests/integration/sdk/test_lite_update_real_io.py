@@ -4,6 +4,7 @@ import socketserver
 import ssl
 import subprocess
 import sys
+import sysconfig
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -298,6 +299,18 @@ def test_lite_update_never_runs_code_from_the_directory_it_was_started_in(
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     assert CliRunner().invoke(cli, ["update"]).exit_code == 0
     assert not planted_code_ran.exists()
+
+
+def test_lite_update_writes_bytecode_where_pythonpycacheprefix_points(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _uv_tool_install_with_a_recording_uv(tmp_path, monkeypatch)
+    site_packages: Final = Path(sysconfig.get_path("purelib", vars={"base": sys.prefix}))
+    site_packages.mkdir(parents=True)
+    (site_packages / "upgraded_module.py").write_text("VALUE = 1\n")
+    pycache_prefix: Final = tmp_path / "pycache"
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(pycache_prefix))
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    assert CliRunner().invoke(cli, ["update"]).exit_code == 0
+    assert list(pycache_prefix.rglob("upgraded_module.*.pyc"))
 
 
 def test_the_deprecated_litellm_proxy_command_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(
