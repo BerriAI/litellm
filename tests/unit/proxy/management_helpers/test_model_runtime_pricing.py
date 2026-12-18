@@ -116,7 +116,7 @@ def test_a_cost_map_priced_row_lists_the_cost_map_rates_with_their_key(catalog: 
     pricing: Final = row["runtime_pricing"]
     assert (pricing["billed_from"], pricing["cost_map_key"]) == ("cost_map", "acme-chat")
     assert pricing["request_dependent"] is True
-    assert pricing["provider_cost_beats_custom_price"] is False
+    assert pricing["provider_cost_beats_custom_price"] is True
     assert row["model_info"]["input_cost_per_token"] == CATALOG_INPUT
     assert row["model_info"]["output_cost_per_token"] == CATALOG_OUTPUT
 

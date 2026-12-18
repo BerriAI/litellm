@@ -61,9 +61,10 @@ class RuntimePricing(BaseModel):
     - request_dependent: true when no price or base_model is set, so the row can change with the
       model, region, or service tier the provider reports on a response. A fixed row still bills a flex,
       priority, or batch call from its own field for that tier, listed in prices
-    - provider_cost_beats_custom_price: true when the deployment sets its own price or a base_model and a total
-      cost the provider returns on a response is billed over it. False for an image or video model, whose calls
-      keep the deployment's price
+    - provider_cost_beats_custom_price: true when a total cost the provider returns on a response is billed over
+      the listed prices, which then bill only a response that carries no total. That holds for every row with no
+      price of its own, and for a deployment's own price unless custom_pricing_overrides_provider_returned_cost
+      is on. False for an image or video model with its own price, whose calls keep the deployment's price
     - prices: every price in the billing row with its value and where it came from. A row with no batch rate
       bills a batch at half its standard rate, listed as the batch field with the standard field's source
     - ptu: the provisioned throughput a deployment declares in model_info, else null. bills_flat_cost
@@ -271,8 +272,7 @@ def runtime_pricing(
         base_model=base_model,
         pricing_provider=pricing_provider,
         request_dependent=not custom_pricing and base_model is None,
-        provider_cost_beats_custom_price=(custom_pricing or base_model is not None)
-        and not provider_stated_cost_is_overridden(
+        provider_cost_beats_custom_price=not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
             custom_cost_per_token=None,
             custom_cost_per_second=None,
