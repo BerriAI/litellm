@@ -307,6 +307,7 @@ interface AssistantBubbleProps {
   isStreaming: boolean;
   isTypingIndicator: boolean;
   mcpEvents?: ChatMessage["mcpEvents"];
+  expandToolCalls: boolean;
   actions?: React.ReactNode;
 }
 
@@ -317,6 +318,7 @@ function AssistantBubble({
   isStreaming,
   isTypingIndicator,
   mcpEvents,
+  expandToolCalls,
   actions,
 }: AssistantBubbleProps) {
   const { t } = useTranslation();
@@ -411,7 +413,7 @@ function AssistantBubble({
       {actions ?? (mainContent.trim() && <CopyButton text={mainContent} />)}
       {mcpEvents && mcpEvents.length > 0 && (
         <div className="mt-2 max-w-full">
-          <MCPEventsDisplay events={mcpEvents} />
+          <MCPEventsDisplay events={mcpEvents} expandToolCalls={expandToolCalls} />
         </div>
       )}
 
@@ -534,6 +536,7 @@ function ToolCard({ message }: ToolCardProps) {
 interface Props {
   messages: ChatMessage[];
   isStreaming: boolean;
+  expandToolCalls?: boolean;
   onEditMessage?: (messageId: string, newContent: string) => void;
 }
 
@@ -543,6 +546,7 @@ interface ChatMessageContentProps {
   allowImages?: boolean;
   isStreaming?: boolean;
   isLastMessage?: boolean;
+  expandToolCalls?: boolean;
   onEditMessage?: (messageId: string, newContent: string) => void;
 }
 
@@ -551,6 +555,7 @@ export function ChatMessageContent({
   allowImages = true,
   isStreaming = false,
   isLastMessage = true,
+  expandToolCalls = false,
   onEditMessage,
   actions,
 }: ChatMessageContentProps) {
@@ -571,12 +576,13 @@ export function ChatMessageContent({
       isStreaming={isStreaming}
       isTypingIndicator={isLastMessage && isStreaming && isEmptyResponse}
       mcpEvents={message.mcpEvents}
+      expandToolCalls={expandToolCalls}
       actions={actions}
     />
   );
 }
 
-const ChatMessages: React.FC<Props> = ({ messages, isStreaming, onEditMessage }) => {
+const ChatMessages: React.FC<Props> = ({ messages, isStreaming, expandToolCalls = false, onEditMessage }) => {
   return (
     <div className="flex flex-col gap-4">
       {messages.map((message, index) => (
@@ -585,6 +591,7 @@ const ChatMessages: React.FC<Props> = ({ messages, isStreaming, onEditMessage })
           message={message}
           isLastMessage={index === messages.length - 1}
           isStreaming={isStreaming}
+          expandToolCalls={expandToolCalls}
           onEditMessage={onEditMessage}
         />
       ))}
