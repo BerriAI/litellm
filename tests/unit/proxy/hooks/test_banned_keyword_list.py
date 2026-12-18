@@ -65,8 +65,8 @@ async def test_banned_keywords_check():
 
 @pytest.mark.parametrize(
     "file_contents",
-    ["badword\n", "badword\n\notherword\n", "\nbadword", "badword\n \t\n", ""],
-    ids=["trailing newline", "blank line between keywords", "leading blank line", "whitespace only line", "empty file"],
+    ["badword\n", "badword\n\notherword\n", "\nbadword", " badword \n", ""],
+    ids=["trailing newline", "blank line between keywords", "leading blank line", "padded keyword", "empty file"],
 )
 @pytest.mark.parametrize("source", ["file", "list"])
 def test_blank_entries_in_the_banned_keywords_do_not_reject_unrelated_text(monkeypatch, tmp_path, file_contents, source):
@@ -77,13 +77,32 @@ def test_blank_entries_in_the_banned_keywords_do_not_reject_unrelated_text(monke
     )
     hook = ENTERPRISE_BannedKeywords()
 
-    hook.test_violation("innocent text")
+    hook.test_violation("innocent-text")
 
-    assert hook.banned_keywords_list == [line for line in file_contents.split("\n") if line.strip()]
+    assert hook.banned_keywords_list == [line for line in file_contents.split("\n") if line]
     for keyword in hook.banned_keywords_list:
         with pytest.raises(HTTPException) as blocked:
             hook.test_violation(f"this has {keyword} in it")
         assert blocked.value.detail == {"error": f"Keyword banned. Keyword={keyword}"}
+
+
+def test_a_whitespace_keyword_is_still_banned(monkeypatch):
+    monkeypatch.setattr(litellm, "banned_keywords_list", [" "])
+
+    with pytest.raises(HTTPException) as blocked:
+        ENTERPRISE_BannedKeywords().test_violation("two words")
+    assert blocked.value.detail == {"error": "Keyword banned. Keyword= "}
+
+
+def test_an_empty_yaml_item_in_the_banned_keywords_list_is_skipped(monkeypatch):
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["badword", None])
+    hook = ENTERPRISE_BannedKeywords()
+
+    hook.test_violation("innocent text")
+
+    with pytest.raises(HTTPException) as blocked:
+        hook.test_violation("this has badword in it")
+    assert blocked.value.detail == {"error": "Keyword banned. Keyword=badword"}
 
 
 _REFUSAL = "I'm sorry, but I can't assist with that request."
