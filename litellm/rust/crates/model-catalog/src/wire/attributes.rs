@@ -174,75 +174,138 @@ pub struct TokenCountModel {
     pub region: Option<String>,
 }
 
-/// A row's `gemini_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
-#[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Default, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-pub struct GeminiModelConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_only_live: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_audio: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requires_thought_signature: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_continuation: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_function_call_id: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_integer_enums: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_media_in_tool_response: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_part_media_resolution: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_penalty_parameters: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_response_json_schema: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_sampling_params: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uses_thinking_level: Option<bool>,
+/// Declares one provider's `<provider>_model_config` object: the keys every provider shares, then its own.
+/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+macro_rules! model_config {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        #[macro_rules_attribute::apply(crate::wire_type)]
+        #[derive(Default, Eq, Hash)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub default_reasoning_effort: Option<EffortLevel>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub reasoning_effort_levels: Option<Vec<EffortLevel>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_audio_input: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_audio_output: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_computer_use: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_function_calling: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_low_reasoning_effort: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_max_reasoning_effort: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_minimal_reasoning_effort: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_none_reasoning_effort: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_parallel_function_calling: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_pdf_input: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_reasoning: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_sampling_params: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_system_messages: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_video_input: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_vision: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_xhigh_reasoning_effort: Option<bool>,
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+    };
 }
 
-/// A row's `gemini_provider_config`. An absent key leaves that behavior to the row's flat field or the model name.
-#[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Copy, Default, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-pub struct GeminiProviderConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_logprobs: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_search_tools_with_functions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_speech_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_url_context: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uses_v1alpha_api: Option<bool>,
+/// Declares one provider's `<provider>_provider_config` object: the keys every provider shares, then its own.
+/// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
+macro_rules! provider_config {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$doc])*
+        #[macro_rules_attribute::apply(crate::wire_type)]
+        #[derive(Default, Eq, Hash)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_assistant_prefill: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_mid_conversation_system: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_native_streaming: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_native_structured_output: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_prompt_cache_breakpoint: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_prompt_caching: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_response_schema: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_tool_choice: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_tool_search: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub supports_web_search: Option<bool>,
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $field: Option<$ty>,
+            )*
+        }
+    };
 }
 
-/// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
-#[macro_rules_attribute::apply(crate::wire_type)]
-#[derive(Default, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-pub struct VertexAiProviderConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_api: Option<VertexAiAudioApi>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supported_audio_formats: Option<Vec<AudioFormat>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_logprobs: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_mid_conversation_system: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_search_tools_with_functions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_speech_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_url_context: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uses_embed_content: Option<bool>,
+model_config! {
+    /// A row's `gemini_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
+    GeminiModelConfig {
+        audio_only_live: bool,
+        native_audio: bool,
+        requires_thought_signature: bool,
+        supports_continuation: bool,
+        supports_embedding_image_input: bool,
+        supports_function_call_id: bool,
+        supports_image_size: bool,
+        supports_integer_enums: bool,
+        supports_media_in_tool_response: bool,
+        supports_multimodal: bool,
+        supports_part_media_resolution: bool,
+        supports_penalty_parameters: bool,
+        supports_response_json_schema: bool,
+        uses_thinking_level: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `gemini_provider_config`. An absent key leaves that behavior to the row's flat field or the model name.
+    GeminiProviderConfig {
+        supports_logprobs: bool,
+        supports_search_tools_with_functions: bool,
+        supports_speech_metadata: bool,
+        supports_url_context: bool,
+        uses_v1alpha_api: bool,
+    }
+}
+
+provider_config! {
+    /// A row's `vertex_ai_provider_config`. An absent key leaves that behavior to the row's flat field.
+    VertexAiProviderConfig {
+        audio_api: VertexAiAudioApi,
+        supported_audio_formats: Vec<AudioFormat>,
+        supports_logprobs: bool,
+        supports_search_tools_with_functions: bool,
+        supports_speech_metadata: bool,
+        supports_url_context: bool,
+        uses_embed_content: bool,
+    }
 }
 
 /// Free grounded search requests per period, shared across the models of one group.
@@ -497,6 +560,46 @@ mod tests {
         "vertex_ai_provider_config",
         json!({"supported_audio_formats": ["flac_x"]}),
         false
+    )]
+    #[case::gemini_model_config_effort_levels(
+        "gemini_model_config",
+        json!({"reasoning_effort_levels": ["low", "high"], "supports_vision": true}),
+        true
+    )]
+    #[case::gemini_model_config_unknown_effort_level(
+        "gemini_model_config",
+        json!({"reasoning_effort_levels": ["extreme_x"]}),
+        false
+    )]
+    #[case::gemini_model_config_tool_choice_is_provider(
+        "gemini_model_config",
+        json!({"supports_tool_choice": true}),
+        false
+    )]
+    #[case::gemini_provider_config_tool_choice(
+        "gemini_provider_config",
+        json!({"supports_tool_choice": true, "supports_prompt_caching": false}),
+        true
+    )]
+    #[case::gemini_provider_config_model_capability(
+        "gemini_provider_config",
+        json!({"supports_vision": true}),
+        false
+    )]
+    #[case::vertex_ai_provider_config_assistant_prefill(
+        "vertex_ai_provider_config",
+        json!({"supports_assistant_prefill": false, "supports_tool_choice": true}),
+        true
+    )]
+    #[case::gemini_model_config_default_effort(
+        "gemini_model_config",
+        json!({"default_reasoning_effort": "medium", "supports_low_reasoning_effort": true}),
+        true
+    )]
+    #[case::gemini_provider_config_base_key(
+        "gemini_provider_config",
+        json!({"supports_tool_search": false, "supports_mid_conversation_system": false}),
+        true
     )]
     #[case::vertex_ai_provider_config_unknown_api("vertex_ai_provider_config", json!({"audio_api": "lyria"}), false)]
     #[case::vertex_ai_provider_config_gemini_key("vertex_ai_provider_config", json!({"uses_v1alpha_api": true}), false)]
