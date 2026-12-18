@@ -911,3 +911,17 @@ def test_dropped_token_limit_does_not_override_the_kept_one_on_a_pinned_response
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert request.get("max_output_tokens") == 64
+
+
+def test_service_tier_bedrock_does_not_serve_stays_dropped_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        service_tier="not-a-bedrock-tier",
+        drop_params=True,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "service_tier" in request) == (64, False)
