@@ -61,15 +61,29 @@ async def test_release_removes_a_registered_logger_once() -> None:
 async def test_the_watcher_picks_up_a_change_and_survives_an_unreadable_switch() -> None:
     callbacks: Final = _Callbacks()
     switch: Final = callbacks.switch()
-    watcher: Final = asyncio.create_task(switch.watch(timedelta(milliseconds=1)))
+    waiting: Final = asyncio.Semaphore(0)
+    tick: Final = asyncio.Semaphore(0)
+    intervals: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        intervals.append(seconds)
+        waiting.release()
+        await tick.acquire()
+
+    async def next_check() -> None:
+        tick.release()
+        await waiting.acquire()
+
+    watcher: Final = asyncio.create_task(switch.watch(timedelta(seconds=60), sleep))
     try:
+        await waiting.acquire()
         callbacks.readable = False
-        await asyncio.sleep(0.02)
+        await next_check()
         assert callbacks.events == ()
         callbacks.readable = True
         callbacks.enabled = True
-        async with asyncio.timeout(2):
-            while callbacks.events != ("added",):
-                await asyncio.sleep(0.001)
+        await next_check()
+        assert callbacks.events == ("added",)
+        assert intervals == [60.0, 60.0, 60.0]
     finally:
         watcher.cancel()

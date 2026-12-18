@@ -40,9 +40,13 @@ class PromptCacheAlertSwitch:
             self._remove()
             self._registered = False
 
-    async def watch(self, interval: timedelta = RECHECK_INTERVAL) -> None:
+    async def watch(
+        self,
+        interval: timedelta = RECHECK_INTERVAL,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         while True:
-            await asyncio.sleep(interval.total_seconds())
+            await sleep(interval.total_seconds())
             try:
                 await self.sync()
             except Exception as error:  # noqa: BLE001  # a failed read keeps the last known state until the next check
