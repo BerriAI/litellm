@@ -1,7 +1,9 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from typing_extensions import ReadOnly, TypedDict
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 
 class VertexGeminiTranscriptionInlineData(TypedDict):
@@ -20,6 +22,8 @@ class VertexGeminiTranscriptionContent(TypedDict):
 
 class VertexGeminiTranscriptionAudioConfig(TypedDict, total=False):
     languageCodes: ReadOnly[tuple[str, ...]]
+    wordTimestamp: ReadOnly[bool]
+    diarization: ReadOnly[bool]
 
 
 class VertexGeminiTranscriptionGenerationConfig(TypedDict):
@@ -31,32 +35,48 @@ class VertexGeminiTranscriptionRequest(TypedDict):
     generationConfig: ReadOnly[VertexGeminiTranscriptionGenerationConfig]
 
 
-class VertexGeminiTranscriptionResponsePart(BaseModel):
+class VertexGeminiTranscriptionWord(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    word: str | None = None
+    startOffset: str | None = None
+    endOffset: str | None = None
+
+
+class VertexGeminiAudioTranscription(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    speakerLabel: str | None = None
+    words: tuple[VertexGeminiTranscriptionWord, ...] = ()
+
+
+class VertexGeminiTranscriptionResponsePart(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     text: str | None = None
+    audioTranscription: VertexGeminiAudioTranscription | None = None
 
 
-class VertexGeminiTranscriptionResponseContent(BaseModel):
+class VertexGeminiTranscriptionResponseContent(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     parts: tuple[VertexGeminiTranscriptionResponsePart, ...] = ()
 
 
-class VertexGeminiTranscriptionCandidate(BaseModel):
+class VertexGeminiTranscriptionCandidate(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     content: VertexGeminiTranscriptionResponseContent | None = None
 
 
-class VertexGeminiTranscriptionModalityTokens(BaseModel):
+class VertexGeminiTranscriptionModalityTokens(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     modality: str | None = None
     tokenCount: int = 0
 
 
-class VertexGeminiTranscriptionUsageMetadata(BaseModel):
+class VertexGeminiTranscriptionUsageMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     promptTokenCount: int = 0
@@ -65,8 +85,8 @@ class VertexGeminiTranscriptionUsageMetadata(BaseModel):
     promptTokensDetails: tuple[VertexGeminiTranscriptionModalityTokens, ...] = ()
 
 
-class VertexGeminiTranscriptionResponse(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+class VertexGeminiTranscriptionResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
     candidates: tuple[VertexGeminiTranscriptionCandidate, ...] = ()
     usageMetadata: VertexGeminiTranscriptionUsageMetadata | None = None

@@ -1,5 +1,5 @@
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -203,14 +203,24 @@ class TestOpenRouterImageGenerationTransformation:
 
         assert result == custom_base
 
-    @patch("litellm.llms.openrouter.image_generation.transformation.get_secret_str")
-    def test_validate_environment_with_api_key(self, mock_get_secret):
-        """Test that validate_environment correctly sets authorization header."""
-        headers = {}
-        api_key = "test_api_key"
+    @pytest.mark.parametrize(
+        ("api_key", "environment", "expected_key"),
+        [
+            ("explicit-key", {"OPENROUTER_API_KEY": "primary-key", "OR_API_KEY": "alternate-key"}, "explicit-key"),
+            (None, {"OPENROUTER_API_KEY": "primary-key", "OR_API_KEY": "alternate-key"}, "primary-key"),
+            (None, {"OR_API_KEY": "alternate-key"}, "alternate-key"),
+        ],
+    )
+    def test_validate_environment_authenticates_with_the_explicit_key_then_either_openrouter_env_var(
+        self, monkeypatch: pytest.MonkeyPatch, api_key: str | None, environment: dict[str, str], expected_key: str
+    ) -> None:
+        for name in ("OPENROUTER_API_KEY", "OR_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
 
         result = self.config.validate_environment(
-            headers=headers,
+            headers={},
             model=self.model,
             messages=[],
             optional_params={},
@@ -218,26 +228,7 @@ class TestOpenRouterImageGenerationTransformation:
             api_key=api_key,
         )
 
-        assert result["Authorization"] == f"Bearer {api_key}"
-        mock_get_secret.assert_not_called()
-
-    @patch("litellm.llms.openrouter.image_generation.transformation.get_secret_str")
-    def test_validate_environment_with_secret_key(self, mock_get_secret):
-        """Test that validate_environment uses secret API key when api_key is None."""
-        mock_get_secret.return_value = "secret_api_key"
-        headers = {}
-
-        result = self.config.validate_environment(
-            headers=headers,
-            model=self.model,
-            messages=[],
-            optional_params={},
-            litellm_params={},
-            api_key=None,
-        )
-
-        assert result["Authorization"] == "Bearer secret_api_key"
-        mock_get_secret.assert_called_once_with("OPENROUTER_API_KEY")
+        assert result == {"Authorization": f"Bearer {expected_key}"}
 
     def test_transform_image_generation_request_basic(self):
         """Test that transform_image_generation_request creates correct request body."""
@@ -580,3 +571,86 @@ class TestOpenRouterImageGenerationTransformation:
         assert isinstance(error, OpenRouterException)
         assert "Test error" in str(error)
         assert error.status_code == 400
+
+
+def _transform_generation_response(payload: object) -> ImageResponse:
+    return OpenRouterImageGenerationConfig().transform_image_generation_response(
+        model="google/gemini-2.5-flash-image",
+        raw_response=httpx.Response(200, json=payload),
+        model_response=ImageResponse(data=[]),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"choices": []},
+        {"choices": ""},
+        {"choices": {}},
+        {"choices": [{}]},
+        {"choices": [{"message": {}}]},
+        {"choices": [{"message": {"images": ""}}]},
+        {"choices": [{"message": {"images": [{}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {}}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {"url": None}}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {"url": ""}}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {"url": 0}}]}}]},
+    ],
+)
+def test_transform_image_generation_response_without_usable_image_url_has_no_images(
+    payload: dict[str, object],
+):
+    assert _transform_generation_response(payload).data == []
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("data:image/png;base64,aGVsbG8=", ("aGVsbG8=", None)),
+        ("data:image/png;base64,a,b", ("a,b", None)),
+        ("data:no-comma", (None, None)),
+        ("https://example.com/a.png", (None, "https://example.com/a.png")),
+    ],
+)
+def test_transform_image_generation_response_maps_one_image_url(
+    url: str, expected: tuple[str | None, str | None]
+):
+    response = _transform_generation_response(
+        {"choices": [{"message": {"images": [{"image_url": {"url": url}}]}}]}
+    )
+
+    assert [(image.b64_json, image.url) for image in response.data] == [expected]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["not", "an", "object"],
+        {"choices": 7},
+        {"choices": ["not an object"]},
+        {"choices": [{"message": "not an object"}]},
+        {"choices": [{"message": {"images": 7}}]},
+        {"choices": [{"message": {"images": ["not an object"]}}]},
+        {"choices": [{"message": {"images": [{"image_url": "not an object"}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {"url": ["a"]}}]}}]},
+        {"choices": [{"message": {"images": [{"image_url": {"url": 7}}]}}]},
+    ],
+)
+def test_transform_image_generation_response_wraps_malformed_payloads_without_echoing_them(
+    payload: object,
+):
+    with pytest.raises(OpenRouterException) as exc_info:
+        _transform_generation_response(payload)
+
+    message = str(exc_info.value)
+    assert message.startswith(
+        "Error transforming OpenRouter image generation response: "
+    )
+    assert "input_value" not in message
+    assert exc_info.value.status_code == 500

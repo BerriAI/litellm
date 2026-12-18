@@ -1,9 +1,16 @@
+import json
+from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
+from pydantic import ValidationError
 
-
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.jina_ai.embedding.transformation import JinaAIEmbeddingConfig
+from litellm.types.utils import EmbeddingResponse
 
 JINA_KEY_ENV_NAMES = ("JINA_AI_API_KEY", "JINA_API_KEY", "JINA_AI_TOKEN")
 
@@ -78,7 +85,7 @@ class TestJinaAIEmbeddingTransform:
         sentinel = f"resolved-via-{env_name.lower()}"
         monkeypatch.setenv(env_name, sentinel)
 
-        _, _, dynamic_api_key = self.config._get_openai_compatible_provider_info(api_base=None, api_key=None)
+        _, _, dynamic_api_key = self.config.get_openai_compatible_provider_info(api_base=None, api_key=None)
 
         assert dynamic_api_key == sentinel
 
@@ -92,7 +99,7 @@ class TestJinaAIEmbeddingTransform:
             monkeypatch.setenv(name, f"resolved-via-{name.lower()}")
 
         for expected_name in JINA_KEY_ENV_NAMES:
-            _, _, dynamic_api_key = self.config._get_openai_compatible_provider_info(api_base=None, api_key=None)
+            _, _, dynamic_api_key = self.config.get_openai_compatible_provider_info(api_base=None, api_key=None)
             assert dynamic_api_key == f"resolved-via-{expected_name.lower()}"
             monkeypatch.delenv(expected_name)
 
@@ -105,7 +112,7 @@ class TestJinaAIEmbeddingTransform:
         for name in JINA_KEY_ENV_NAMES:
             monkeypatch.setenv(name, f"resolved-via-{name.lower()}")
 
-        _, _, dynamic_api_key = self.config._get_openai_compatible_provider_info(
+        _, _, dynamic_api_key = self.config.get_openai_compatible_provider_info(
             api_base=None, api_key="passed-in-by-caller"
         )
 
@@ -131,3 +138,195 @@ class TestJinaAIEmbeddingTransform:
             "input": expected_input,
         }
         assert result == expected_result
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_jina_ai_embedding_forwards_task_and_dimensions_and_parses_values(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.jina.ai/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "jina-embeddings-v3",
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 3, "total_tokens": 3},
+            },
+        )
+    )
+
+    response: Final = litellm.embedding(
+        model="jina_ai/jina-embeddings-v3",
+        input=["a"],
+        task="separation",
+        dimensions=1024,
+        api_key="jina-test-key",
+        api_base="https://api.jina.ai/v1",
+        num_retries=0,
+        max_retries=0,
+    )
+    request_body: Final = json.loads(route.calls[0].request.content)
+
+    assert request_body == {
+        "model": "jina-embeddings-v3",
+        "input": ["a"],
+        "task": "separation",
+        "dimensions": 1024,
+    }
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+    assert response.usage.prompt_tokens == 3
+
+
+def _transform(raw_response: httpx.Response) -> EmbeddingResponse:
+    return JinaAIEmbeddingConfig().transform_embedding_response(
+        model="jina-embeddings-v3",
+        raw_response=raw_response,
+        model_response=EmbeddingResponse(),
+        logging_obj=MagicMock(),
+        api_key="test-key",
+        request_data={},
+        optional_params={},
+        litellm_params={},
+    )
+
+
+def test_transform_embedding_response_builds_the_response_from_the_body():
+    response = _transform(
+        httpx.Response(
+            200,
+            json={
+                "model": "jina-embeddings-v3",
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 2]}],
+                "usage": {"prompt_tokens": 3, "total_tokens": 5},
+                "unknown": "ignored",
+            },
+        )
+    )
+
+    assert response.model_dump() == {
+        "model": "jina-embeddings-v3",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 2]}],
+        "object": "list",
+        "usage": {
+            "completion_tokens": 0,
+            "prompt_tokens": 3,
+            "total_tokens": 5,
+            "completion_tokens_details": None,
+            "prompt_tokens_details": None,
+        },
+    }
+
+
+@pytest.mark.parametrize("body", [b"null", b"7", b'["leaked payload text"]', b'"leaked payload text"'])
+def test_transform_embedding_response_rejects_a_body_that_is_not_an_object(body: bytes):
+    with pytest.raises(ValidationError) as exc_info:
+        _transform(httpx.Response(200, content=body))
+
+    assert "leaked payload text" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("field", ["model", "data", "usage"])
+def test_transform_embedding_response_invalid_field_is_reported_by_name(field: str):
+    with pytest.raises(ValidationError) as exc_info:
+        _transform(httpx.Response(200, json={field: 5}))
+
+    assert exc_info.value.title == "EmbeddingResponse"
+    assert [error["loc"] for error in exc_info.value.errors()] == [(field,)]
+
+
+_PIXEL_PNG: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+
+@pytest.mark.parametrize(
+    ("input_data", "expected_payload_input"),
+    [
+        (["hello world", "foo bar"], ["hello world", "foo bar"]),
+        (
+            ["A picture of a cat", f"data:image/png;base64,{_PIXEL_PNG}"],
+            [{"text": "A picture of a cat"}, {"image": _PIXEL_PNG}],
+        ),
+        ([f"data:image/png;base64,{_PIXEL_PNG}"], [{"image": _PIXEL_PNG}]),
+    ],
+    ids=["text_only", "text_and_image", "image_only"],
+)
+def test_jina_ai_img_embeddings_transforms_mixed_text_and_image_inputs(
+    input_data: list[str], expected_payload_input: list[object], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post("https://api.jina.ai/v1/embeddings").respond(
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "jina-embeddings-v4",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+    )
+
+    response: Final = litellm.embedding(model="jina_ai/jina-embeddings-v4", input=input_data, api_key="jina-test-key")
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "jina-embeddings-v4",
+        "input": expected_payload_input,
+    }
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+class _PostApiCallInputRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: Final[list[object]] = []
+
+    def log_post_api_call(self, kwargs, response_obj, start_time, end_time):
+        self.inputs.append(kwargs["input"])
+
+
+@pytest.mark.parametrize(
+    ("input_data", "expected_logged_input"),
+    [
+        ("hello world", ["hello world"]),
+        (
+            ["A picture of a cat", f"data:image/png;base64,{_PIXEL_PNG}"],
+            [{"text": "A picture of a cat"}, {"image": _PIXEL_PNG}],
+        ),
+    ],
+    ids=["text", "text_and_image"],
+)
+def test_jina_ai_embedding_post_api_call_logs_the_input_sent_to_jina(
+    input_data: str | list[str],
+    expected_logged_input: list[object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respx_mock.post("https://api.jina.ai/v1/embeddings").respond(
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "jina-embeddings-v4",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+    )
+    recorder: Final = _PostApiCallInputRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    litellm.embedding(model="jina_ai/jina-embeddings-v4", input=input_data, api_key="jina-test-key")
+
+    assert recorder.inputs == [expected_logged_input]
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://gateway.example.com/jina/v1",
+        "https://gateway.example.com/jina/v1/",
+        "https://gateway.example.com/jina/v1/embeddings/",
+    ],
+)
+def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
+    assert (
+        JinaAIEmbeddingConfig().get_complete_url(
+            api_base=api_base, api_key=None, model="jina-embeddings-v3", optional_params={}, litellm_params={}
+        )
+        == "https://gateway.example.com/jina/v1/embeddings"
+    )

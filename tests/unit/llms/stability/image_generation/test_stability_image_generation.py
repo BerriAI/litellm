@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from litellm.llms.stability.image_generation import StabilityImageGenerationConfig
 from litellm.types.llms.stability import (
@@ -304,3 +305,70 @@ class TestStabilityGenerationModels:
             STABILITY_GENERATION_MODELS["stable-image-core"]
             == "/v2beta/stable-image/generate/core"
         )
+
+
+def _request_body(model: str, optional_params: dict[str, object] | None = None) -> dict[str, object]:
+    return StabilityImageGenerationConfig().transform_image_generation_request(
+        model=model,
+        prompt="a red fox",
+        optional_params=optional_params or {},
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [
+        ("sd3.5-medium", "sd3.5-medium"),
+        ("sd3.5-large-turbo", "sd3.5-large-turbo"),
+        ("sd3.5-large", "sd3.5-large"),
+        ("sd3.5-flash", "sd3.5-flash"),
+        ("stability/sd3.5-medium", "sd3.5-medium"),
+        ("stability/SD3.5-Medium", "sd3.5-medium"),
+        ("stability/sd3-medium", "sd3-medium"),
+        ("sd3-large-turbo", "sd3-large-turbo"),
+        ("sd3-large", "sd3-large"),
+    ],
+)
+def test_sd3_request_names_the_selected_model(model: str, sent_model: str):
+    assert _request_body(model) == {"prompt": "a red fox", "output_format": "png", "model": sent_model}
+
+
+@pytest.mark.parametrize(
+    "model", ["stable-image-ultra", "stability/stable-image-core", "sd3", "stability/sd3.5", "sd3.5-unknown"]
+)
+def test_requests_without_a_specific_sd3_model_carry_no_model_field(model: str):
+    assert _request_body(model) == {"prompt": "a red fox", "output_format": "png"}
+
+
+def _transform(payload: object) -> ImageResponse:
+    return StabilityImageGenerationConfig().transform_image_generation_response(
+        model="sd3",
+        raw_response=httpx.Response(200, json=payload),
+        model_response=ImageResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+def test_transform_image_generation_response_returns_the_base64_image():
+    response = _transform({"image": "QUJD", "finish_reason": "SUCCESS", "seed": 7})
+
+    assert [(image.b64_json, image.url) for image in response.data] == [("QUJD", None)]
+
+
+@pytest.mark.parametrize("payload", [{}, {"image": ""}, {"image": None, "finish_reason": None}])
+def test_transform_image_generation_response_without_an_image_has_no_data(payload: dict[str, object]):
+    assert _transform(payload).data == []
+
+
+@pytest.mark.parametrize("payload", ["base64encodedimage==", ["base64encodedimage=="]])
+def test_transform_image_generation_response_rejects_non_object_bodies(payload: object):
+    with pytest.raises(ValidationError) as exc_info:
+        _transform(payload)
+
+    assert "base64encodedimage" not in str(exc_info.value)

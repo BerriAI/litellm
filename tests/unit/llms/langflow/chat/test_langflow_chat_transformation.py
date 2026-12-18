@@ -1,9 +1,11 @@
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from litellm.llms.langflow.chat.transformation import LangFlowConfig, LangFlowError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import LlmProviders, ModelResponse
 from litellm.utils import ProviderConfigManager
 
@@ -222,7 +224,8 @@ def test_langflow_extra_body_cannot_inject_tweaks_into_run_payload():
 
     def fake_post(*args, **kwargs):
         body = kwargs.get("data")
-        posted_bodies.append(json.loads(body) if isinstance(body, str) else body)
+        if str(kwargs.get("url", "")).startswith("http://example.com"):
+            posted_bodies.append(json.loads(body) if isinstance(body, (str, bytes)) else body)
         resp = MagicMock(spec=httpx.Response)
         resp.status_code = 200
         resp.json.return_value = {"outputs": [{"outputs": [{"results": {"message": {"text": "hi"}}}]}]}
@@ -381,3 +384,42 @@ def test_langflow_provider_config_registered():
     )
     assert cfg is not None
     assert cfg.__class__.__name__ == "LangFlowConfig"
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_langflow_estimated_usage_leaves_out_the_audio_it_never_sends():
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            LangFlowConfig()
+            .transform_response(
+                model="langflow/my-flow-id",
+                raw_response=httpx.Response(
+                    status_code=200,
+                    json={"outputs": [{"outputs": [{"results": {"message": {"text": "Hello from LangFlow"}}}]}]},
+                ),
+                model_response=ModelResponse(),
+                logging_obj=None,
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

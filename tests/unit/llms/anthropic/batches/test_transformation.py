@@ -20,7 +20,6 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-
 from litellm.llms.anthropic.batches.transformation import AnthropicBatchesConfig
 from litellm.types.utils import LiteLLMBatch, LlmProviders
 
@@ -80,8 +79,11 @@ def test_validate_environment_preserves_existing_beta_header(config):
         litellm_params={},
         api_key="sk-ant-test",
     )
-    # Existing beta header must NOT be overwritten.
-    assert headers["anthropic-beta"] == "custom-beta-value"
+    # Existing beta values are preserved and the batches beta is merged in.
+    assert set(headers["anthropic-beta"].split(",")) == {
+        "custom-beta-value",
+        "message-batches-2024-09-24",
+    }
 
 
 def test_validate_environment_oauth_key_uses_bearer(config):
@@ -100,9 +102,7 @@ def test_validate_environment_oauth_key_uses_bearer(config):
 
 def test_validate_environment_missing_key_raises(config):
     # No api_key passed and no env credentials -> get_auth_header returns None.
-    with patch.object(
-        config.anthropic_model_info, "get_auth_header", return_value=None
-    ):
+    with patch.object(config.anthropic_model_info, "get_auth_header", return_value=None):
         with pytest.raises(ValueError, match="Missing Anthropic API Key"):
             config.validate_environment(
                 headers={},
@@ -241,12 +241,7 @@ def test_get_retrieve_batch_url_uses_default_api_base(config):
 
 
 def test_transform_retrieve_batch_request_returns_empty_dict(config):
-    assert (
-        config.transform_retrieve_batch_request(
-            batch_id="msgbatch_123", optional_params={}, litellm_params={}
-        )
-        == {}
-    )
+    assert config.transform_retrieve_batch_request(batch_id="msgbatch_123", optional_params={}, litellm_params={}) == {}
 
 
 # =========================================================================== #
@@ -455,9 +450,7 @@ def test_transform_retrieve_response_unparseable_json_raises(config):
 
 
 def test_get_error_class_with_dict_headers(config):
-    err = config.get_error_class(
-        error_message="rate limited", status_code=429, headers={"x-ratelimit": "0"}
-    )
+    err = config.get_error_class(error_message="rate limited", status_code=429, headers={"x-ratelimit": "0"})
     from litellm.llms.anthropic.common_utils import AnthropicError
 
     assert isinstance(err, AnthropicError)
@@ -467,9 +460,7 @@ def test_get_error_class_with_dict_headers(config):
 
 def test_get_error_class_with_httpx_headers(config):
     hdrs = httpx.Headers({"retry-after": "5"})
-    err = config.get_error_class(
-        error_message="server error", status_code=500, headers=hdrs
-    )
+    err = config.get_error_class(error_message="server error", status_code=500, headers=hdrs)
     assert err.status_code == 500
     assert err.message == "server error"
 
@@ -528,6 +519,41 @@ def test_transform_response_sums_usage_across_lines(config):
     assert usage.total_tokens == 30
 
 
+def test_transform_response_counts_a_result_line_without_usage_as_no_tokens(config):
+    import json
+
+    from litellm.types.utils import ModelResponse
+
+    def result_line(**usage_fields: object) -> str:
+        message = {
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "a"}],
+            **usage_fields,
+        }
+        return json.dumps({"result": {"message": message}})
+
+    out = config.transform_response(
+        model="claude-sonnet-4-6",
+        raw_response=httpx.Response(
+            status_code=200,
+            text=f"{result_line(usage={'input_tokens': 10, 'output_tokens': 5})}\n{result_line()}\n",
+            request=httpx.Request("GET", "https://api.anthropic.com"),
+        ),
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    usage = getattr(out, "usage")
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 5, 15)
+
+
 def test_transform_response_skips_malformed_lines(config):
     from litellm.types.utils import ModelResponse, Usage
 
@@ -543,9 +569,7 @@ def test_transform_response_skips_malformed_lines(config):
 
     def fake_transform_parsed(*, completion_response, raw_response, model_response):
         mr = ModelResponse()
-        setattr(
-            mr, "usage", Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
-        )
+        setattr(mr, "usage", Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10))
         return mr
 
     with patch.object(
@@ -588,13 +612,16 @@ def test_transform_response_reraises_unexpected_error(config):
 
     # A non-JSONDecodeError raised during usage aggregation must propagate
     # (the outer `except Exception: raise e`), not be swallowed.
-    with patch.object(
-        config.anthropic_chat_config,
-        "transform_parsed_response",
-        side_effect=fake_transform_parsed,
-    ), patch(
-        "litellm.cost_calculator.BaseTokenUsageProcessor.combine_usage_objects",
-        side_effect=RuntimeError("boom"),
+    with (
+        patch.object(
+            config.anthropic_chat_config,
+            "transform_parsed_response",
+            side_effect=fake_transform_parsed,
+        ),
+        patch(
+            "litellm.cost.realtime.calculator.BaseTokenUsageProcessor.combine_usage_objects",
+            side_effect=RuntimeError("boom"),
+        ),
     ):
         with pytest.raises(RuntimeError, match="boom"):
             config.transform_response(
@@ -616,7 +643,7 @@ def test_transform_response_reraises_unexpected_error(config):
 # automatically. See base_batches_config_test.py.
 # --------------------------------------------------------------------------- #
 
-from tests.test_litellm.llms.base_llm.batches.base_batches_config_test import (  # noqa: E402
+from tests.unit.llms.base_llm.batches.base_batches_config_test import (  # noqa: E402
     BatchesConfigContractTests,
 )
 
