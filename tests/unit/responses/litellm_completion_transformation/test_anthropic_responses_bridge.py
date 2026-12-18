@@ -2795,14 +2795,13 @@ def _with_function_outputs(output: Sequence[BaseModel]) -> list[object]:
     ]
 
 
+def _content_blocks_of(message: Mapping[str, object]) -> list[Mapping[str, object]]:
+    content: Final = message["content"]
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
 def _server_tool_uses_without_a_result(sent: Mapping[str, object]) -> list[str]:
-    blocks: Final = [
-        block
-        for message in sent["messages"]
-        if isinstance(message["content"], list)
-        for block in message["content"]
-        if isinstance(block, dict)
-    ]
+    blocks: Final = list(chain.from_iterable(map(_content_blocks_of, sent["messages"])))
     result_ids: Final = {block.get("tool_use_id") for block in blocks if block["type"].endswith("_tool_result")}
     return [block["id"] for block in blocks if block["type"] == "server_tool_use" and block["id"] not in result_ids]
 

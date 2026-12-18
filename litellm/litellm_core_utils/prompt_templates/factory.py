@@ -256,6 +256,7 @@ def _handle_ollama_system_message(messages: Sequence[AllMessageValues], prompt: 
 _OLLAMA_USER_ROLES: Final = frozenset({"user", "tool", "function"})
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOOL_SCHEMA: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _ollama_bad_message(model: str, message: AllMessageValues, msg_i: int, detail: str) -> "litellm.BadRequestError":
@@ -2461,6 +2462,37 @@ def _paused_turn_replay(
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
+def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
+    try:
+        validated: Final = _OBJECT_LIST.validate_python(items)
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(as_str_mapping, validated)))
+
+
+def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+
+
+def _results_of_earlier_server_tool_uses(
+    earlier_messages: Sequence[Mapping[str, object]], server_tool_results: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    """
+    Anthropic returns a hosted tool's result one response after its ``server_tool_use``
+    when that call shared a response with a client tool, and rejects the history
+    unless the later assistant turn sends the result back.
+    """
+    results: Final = tuple(filter(_is_server_tool_result, server_tool_results))
+    if not results:
+        return ()
+    earlier_blocks: Final = tuple(
+        itertools.chain.from_iterable(_str_mappings_in(message.get("content")) for message in earlier_messages)
+    )
+    unanswered_ids: Final = _unrun_server_tool_use_ids(earlier_blocks)
+    return tuple(result for result in results if result.get("tool_use_id") in unanswered_ids)
+
+
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
 _NO_SPLIT_TOOL_USE_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({})
 
@@ -3782,6 +3814,7 @@ def anthropic_messages_pt(
         unique_tool_ids: set[object] = set()
 
         assistant_content: list[AnthropicMessagesAssistantMessageValues] = []
+        assistant_turn_start = msg_i
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "assistant":
             assistant_content_block: ChatCompletionAssistantMessage = messages[msg_i]
@@ -4025,11 +4058,21 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
-        if assistant_content:
+        late_server_tool_results = cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+            "tuple[AnthropicMessagesAssistantMessageValues, ...]",
+            _results_of_earlier_server_tool_uses(
+                new_messages,
+                tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+            ),
+        )
+        if assistant_content or late_server_tool_results:
             new_messages.append(
                 {
                     "role": "assistant",
-                    "content": list(_without_repeated_thinking(assistant_content, _thinking_identity)),
+                    "content": [
+                        *late_server_tool_results,
+                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                    ],
                 }
             )
 
