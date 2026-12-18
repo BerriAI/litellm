@@ -30,24 +30,90 @@ PROVIDER_CONFIGS: Final = (
 def test_a_shared_model_flag_the_object_leaves_out_is_unset(config: type[BaseModelConfig]) -> None:
     read: Final = config.model_validate({"supports_vision": True})
 
-    assert (read.supports_vision, read.supports_reasoning, read.default_reasoning_effort) == (True, None, None)
+    assert (read.supports_vision, read.supports_audio_input, read.default_reasoning_effort) == (True, None, None)
 
 
 @pytest.mark.parametrize("config", PROVIDER_CONFIGS)
 def test_a_shared_provider_flag_the_object_leaves_out_is_unset(config: type[BaseProviderConfig]) -> None:
     read: Final = config.model_validate({"supports_tool_choice": True})
 
-    assert (read.supports_tool_choice, read.supports_web_search) == (True, None)
+    assert (read.supports_tool_choice, read.supports_native_streaming) == (True, None)
 
 
-@pytest.mark.parametrize("config", PROVIDER_CONFIGS)
-def test_a_provider_config_declares_no_default(config: type[BaseProviderConfig]) -> None:
-    assert config().model_dump(exclude_none=True) == {}
+@pytest.mark.parametrize(
+    ("config", "defaults"),
+    [
+        (
+            AnthropicModelConfig,
+            {
+                "supports_adaptive_thinking": True,
+                "supports_function_calling": True,
+                "supports_none_reasoning_effort": False,
+                "supports_parallel_function_calling": True,
+                "supports_pdf_input": True,
+                "supports_per_turn_effort": True,
+                "supports_reasoning": True,
+                "supports_system_messages": True,
+                "supports_vision": True,
+                "supports_xhigh_reasoning_effort": True,
+                "thinking_on_by_default": True,
+            },
+        ),
+        (
+            GeminiModelConfig,
+            {
+                "supports_function_calling": True,
+                "supports_media_in_tool_response": True,
+                "supports_part_media_resolution": True,
+                "supports_pdf_input": True,
+                "supports_reasoning": True,
+                "supports_system_messages": True,
+                "supports_vision": True,
+            },
+        ),
+        (OpenAIModelConfig, {"supports_reasoning": True}),
+        (
+            AnthropicProviderConfig,
+            {
+                "supports_mid_conversation_system": True,
+                "supports_prompt_caching": True,
+                "supports_response_schema": True,
+                "supports_tool_choice": True,
+                "supports_tool_search": True,
+            },
+        ),
+        (
+            GeminiProviderConfig,
+            {
+                "supports_prompt_caching": True,
+                "supports_response_schema": True,
+                "supports_tool_choice": True,
+                "supports_web_search": True,
+            },
+        ),
+        (BedrockProviderConfig, {}),
+        (FireworksAIProviderConfig, {}),
+        (OpenAIProviderConfig, {}),
+        (VertexAIProviderConfig, {}),
+    ],
+)
+def test_a_config_defaults_exactly_the_keys_a_new_model_of_its_type_gets_and_marks_none_as_written(
+    config: type[BaseModel], defaults: dict[str, bool]
+) -> None:
+    read: Final = config()
+
+    assert (read.model_dump(exclude_none=True), read.model_fields_set) == (defaults, set())
 
 
-@pytest.mark.parametrize("config", MODEL_CONFIGS)
-def test_a_model_config_declares_no_default(config: type[BaseModelConfig]) -> None:
-    assert config().model_dump(exclude_none=True) == {}
+def test_a_row_that_writes_null_for_a_defaulted_key_reads_unset_and_marks_the_key_as_written() -> None:
+    read: Final = AnthropicModelConfig.model_validate({"supports_reasoning": None, "supports_vision": False})
+
+    assert (read.supports_reasoning, read.supports_vision, read.supports_pdf_input, read.model_fields_set) == (
+        None,
+        False,
+        True,
+        {"supports_reasoning", "supports_vision"},
+    )
 
 
 def test_a_provider_specific_key_the_object_leaves_out_is_unset() -> None:
