@@ -448,10 +448,18 @@ def _entry_request_forms(
         _RequestForm(name_globs=(route, f"*/{entry}"), candidate_globs=_budget_model_candidates(entry))
         for route in routes
     )
-    yield from _bedrock_request_forms(
-        bedrock_models=tuple(model for model in _bedrock_base_models() if entry in _bedrock_names(model)),
+    yield from _bedrock_request_forms_naming(entry=entry, routes=routes)
+
+
+def _bedrock_request_forms_naming(entry: str, routes: Sequence[str]) -> Iterator[_RequestForm]:
+    entry_bedrock_names: Final = _bedrock_candidates(entry)
+    forms: Final = _bedrock_request_forms(
+        bedrock_models=tuple(
+            model for model in _bedrock_base_models() if entry in _bedrock_names(model) or model in entry_bedrock_names
+        ),
         routes=routes,
     )
+    yield from (form for form in forms if entry in form.candidate_globs)
 
 
 def _pattern_request_forms(pattern: str, routed_models: RoutedModels) -> Iterator[_RequestForm]:
@@ -490,18 +498,21 @@ def _bedrock_request_forms(bedrock_models: Iterable[str], routes: Sequence[str])
 def _bedrock_model_request_forms(model: str, routes: Sequence[str]) -> Iterator[_RequestForm]:
     names: Final = _bedrock_names(model)
     return (
-        _RequestForm(name_globs=(route, f"{prefix}{last_segment}"), candidate_globs=(last_segment, *names))
-        for route, (last_segment, prefix) in itertools.product(
-            routes, itertools.product(_bedrock_last_segments(model), ("", "*/"))
+        _RequestForm(
+            name_globs=(route, f"{prefix}{profile_id}{suffix}"),
+            candidate_globs=(f"{profile_id}{suffix}", profile_id, *names),
+        )
+        for route, (profile_id, suffix), prefix in itertools.product(
+            routes, _bedrock_profile_ids_and_suffixes(model), ("", "*/")
         )
     )
 
 
-def _bedrock_last_segments(model: str) -> tuple[str, ...]:
-    regioned: Final = (model, *(f"{region}.{model}" for region in get_bedrock_cross_region_inference_regions()))
+def _bedrock_profile_ids_and_suffixes(model: str) -> tuple[tuple[str, str], ...]:
+    profile_ids: Final = (model, *(f"{region}.{model}" for region in get_bedrock_cross_region_inference_regions()))
     _, version_separator, version = model.rpartition(":")
     suffixes: Final = ("", "[*]", *((":*k",) if version_separator and version.isdigit() else ()))
-    return tuple(f"{name}{suffix}" for name, suffix in itertools.product(regioned, suffixes))
+    return tuple(itertools.product(profile_ids, suffixes))
 
 
 def _model_cost() -> Mapping[str, object]:
