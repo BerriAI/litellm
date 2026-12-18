@@ -14,7 +14,7 @@ import json
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import accumulate, chain, repeat, takewhile
+from itertools import accumulate, chain, islice, repeat, takewhile
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -246,7 +246,8 @@ def _without_answer_content(
             return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
-_COPY_REFUSALS: Final = (TypeError, copy.Error)
+_COPY_REFUSALS: Final = (TypeError, copy.Error, RecursionError)
+_COPIED_LEVELS: Final = 64
 _OBJECT_DICT: Final = TypeAdapter(dict[object, object])
 _Copied = TypeVar("_Copied")
 
@@ -255,7 +256,7 @@ def _logged_copy(value: _Copied) -> _Copied:
     try:
         return copy.deepcopy(value)
     except _COPY_REFUSALS:
-        return copy.deepcopy(value, {id(leaf): leaf for leaf in _uncopyable_leaves(value)})
+        return copy.deepcopy(value, dict(_fallback_copy_memo(value)))
 
 
 def _children(node: object) -> tuple[object, ...]:
@@ -292,12 +293,15 @@ def _next_copy_walk(walk: _CopyWalk, _: object) -> _CopyWalk:
     return _CopyWalk(frontier=fresh, seen=walk.seen | frozenset(id(child) for child in fresh))
 
 
-def _uncopyable_leaves(value: object) -> Iterator[object]:
+def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
     walks: Final = accumulate(
         repeat(None), _next_copy_walk, initial=_CopyWalk(frontier=(value,), seen=frozenset({id(value)}))
     )
-    nodes: Final = chain.from_iterable(walk.frontier for walk in takewhile(lambda walk: bool(walk.frontier), walks))
-    return (node for node in nodes if not _children(node) and not _is_copyable(node))
+    levels: Final = tuple(islice(takewhile(lambda walk: bool(walk.frontier), walks), _COPIED_LEVELS + 1))
+    copied: Final = chain.from_iterable(walk.frontier for walk in levels[:_COPIED_LEVELS])
+    uncopyable: Final = (node for node in copied if not _children(node) and not _is_copyable(node))
+    too_deep: Final = chain.from_iterable(walk.frontier for walk in levels[_COPIED_LEVELS:])
+    return ((id(node), node) for node in chain(uncopyable, too_deep))
 
 
 def _redacted_streaming_response_copy(streaming_response: object) -> object:

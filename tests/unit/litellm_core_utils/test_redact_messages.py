@@ -11,6 +11,7 @@ import importlib
 import json
 import logging
 import os
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
@@ -2889,6 +2890,13 @@ def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> litellm
     )
 
 
+def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIResponse:
+    nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
+    return litellm.ResponsesAPIResponse.model_validate(
+        {**mock_responses_api_response(SECRET).model_dump(), "metadata": nested}
+    )
+
+
 def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
     served: Final = ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
@@ -2915,6 +2923,7 @@ def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelRespons
         pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
         pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
         pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
+        pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
     ],
 )
 @pytest.mark.timeout(30)
@@ -2935,7 +2944,7 @@ async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuse
     assert served.usage is not None
     assert standard_logging_object["total_tokens"] == served.usage.total_tokens
     assert SECRET not in str(standard_logging_object["response"])
-    assert SECRET in served.model_dump_json()
+    assert SECRET in served.model_dump_json(exclude={"metadata"})
 
 
 @pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
