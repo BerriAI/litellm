@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
+import regex
 from pydantic import (
     AfterValidator,
     ConfigDict,
@@ -195,6 +196,40 @@ def _is_empty(value: object) -> bool:
     return not value
 
 
+def _compiles(pattern: str) -> bool:
+    try:
+        regex.compile(pattern)
+    except regex.error:
+        return False
+    return bool(pattern)
+
+
+DYNAMIC_URL_HEADER: Final = "x-litellm-mcp-url"
+"""The request header a ``dynamic_url`` server takes its upstream URL from."""
+
+
+class MCPDynamicURL(LiteLLMBaseModel):
+    """Opt-in for a server whose upstream URL arrives per request in the ``x-litellm-mcp-url`` header.
+
+    The header URL is used only when its host fully matches one of ``allowed_hosts_regex``, so the
+    caller cannot point the proxy, and the credentials it attaches, at any other host. The URL must
+    use https unless the admin sets ``allow_http``, so a caller cannot send those credentials in
+    plaintext."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    allowed_hosts_regex: tuple[str, ...] = Field(min_length=1)
+    allow_http: bool = False
+
+    @field_validator("allowed_hosts_regex")
+    @classmethod
+    def _check_patterns_compile(cls, patterns: tuple[str, ...]) -> tuple[str, ...]:
+        invalid: Final = tuple(pattern for pattern in patterns if not _compiles(pattern))
+        if invalid:
+            raise ValueError(f"allowed_hosts_regex has patterns that do not compile: {invalid!r}")
+        return patterns
+
+
 class MCPServer(LiteLLMBaseModel):
     auth_profile_id: str | None = Field(default=None, exclude=True)
     server_id: str
@@ -383,6 +418,7 @@ class MCPServer(LiteLLMBaseModel):
     events: MCPServerEventsConfig | None = None
     additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
     auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
+    dynamic_url: MCPDynamicURL | None = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def __repr__(self) -> str:
@@ -551,10 +587,14 @@ class MCPServer(LiteLLMBaseModel):
         This includes:
         - OAuth2 servers without client credentials
         - Servers with auth_type=none but extra_headers configured for auth passthrough
+        - Servers whose URL comes from the request (``dynamic_url``)
 
         Health checks should be skipped for these servers since they cannot
         authenticate without user-provided credentials.
         """
+        if self.dynamic_url is not None:
+            return True
+
         # OAuth2 without client credentials
         if self.needs_user_oauth_token:
             return True

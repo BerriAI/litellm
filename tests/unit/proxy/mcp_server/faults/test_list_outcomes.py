@@ -756,3 +756,10 @@ def test_managed_reauth_on_a_multi_server_route_uses_aggregate_resource_metadata
         error.headers["www-authenticate"]
         == 'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource"'
     )
+
+
+def test_an_invalid_request_fault_is_a_client_error() -> None:
+    fault: Final = ServerListFault(tag="invalid_request", status_code=400)
+
+    assert list_fault_http_status(fault) == 400
+    assert outcome_wire_value(fault) == {"status": "invalid_request", "http_status": 400}
