@@ -642,7 +642,8 @@ def build_cli_sso_attribution_metadata(
         if not _is_safe_cli_sso_scalar_claim_value(raw_value):
             continue
 
-        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=raw_value)
+        value = raw_value.replace("\x00", "") if isinstance(raw_value, str) else raw_value
+        _set_nested_metadata_value(metadata=metadata, key_path=dest_key, value=value)
 
     return metadata
 
@@ -693,7 +694,7 @@ async def _persist_cli_sso_user_metadata(
         )
         await _user_meta_db(UserRepository(prisma_client)).update_many(
             where={"user_id": user_id},
-            data={"metadata": merged_metadata},
+            data={"metadata": json.dumps(merged_metadata)},
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
