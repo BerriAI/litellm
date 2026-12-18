@@ -5305,6 +5305,24 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
     )
 
 
+_SCOPED_ID: Final = "/credentials/scoped/00000000-0000-0000-0000-000000000009"
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/credentials/scoped"),
+        ("POST", "/credentials/scoped"),
+        ("PATCH", _SCOPED_ID),
+        ("DELETE", _SCOPED_ID),
+        ("PUT", "/credentials/scoped/sandboxes/box"),
+    ],
+)
+def test_scoped_credential_access(role: LitellmUserRoles, method: str, path: str) -> None:
+    assert _internal_user_check(path, method, role) is None
+
+
 @pytest.mark.parametrize(
     ("method", "route"),
     [
@@ -5322,6 +5340,14 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
 @pytest.mark.parametrize(
     ("method", "route"),
     [
+        ("DELETE", "/credentials/scoped"),
+        ("GET", "/credentials"),
+        ("PATCH", "/credentials/global-key"),
+        ("DELETE", "/credentials/global-key"),
+        ("PATCH", "/credentials/scoped/production"),
+        ("DELETE", "/credentials/scoped/production"),
+        ("PATCH", _SCOPED_ID + "\n"),
+        ("DELETE", "/credentials/scoped/{credential_id:uuid}"),
         ("PATCH", "/credentials/x/user_connection"),
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),
@@ -5330,11 +5356,14 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
         ("PATCH", "/credentials/user_connections"),
     ],
 )
-def test_internal_user_credential_connection_route_collisions_denied(method: str, route: str) -> None:
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+def test_internal_user_credential_connection_route_collisions_denied(
+    method: str, route: str, role: LitellmUserRoles
+) -> None:
     """A name colliding with the connection paths would fall through to the generic
     credential CRUD handlers, so only the exact method/route pairs are allowed."""
     with pytest.raises(Exception, match="Only proxy admin"):
-        _internal_user_check(route, method)
+        _internal_user_check(route, method, role)
 
 
 @pytest.mark.parametrize(

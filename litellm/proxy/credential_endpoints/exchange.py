@@ -4,7 +4,7 @@ import asyncio
 import os
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Annotated, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -12,9 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
-from litellm.proxy.credential_endpoints.scoped import current_target, repository, router
+from litellm.proxy.credential_endpoints.scoped import Store, current_target, router
 from litellm.proxy.credential_endpoints.targets import PLACEHOLDERS, Target, resolver_endpoint
-from litellm.repositories.scoped_credentials_repository import ScopedCredentialsRepository
+
+if TYPE_CHECKING:
+    from opensandbox.resolver_auth import CredentialVaultCallerAuth
 
 _FORBIDDEN_HEADERS: Final = frozenset(
     ("x-http-method-override", "x-method-override", "x-http-method", "x-original-url", "x-rewrite-url", "cookie")
@@ -44,12 +46,8 @@ class Exchange(BaseModel):
     request: Outbound
 
 
-class Verifier(Protocol):
-    def verify_caller(self, credential: str, *, document_subject: str) -> str: ...
-
-
 @lru_cache(maxsize=1)
-def verifier(endpoint: str, jwks: str) -> Verifier:
+def verifier(endpoint: str, jwks: str) -> "CredentialVaultCallerAuth":
     from opensandbox.resolver_auth import CredentialVaultCallerAuth, canonical_resolver_audience
 
     return CredentialVaultCallerAuth(
@@ -79,7 +77,7 @@ def check_destination(target: Target, resource: str | None, exchange: Exchange) 
             raise HTTPException(403, "Unexpected identity")
 
 
-def configured_verifier() -> Verifier:
+def configured_verifier() -> "CredentialVaultCallerAuth":
     endpoint: Final = resolver_endpoint()
     jwks: Final = os.getenv("LITELLM_CREDENTIAL_JWKS", "")
     if not endpoint or not jwks:
@@ -90,11 +88,18 @@ def configured_verifier() -> Verifier:
         raise HTTPException(503, "Resolver configuration unavailable") from None
 
 
-def caller(auth: Verifier, credential: str, subject: str) -> str:
+async def verified(
+    request: Request, auth: Annotated["CredentialVaultCallerAuth", Depends(configured_verifier)]
+) -> Exchange:
     from opensandbox.resolver_auth import VerifyError
 
     try:
-        return auth.verify_caller(credential, document_subject=subject)
+        exchange: Final = Exchange.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(400, "Invalid resolver request") from None
+    token: Final = request.headers.get("OpenSandbox-Egress-Credential", "")
+    try:
+        subject: Final = await asyncio.to_thread(auth.verify_caller, token, document_subject=exchange.subject)
     except (ValueError, OSError):
         raise HTTPException(503, "Resolver configuration unavailable") from None
     except VerifyError as exc:
@@ -103,28 +108,18 @@ def caller(auth: Verifier, credential: str, subject: str) -> str:
             raise HTTPException(503, "Egress caller verification unavailable") from None
         raise HTTPException(401, "Invalid egress caller") from None
 
-
-async def verified(request: Request, auth: Annotated[Verifier, Depends(configured_verifier)]) -> Exchange:
-    try:
-        exchange: Final = Exchange.model_validate_json(await request.body())
-    except ValidationError:
-        raise HTTPException(400, "Invalid resolver request") from None
-    token: Final = request.headers.get("OpenSandbox-Egress-Credential", "")
-    if await asyncio.to_thread(caller, auth, token, exchange.subject) != exchange.subject:
+    if subject != exchange.subject:
         raise HTTPException(403, "Wrong sandbox")
     return exchange
 
 
-@router.post("/resolve", include_in_schema=False)
+@router.post("/resolve")
 async def exchange_headers(
     exchange: Annotated[Exchange, Depends(verified)],
-    store: Annotated[ScopedCredentialsRepository, Depends(repository)],
+    store: Store,
 ) -> JSONResponse:
     row: Final = await store.granted(exchange.subject, exchange.credential.removeprefix("cred-"))
-    if row is None:
-        raise HTTPException(403, "Credential unavailable")
-    target: Final = current_target(row)
-    if target is None:
+    if row is None or (target := current_target(row)) is None:
         raise HTTPException(403, "Credential unavailable")
     check_destination(target, row.resource, exchange)
     value: Final = decrypt_value_helper(row.encrypted, "scoped credential")

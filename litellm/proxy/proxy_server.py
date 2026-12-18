@@ -5735,31 +5735,21 @@ def _wants_cleanup_jobs(settings: Mapping[str, object]) -> bool:
     return _wants_retention_job(settings) or _wants_size_check_job(settings)
 
 
-_SPEND_LOG_CLEANUP_POLLS: Final = (
-    (_SPEND_LOG_CLEANUP_JOB_ID, _wants_retention_job, SPEND_LOG_RETENTION_JOB),
-    (_SPEND_LOG_SIZE_CHECK_JOB_ID, _wants_size_check_job, SPEND_LOG_SIZE_CHECK_JOB),
-)
-
-
 def _register_cleanup_jobs(
     job_scheduler: JobScheduler, db: PrismaClient | None, settings: Mapping[str, object]
 ) -> None:
-    register_poll(
-        job_scheduler,
-        db,
-        CREDENTIAL_EXPIRY_JOB.name,
-        CREDENTIAL_EXPIRY_JOB,
-        wanted=db is not None,
-        poll_seconds=SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
-        misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+    polls: Final = (
+        (_SPEND_LOG_CLEANUP_JOB_ID, _wants_retention_job(settings), SPEND_LOG_RETENTION_JOB),
+        (_SPEND_LOG_SIZE_CHECK_JOB_ID, _wants_size_check_job(settings), SPEND_LOG_SIZE_CHECK_JOB),
+        (CREDENTIAL_EXPIRY_JOB.name, db is not None, CREDENTIAL_EXPIRY_JOB),
     )
-    for job_id, wanted, job in _SPEND_LOG_CLEANUP_POLLS:
+    for job_id, wanted, job in polls:
         register_poll(
             job_scheduler,
             db,
             job_id,
             job,
-            wanted=wanted(settings),
+            wanted=wanted,
             poll_seconds=SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
