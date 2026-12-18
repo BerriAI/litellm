@@ -359,3 +359,12 @@ def ollama_think(model: str, reasoning_effort: object) -> object:
     if isinstance(reasoning_effort, str) and not think and reasoning_effort != "none":
         warn_dropped_reasoning("reasoning_effort", reasoning_effort, model, _THINK_OFF_REASON, drop_params_gated=False)
     return think
+
+
+def with_bearer_authorization(
+    headers: dict[str, object] | None,  # mutable-ok: logging holds this dict, so the header is added in place
+    api_key: str | None,
+) -> dict[str, object] | None:  # mutable-ok: the http handler adds its own headers to the returned dict
+    if headers is not None and api_key is not None and "Authorization" not in headers:
+        headers["Authorization"] = f"Bearer {api_key}"  # rebind-ok: logging reads this same dict
+    return headers
