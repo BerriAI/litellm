@@ -5036,9 +5036,10 @@ class TestModelInfoServerDerivedPricingFilter:
         assert json.loads(result["litellm_params"])["input_cost_per_token"] == 3e-06
         assert json.loads(result["model_info"])["access_groups"] == ["prod"]
 
-    def test_tiered_above_threshold_pricing_is_dropped(self):
+    def test_typed_tiered_above_threshold_pricing_is_kept_on_model_info(self):
         """Tiered rates ride `get_model_info` on a pattern match and are declared on no
         model, so a filter built only from the declared pricing fields would miss them."""
+        typed: Final = 0.123
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             update_db_model,
         )
@@ -5055,18 +5056,19 @@ class TestModelInfoServerDerivedPricingFilter:
             updated_patch=updateDeployment(
                 model_info=ModelInfo(
                     id="dep-tiered-0",
-                    input_cost_per_token_above_200k_tokens=0.000006,
-                    cache_creation_input_token_cost_above_1hr_above_200k_tokens=0.000012,
+                    input_cost_per_token_above_200k_tokens=typed,
+                    cache_creation_input_token_cost_above_1hr_above_200k_tokens=typed,
                 )
             ),
         )
 
         info = json.loads(result["model_info"])
-        assert "input_cost_per_token_above_200k_tokens" not in info
-        assert "cache_creation_input_token_cost_above_1hr_above_200k_tokens" not in info
+        assert info["input_cost_per_token_above_200k_tokens"] == typed
+        assert info["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] == typed
+        assert "input_cost_per_token_above_200k_tokens" not in json.loads(result["litellm_params"])
 
     @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
-    def test_patch_stores_a_price_sent_only_in_model_info_on_litellm_params(self, field: str):
+    def test_patch_keeps_a_price_sent_in_model_info_on_model_info(self, field: str):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         db_model = Deployment(
@@ -5083,11 +5085,13 @@ class TestModelInfoServerDerivedPricingFilter:
         )
 
         params = json.loads(result["litellm_params"])
-        assert params[field] == 0.5
+        stored_info = json.loads(result["model_info"])
+        assert field not in params
+        assert stored_info[field] == 0.5
         assert params["output_cost_per_token"] == 2e-06
-        assert json.loads(result["model_info"])["access_groups"] == ["prod"]
+        assert stored_info["access_groups"] == ["prod"]
 
-    def test_patch_prefers_the_litellm_params_price_over_the_model_info_price(self):
+    def test_patch_stores_each_price_where_it_was_sent_and_litellm_params_wins_a_shared_field(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         db_model = Deployment(
@@ -5107,8 +5111,90 @@ class TestModelInfoServerDerivedPricingFilter:
         )
 
         params = json.loads(result["litellm_params"])
+        stored_info = json.loads(result["model_info"])
         assert params["input_cost_per_token"] == 0.25
-        assert not params.get("output_cost_per_token")
+        assert "output_cost_per_token" not in params
+        assert stored_info["output_cost_per_token"] == 0.75
+        assert stored_info.get("input_cost_per_token") != 0.5
+
+    def test_patch_edits_a_price_already_stored_on_litellm_params_when_the_new_value_is_sent_in_model_info(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model", output_cost_per_token=2e-06),
+            model_info=ModelInfo(id="dep-typed-2"),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate(
+                    {"id": "dep-typed-2", "input_cost_per_token": 0.5, "output_cost_per_token": 0.75}
+                )
+            ),
+        )
+
+        params: Final = json.loads(result["litellm_params"])
+        stored_info: Final = json.loads(result["model_info"])
+        assert params["output_cost_per_token"] == 0.75, "the stored litellm_params price still wins over the edit"
+        assert "input_cost_per_token" not in params
+        assert stored_info["input_cost_per_token"] == 0.5
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token_above_200k_tokens", "input_cost_per_second"])
+    def test_patch_clears_a_stored_model_info_price_sent_as_null(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo.model_validate({"id": "dep-typed-3", "access_groups": ["prod"], field: 0.5}),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-typed-3", field: None})),
+        )
+
+        stored_info: Final = json.loads(result["model_info"])
+        assert field not in stored_info, "the price sent as null is still stored"
+        assert stored_info["access_groups"] == ["prod"]
+
+    def test_a_model_info_price_survives_a_model_info_response_sent_back_and_the_save_after_it(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        def saved(stored: dict[str, object], sent: dict[str, object]) -> dict[str, object]:
+            result = update_db_model(
+                db_model=Deployment(
+                    model_name="my-model",
+                    litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+                    model_info=ModelInfo.model_validate({"id": "dep-keep-0", **stored}),
+                ),
+                updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-keep-0", **sent})),
+            )
+            return json.loads(result["model_info"])
+
+        typed: Final = saved({}, {"output_cost_per_token": 0.75})
+        echoed: Final = saved(typed, {"key": "test-provider/test-model", "output_cost_per_token": 0.75, "mode": "chat"})
+        saved_again: Final = saved(echoed, {"access_groups": ["prod"]})
+
+        assert (typed["output_cost_per_token"], echoed["output_cost_per_token"]) == (0.75, 0.75)
+        assert saved_again["output_cost_per_token"] == 0.75
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token", "cache_read_input_token_cost"])
+    def test_patch_keeps_an_explicit_zero_price_sent_in_model_info(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        result = update_db_model(
+            db_model=Deployment(
+                model_name="my-model",
+                litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+                model_info=ModelInfo(id="dep-zero-0"),
+            ),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-zero-0", field: 0})),
+        )
+
+        assert json.loads(result["model_info"])[field] == 0
 
     @pytest.mark.parametrize("marker", [{"key": "gpt-5.6"}, {"pricing_overrides": []}])
     def test_patch_does_not_store_a_price_from_a_model_info_response_sent_back(self, marker: dict[str, object]):
@@ -5148,7 +5234,7 @@ class TestModelInfoServerDerivedPricingFilter:
                     model_info=ModelInfo.model_validate({"id": "dep-echo-price-base", "input_cost_per_token": price})
                 ),
             )
-            return json.loads(result["litellm_params"])
+            return json.loads(result["model_info"])
 
         assert "input_cost_per_token" not in patched(shown)
         assert patched(shown * 3)["input_cost_per_token"] == shown * 3
@@ -5210,9 +5296,9 @@ class TestModelInfoServerDerivedPricingFilter:
 
         patched: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed))
 
-        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+        assert "input_cost_per_token" not in json.loads(patched["model_info"])
         retyped: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=typed))
-        assert json.loads(retyped["litellm_params"])["input_cost_per_token"] == shown * 3.7
+        assert json.loads(retyped["model_info"])["input_cost_per_token"] == shown * 3.7
 
     def test_output_vector_size_and_client_owned_fields_survive(self):
         """`output_vector_size` sits on the pricing model but is an embedding dimension,
@@ -5281,8 +5367,8 @@ class TestModelInfoServerDerivedPricingFilter:
         assert params["input_cost_per_token"] == 0.00000123
 
     @pytest.mark.asyncio
-    async def test_add_new_model_stores_a_model_info_price_on_litellm_params_and_keeps_identity(self):
-        """A price typed on `model_info` is stored where the deployment bills from, and rebuilding
+    async def test_add_new_model_keeps_a_model_info_price_on_model_info_and_keeps_identity(self):
+        """A price typed on `model_info` stays there for the runtime hierarchy, and rebuilding
         the blob must not mint a fresh id or flip `db_model`, which would detach the row from its
         router deployment."""
         from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -5336,8 +5422,9 @@ class TestModelInfoServerDerivedPricingFilter:
             )
 
         created: Final = mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]
-        assert json.loads(created["litellm_params"])["input_cost_per_token"] == 0.0000008
+        assert "input_cost_per_token" not in json.loads(created["litellm_params"])
         written = json.loads(created["model_info"])
+        assert written["input_cost_per_token"] == 0.0000008
         assert written["id"] == model_id, "filtering must not mint a fresh deployment id"
         assert written["access_groups"] == ["prod"]
 
