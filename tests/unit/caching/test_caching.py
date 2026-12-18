@@ -272,6 +272,39 @@ def test_semantic_cache_key_isolates_tenants():
     assert key_a != key_team
 
 
+_VIRTUAL_KEY_STAMP: Final = {"user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
+_JWT_STAMP: Final = {"user_api_key": None, "user_api_key_user_id": "jwt-user", "user_api_key_team_id": "team-1"}
+_FORGED_IDENTITY: Final = {"user_api_key": "hash-A", "user_api_key_team_id": "team-1"}
+_FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_IDENTITY, "litellm_metadata": _FORGED_IDENTITY}}
+
+
+@pytest.mark.parametrize(
+    "stamped, forged",
+    [
+        pytest.param(
+            {"litellm_metadata": _VIRTUAL_KEY_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-litellm_metadata-stamp",
+        ),
+        pytest.param({"metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-metadata"),
+        pytest.param({"litellm_metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-litellm_metadata"),
+    ],
+)
+def test_semantic_cache_scope_comes_only_from_the_proxy_stamp(
+    stamped: dict[str, dict[str, object]], forged: dict[str, object]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    own_key: Final = key(stamped)
+
+    assert key({**forged, **stamped}) == own_key
+    assert own_key != key({"metadata": _FORGED_IDENTITY})
+
+
 _SEMANTICALLY_IDENTICAL_PROMPTS = (
     [{"role": "user", "content": "What color is the sky?"}],
     [{"role": "user", "content": "Tell me the colour of the daytime sky."}],

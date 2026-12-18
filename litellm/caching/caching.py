@@ -806,10 +806,12 @@ class Cache:
         metadata_sources: Final = tuple(
             cast(Mapping[str, object], source.get(key) or {})  # cast-ok: an untyped request metadata dict, or empty
             for source in (kwargs, litellm_params)
-            for key in ("metadata", "litellm_metadata")
+            for key in ("litellm_metadata", "metadata")
         )
+        stamped_source: Final = next((source for source in metadata_sources if "user_api_key" in source), None)
+        scope_sources: Final = metadata_sources if stamped_source is None else (stamped_source,)
         scope_values: Final = (
-            (field, next((source[field] for source in metadata_sources if source.get(field) is not None), None))
+            (field, next((source[field] for source in scope_sources if source.get(field) is not None), None))
             for field in self._semantic_cache_scope_fields()
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
