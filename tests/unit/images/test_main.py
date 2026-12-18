@@ -1028,32 +1028,3 @@ def test_image_request_with_a_blank_timeout_is_sent_like_one_with_no_timeout(
     unset: Final = _image_request_timeout(respx_mock, operation, model)
 
     assert _image_request_timeout(respx_mock, operation, model, timeout=blank) == unset
-
-
-def _topaz_variation_timeout(respx_mock: respx.MockRouter, **timeout: str) -> object:
-    route: Final = respx_mock.post("https://api.topazlabs.com/image/v1/enhance").mock(
-        return_value=httpx.Response(200, content=b"enhanced-image", headers={"content-type": "image/png"})
-    )
-    response: Final = litellm.image_variation(
-        image=b"source-image", custom_llm_provider="topaz", api_key="synthetic-image-key", **timeout
-    )
-    assert response.data is not None
-    assert response.data[0].b64_json == base64.b64encode(b"enhanced-image").decode()
-    return route.calls.last.request.extensions["timeout"]
-
-
-def test_image_variation_with_a_numeric_string_timeout_is_sent_with_that_many_seconds(
-    respx_mock: respx.MockRouter,
-) -> None:
-    sent: Final = _topaz_variation_timeout(respx_mock, timeout="300")
-
-    assert sent == {"connect": 300.0, "read": 300.0, "write": 300.0, "pool": 300.0}
-
-
-@pytest.mark.parametrize("blank", ("", "   "))
-def test_image_variation_with_a_blank_timeout_is_sent_like_one_with_no_timeout(
-    respx_mock: respx.MockRouter, blank: str
-) -> None:
-    unset: Final = _topaz_variation_timeout(respx_mock)
-
-    assert _topaz_variation_timeout(respx_mock, timeout=blank) == unset

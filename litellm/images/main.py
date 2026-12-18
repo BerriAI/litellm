@@ -890,7 +890,6 @@ def image_variation(
 
     api_key: Final = provider_config.get_api_key(litellm_params.get("api_key", None))
     api_base = provider_config.get_api_base(litellm_params.get("api_base", None))
-    timeout_limit: Final = _seconds_or(litellm_params.get("timeout", None), None)
 
     if image_variation_provider == LITELLM_IMAGE_VARIATION_PROVIDERS.OPENAI:
         if api_base is None:
@@ -907,7 +906,7 @@ def image_variation(
             api_base=api_base,
             model=model or None,
             image=image,
-            timeout=timeout_limit,
+            timeout=litellm_params.get("timeout", None),
             custom_llm_provider=custom_llm_provider,
             logging_obj=litellm_logging_obj,
             optional_params={},
@@ -925,7 +924,7 @@ def image_variation(
             api_base=api_base,
             model=model or None,
             image=image,
-            timeout=timeout_limit or DEFAULT_REQUEST_TIMEOUT,
+            timeout=litellm_params.get("timeout", None) or DEFAULT_REQUEST_TIMEOUT,
             custom_llm_provider=custom_llm_provider,
             logging_obj=litellm_logging_obj,
             optional_params={},
