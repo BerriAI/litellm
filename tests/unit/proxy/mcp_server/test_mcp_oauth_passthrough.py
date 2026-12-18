@@ -10,7 +10,9 @@ Covers:
 import asyncio
 import gzip
 import time
+from collections.abc import Callable
 from itertools import count
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1091,14 +1093,13 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
 
 @pytest.fixture
 def inline_endpoint_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fake clock advances independently of worker threads. Run validation against the mocked DNS inline."""
-    from litellm.litellm_core_utils.url_utils import validate_outbound_url
-    from litellm.proxy.mcp_server import mcp_server_manager
+    """Keep discovery and endpoint DNS checks on the fake clock without changing the event loop."""
+    from litellm.litellm_core_utils import url_utils
 
-    async def validate(url: str) -> tuple[str, ...]:
-        return validate_outbound_url(url)
+    async def run_inline(validate: Callable[[str], object], url: str) -> object:
+        return validate(url)
 
-    monkeypatch.setattr(mcp_server_manager, "validate_discovered_oauth_endpoint", validate)
+    monkeypatch.setattr(url_utils, "asyncio", SimpleNamespace(to_thread=run_inline))
 
 
 @pytest.mark.usefixtures("inline_endpoint_validation")
