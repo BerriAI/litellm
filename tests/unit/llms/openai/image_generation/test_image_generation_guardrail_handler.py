@@ -46,6 +46,7 @@ class TestInputProcessing:
     @pytest.mark.parametrize(
         "messages",
         [
+            pytest.param([{"role": "user", "content": "A red kite"}], id="string_content"),
             pytest.param([{"role": "user", "content": [{"type": "text", "text": "A red kite"}]}], id="one_part"),
             pytest.param(
                 [{"role": "user", "content": [{"type": "text", "text": "A red "}, {"type": "text", "text": "kite"}]}],
@@ -57,6 +58,19 @@ class TestInputProcessing:
                     {"role": "user", "content": [{"type": "text", "text": "kite"}]},
                 ],
                 id="system_parts_then_user_parts",
+            ),
+            pytest.param(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "A red "},
+                            {"text": "kite"},
+                            {"type": "image_url", "image_url": {"url": "https://example.com/kite.png"}},
+                        ],
+                    }
+                ],
+                id="parts_not_typed_text",
             ),
         ],
     )

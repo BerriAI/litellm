@@ -8,12 +8,10 @@ The handler processes the 'prompt' parameter for guardrails.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar, Final
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
-from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
@@ -22,16 +20,27 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.utils import ImageResponse
 
-_PROMPT_MESSAGES: Final = TypeAdapter(list[AllMessageValues] | None)
+
+class _PromptPart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str | None = None
 
 
-def _message_text(message: AllMessageValues) -> str:
-    if message["role"] == "system" or message["role"] == "developer":
-        return convert_content_list_to_str(message)
-    content: Final = message.get("content")
-    if content is None or isinstance(content, str):
-        return content or ""
-    return "".join(part["text"] for part in content if part["type"] == "text")
+class _PromptMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: str | tuple[_PromptPart, ...] | None = None
+
+
+_PROMPT_MESSAGES: Final = TypeAdapter(tuple[_PromptMessage, ...] | None)
+
+
+def _message_text(message: _PromptMessage) -> str:
+    content: Final = message.content
+    if isinstance(content, str):
+        return content
+    return "".join(part.text or "" for part in content or ())
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
