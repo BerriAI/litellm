@@ -5621,7 +5621,7 @@ source = { editable = "litellm/enterprise" }
 
 [[package]]
 name = "litellm-proxy"
-version = "1.114.1"
+version = "1.114.2"
 source = { editable = "litellm/packaging/litellm-proxy" }
 
 [[package]]
