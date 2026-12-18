@@ -18705,6 +18705,18 @@ def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_
     assert "'in.*'" in exc.value.detail["error"]
 
 
+def test_team_admin_cannot_lift_a_cap_on_routing_prefixed_names_with_a_bedrock_model_id_entry() -> None:
+    prefixed_cap: Final = {"*/in.anthropic.claude-haiku-5-5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=prefixed_cap,
+            requested={**prefixed_cap, "anthropic.claude-haiku-5-5": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'*/in.anthropic.claude-haiku-5-5'" in exc.value.detail["error"]
+
+
 @pytest.mark.parametrize(
     ("cap", "added_entry"),
     [

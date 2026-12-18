@@ -1,5 +1,4 @@
 import asyncio
-import functools
 import itertools
 import json
 import re
@@ -330,6 +329,8 @@ def _glob_matches_name(pattern: str, name: str) -> bool:
     first_wildcard: Final = pattern.find(_GLOB_WILDCARD)
     if first_wildcard < 0:
         return pattern == name
+    if len(pattern) - pattern.count(_GLOB_WILDCARD) > len(name):
+        return False
     last_wildcard: Final = pattern.rfind(_GLOB_WILDCARD)
     head: Final = pattern[:first_wildcard]
     tail: Final = pattern[last_wildcard + 1 :]
@@ -337,7 +338,7 @@ def _glob_matches_name(pattern: str, name: str) -> bool:
     if middle_end < len(head) or not name.startswith(head) or not name.endswith(tail):
         return False
     middle: Final = pattern[first_wildcard + 1 : last_wildcard].split(_GLOB_WILDCARD)
-    return functools.reduce(_after_piece(name=name, end=middle_end), middle, len(head)) >= 0
+    return all(map(_found, itertools.accumulate(middle, _after_piece(name=name, end=middle_end), initial=len(head))))
 
 
 def _after_piece(name: str, end: int) -> Callable[[int, str], int]:
@@ -385,15 +386,15 @@ _THROUGHPUT_SUFFIX: Final = _SuffixShape(opening=":", closing="k", value=re.comp
 class _BedrockRequests:
     """Wildcard-routed request names ``<profile_id><suffix>`` that resolve to ``candidates``.
 
-    ``suffix`` is one suffix shape with any value, or no suffix. When ``prefixed``, anything ending in ``/`` comes
-    before the profile id (a routing prefix, region path or ARN). When ``governing_pattern`` is set, only the names
-    it matches whole or by their last ``/`` segment count.
+    The suffix is any value of one of ``suffixes``, or nothing for ``None``. When ``prefixed``, anything ending in
+    ``/`` comes before the profile id (a routing prefix, region path or ARN). When ``governing_pattern`` is set, only
+    the names it matches whole or by their last ``/`` segment count.
     """
 
     route: str
     prefixed: bool
     profile_id: str
-    suffix: _SuffixShape | None
+    suffixes: tuple[_SuffixShape | None, ...]
     candidates: tuple[str, ...]
     governing_pattern: str | None = None
 
@@ -568,7 +569,7 @@ def _governed_by(pattern: str, requests: _BedrockRequests) -> _BedrockRequests |
         return requests if _bedrock_name_exists(requests=requests, on_name=(), on_segment=()) else None
     resolved: Final = any(
         _bedrock_name_exists(requests=requests, on_name=on_name, on_segment=on_segment)
-        for on_name, on_segment in _ways_to_resolve(glob=pattern, requests=requests)
+        for on_name, on_segment in _name_constraints(glob=pattern, requests=requests)
     )
     return replace(requests, governing_pattern=pattern) if resolved else None
 
@@ -588,10 +589,14 @@ def _bedrock_requests_resolve(pattern: str, requests: _BedrockRequests) -> bool:
 
 
 def _ways_to_resolve(glob: str, requests: _BedrockRequests) -> tuple[_NameAndSegmentGlobs, ...]:
-    """No constraint when `glob` matches a candidate, else what a name must let it match: the whole name, or its last
-    ``/`` segment where that can tell them apart."""
+    """No constraint when `glob` matches a candidate, else `_name_constraints`."""
     if _glob_matches(glob, requests.candidates):
         return (((), ()),)
+    return _name_constraints(glob=glob, requests=requests)
+
+
+def _name_constraints(glob: str, requests: _BedrockRequests) -> tuple[_NameAndSegmentGlobs, ...]:
+    """What a name must let `glob` match: the whole name, or its last ``/`` segment where that can tell them apart."""
     if not _ends_fit(glob=glob, requests=requests):
         return ()
     by_name: Final = ((glob,), ())
@@ -610,9 +615,13 @@ def _ends_fit(glob: str, requests: _BedrockRequests) -> bool:
     head_fits: Final = _share_a_start(profile_id, head) or (
         requests.prefixed and _share_a_start(requests.route.partition(_GLOB_WILDCARD)[0], head)
     )
-    if requests.suffix is None:
-        return head_fits and (profile_id.endswith(tail) or (requests.prefixed and tail.endswith(profile_id)))
-    return head_fits and (not tail or tail.endswith(requests.suffix.closing))
+    return head_fits and any(_tail_fits(tail=tail, requests=requests, suffix=suffix) for suffix in requests.suffixes)
+
+
+def _tail_fits(tail: str, requests: _BedrockRequests, suffix: _SuffixShape | None) -> bool:
+    if suffix is None:
+        return requests.profile_id.endswith(tail) or (requests.prefixed and tail.endswith(requests.profile_id))
+    return not tail or tail.endswith(suffix.closing)
 
 
 def _share_a_start(text: str, other: str) -> bool:
@@ -629,16 +638,16 @@ def _bedrock_name_exists(requests: _BedrockRequests, on_name: Sequence[str], on_
     """
     name_globs: Final = (requests.route, *on_name)
     if not requests.prefixed:
-        return _suffix_fits(_residuals_after(requests.profile_id, (*name_globs, *on_segment)), requests.suffix)
+        return _a_suffix_fits(_residuals_after(requests.profile_id, (*name_globs, *on_segment)), requests.suffixes)
     splits: Final = tuple(_split_before_segment(glob) for glob in name_globs)
     segment_residuals: Final = _residuals_after(requests.profile_id, on_segment)
-    free_prefix: Final = _globs_share_a_name("*/", *(before for before, _ in splits)) and _suffix_fits(
+    free_prefix: Final = _globs_share_a_name("*/", *(before for before, _ in splits)) and _a_suffix_fits(
         (*_residuals_after(requests.profile_id, tuple(after for _, after in splits)), *segment_residuals),
-        requests.suffix,
+        requests.suffixes,
     )
     return free_prefix or any(
-        _suffix_fits(
-            (*_residuals_after(f"{prefix}{requests.profile_id}", name_globs), *segment_residuals), requests.suffix
+        _a_suffix_fits(
+            (*_residuals_after(f"{prefix}{requests.profile_id}", name_globs), *segment_residuals), requests.suffixes
         )
         for prefix in _literal_prefixes(name_globs)
     )
@@ -674,20 +683,28 @@ def _glob_residuals(glob: str, text: str) -> tuple[str, ...]:
     head, *pieces = glob.split(_GLOB_WILDCARD)
     if not pieces or not text.startswith(head):
         return (glob[len(text) :],) if glob.startswith(text) else ()
-    middles: Final = tuple(piece for piece in pieces[:-1] if piece)
+    middles: Final = tuple(filter(None, pieces[:-1]))
     reached: Final = tuple(
-        end
-        for end in itertools.accumulate(middles, _after_piece(name=text, end=len(text)), initial=len(head))
-        if end >= 0
+        itertools.takewhile(
+            _found, itertools.accumulate(middles, _after_piece(name=text, end=len(text)), initial=len(head))
+        )
     )
     rest: Final = (*middles[len(reached) - 1 :], pieces[-1])
     after_star: Final = text[reached[-1] :]
-    after_next: Final = "".join(f"{_GLOB_WILDCARD}{piece}" for piece in rest[1:])
+    after_next: Final = _GLOB_WILDCARD.join(("", *rest[1:]))
     partial_lengths: Final = range(1, min(len(rest[0]) + (len(rest) == 1), len(after_star) + 1))
     return (
         f"{_GLOB_WILDCARD}{_GLOB_WILDCARD.join(rest)}",
         *(f"{rest[0][length:]}{after_next}" for length in partial_lengths if after_star.endswith(rest[0][:length])),
     )
+
+
+def _found(position: int) -> bool:
+    return position >= 0
+
+
+def _a_suffix_fits(residual_sets: Sequence[tuple[str, ...]], suffixes: Iterable[_SuffixShape | None]) -> bool:
+    return any(_suffix_fits(residual_sets=residual_sets, suffix=suffix) for suffix in suffixes)
 
 
 def _suffix_fits(residual_sets: Sequence[tuple[str, ...]], suffix: _SuffixShape | None) -> bool:
@@ -712,7 +729,7 @@ def _suffix_value_glob(residual: str, suffix: _SuffixShape) -> str | None:
     is pinned to that end, and every other character has to be a value character.
     """
     head, *pieces = residual.split(_GLOB_WILDCARD)
-    filled: Final = tuple(piece for piece in (head, *pieces) if piece)
+    filled: Final = tuple(filter(None, (head, *pieces)))
     if not pieces:
         return _whole_suffix_value(text=residual, suffix=suffix)
     if len(filled) == 1 and filled[0].startswith(suffix.opening) and filled[0].endswith(suffix.closing):
@@ -748,10 +765,13 @@ def _bedrock_requests(bedrock_models: Iterable[str], routes: Sequence[str]) -> I
 
 
 def _bedrock_model_requests(model: str, routes: Sequence[str]) -> Iterator[_BedrockRequests]:
+    suffixes: Final = _bedrock_suffixes_taken_by(model)
     return (
-        _BedrockRequests(route=route, prefixed=prefixed, profile_id=profile_id, suffix=suffix, candidates=candidates)
-        for route, (profile_id, candidates), suffix, prefixed in itertools.product(
-            routes, _bedrock_profiles(model), _bedrock_suffixes_taken_by(model), (False, True)
+        _BedrockRequests(
+            route=route, prefixed=prefixed, profile_id=profile_id, suffixes=suffixes, candidates=candidates
+        )
+        for route, (profile_id, candidates), prefixed in itertools.product(
+            routes, _bedrock_profiles(model), (False, True)
         )
     )
 
