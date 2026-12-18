@@ -17,7 +17,7 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
@@ -6254,10 +6254,28 @@ class TestHostedWebSearchReplay:
         ),
     )
     def test_rejects_search_with_other_invalid_fields(self, fields: Mapping[str, object]) -> None:
-        with pytest.raises(ValidationError):
+        with pytest.raises(litellm.BadRequestError, match="Invalid web_search_call input item") as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[{"type": "web_search_call", **fields}], responses_api_request={}
             )
+
+        assert error.value.status_code == 400
+
+    def test_names_the_missing_search_id_in_the_error(self) -> None:
+        with pytest.raises(litellm.BadRequestError, match=r"input\[1\]\.id: Field required") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Open example.com"},
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[1].id"
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))

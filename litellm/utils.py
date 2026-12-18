@@ -1614,7 +1614,7 @@ def function_setup(
                 removed_async_items: list[int] = []
                 for index, callback in enumerate(litellm.input_callback):
                     if coroutine_checker.is_async_callable(callback):
-                        litellm._async_input_callback.append(callback)
+                        litellm.logging_callback_manager.add_litellm_input_callback(callback)
                         removed_async_items.append(index)
 
                 # Pop the async items from input_callback in reverse order to avoid index issues
@@ -2705,7 +2705,7 @@ def client(original_function):
 
             # [OPTIONAL] CHECK CACHE
             print_verbose(
-                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {kwargs.get('cache', {}).get('no-cache', False)}"
+                f"SYNC kwargs[caching]: {kwargs.get('caching', False)}; litellm.cache: {litellm.cache}; kwargs.get('cache')['no-cache']: {({} if kwargs.get('cache') is None else kwargs['cache']).get('no-cache', False)}"
             )
             if (
                 (kwargs.get("caching", None) is None and litellm.cache is not None)
@@ -3859,6 +3859,14 @@ def supports_web_search(model: str, custom_llm_provider: str | None = None) -> b
         model=model,
         custom_llm_provider=custom_llm_provider,
         key="supports_web_search",
+    )
+
+
+def supports_service_tier(model: str, custom_llm_provider: str | None = None) -> bool:
+    return supports_factory(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        key="supports_service_tier",
     )
 
 
@@ -8505,6 +8513,7 @@ def _look_up_model_info(
                     "supports_bedrock_native_structured_output_by_default", None
                 ),
                 supports_web_search=_model_info.get("supports_web_search", None),
+                supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
@@ -8710,6 +8719,7 @@ def get_model_info(
             supports_audio_output: Optional[bool]
             supports_pdf_input: Optional[bool]
             supports_web_search: Optional[bool]
+            supports_service_tier: Optional[bool]
             supports_url_context: Optional[bool]
             supports_continuation: Optional[bool]
             supports_reasoning: Optional[bool]
@@ -9623,12 +9633,33 @@ def mock_stream_usage_chunk(model_response: ModelResponseStream, model: str, pro
     )
 
 
+def mock_stream_tool_calls_chunk(
+    model_response: ModelResponseStream, mock_tool_calls: Sequence[Mapping[str, object]], n: int | None
+) -> ModelResponseStream:
+    tool_calls: Final = [
+        {"type": "function", **tool_call, "id": tool_call.get("id") or str(uuid.uuid4()), "index": index}
+        for index, tool_call in enumerate(mock_tool_calls)
+    ]
+    return ModelResponseStream(
+        id=model_response.id,
+        model=model_response.model,
+        choices=[
+            StreamingChoices(
+                index=choice_index,
+                delta=Delta(role="assistant", content="", tool_calls=tool_calls if choice_index == 0 else None),
+            )
+            for choice_index in range(n or 1)
+        ],
+    )
+
+
 def mock_completion_streaming_obj(
     model_response: ModelResponseStream,
     mock_response: str | MockException | ModelResponseStream,
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> Iterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9649,6 +9680,8 @@ def mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9659,6 +9692,7 @@ async def async_mock_completion_streaming_obj(
     model: str,
     n: int | None = None,
     prompt_tokens: int | None = None,
+    tool_calls_chunk: ModelResponseStream | None = None,
 ) -> AsyncIterator[ModelResponseStream]:
     if isinstance(mock_response, litellm.MockException):
         raise mock_response
@@ -9679,6 +9713,8 @@ async def async_mock_completion_streaming_obj(
                 _all_choices.append(_streaming_choice)
             model_response.choices = _all_choices
         yield model_response
+    if tool_calls_chunk is not None:
+        yield tool_calls_chunk
     if prompt_tokens is not None:
         yield mock_stream_usage_chunk(model_response, model=model, prompt_tokens=prompt_tokens)
 
@@ -9782,8 +9818,9 @@ def _shorten_text(text: str, ratio: float) -> str:
 
 def _shorten_part(part: object, ratio: float) -> object:
     fields: Final = as_str_mapping(part)
-    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
-    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+    kind: Final = None if fields is None else fields.get("type")
+    text: Final = fields.get(kind) if fields is not None and kind in ("text", "refusal") else None
+    return {**fields, kind: _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
 
 
 def _shorten_content(content: object, ratio: float) -> object:
@@ -9844,6 +9881,20 @@ def shorten_message_to_fit_limit(
 # LiteLLM token trimmer
 # this code is borrowed from https://github.com/KillianLucas/tokentrim/blob/main/tokentrim/tokentrim.py
 # Credits for this code go to Killian Lucas
+def _max_input_tokens_for_trimming(model: str | None) -> int | None:
+    if model is None:
+        return None
+    if model in litellm.model_cost:
+        return litellm.model_cost[model]["max_input_tokens"]
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider, separator, _ = model.partition("/")
+    if not separator or (provider not in LlmProvidersSet and not JSONProviderRegistry.exists(provider)):
+        return None
+    model_info: Final = lookup_catalog_model_info(model, None)
+    return None if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("max_input_tokens")
+
+
 def trim_messages(
     messages,
     model: str | None = None,
@@ -9870,15 +9921,10 @@ def trim_messages(
     messages = copy.deepcopy(messages)
     try:
         if max_tokens is None:
-            # Check if model is valid
-            if model in litellm.model_cost:
-                max_tokens_for_model: Final = litellm.model_cost[model]["max_input_tokens"]
-                max_tokens = int(max_tokens_for_model * trim_ratio)
-            else:
-                # if user did not specify max (input) tokens
-                # or passed an llm litellm does not know
-                # do nothing, just return messages
+            max_tokens_for_model: Final = _max_input_tokens_for_trimming(model)
+            if max_tokens_for_model is None:
                 return messages
+            max_tokens = int(max_tokens_for_model * trim_ratio)
 
         system_message = ""
         for message in messages:
