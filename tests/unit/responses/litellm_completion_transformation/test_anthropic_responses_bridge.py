@@ -1900,6 +1900,43 @@ def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_it
     ]
 
 
+def test_stateless_follow_up_keeps_a_replayed_search_when_the_hosted_search_is_offered_beside_a_tool_search_function(
+    respx_mock: respx.MockRouter,
+) -> None:
+    app_tool_search: Final = {
+        "type": "function",
+        "name": "tool_search",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_SEARCH_USE, _SEARCH_RESULT, _WEATHER_USE),
+            _anthropic_message({"type": "text", "text": "I have no air quality tool."}),
+        ]
+    )
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *_WEATHER_QUESTION,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            _WEATHER_ANSWER,
+            {"role": "user", "content": "And the air quality?"},
+        ],
+        tools=[*_SEARCHABLE_TOOLS, app_tool_search],
+        store=False,
+        api_key="mock_api_key",
+    )
+
+    assert _sent_search_blocks(route) == [
+        ("server_tool_use", "srvtoolu_01Search"),
+        ("tool_search_tool_result", "srvtoolu_01Search"),
+    ]
+
+
 def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
     respx_mock: respx.MockRouter,
 ) -> None:
