@@ -2038,6 +2038,21 @@ wheels = [
 ]
 
 [[package]]
+name = "ecologits"
+version = "0.12.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "pydantic", version = "2.13.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
+    { name = "pydantic", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
+    { name = "wrapt" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/db/29/146ca6a454dcdeb4e3e4eb757f7546d88ef83686e279c3b0f37e70e756ed/ecologits-0.12.0.tar.gz", hash = "sha256:3b3babb4650b19d93413628b29ccc5cae6d8f9b7a0bf5ea0097e93954c058999", size = 1135971, upload-time = "2026-11-26T19:15:07.979Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e3/1f/6e6497a4a71a415349403143883b12651886964f119255cc5c6121ff30e2/ecologits-0.12.0-py3-none-any.whl", hash = "sha256:b6304830de76ed2e4f09f7949b9cdeebd4eaf64def467fa6a3c9c6a9d27444b7", size = 66663, upload-time = "2026-11-26T19:15:06.725Z" },
+]
+
+[[package]]
 name = "email-validator"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5088,6 +5103,9 @@ cli = [
     { name = "tomlkit" },
     { name = "truststore" },
 ]
+ecologits = [
+    { name = "ecologits", marker = "python_full_version >= '3.11'" },
+]
 extra-proxy = [
     { name = "a2a-sdk" },
     { name = "azure-identity" },
@@ -5366,6 +5384,7 @@ requires-dist = [
     { name = "cryptography", marker = "extra == 'proxy'", specifier = ">=49.0.0,<51.0" },
     { name = "ddtrace", marker = "extra == 'proxy-runtime'", specifier = ">=4.8.2,<5.0" },
     { name = "detect-secrets", marker = "extra == 'proxy-runtime'", specifier = ">=1.5.0,<2.0" },
+    { name = "ecologits", marker = "python_full_version >= '3.11' and extra == 'ecologits'", specifier = ">=0.12.0,<0.13.0" },
     { name = "expression", marker = "extra == 'proxy'", specifier = ">=5.6.0,<6.0" },
     { name = "fastapi", marker = "extra == 'proxy'", specifier = ">=0.136.3,<1.0" },
     { name = "fastapi-sso", marker = "extra == 'proxy'", specifier = ">=0.19.0,<1.0" },
@@ -5470,7 +5489,7 @@ requires-dist = [
     { name = "uvloop", marker = "sys_platform != 'win32' and extra == 'proxy'", specifier = ">=0.23.0,<1.0" },
     { name = "websockets", marker = "extra == 'proxy'", specifier = ">=15.0.1,<16.0" },
 ]
-provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", "saml", "semantic-router", "mlflow", "grpc", "stt-vertex-chirp", "stt-nvidia-riva", "google", "bedrock-realtime", "proxy-runtime"]
+provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", "saml", "semantic-router", "mlflow", "grpc", "stt-vertex-chirp", "stt-nvidia-riva", "google", "ecologits", "bedrock-realtime", "proxy-runtime"]
 
 [package.metadata.requires-dev]
 admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/fcd6f9cb64d84a2ed6d3ff2d37741b2806f039fa.tar.gz" }]

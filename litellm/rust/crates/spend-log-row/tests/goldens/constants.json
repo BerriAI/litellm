@@ -52,6 +52,7 @@
   "batch_failed_requests",
   "error_information",
   "usage_object",
+  "ecologits",
   "model_map_information",
   "cold_storage_object_key",
   "litellm_overhead_time_ms",
@@ -84,6 +85,7 @@
   "instructions",
   "query_image",
   "images",
+  "retried_request_body",
   "retrievalQuery",
   "retrieval_query"
  ],
