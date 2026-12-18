@@ -744,7 +744,7 @@ def register_custom_logger_for_event(
 ) -> None:
     if (
         logging_event == "success"
-        and isinstance(callback_class, CustomLogger)
+        and isinstance(callback_class, CustomLogger)  # pyright: ignore[reportUnnecessaryIsInstance]  # s3_v2 passes a RustLogger here
         and callback_class.runs_pre_call_hooks_from_logging_registration
     ):
         litellm.logging_callback_manager.add_litellm_callback(callback_class)

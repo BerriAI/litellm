@@ -384,7 +384,14 @@ def test_a_no_log_call_is_still_billed():
 def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.litellm_core_utils import litellm_logging
 
-    for name in ("callbacks", "success_callback", "_async_success_callback"):
+    for name in (
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "_async_success_callback",
+        "failure_callback",
+        "_async_failure_callback",
+    ):
         monkeypatch.setattr(litellm, name, [])
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
 
@@ -413,6 +420,43 @@ def test_a_request_naming_the_callback_does_not_make_it_check_calls(monkeypatch:
     )
 
     assert not [callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger)]
+
+
+@pytest.mark.usefixtures("empty_callback_lists")
+def test_removed_from_the_admin_ui_after_a_call_it_is_no_callback_anymore(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("METEROID_API_KEY", "test-key")
+    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    proxy_config = ProxyConfig()
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": ["meteroid"]}})
+    litellm.completion(model="openai/test-model", messages=[{"role": "user", "content": "Hello"}], mock_response="Hi")
+
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
+
+    assert not [
+        callback
+        for callback in (*litellm.logging_callback_manager.get_all_callbacks(), *litellm.input_callback)
+        if isinstance(callback, MeteroidLogger)
+    ]
+
+
+@pytest.mark.usefixtures("empty_callback_lists")
+def test_removed_from_the_admin_ui_it_still_runs_when_the_config_file_sets_it(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.utils import add_configured_callback_to_specific_event
+
+    monkeypatch.setenv("METEROID_API_KEY", "test-key")
+    monkeypatch.setenv("METEROID_API_BASE", "http://127.0.0.1:9")
+    add_configured_callback_to_specific_event("meteroid", "success")
+    proxy_config = ProxyConfig()
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": ["meteroid"]}})
+    litellm.completion(model="openai/test-model", messages=[{"role": "user", "content": "Hello"}], mock_response="Hi")
+
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
+
+    assert [callback for callback in litellm.callbacks if isinstance(callback, MeteroidLogger)]
+    assert [callback for callback in litellm._async_success_callback if isinstance(callback, MeteroidLogger)]
 
 
 def test_a_full_synchronous_batch_goes_out_without_waiting_for_the_flush_interval():

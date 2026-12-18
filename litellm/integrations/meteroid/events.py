@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 from pydantic import ConfigDict
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.integrations.meteroid import CustomerSource, MeteroidEvent, MeteroidSettings, TokenClass
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
@@ -25,6 +26,7 @@ class _Logged(LiteLLMBaseModel):
 
 class _PromptTokensDetails(_Logged):
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class _CompletionTokensDetails(_Logged):
@@ -161,12 +163,13 @@ def token_counts(call: LoggedCall) -> Mapping[TokenClass, int]:
     usage: Final = call.metadata.usage_object or _Usage()
     prompt: Final = _count(call.prompt_tokens or usage.prompt_tokens)
     completion: Final = _count(call.completion_tokens or usage.completion_tokens)
-    cached: Final = usage.prompt_tokens_details.cached_tokens if usage.prompt_tokens_details else None
+    prompt_details: Final = usage.prompt_tokens_details or _PromptTokensDetails()
     reasoning_reported: Final = (
         usage.completion_tokens_details.reasoning_tokens if usage.completion_tokens_details else None
     )
-    cache_read: Final = min(_count(cached or usage.cache_read_input_tokens), prompt)
-    cache_write: Final = min(_count(usage.cache_creation_input_tokens), prompt - cache_read)
+    cache_read: Final = min(_count(prompt_details.cached_tokens or usage.cache_read_input_tokens), prompt)
+    cache_written: Final = prompt_details.cache_write_tokens or usage.cache_creation_input_tokens
+    cache_write: Final = min(_count(cache_written), prompt - cache_read)
     reasoning: Final = min(_count(reasoning_reported), completion)
     return MappingProxyType(
         {
@@ -209,12 +212,8 @@ def _properties(
     call: LoggedCall, request_id: str, token_class: TokenClass, tokens: int, first: bool
 ) -> Mapping[str, str]:
     cost: Final = decimal_text(call.response_cost) if first else None
-    requester: Final = call.metadata.requester_metadata
-    payer: Final[object] = (
-        cast("Mapping[str, object]", requester).get("payer")  # cast-ok: a caller's JSON object, read with .get
-        if isinstance(requester, Mapping)
-        else None
-    )
+    requester: Final = as_str_mapping(call.metadata.requester_metadata)
+    payer: Final[object] = requester.get("payer") if requester is not None else None
     return MappingProxyType(
         {
             "model": call.model_group or call.model or "",

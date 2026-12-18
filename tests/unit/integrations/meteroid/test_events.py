@@ -15,6 +15,7 @@ from litellm.integrations.meteroid.events import (
 from litellm.types.integrations.meteroid import DEFAULT_CUSTOMER_SOURCES, MeteroidSettings
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 SETTINGS = MeteroidSettings(api_key="k")
 
@@ -131,6 +132,20 @@ def test_cache_reads_and_writes_are_taken_out_of_input_so_no_token_is_counted_tw
 
     assert counts == {"input": 100, "output": 50, "cache_read": 300, "cache_write": 200, "reasoning": 0}
     assert sum(counts.values()) == 650
+
+
+def test_openai_cache_writes_are_billed_as_cache_write_not_input():
+    usage = Usage(
+        prompt_tokens=8417,
+        completion_tokens=11,
+        total_tokens=8428,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=0, cache_write_tokens=8414),
+    )
+    call = LoggedCall.model_validate(
+        {"prompt_tokens": 8417, "completion_tokens": 11, "metadata": {"usage_object": usage.model_dump()}}
+    )
+
+    assert token_counts(call) == {"input": 3, "output": 11, "cache_read": 0, "cache_write": 8414, "reasoning": 0}
 
 
 def test_usage_details_larger_than_the_totals_never_bill_negative_tokens():
