@@ -62,6 +62,10 @@ _INNERMOST_BRACKETED: Final = re.compile(
     )
 )
 _GLUED_MASK: Final = re.compile(rf"{_INNERMOST_BRACKETED.pattern}|\*+")
+_MASK_RUN: Final = re.compile(f"(?:{_GLUED_MASK.pattern})+")
+_TRAILING_MARKS: Final = re.compile(f"[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+$")
+_EDGE_MARKS: Final = re.compile(f"^[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+|{_TRAILING_MARKS.pattern}")
+_JOINED_LETTERS: Final = re.compile(r"[^\W_]+(?:[^\w\s][^\W_]+)*")
 _ONE_SIDED_OPENING_SPACE: Final = re.compile(
     "|".join(
         f"(?<={re.escape(opening)}) +(?=[^{re.escape(''.join(_BRACKET_PAIRS))}]*"
@@ -83,11 +87,24 @@ class _ReplySpacing:
     spaces_fullwidth_ends: bool
     marks_spaced_before_letters: frozenset[str]
     ends_spaced_after_text: frozenset[str]
+    mask_gaps: Mapping[tuple[str, str], str]
 
 
 def _gapped_marks(pattern: re.Pattern[str], texts: tuple[str, ...], spaced: bool) -> frozenset[str]:
     found: Final = chain.from_iterable(map(pattern.finditer, texts))
     return frozenset(match["mark"] for match in found if bool(match["gap"]) == spaced)
+
+
+def _mask_gaps(text: str) -> Iterator[tuple[tuple[str, str], str]]:
+    pairs: Final = pairwise(_GLUED_MASK.finditer(text))
+    return (((left.group(), right.group()), text[left.end() : right.start()]) for left, right in pairs)
+
+
+def _usual_mask_gaps(returned_texts: tuple[str, ...]) -> Mapping[tuple[str, str], str]:
+    counts: Final = Counter(
+        gap for gap in chain.from_iterable(map(_mask_gaps, returned_texts)) if not gap[1].strip(" ")
+    )
+    return MappingProxyType(dict(sorted(counts, key=counts.__getitem__)))
 
 
 def _reply_spacing(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> _ReplySpacing:
@@ -100,6 +117,7 @@ def _reply_spacing(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...])
         ends_spaced_after_text=spaced_ends
         - _gapped_marks(_END_AFTER_TEXT, returned_texts, spaced=False)
         - _gapped_marks(_END_AFTER_TEXT, sent_texts, spaced=True),
+        mask_gaps=_usual_mask_gaps(returned_texts),
     )
 
 
@@ -147,7 +165,7 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
 
 
 def _word_masks(word: str) -> tuple[str, ...]:
-    bare: Final = word.rstrip(_WORD_END_MARKS)
+    bare: Final = _TRAILING_MARKS.sub("", word)
     masks: Final = tuple(_GLUED_MASK.findall(bare))
     if not masks or "".join(masks) != bare:
         return (word,)
@@ -182,7 +200,7 @@ def _opens_name(words: tuple[str, ...], index: int) -> bool:
 
 
 def _is_mask(copy: str) -> bool:
-    bare: Final = copy.rstrip(_WORD_END_MARKS)
+    bare: Final = _EDGE_MARKS.sub("", copy)
     return _INNERMOST_BRACKETED.fullmatch(bare) is not None or not _holds_letters(bare)
 
 
@@ -192,7 +210,9 @@ def _spread_owners(piece: str, words: tuple[str, ...]) -> tuple[int, ...]:
         return ()
     named: Final = tuple(index for index, word in enumerate(words) if _holds_letters(word))
     names: Final = tuple(index for index in named if _opens_name(words, index))
-    if len(names) > 1 and _repeats_per_name(piece, copies, tuple(words[index] for index in named), len(names)):
+    if len(names) == len(copies):
+        return names
+    if _group_count(piece, copies) == len(names):
         return _owners_by_name(len(copies) // len(names), named, names)
     fits: Final = len(copies) <= len(named) or all(map(_is_mask, copies))
     if not named or not fits:
@@ -200,22 +220,12 @@ def _spread_owners(piece: str, words: tuple[str, ...]) -> tuple[int, ...]:
     return _spread_over(named, len(copies))
 
 
-def _group_count(piece: str, copies: tuple[str, ...]) -> int:
+def _group_count(piece: str, copies: tuple[str, ...]) -> int | None:
     units: Final = tuple(piece.split())
     if len(units) > 1 and len(frozenset(units)) == 1 and len(copies) > len(units):
         return len(units)
     period: Final = next((size for size in range(1, len(copies)) if copies[:size] * (len(copies) // size) == copies), 0)
-    return len(copies) // period if period > 1 else 0
-
-
-def _repeats_per_name(piece: str, copies: tuple[str, ...], named: tuple[str, ...], names: int) -> bool:
-    groups: Final = _group_count(piece, copies)
-    if groups:
-        return groups == names
-    if len(copies) % names:
-        return False
-    runs: Final = sum(len(_ALNUM_RUN.findall(word)) for word in named)
-    return len(copies) % runs != 0 or (len(copies) != len(named) and any(map(_UNSPACED.match, named)))
+    return len(copies) // period if period > 1 else None
 
 
 def _spread_over(words: tuple[int, ...], count: int) -> tuple[int, ...]:
@@ -1385,7 +1395,30 @@ def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:
     return range(source, source + 1) if source else range(len(returned_texts))
 
 
-def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...], source: int) -> tuple[str, ...]:
+def _bare_mask_runs(text: str) -> tuple[str, ...]:
+    units: Final = tuple(text.split())
+    bare: Final = (*units[:-1], units[-1].rstrip(_WORD_END_MARKS)) if units else ()
+    return units if all(map(_MASK_RUN.fullmatch, bare)) else ()
+
+
+def _glued_masks(change: str) -> str:
+    return "".join(_bare_mask_runs(change)) or change
+
+
+def _respaced_masks(original: str, text: str, spacing: _ReplySpacing) -> str:
+    bare: Final = text.rstrip(_WORD_END_MARKS)
+    spoken: Final = original.strip().rstrip(_WORD_END_MARKS)
+    glued_to_marks: Final = _holds_letters(spoken) and _JOINED_LETTERS.fullmatch(spoken) is None
+    if glued_to_marks or not _MASK_RUN.fullmatch(bare):
+        return text
+    masks: Final = tuple(_GLUED_MASK.findall(bare))
+    gaps: Final = tuple(spacing.mask_gaps.get(pair, "") for pair in pairwise(masks))
+    return "".join(chain.from_iterable(zip(masks, (*gaps, "")))) + text[len(bare) :]
+
+
+def _applied_texts(
+    sent_texts: tuple[str, ...], returned_texts: tuple[str, ...], source: int, word_list: int | None
+) -> tuple[str, ...]:
     if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
     if len(returned_texts) == len(sent_texts):
@@ -1398,10 +1431,11 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...],
     changes: Final = _aligned_texts(originals, returned)
     written: Final = _written_indexes(returned_texts, source)
     kept: Final = _mostly_kept(originals, changes, returned)
+    word_changes: Final = tuple(map(_glued_masks, changes))
     return tuple(
         returned_texts[index - written.start]
         if index in written
-        else (_carried_text(copy, originals, changes) if kept else "")
+        else (_carried_text(copy, originals, word_changes if index == word_list else changes) if kept else "")
         for index, copy in enumerate(sent_texts)
     )
 
@@ -1511,7 +1545,10 @@ def _entry_replacements(
     if not derived and not _lines_lost(texts, joined, separator):
         return replacements
     punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
-    return (_tidied(text, replacement, punctuated, spacing) for text, replacement in zip(texts, replacements))
+    return (
+        _respaced_masks(text, _tidied(text, replacement, punctuated, spacing), spacing)
+        for text, replacement in zip(texts, replacements)
+    )
 
 
 def _guardrailed_entries(
@@ -1571,7 +1608,8 @@ def _guardrailed_response_fields(
             spacing,
         )
     source: Final = _source_index(sent_texts, returned_texts)
-    applied: Final = _applied_texts(sent_texts, returned_texts, source)
+    word_list: Final = len(sent_texts) - 1 if _field_texts(response, "words", "word") else None
+    applied: Final = _applied_texts(sent_texts, returned_texts, source, word_list)
     written: Final = _written_indexes(returned_texts, source)
     return _guardrailed_fields(
         response,

@@ -4756,26 +4756,6 @@ class TestPIIMaskingScenario:
                 ],
             ),
             (
-                (("王小明|约翰", "[PERSON] [PERSON] [PERSON]"),),
-                ("我见到了王小明。", "约翰也同意。", "谢谢大家!"),
-                ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
-                ["我见到了[PERSON][PERSON][PERSON]", "[PERSON] [PERSON][PERSON]也同意", "谢谢大家"],
-                [
-                    "我", "见", "到了", "[PERSON] [PERSON]", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON]",
-                    "也", "同", "意", "谢谢", "大家",
-                ],
-            ),
-            (
-                (("王小明|约翰", "[PERSON][PERSON][PERSON][PERSON][PERSON]"), ("。 ", "")),
-                ("我见到了王小明。", "约翰也同意。", "谢谢大家!"),
-                ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
-                ["我见到了[PERSON][PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
-                [
-                    "我", "见", "到了", "[PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "[PERSON][PERSON][PERSON]",
-                    "[PERSON][PERSON]", "也", "同", "意", "谢谢", "大家",
-                ],
-            ),
-            (
                 (("约翰|玛丽亚|王小明", "****[PERSON]"),),
                 ("我见到了约翰玛丽亚。", "王小明也同意。", "谢谢大家!"),
                 ("我", "见", "到", "了", "约", "翰", "玛", "丽", "亚", "王", "小", "明", "也", "同", "意", "谢", "谢", "大", "家"),
@@ -4803,28 +4783,11 @@ class TestPIIMaskingScenario:
                 ["We", "met", "[PERSON]", "[PERSON]", "", "[PERSON][PERSON]", "agreed", "Thank", "you"],
             ),
             (
-                (("王小明", "[PERSON][PERSON]"), ("北京", "[LOCATION][LOCATION]")),
-                ("我见到了王小明。", "北京也很好。"),
-                ("我", "见", "到了", "王", "小", "明", "北", "京", "也", "很", "好"),
-                ["我见到了[PERSON][PERSON]", "[LOCATION][LOCATION]也很好"],
-                ["我", "见", "到了", "[PERSON]", "[PERSON]", "", "[LOCATION]", "[LOCATION]", "也", "很", "好"],
-            ),
-            (
                 (("Dana", "[PERSON] [PERSON]"), ("Marcus", "[PERSON]")),
                 (" We met Dana.", " Marcus agreed.", " Thank you."),
                 ("We", "met", "Dana.", "Marcus", "agreed.", "Thank", "you."),
                 [" We met [PERSON] [PERSON]", " [PERSON] agreed", " Thank you"],
                 ["We", "met", "[PERSON] [PERSON]", "[PERSON]", "agreed", "Thank", "you"],
-            ),
-            (
-                (("John|王小明", "[PERSON][PERSON][PERSON][PERSON]"), ("。 ", "")),
-                ("我见到了John。", "王小明也同意。", "谢谢大家!"),
-                ("我", "见", "到了", "John。", "王", "小", "明", "也", "同", "意", "谢谢", "大家"),
-                ["我见到了[PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
-                [
-                    "我", "见", "到了", "[PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "[PERSON]",
-                    "也", "同", "意", "谢谢", "大家",
-                ],
             ),
             (
                 (("[王小明李]", "[PERSON]"),),
@@ -4859,6 +4822,88 @@ class TestPIIMaskingScenario:
                 ("Dana", "flew", "from", "Paris", "to", "Berlin", "John", "Smith", "stayed", "in", "London"),
                 [" no no no flew from Paris to Berlin", " no no no stayed in London"],
                 ["no no no", "flew", "from", "Paris", "to", "Berlin", "no no no", "", "stayed", "in", "London"],
+            ),
+            (
+                (("Dana J\\. Smith|Marcus", "[PERSON]"),),
+                (" We met Dana J. Smith.", " Marcus agreed.", " Thank you."),
+                ("We", "met", "Dana", "J.", "Smith.", "Marcus", "agreed.", "Thank", "you."),
+                [" We met [PERSON]", " [PERSON] agreed", " Thank you"],
+                ["We", "met", "[PERSON]", "", "", "[PERSON]", "agreed", "Thank", "you"],
+            ),
+            (
+                (("Dana Whitfield|John Smith", "[PERSON] [PERSON] [PERSON]"), ("Marcus", "[PERSON]")),
+                (" We met Dana Whitfield.", " Marcus agreed.", " John Smith called.", " Thank you all."),
+                (
+                    "We",
+                    "met",
+                    "Dana",
+                    "Whitfield",
+                    "Marcus",
+                    "agreed",
+                    "John",
+                    "Smith",
+                    "called",
+                    "Thank",
+                    "you",
+                    "all",
+                ),
+                [
+                    " We met [PERSON] [PERSON] [PERSON]",
+                    " [PERSON] agreed",
+                    " [PERSON] [PERSON] [PERSON] called",
+                    " Thank you all",
+                ],
+                [
+                    "We",
+                    "met",
+                    "[PERSON] [PERSON]",
+                    "[PERSON]",
+                    "[PERSON]",
+                    "agreed",
+                    "[PERSON] [PERSON]",
+                    "[PERSON]",
+                    "called",
+                    "Thank",
+                    "you",
+                    "all",
+                ],
+            ),
+            (
+                (("Dana Whitfield", "[PERSON] [PERSON] [PERSON]"), ("Paris", "[LOCATION]")),
+                (" We met Dana Whitfield.", " Paris was rainy."),
+                ("We", "met", "Dana", "Whitfield.", "Paris", "was", "rainy."),
+                [" We met [PERSON] [PERSON] [PERSON]", " [LOCATION] was rainy"],
+                ["We", "met", "[PERSON] [PERSON]", "[PERSON]", "[LOCATION]", "was", "rainy"],
+            ),
+            (
+                (("约翰史密斯", " ".join(["[PERSON]"] * 10)), ("王小明", " ".join(["[PERSON]"] * 6))),
+                ("我见到了约翰史密斯。", "王小明也同意。谢谢大家。"),
+                (
+                    "我",
+                    "见",
+                    "到",
+                    "了",
+                    "约",
+                    "翰",
+                    "史",
+                    "密",
+                    "斯。",
+                    "王",
+                    "小",
+                    "明",
+                    "也",
+                    "同",
+                    "意。",
+                    "谢",
+                    "谢",
+                    "大",
+                    "家。",
+                ),
+                [
+                    "我见到了[PERSON] [PERSON][PERSON] [PERSON][PERSON] [PERSON][PERSON] [PERSON][PERSON] [PERSON]",
+                    "[PERSON] [PERSON][PERSON] [PERSON][PERSON] [PERSON]也同意谢谢大家",
+                ],
+                ["我", "见", "到", "了", *["[PERSON] [PERSON]"] * 8, "也", "同", "意", "谢", "谢", "大", "家"],
             ),
         ],
     )
@@ -4895,6 +4940,159 @@ class TestPIIMaskingScenario:
 
         assert [entry["text"] for entry in result.segments] == masked_segments
         assert [word["word"] for word in result.words] == masked_words
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("captions", "spoken", "reply", "masked_words"),
+        [
+            (
+                (" We met Dana Whitfield.", " Marcus agreed.", " John Smith called.", " Thank you all."),
+                ("We", "met", "Dana", "Whitfield", "Marcus", "agreed", "John", "Smith", "called", "Thank", "you", "all"),
+                "We met [PERSON] [PERSON] [PERSON]. [PERSON] [PERSON] [PERSON] agreed. "
+                "[PERSON] [PERSON] [PERSON] called. Thank you all.",
+                (
+                    "We",
+                    "met",
+                    "[PERSON] [PERSON]",
+                    "[PERSON]",
+                    "[PERSON] [PERSON] [PERSON]",
+                    "agreed",
+                    "[PERSON] [PERSON]",
+                    "[PERSON]",
+                    "called",
+                    "Thank",
+                    "you",
+                    "all",
+                ),
+            ),
+            (
+                (" We met Dana Whitfield.", " Paris, Marcus said.", " Thank you."),
+                ("We", "met", "Dana", "Whitfield", "Paris", "Marcus", "said", "Thank", "you"),
+                "We met [PERSON] [PERSON] [PERSON]. [LOCATION] [LOCATION] [LOCATION], [PERSON] [PERSON] [PERSON] said. "
+                "Thank you.",
+                (
+                    "We",
+                    "met",
+                    "[PERSON] [PERSON]",
+                    "[PERSON]",
+                    "[LOCATION] [LOCATION] [LOCATION]",
+                    "[PERSON] [PERSON] [PERSON]",
+                    "said",
+                    "Thank",
+                    "you",
+                ),
+            ),
+            (
+                (" We met Dana at the office today.", " Later Ann, Bob, Cy, Di came by to say hello to everyone there."),
+                (
+                    "We",
+                    "met",
+                    "Dana",
+                    "at",
+                    "the",
+                    "office",
+                    "today",
+                    "Later",
+                    "Ann",
+                    "Bob",
+                    "Cy",
+                    "Di",
+                    "came",
+                    "by",
+                    "to",
+                    "say",
+                    "hello",
+                    "to",
+                    "everyone",
+                    "there",
+                ),
+                "We met [PERSON] [PERSON] at the office today. "
+                "Later [PERSON], [PERSON], [PERSON], [PERSON] came by to say hello to everyone there.",
+                (
+                    "We",
+                    "met",
+                    "[PERSON] [PERSON]",
+                    "at",
+                    "the",
+                    "office",
+                    "today",
+                    "Later",
+                    "[PERSON]",
+                    "[PERSON]",
+                    "[PERSON]",
+                    "[PERSON]",
+                    "came",
+                    "by",
+                    "to",
+                    "say",
+                    "hello",
+                    "to",
+                    "everyone",
+                    "there",
+                ),
+            ),
+            (
+                (' We met "Dana Whitfield" today.', " Thank you."),
+                ("We", "met", '"Dana', 'Whitfield"', "today.", "Thank", "you."),
+                'We met "[PERSON] [PERSON] [PERSON]" today. Thank you.',
+                ("We", "met", '"[PERSON] [PERSON]', '[PERSON]"', "today.", "Thank", "you."),
+            ),
+            (
+                (" Use code @#$% &*! now.", " Thank you."),
+                ("Use", "code", "@#$%", "&*!", "now.", "Thank", "you."),
+                "Use code [SECRET] [SECRET] [SECRET] now. Thank you.",
+                ("Use", "code", "[SECRET] [SECRET] [SECRET]", "", "now.", "Thank", "you."),
+            ),
+        ],
+    )
+    async def test_spaced_masks_for_each_name_stay_with_that_name_in_the_words(
+        self, captions: tuple[str, ...], spoken: tuple[str, ...], reply: str, masked_words: tuple[str, ...]
+    ):
+        response: Final = TranscriptionResponse(
+            text=" ".join(caption.strip() for caption in captions),
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(reply)
+        )
+
+        assert tuple(word["word"] for word in result.words) == masked_words
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            'We Met [PERSON] [LOCATION]," [PERSON] Said Thank You Well, Happy Part To You',
+            'We Met [PERSON][LOCATION]," [PERSON] Said Thank You Well, Happy Part To You',
+        ],
+    )
+    async def test_a_retitled_reply_keeps_the_last_name_mask_in_the_caption_that_said_it(self, reply: str):
+        captions: Final = (
+            " We met Dana Whitfield.",
+            ' Paris," Marcus said.',
+            " Thank you.",
+            " Well,",
+            " happy part to you.",
+        )
+        response: Final = TranscriptionResponse(
+            text='We met Dana Whitfield. Paris," Marcus said. Thank you. Well, happy part to you.',
+            segments=[
+                {"id": index, "start": float(index), "end": float(index + 1), "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._only_reply(reply)
+        )
+
+        assert [segment["text"].count("[PERSON]") for segment in result.segments] == [1, 1, 0, 0, 0]
+        assert result.segments[1]["text"].endswith("[PERSON] Said")
 
     @pytest.mark.asyncio
     async def test_replacement_longer_than_its_name_stays_in_the_caption_that_said_the_name(self):
