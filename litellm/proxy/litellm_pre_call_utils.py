@@ -3654,13 +3654,15 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
-    for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
+    _proxy_owned_auth_keys: Final = tuple(key for key in _body if key.startswith("user_api_key_"))
+    for _internal_key in (*_UNTRUSTED_ROOT_CONTROL_FIELDS, *_proxy_owned_auth_keys):
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
         data.pop(_internal_key, None)
