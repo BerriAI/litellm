@@ -1,10 +1,10 @@
 import json
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final, TypeAlias
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, with_config
+from pydantic import BeforeValidator, ConfigDict, TypeAdapter, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -32,10 +32,17 @@ class _CohereToolCall(TypedDict):
     parameters: NotRequired[ReadOnly[object]]
 
 
+def _parse_billed_token_count(value: object) -> object:
+    return int(value) if isinstance(value, str) else value
+
+
+_BilledTokenCount: TypeAlias = Annotated[int | float, BeforeValidator(_parse_billed_token_count)]
+
+
 @with_config(ConfigDict(extra="allow", strict=True))
 class _CohereBilledUnits(TypedDict):
-    input_tokens: NotRequired[ReadOnly[int | float]]
-    output_tokens: NotRequired[ReadOnly[int | float]]
+    input_tokens: NotRequired[ReadOnly[_BilledTokenCount]]
+    output_tokens: NotRequired[ReadOnly[_BilledTokenCount]]
 
 
 @with_config(ConfigDict(extra="allow", strict=True))

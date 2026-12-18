@@ -524,14 +524,25 @@ if __name__ == "__main__":
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "requested_model,handler_model,custom_llm_provider",
+    "requested_model,handler_model,custom_llm_provider,followup_model",
     [
-        ("openrouter/openrouter/free", "openrouter/free", "openrouter"),
-        ("bedrock/converse_like/my-endpoint-model", "my-endpoint-model", "bedrock"),
+        ("openrouter/openrouter/free", "openrouter/free", "openrouter", "openrouter/openrouter/free"),
+        (
+            "bedrock/converse_like/my-endpoint-model",
+            "my-endpoint-model",
+            "bedrock",
+            "bedrock/converse_like/my-endpoint-model",
+        ),
+        ("cohere/command-a-03-2025", "command-a-03-2025", "cohere_chat", "cohere/command-a-03-2025"),
+        ("cohere/custom-command", "custom-command", "cohere_chat", "cohere_chat/custom-command"),
     ],
 )
-async def test_chat_followup_reuses_the_model_the_caller_requested(
-    requested_model: str, handler_model: str, custom_llm_provider: str, perplexity_search: respx.Route
+async def test_chat_followup_keeps_the_model_and_provider(
+    requested_model: str,
+    handler_model: str,
+    custom_llm_provider: str,
+    followup_model: str,
+    perplexity_search: respx.Route,
 ) -> None:
     """The provider handler sees the model after its routing prefixes are stripped, which
     re-qualifying with the provider alone cannot restore."""
@@ -569,7 +580,7 @@ async def test_chat_followup_reuses_the_model_the_caller_requested(
     )
 
     assert plan.request_patch is not None
-    assert plan.request_patch.model == requested_model
+    assert plan.request_patch.model == followup_model
     assert perplexity_search.call_count == 1
 
 
