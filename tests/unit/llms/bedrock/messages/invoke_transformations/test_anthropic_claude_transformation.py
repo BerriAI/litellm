@@ -1691,11 +1691,15 @@ def _clear_thinking_effort(model_info: dict[str, object] | None) -> object:
         ({"reasoning_effort_levels": ["minimal", "max"], "reasoning_effort_rounding": "down"}, "low"),
     ],
 )
-def test_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(model_info, expected_effort):
+def test_clear_thinking_rounds_the_derived_effort_to_the_deployment_levels(
+    model_info: dict[str, object], expected_effort: str
+) -> None:
     assert _clear_thinking_effort(model_info) == expected_effort
 
 
-def test_clear_thinking_ignores_levels_another_deployment_copied_onto_the_map(monkeypatch):
+def test_clear_thinking_ignores_levels_another_deployment_copied_onto_the_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     catalog_effort: Final = _clear_thinking_effort(None)
     monkeypatch.setitem(
         litellm.model_cost,
