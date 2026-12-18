@@ -42,7 +42,7 @@ class HTTPClient:
         data: Mapping[str, object] | list | bytes | None = None,
         json: object = None,
         headers: dict[str, str] | None = None,
-        timeout: float | tuple[float, float] | None | _Timeout = _Timeout.CLIENT_DEFAULT,
+        timeout: float | tuple[float | None, float | None] | None | _Timeout = _Timeout.CLIENT_DEFAULT,
         **kwargs: Unpack[_RequestOptions],
     ) -> object:
         """Make an HTTP request to the LiteLLM proxy server.
