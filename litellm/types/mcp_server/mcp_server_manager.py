@@ -210,6 +210,7 @@ class MCPServer(LiteLLMBaseModel):
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
     config_disabled_override: bool | None = Field(default=None, exclude=True)
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
