@@ -1765,7 +1765,20 @@ describe("EditAutoRouterModal Emissary", () => {
     renderModal({ modelData: EMISSARY_MODEL, onSuccess, onCancel });
 
     expect(await screen.findByRole("heading", { name: "Edit Emissary router" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Emissary key")).toHaveAttribute("placeholder", "Stored. Leave blank to keep it.");
+    expect(screen.getByLabelText("Emissary key")).toHaveAttribute(
+      "placeholder",
+      "Leave blank to keep the current key.",
+    );
+    expect(
+      screen.getByText(
+        "The current key is the one saved with this router, or the proxy’s EMISSARY_API_KEY if none is saved.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Stored/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Leave blank to use the proxy’s EMISSARY_API_KEY. A custom API base needs its own key."),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Stored/)).not.toBeInTheDocument();
     expect(screen.getByLabelText("Emissary key")).toHaveAttribute("autocomplete", "new-password");
     expect(await screen.findByRole("combobox", { name: "Model group for claude-sonnet-5.5" })).toHaveTextContent(
       "sonnet-prod",

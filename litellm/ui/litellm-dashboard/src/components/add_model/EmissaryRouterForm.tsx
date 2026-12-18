@@ -94,12 +94,12 @@ function ConnectionFields({ mode, value, onChange }: ConnectionFieldsProps) {
           type="password"
           autoComplete="new-password"
           value={value.apiKey}
-          placeholder={mode === "edit" ? t("addModel.emissaryRouterForm.storedApiKey") : undefined}
+          placeholder={mode === "edit" ? t("addModel.emissaryRouterForm.keepApiKey") : undefined}
           onChange={(event) => onChange({ ...value, apiKey: event.target.value })}
         />
-        {mode === "add" && (
-          <p className="text-xs text-muted-foreground">{t("addModel.emissaryRouterForm.apiKeyHint")}</p>
-        )}
+        <p className="text-xs text-muted-foreground">
+          {t(mode === "edit" ? "addModel.emissaryRouterForm.apiKeyEditHint" : "addModel.emissaryRouterForm.apiKeyHint")}
+        </p>
       </div>
       <div className="min-w-0 space-y-2">
         <label htmlFor={`${id}-base`} className="text-sm font-medium">

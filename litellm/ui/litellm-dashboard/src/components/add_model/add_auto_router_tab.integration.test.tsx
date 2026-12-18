@@ -275,6 +275,21 @@ describe("AddAutoRouterTab", () => {
     expect(vi.mocked(handleAddSwitchyardSubmit).mock.calls[0][0].toolSemanticsError).toBeNull();
   });
 
+  it("shows the add-mode Emissary key hint with no placeholder and no edit hint", () => {
+    renderWithProviders(<Harness />);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Emissary", exact: true }));
+    expect(screen.getByLabelText("Emissary key")).not.toHaveAttribute("placeholder");
+    expect(
+      screen.getByText("Leave blank to use the proxy’s EMISSARY_API_KEY. A custom API base needs its own key."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "The current key is the one saved with this router, or the proxy’s EMISSARY_API_KEY if none is saved.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("creates an Emissary router from the loaded router models through the same form", async () => {
     mockFetchAvailableModels.mockResolvedValue(
       ["claude-opus", "sonnet-prod", "claude-haiku", "auto_router/other"].map((model_group) => ({
