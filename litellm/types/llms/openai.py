@@ -2454,6 +2454,8 @@ class OpenAIRealtimeInputAudioBufferSpeechEvent(TypedDict):
     type: ReadOnly[Literal["input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"]]
     event_id: ReadOnly[str]
     item_id: ReadOnly[str]
+    audio_start_ms: NotRequired[ReadOnly[int]]
+    audio_end_ms: NotRequired[ReadOnly[int]]
 
 
 class OpenAIRealtimeInputAudioBufferCommitted(TypedDict):

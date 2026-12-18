@@ -144,6 +144,10 @@ class BaseRealtimeConfig(ABC):
     def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
         return client_event.get("type") == "response.create"
 
+    def client_acknowledgements(self, client_message: str) -> Sequence[Mapping[str, object]]:
+        """Server events OpenAI sends for a client event the provider never answers, sent once it is forwarded."""
+        return ()
+
     def cancel_response_locally(
         self,
         realtime_response_transform_input: RealtimeResponseTransformInput,

@@ -3,6 +3,7 @@ This file contains the transformation logic for the Gemini realtime API.
 """
 
 import json
+import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from itertools import chain
@@ -16,7 +17,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
@@ -44,6 +45,7 @@ from litellm.types.llms.openai import (
     OpenAIRealtimeEvents,
     OpenAIRealtimeEventTypes,
     OpenAIRealtimeFunctionCallArgumentsDone,
+    OpenAIRealtimeInputAudioBufferSpeechEvent,
     OpenAIRealtimeOutputItemDone,
     OpenAIRealtimeOutputVideoDelta,
     OpenAIRealtimeResponseAudioDone,
@@ -224,6 +226,15 @@ def _declared_input_audio_sample_rate(session: Mapping[str, object]) -> int | No
             return None
 
 
+_PROTOBUF_DURATION_SECONDS: Final = re.compile(r"(\d+(?:\.\d+)?)s")
+
+
+def _audio_offset_ms(voice_activity: Mapping[str, object]) -> int:
+    offset: Final = voice_activity.get("audioOffset")
+    seconds: Final = _PROTOBUF_DURATION_SECONDS.fullmatch(offset) if isinstance(offset, str) else None
+    return 0 if seconds is None else round(float(seconds[1]) * 1000)
+
+
 def _base64_decoded_byte_count(data: str) -> int:
     padding: Final = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
     return max(len(data) * 3 // 4 - padding, 0)
@@ -296,6 +307,7 @@ def _system_instruction_text(system_instruction: HttpxContentType | None) -> str
 
 class GeminiRealtimeConfig(BaseRealtimeConfig):
     _TOOL_CALL_ID_TO_NAME_MAX = 256  # LRU cap for call_id→name mapping
+    _HEARD_TRANSCRIPT_ITEM_IDS_MAX: Final = 256
 
     def __init__(self, drop_params: bool = False) -> None:
         super().__init__()
@@ -320,6 +332,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._input_audio_sample_rate_hz: int = DEFAULT_INPUT_AUDIO_SAMPLE_RATE_HZ
         self._input_audio_sample_rate_fixed: bool = False
         self._manual_activity_open: bool = False
+        self._heard_transcript_item_ids: tuple[str, ...] = ()
+        self._caller_speech_item_id: str | None = None
 
     def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
         return "setup" in msg_obj
@@ -993,7 +1007,67 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         if item_type == "function_call_output":
             return self._handle_function_call_output(item)
+        if item.get("id") in self._heard_transcript_item_ids:
+            verbose_logger.debug("Gemini Realtime: Not resending a transcript of audio Gemini already heard")
+            return []
         return self._handle_user_text_content(item)
+
+    def client_acknowledgements(self, client_message: str) -> Sequence[Mapping[str, object]]:
+        event: Final = loads_json_object(client_message) or {}
+        match event.get("type"):
+            case "conversation.item.create":
+                item: Final = as_str_mapping(event.get("item"))
+                if item is None:
+                    return ()
+                return (
+                    {
+                        "type": "conversation.item.added",
+                        "event_id": new_event_id(),
+                        "previous_item_id": event.get("previous_item_id"),
+                        "item": {
+                            "object": "realtime.item",
+                            "status": "completed",
+                            **item,
+                            "id": item.get("id") or f"item_{uuid.uuid4()}",
+                        },
+                    },
+                )
+            case "conversation.item.delete":
+                item_id: Final = event.get("item_id")
+                if not isinstance(item_id, str):
+                    return ()
+                return ({"type": "conversation.item.deleted", "event_id": new_event_id(), "item_id": item_id},)
+            case _:
+                return ()
+
+    def _caller_speech_events(
+        self, frame: Mapping[str, object], session_configuration_request: str | None
+    ) -> tuple[OpenAIRealtimeEvents, ...]:
+        voice_activity: Final = as_str_mapping(frame.get("voiceActivity"))
+        if voice_activity is None or self._manual_turn_detection_enabled(session_configuration_request):
+            return ()
+        match voice_activity.get("type"), self._caller_speech_item_id:
+            case "ACTIVITY_START", _:
+                speech_item_id: Final = f"item_{uuid.uuid4()}"
+                self._caller_speech_item_id = speech_item_id
+                started: Final[OpenAIRealtimeInputAudioBufferSpeechEvent] = {
+                    "type": "input_audio_buffer.speech_started",
+                    "event_id": new_event_id(),
+                    "item_id": speech_item_id,
+                    "audio_start_ms": _audio_offset_ms(voice_activity),
+                }
+                return (started,)
+            case "ACTIVITY_END", str(open_speech_item_id):
+                self._caller_speech_item_id = None
+                stopped: Final[OpenAIRealtimeInputAudioBufferSpeechEvent] = {
+                    "type": "input_audio_buffer.speech_stopped",
+                    "event_id": new_event_id(),
+                    "item_id": open_speech_item_id,
+                    "audio_end_ms": _audio_offset_ms(voice_activity),
+                }
+                return (stopped,)
+            case _:
+                return ()
 
     def _handle_function_call_output(self, item: dict) -> list[str]:
         """Transform function_call_output to Gemini toolResponse format."""
@@ -2007,7 +2081,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
-        returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
+        returned_message: Final[list[OpenAIRealtimeEvents]] = [
+            *self._caller_speech_events(server_frame, session_configuration_request),
+            *(() if held_response_done is None else (held_response_done,)),
+        ]
 
         if current_response_id is None and self._ends_turn_without_answer(
             as_str_mapping(server_frame.get("serverContent")) or {}
@@ -2030,6 +2107,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 transcription_usage: Final = self._consume_input_transcription_usage(
                     model, server_frame.get("usageMetadata")
                 )
+                transcript_item_id: Final = self._caller_speech_item_id or f"item_{uuid.uuid4()}"
+                self._heard_transcript_item_ids = (
+                    *self._heard_transcript_item_ids[1 - self._HEARD_TRANSCRIPT_ITEM_IDS_MAX :],
+                    transcript_item_id,
+                )
                 returned_message.append(
                     cast(
                         OpenAIRealtimeEvents,
@@ -2037,7 +2119,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             "type": "conversation.item.input_audio_transcription.completed",
                             "event_id": new_event_id(),
                             "transcript": input_tx["text"],
-                            "item_id": f"item_{uuid.uuid4()}",
+                            "item_id": transcript_item_id,
                             "content_index": 0,
                             **({} if transcription_usage is None else {"usage": transcription_usage}),
                         },

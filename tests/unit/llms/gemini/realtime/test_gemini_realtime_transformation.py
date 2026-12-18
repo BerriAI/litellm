@@ -3644,3 +3644,165 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def _without_event_id(events: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    return [{key: value for key, value in event.items() if key != "event_id"} for event in events]
+
+
+@pytest.mark.parametrize(
+    ("client_event", "acknowledgements"),
+    [
+        (
+            {
+                "type": "conversation.item.create",
+                "previous_item_id": "item_call",
+                "item": {"id": "item_output", "type": "function_call_output", "call_id": "call_1", "output": "{}"},
+            },
+            [
+                {
+                    "type": "conversation.item.added",
+                    "previous_item_id": "item_call",
+                    "item": {
+                        "id": "item_output",
+                        "object": "realtime.item",
+                        "status": "completed",
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": "{}",
+                    },
+                }
+            ],
+        ),
+        (
+            {"type": "conversation.item.delete", "item_id": "item_output"},
+            [{"type": "conversation.item.deleted", "item_id": "item_output"}],
+        ),
+        ({"type": "input_audio_buffer.append", "audio": "AAAA"}, []),
+        ({"type": "response.create"}, []),
+    ],
+    ids=["item-create", "item-delete", "audio-append", "response-create"],
+)
+def test_gemini_acknowledges_the_conversation_item_events_openai_confirms(
+    client_event: Mapping[str, object], acknowledgements: list[dict[str, object]]
+) -> None:
+    sent: Final = GeminiRealtimeConfig().client_acknowledgements(json.dumps(client_event))
+
+    assert _without_event_id(sent) == acknowledgements
+
+
+def test_gemini_acknowledges_an_item_created_without_an_id_under_a_new_id() -> None:
+    item: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}
+
+    (added,) = GeminiRealtimeConfig().client_acknowledgements(
+        json.dumps({"type": "conversation.item.create", "item": item})
+    )
+
+    added_item: Final = cast(Mapping[str, object], added["item"])
+    assert {key: value for key, value in added_item.items() if key != "id"} == {
+        **item,
+        "object": "realtime.item",
+        "status": "completed",
+    }
+    assert str(added_item["id"]).startswith("item_")
+
+
+_CALLER_TRANSCRIPT: Final = {"serverContent": {"inputTranscription": {"text": "What is the weather in Berlin?"}}}
+
+
+def _user_text_item(item_id: str, text: str) -> str:
+    return json.dumps(
+        {
+            "type": "conversation.item.create",
+            "item": {"id": item_id, "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+    )
+
+
+def _sent_to_gemini(config: GeminiRealtimeConfig, client_event: str) -> list[object]:
+    setup: Final = _initial_audio_state()["session_configuration_request"]
+    return [json.loads(message) for message in config.transform_realtime_request(client_event, "gemini-2.5-flash-native-audio", setup)]
+
+
+def test_gemini_does_not_resend_a_caller_transcript_the_client_replays_as_a_user_item() -> None:
+    config: Final = GeminiRealtimeConfig()
+    ((transcribed,),) = _events_per_frame(config, [_CALLER_TRANSCRIPT])
+
+    replayed: Final = _sent_to_gemini(config, _user_text_item(transcribed["item_id"], "What is the weather in Berlin?"))
+    typed: Final = _sent_to_gemini(config, _user_text_item("item_typed", "And tomorrow?"))
+
+    assert replayed == []
+    assert typed == [
+        {"clientContent": {"turns": [{"role": "user", "parts": [{"text": "And tomorrow?"}]}], "turnComplete": True}}
+    ]
+
+
+def test_gemini_remembers_only_the_latest_caller_transcripts_it_named() -> None:
+    config: Final = GeminiRealtimeConfig()
+    remembered: Final = GeminiRealtimeConfig._HEARD_TRANSCRIPT_ITEM_IDS_MAX
+    transcribed: Final = _events_per_frame(config, [_CALLER_TRANSCRIPT] * (remembered + 1))
+
+    forgotten: Final = _sent_to_gemini(config, _user_text_item(transcribed[0][0]["item_id"], "Hello"))
+    oldest_remembered: Final = _sent_to_gemini(config, _user_text_item(transcribed[1][0]["item_id"], "Hello"))
+
+    assert [next(iter(cast(Mapping[str, object], message))) for message in forgotten] == ["clientContent"]
+    assert oldest_remembered == []
+
+
+def test_gemini_voice_activity_reports_each_caller_utterance_as_server_vad_speech_events() -> None:
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _SPEECH_STARTS,
+                _CALLER_TRANSCRIPT,
+                _SPEECH_ENDS,
+                _AUDIO_MODEL_TURN,
+                {"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "8.040s"}},
+                {"serverContent": {"interrupted": True}},
+                {"serverContent": {"turnComplete": True}},
+                {"serverContent": {"inputTranscription": {"text": "Stop."}}},
+                {"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "10s"}},
+            ],
+        )
+        for event in frame_events
+    ]
+
+    speech: Final = [event for event in events if event["type"].startswith("input_audio_buffer.speech_")]
+    question, barge_in = speech[0]["item_id"], speech[2]["item_id"]
+    assert _without_event_id(speech) == [
+        {"type": "input_audio_buffer.speech_started", "item_id": question, "audio_start_ms": 320},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": question, "audio_end_ms": 6760},
+        {"type": "input_audio_buffer.speech_started", "item_id": barge_in, "audio_start_ms": 8040},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": barge_in, "audio_end_ms": 10000},
+    ]
+    assert question != barge_in
+    assert [
+        event["item_id"] for event in events if event["type"] == "conversation.item.input_audio_transcription.completed"
+    ] == [question, barge_in]
+    barge_in_and_cancellation: Final = [
+        event["type"] if event["type"] != "response.done" else event["response"]["status"]
+        for event in events
+        if event["type"] in ("input_audio_buffer.speech_started", "response.done")
+    ]
+    assert barge_in_and_cancellation[1:] == ["input_audio_buffer.speech_started", "cancelled"]
+
+
+def test_gemini_voice_activity_is_not_reported_when_the_client_marks_its_own_turns() -> None:
+    events_per_frame: Final = _events_per_frame(
+        GeminiRealtimeConfig(), [_SPEECH_STARTS, _SPEECH_ENDS], _MANUAL_VAD_AUDIO_STATE
+    )
+
+    assert events_per_frame == ([], [])
+
+
+@pytest.mark.parametrize("voice_activity", [{"type": "ACTIVITY_START"}, {"type": "ACTIVITY_START", "audioOffset": 1.5}])
+def test_gemini_speech_started_keeps_the_required_audio_start_ms_without_a_readable_offset(
+    voice_activity: Mapping[str, object],
+) -> None:
+    ((started,),) = _events_per_frame(GeminiRealtimeConfig(), [{"voiceActivity": voice_activity}])
+
+    assert _without_event_id([started]) == [
+        {"type": "input_audio_buffer.speech_started", "item_id": started["item_id"], "audio_start_ms": 0}
+    ]

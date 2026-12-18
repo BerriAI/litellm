@@ -1133,6 +1133,8 @@ class RealTimeStreaming:
                     if is_content_message:
                         self._content_sent_after_setup = True
                     sent = True
+            for acknowledgement in self.provider_config.client_acknowledgements(authorized_message):
+                await self._send_event_to_client(acknowledgement, json.dumps(acknowledgement))
             if sent:
                 self._capture_translation_input_audio(authorized_message)
             return sent

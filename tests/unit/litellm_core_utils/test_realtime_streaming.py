@@ -3130,11 +3130,14 @@ def _gemini_default_mode_streaming(
     model: str = "gemini-live-2.5-flash-native-audio",
     drop_params: bool = False,
     defer_setup: bool = False,
+    beta_client: bool = False,
 ) -> tuple[RealTimeStreaming, MagicMock]:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
     from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
 
     client_ws = MagicMock()
+    if beta_client:
+        client_ws.scope = {"headers": [(b"openai-beta", b"realtime=v1")]}
     client_ws.receive_text = AsyncMock(side_effect=[*client_messages, ConnectionClosed(None, None)])
     client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
@@ -3161,6 +3164,42 @@ _TEXT_ITEM_CREATE = json.dumps(
 )
 
 _RESPONSE_CREATE = json.dumps({"type": "response.create"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("beta_client", "added_type"), [(False, "conversation.item.added"), (True, "conversation.item.created")]
+)
+async def test_gemini_acknowledges_each_conversation_item_the_client_creates_or_deletes(
+    monkeypatch, beta_client, added_type
+):
+    tool_output: Final = {"id": "item_output", "type": "function_call_output", "call_id": "call_1", "output": "{}"}
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            json.dumps({"type": "conversation.item.create", "previous_item_id": "item_call", "item": tool_output}),
+            json.dumps({"type": "conversation.item.delete", "item_id": "item_output"}),
+        ],
+        beta_client=beta_client,
+    )
+
+    await streaming.client_ack_messages()
+
+    events: Final = [
+        {key: value for key, value in event.items() if key != "event_id"} for event in _events_sent_to_client(streaming)
+    ]
+    assert events == [
+        {
+            "type": added_type,
+            "previous_item_id": "item_call",
+            "item": {**tool_output, "object": "realtime.item", "status": "completed"},
+        },
+        {"type": "conversation.item.deleted", "item_id": "item_output"},
+    ]
+    assert [next(iter(json.loads(call.args[0]))) for call in backend_ws.send.await_args_list] == [
+        "setup",
+        "toolResponse",
+    ]
 
 
 @pytest.mark.asyncio
@@ -3364,7 +3403,7 @@ async def test_default_mode_drops_a_late_session_update_quietly_under_drop_param
 
     await streaming.client_ack_messages()
 
-    assert _events_sent_to_client(streaming) == []
+    assert [event["type"] for event in _events_sent_to_client(streaming)] == ["conversation.item.added"]
     assert backend_ws.send.await_count == 2
 
 
@@ -3383,7 +3422,10 @@ async def test_default_mode_rejects_an_output_modality_the_model_cannot_produce(
     await streaming.client_ack_messages()
 
     events: Final = _events_sent_to_client(streaming)
-    assert [(event["type"], event["error"]["code"]) for event in events] == [("error", "invalid_value")]
+    assert [(event["type"], event.get("error", {}).get("code")) for event in events] == [
+        ("error", "invalid_value"),
+        ("conversation.item.added", None),
+    ]
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert "systemInstruction" not in setup
 
@@ -3406,7 +3448,10 @@ async def test_default_mode_applies_the_update_with_audio_output_on_an_audio_onl
 
     await streaming.client_ack_messages()
 
-    assert [event["type"] for event in _events_sent_to_client(streaming)] == ["session.updated"]
+    assert [event["type"] for event in _events_sent_to_client(streaming)] == [
+        "session.updated",
+        "conversation.item.added",
+    ]
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
     assert setup["systemInstruction"]["parts"][0]["text"] == "Be brief."
@@ -3598,6 +3643,7 @@ async def test_default_mode_refuses_held_session_updates_past_the_size_cap(monke
     assert [(event["type"], event.get("error", {}).get("event_id")) for event in events] == [
         ("session.updated", None),
         ("error", "evt_b"),
+        ("conversation.item.added", None),
     ]
     assert events[1]["error"]["code"] == "session_update_too_large"
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
@@ -3622,7 +3668,11 @@ async def test_a_session_update_between_the_first_items_and_response_create_join
     assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
     assert frames[0]["setup"]["generationConfig"]["responseModalities"] == ["TEXT"]
     assert frames[0]["setup"]["systemInstruction"]["parts"][0]["text"] == "Be brief."
-    assert [event["type"] for event in _events_sent_to_client(streaming)] == ["session.updated", "session.updated"]
+    assert [event["type"] for event in _events_sent_to_client(streaming)] == [
+        "session.updated",
+        "session.updated",
+        "conversation.item.added",
+    ]
 
 
 @pytest.mark.asyncio
@@ -3701,8 +3751,8 @@ async def test_default_mode_acknowledges_an_unchanged_session_update_after_conte
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
     assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
     events: Final = _events_sent_to_client(streaming)
-    assert [event["type"] for event in events] == ["session.updated", "session.updated"]
-    assert events[0]["session"] == events[1]["session"]
+    assert [event["type"] for event in events] == ["session.updated", "conversation.item.added", "session.updated"]
+    assert events[0]["session"] == events[2]["session"]
 
 
 @pytest.mark.asyncio
