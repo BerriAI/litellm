@@ -66,6 +66,45 @@ class TestAgentMessage:
         assert out == [USER]
         assert types == ("agent_message",)
 
+    def test_image_block_is_preserved_as_image_url(self):
+        item = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Look at this:"},
+                {"type": "input_image", "image_url": "https://example.com/img.png"},
+            ],
+        }
+        out, types = normalize([item, USER])
+        assert types == ("agent_message",)
+        assert out[0] == {
+            "type": "message",
+            "role": "assistant",
+            "content": (
+                {"type": "output_text", "text": "Look at this:"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
+            ),
+        }
+
+    def test_image_only_message_is_preserved(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "image_url": "data:image/png;base64,abc"}],
+        }
+        out, types = normalize([item, USER])
+        assert types == ("agent_message",)
+        assert out[0]["content"] == (
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+        )
+
+    def test_input_image_block_with_no_url_is_dropped(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "image_url": ""}],
+        }
+        out, types = normalize([item, USER])
+        assert out == [USER]
+        assert types == ("agent_message",)
+
 
 class TestContextCompaction:
     def test_becomes_compaction(self):

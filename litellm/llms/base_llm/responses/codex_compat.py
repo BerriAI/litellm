@@ -42,10 +42,19 @@ class _RewrittenOutputTextBlock(TypedDict):
     text: ReadOnly[str]
 
 
+class _RewrittenImageUrlDetail(TypedDict):
+    url: ReadOnly[str]
+
+
+class _RewrittenImageUrlBlock(TypedDict):
+    type: ReadOnly[str]
+    image_url: ReadOnly[_RewrittenImageUrlDetail]
+
+
 class _RewrittenAssistantMessageItem(TypedDict):
     type: ReadOnly[str]
     role: ReadOnly[str]
-    content: ReadOnly[tuple[_RewrittenOutputTextBlock, ...]]
+    content: ReadOnly[tuple[object, ...]]
 
 
 class _RewrittenCompactionItem(TypedDict):
@@ -64,17 +73,6 @@ def _json_object(value: object) -> "Mapping[str, object] | None":
     return value if isinstance(value, dict) else None
 
 
-def _agent_message_text(item: "Mapping[str, object]") -> str:
-    content: Final = as_object_list(item.get("content"))
-    if content is None:
-        return ""
-    return "".join(
-        str(block.get("text") or block.get("encrypted_content") or "")
-        for block in map(_json_object, content)
-        if block is not None
-    )
-
-
 def _is_encrypted_block(block: object) -> bool:
     mapping: Final = as_str_mapping(block)
     return mapping is not None and bool(mapping.get("encrypted_content"))
@@ -84,14 +82,49 @@ def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
     return any(_is_encrypted_block(block) for block in as_object_list(item.get("content")) or ())
 
 
-def _normalize_agent_message_item(item: "Mapping[str, object]") -> "_RewrittenAssistantMessageItem | None":
-    text: Final = _agent_message_text(item)
+def _rewrite_agent_message_block(
+    block: "Mapping[str, object]",
+) -> "_RewrittenOutputTextBlock | _RewrittenImageUrlBlock | None":
+    block_type: Final = block.get("type")
+    if block_type == "input_image":
+        image_url: Final = block.get("image_url")
+        if isinstance(image_url, str) and image_url:
+            rewritten_image: Final[_RewrittenImageUrlBlock] = {
+                "type": "image_url",
+                "image_url": {"url": image_url},
+            }
+            return rewritten_image
+        return None
+    text: Final = str(block.get("text") or block.get("encrypted_content") or "")
     if not text:
+        return None
+    rewritten_text: Final[_RewrittenOutputTextBlock] = {"type": "output_text", "text": text}
+    return rewritten_text
+
+
+def _agent_message_content_blocks(
+    item: "Mapping[str, object]",
+) -> "tuple[_RewrittenOutputTextBlock | _RewrittenImageUrlBlock, ...]":
+    content: Final = as_object_list(item.get("content"))
+    if content is None:
+        return ()
+    return tuple(
+        rewritten
+        for block in map(_json_object, content)
+        if block is not None
+        for rewritten in (_rewrite_agent_message_block(block),)
+        if rewritten is not None
+    )
+
+
+def _normalize_agent_message_item(item: "Mapping[str, object]") -> "_RewrittenAssistantMessageItem | None":
+    blocks: Final = _agent_message_content_blocks(item)
+    if not blocks:
         return None
     rewritten: Final[_RewrittenAssistantMessageItem] = {
         "type": "message",
         "role": "assistant",
-        "content": ({"type": "output_text", "text": text},),
+        "content": blocks,
     }
     return rewritten
 
