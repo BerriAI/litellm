@@ -17,7 +17,6 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
@@ -9757,6 +9756,7 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
 
 @patch("litellm.proxy.proxy_server.master_key", None)
 @patch("litellm.proxy.proxy_server.general_settings", {})
+@pytest.mark.usefixtures("spend_log_writer")
 def test_a_list_agent_id_beside_a_string_metadata_agent_id_is_written_as_null() -> None:
     kwargs: Final = {**_kwargs_carrying_field("metadata", "agent_id", "a1"), "agent_id": _LIST_OF_DICTS}
 
