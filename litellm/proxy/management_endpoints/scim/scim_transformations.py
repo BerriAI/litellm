@@ -70,7 +70,7 @@ class ScimTransformations:
         return SCIMUser(
             schemas=schemas,
             id=user.user_id,
-            userName=ScimTransformations._get_scim_user_name(user),
+            userName=ScimTransformations.stored_scim_user_name(user) or ScimTransformations._get_scim_user_name(user),
             displayName=ScimTransformations._get_scim_user_name(user),
             name=SCIMUserName(
                 familyName=ScimTransformations._get_scim_family_name(user),
@@ -126,34 +126,41 @@ class ScimTransformations:
         return ScimTransformations.DEFAULT_SCIM_DISPLAY_NAME
 
     @staticmethod
+    def _stored_scim_metadata(user: LiteLLM_UserTable | NewUserResponse) -> LiteLLM_UserScimMetadata:
+        return (
+            ScimTransformations._parse_directory_metadata(
+                user, "scim_metadata", LiteLLM_UserScimMetadata.model_validate
+            )
+            or LiteLLM_UserScimMetadata()
+        )
+
+    @staticmethod
+    def stored_scim_user_name(user: LiteLLM_UserTable | NewUserResponse) -> str | None:
+        """The userName the SCIM client last sent, while a `userName eq` filter still resolves it to this user."""
+        stored: Final = ScimTransformations._stored_scim_metadata(user).userName
+        return stored if stored in (user.user_id, user.user_email) else None
+
+    @staticmethod
     def _get_scim_family_name(user: LiteLLM_UserTable | NewUserResponse) -> str:
         """
         SCIM requires a family name with length > 0
         """
-        metadata: Final = user.metadata or {}
-        if "scim_metadata" in metadata:
-            scim_metadata: Final[LiteLLM_UserScimMetadata] = LiteLLM_UserScimMetadata(**metadata["scim_metadata"])
-            if scim_metadata.familyName and len(scim_metadata.familyName) > 0:
-                return scim_metadata.familyName
-
-        if user.user_alias and len(user.user_alias) > 0:
-            return user.user_alias
-        return ScimTransformations.DEFAULT_SCIM_FAMILY_NAME
+        return (
+            ScimTransformations._stored_scim_metadata(user).familyName
+            or user.user_alias
+            or ScimTransformations.DEFAULT_SCIM_FAMILY_NAME
+        )
 
     @staticmethod
     def _get_scim_given_name(user: LiteLLM_UserTable | NewUserResponse) -> str:
         """
         SCIM requires a given name with length > 0
         """
-        metadata: Final = user.metadata or {}
-        if "scim_metadata" in metadata:
-            scim_metadata: Final[LiteLLM_UserScimMetadata] = LiteLLM_UserScimMetadata(**metadata["scim_metadata"])
-            if scim_metadata.givenName and len(scim_metadata.givenName) > 0:
-                return scim_metadata.givenName
-
-        if user.user_alias and len(user.user_alias) > 0:
-            return user.user_alias or ScimTransformations.DEFAULT_SCIM_NAME
-        return ScimTransformations.DEFAULT_SCIM_NAME
+        return (
+            ScimTransformations._stored_scim_metadata(user).givenName
+            or user.user_alias
+            or ScimTransformations.DEFAULT_SCIM_NAME
+        )
 
     @staticmethod
     async def transform_litellm_team_to_scim_group(
