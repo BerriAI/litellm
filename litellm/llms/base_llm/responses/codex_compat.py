@@ -42,13 +42,11 @@ class _RewrittenOutputTextBlock(TypedDict):
     text: ReadOnly[str]
 
 
-class _RewrittenImageUrlDetail(TypedDict):
-    url: ReadOnly[str]
-
-
-class _RewrittenImageUrlBlock(TypedDict):
+class _RewrittenInputImageBlock(TypedDict, total=False):
     type: ReadOnly[str]
-    image_url: ReadOnly[_RewrittenImageUrlDetail]
+    image_url: ReadOnly[str]
+    file_id: ReadOnly[str]
+    detail: ReadOnly[str]
 
 
 class _RewrittenAssistantMessageItem(TypedDict):
@@ -84,17 +82,21 @@ def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
 
 def _rewrite_agent_message_block(
     block: "Mapping[str, object]",
-) -> "_RewrittenOutputTextBlock | _RewrittenImageUrlBlock | None":
+) -> "_RewrittenOutputTextBlock | _RewrittenInputImageBlock | None":
     block_type: Final = block.get("type")
     if block_type == "input_image":
         image_url: Final = block.get("image_url")
-        if isinstance(image_url, str) and image_url:
-            rewritten_image: Final[_RewrittenImageUrlBlock] = {
-                "type": "image_url",
-                "image_url": {"url": image_url},
-            }
-            return rewritten_image
-        return None
+        file_id: Final = block.get("file_id")
+        if not (isinstance(image_url, str) and image_url) and not (isinstance(file_id, str) and file_id):
+            return None
+        detail: Final = block.get("detail")
+        rewritten_image: Final[_RewrittenInputImageBlock] = {
+            "type": "input_image",
+            **({"image_url": image_url} if isinstance(image_url, str) and image_url else {}),
+            **({"file_id": file_id} if isinstance(file_id, str) and file_id else {}),
+            **({"detail": detail} if isinstance(detail, str) and detail else {}),
+        }
+        return rewritten_image
     text: Final = str(block.get("text") or block.get("encrypted_content") or "")
     if not text:
         return None
@@ -104,7 +106,7 @@ def _rewrite_agent_message_block(
 
 def _agent_message_content_blocks(
     item: "Mapping[str, object]",
-) -> "tuple[_RewrittenOutputTextBlock | _RewrittenImageUrlBlock, ...]":
+) -> "tuple[_RewrittenOutputTextBlock | _RewrittenInputImageBlock, ...]":
     content: Final = as_object_list(item.get("content"))
     if content is None:
         return ()

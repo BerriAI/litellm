@@ -524,3 +524,45 @@ class TestConvertAgentMessages:
             headers={},
         )
         assert result["input"] == "tell me something"
+
+    def test_image_in_agent_message_reaches_vllm_as_input_image_block(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Look at this:"},
+                {"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"},
+            ],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        content: Final = sent_input[0]["content"]
+        assert isinstance(content, tuple)
+        assert content[0] == {"type": "output_text", "text": "Look at this:"}
+        assert content[1] == {"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"}
+
+    def test_file_id_image_in_agent_message_reaches_vllm(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "file_id": "file-abc123"}],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert sent_input[0]["content"] == ({"type": "input_image", "file_id": "file-abc123"},)
