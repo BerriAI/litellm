@@ -189,6 +189,7 @@ from litellm.llms.bedrock.common_utils import (
     deployment_model_info,
     for_bedrock_json_tool_retry,
     is_bedrock_service_tier_rejection,
+    requests_native_output,
     without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
@@ -2488,7 +2489,6 @@ def _complete_bedrock_mantle(
     optional_params: Final = ctx.optional_params
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
 
     api_base = api_base or litellm.api_base or get_secret("BEDROCK_MANTLE_API_BASE")
     api_key = api_key or litellm.api_key or get_secret("BEDROCK_MANTLE_API_KEY")
@@ -2497,23 +2497,35 @@ def _complete_bedrock_mantle(
     for k, v in _provider_config_items(config):
         if k not in optional_params:
             optional_params[k] = v
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
+
+    def mantle_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        return base_llm_http_handler.completion(
+            model=model,
+            stream=stream,
+            messages=messages,
+            acompletion=acompletion,
+            api_base=api_base,
+            model_response=model_response,
+            optional_params=optional_params if fallback is None else {**config, **fallback.optional_params},
+            litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
+            shared_session=shared_session,
+            custom_llm_provider=custom_llm_provider,
+            timeout=_native_output_attempt_timeout(ctx, fallback),
+            headers=headers,
+            encoding=_get_encoding(),
+            api_key=api_key,
+            logging_obj=logging,
+            client=client,
+        )
+
+    mantle_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
+    return call_with_native_output_fallback(
+        mantle_attempt,
+        partial(_native_output_fallback, ctx, mantle_params, dict(litellm_params))
+        if requests_native_output(mantle_params)
+        else None,
+        model,
         logging_obj=logging,
-        client=client,
     )
 
 
