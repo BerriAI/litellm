@@ -7,11 +7,16 @@ import pytest_asyncio
 
 
 import datetime
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+
+import httpx
+import respx
 
 import litellm
 from litellm._internal_context import in_post_response_phase
 from litellm.caching.caching import Cache, LiteLLMCacheType
-from litellm.caching.caching_handler import LLMCachingHandler
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -490,3 +495,131 @@ def test_cache_writer_forwards_has_buffered_provider_output(request_kwargs):
     assert held_back.has_buffered_provider_output is True
     replayable = AnthropicMessagesStreamCacheWriter(stream=_byte_stream(STREAM_EVENTS), caching_handler=caching_handler)
     assert replayable.has_buffered_provider_output is False
+
+
+_OPENAI_MODEL: Final = {"model": "openai/gpt-5.4-mini", "api_key": "fake-key"}
+_SELF_HOSTED_MODEL: Final = {
+    "model": "hosted_vllm/my-model",
+    "api_base": "https://vllm.example.test/v1",
+    "api_key": "fake-key",
+}
+_RESPONSES_URL: Final = r"https://api\.openai\.com/v1/responses"
+_VLLM_CHAT_URL: Final = r"https://vllm\.example\.test/v1/chat/completions"
+_RESPONSES_BODY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.4-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ALPHA", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+_CHAT_BODY: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "my-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ALPHA"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_BRIDGED_MODELS: Final = [
+    pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses-bridge"),
+    pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat-bridge"),
+]
+
+
+@pytest.fixture
+def caller_cache_key() -> str:
+    return f"caller-chosen-key-{uuid.uuid4().hex}"
+
+
+async def _await_cache_writes() -> None:
+    await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
+
+
+async def _bridged_messages_call(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
+    response: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+    await _await_cache_writes()
+    return response
+
+
+@pytest.mark.usefixtures("router_redis")
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cached: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], cached["type"]) == ("message", "message")
+    assert cached["content"] == fresh["content"]
+
+
+async def _cache_a_responses_api_entry(cache_key: str) -> None:
+    await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
+
+
+async def _cache_a_chat_completion_entry(cache_key: str) -> None:
+    await litellm.acompletion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+@pytest.mark.parametrize(
+    "cache_other_endpoints_entry, model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_cache_a_responses_api_entry, _OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses"),
+        pytest.param(_cache_a_chat_completion_entry, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_another_endpoints_entry_under_the_caller_cache_key_is_a_messages_cache_miss(
+    local_cache,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    cache_other_endpoints_entry: Callable[[str], Awaitable[None]],
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    await cache_other_endpoints_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    response: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert response["type"] == "message"
+    assert response["content"][0]["text"] == "ALPHA"
+    assert upstream.call_count == 2

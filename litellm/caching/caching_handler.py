@@ -283,6 +283,13 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+def _is_other_endpoints_entry(call_type: str, cached_result: object) -> bool:
+    if call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+        return False
+    cached: Final = as_str_mapping(cached_result)
+    return cached is not None and CACHED_STREAM_EVENTS_KEY not in cached and cached.get("type") != "message"
+
+
 def _text_choice_carries_output(choice: TextChoices) -> bool:
     text: Final[object] = choice.text
     return text != ""
@@ -1275,10 +1282,14 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
+        if _is_other_endpoints_entry(call_type, cached_result):
+            verbose_logger.debug("LiteLLM Cache: cached entry belongs to another endpoint, treating it as a miss")
+            self._forget_worker_copy()
+            return None
         return cached_result
 
     def _forget_worker_copy(self) -> None:
-        """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis,
+        """Drop this worker's memory copy of a stored response it cannot serve, so the next read reaches Redis,
         where the refill lands: the text completion and messages writers skip the memory tier."""
         if self.dual_cache is None or self.preset_cache_key is None:
             return
