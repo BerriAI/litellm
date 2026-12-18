@@ -5786,6 +5786,28 @@ def test_advisor_tool_map_tool_helper():
     assert mcp_server is None
 
 
+def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(monkeypatch):
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}}
+            ]
+        ),
+    )
+
+    returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
+        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}  # type: ignore
+    )
+
+    assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}
+    assert mcp_server is None
+
+
 def test_advisor_tool_map_tool_helper_with_optional_fields():
     """advisor_20260301 tool with max_uses and caching should be mapped correctly."""
     config = AnthropicConfig()
