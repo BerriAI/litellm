@@ -7183,9 +7183,16 @@ def deployment_settings_read_by_chat_handler(provider_config: BaseConfig | None)
     return frozenset({"workspace_id"}) if reads_workspace_id else frozenset()
 
 
+DEPLOYMENT_SETTINGS_A_NEXT_LITELLM_PROXY_READS: Final = frozenset(
+    ("allow_legacy_cloud_file_ids", "azure_ad_token", "watsonx_region_name", "workspace_id")
+)
+
+
 def deployment_settings_kept_out(
     custom_llm_provider: str, passed_through: frozenset[str] = frozenset()
 ) -> frozenset[str]:
+    if custom_llm_provider == "litellm_proxy":
+        return DEPLOYMENT_SETTINGS - DEPLOYMENT_SETTINGS_A_NEXT_LITELLM_PROXY_READS - passed_through
     if forwards_every_param(custom_llm_provider):
         return frozenset()
     return DEPLOYMENT_SETTINGS - passed_through

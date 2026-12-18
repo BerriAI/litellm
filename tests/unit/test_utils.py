@@ -4018,19 +4018,38 @@ TEXT_COMPLETION_REPLY: Final = MappingProxyType(
 )
 
 
+CLOUDFLARE_AZURE_GATEWAY: Final = "https://gateway.ai.cloudflare.com/v1/account/gateway/azure-openai/resource"
+
+
 @pytest.mark.parametrize(
-    ("call", "request_fields", "path", "reply"),
+    ("call", "request_fields", "api_base", "url", "reply"),
     (
         (
             litellm.completion,
             {"model": "azure/some-chat-model", "messages": [{"role": "user", "content": "hi"}]},
-            "/openai/deployments/some-chat-model/chat/completions",
+            "https://vllm.internal",
+            "https://vllm.internal/openai/deployments/some-chat-model/chat/completions",
             CHAT_REPLY,
         ),
         (
             litellm.text_completion,
             {"model": "azure_text/some-text-model", "prompt": "hi"},
-            "/openai/deployments/some-text-model/completions",
+            "https://vllm.internal",
+            "https://vllm.internal/openai/deployments/some-text-model/completions",
+            TEXT_COMPLETION_REPLY,
+        ),
+        (
+            litellm.completion,
+            {"model": "azure/some-chat-model", "messages": [{"role": "user", "content": "hi"}]},
+            CLOUDFLARE_AZURE_GATEWAY,
+            f"{CLOUDFLARE_AZURE_GATEWAY}/some-chat-model/chat/completions",
+            CHAT_REPLY,
+        ),
+        (
+            litellm.text_completion,
+            {"model": "azure_text/some-text-model", "prompt": "hi"},
+            CLOUDFLARE_AZURE_GATEWAY,
+            f"{CLOUDFLARE_AZURE_GATEWAY}/some-text-model/completions",
             TEXT_COMPLETION_REPLY,
         ),
     ),
@@ -4038,7 +4057,8 @@ TEXT_COMPLETION_REPLY: Final = MappingProxyType(
 def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_in_the_body(
     call: Callable[..., object],
     request_fields: Mapping[str, object],
-    path: str,
+    api_base: str,
+    url: str,
     reply: Mapping[str, object],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
@@ -4046,11 +4066,11 @@ def test_azure_signs_with_the_deployments_azure_ad_token_instead_of_sending_it_i
     for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AZURE_AD_TOKEN", "environment-entra-token")
-    upstream: Final = respx_mock.post(f"https://vllm.internal{path}").respond(200, json=dict(reply))
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
 
     call(
         **request_fields,
-        api_base="https://vllm.internal",
+        api_base=api_base,
         api_version="2024-10-21",
         azure_ad_token="deployment-entra-token",
         valkey_password="deployment-valkey-password",
@@ -4114,6 +4134,32 @@ def test_allowed_openai_params_never_sends_a_deployment_secret_while_extra_body_
         "model": "some-chat-model",
         "messages": [{"role": "user", "content": "hi"}],
         "bucket_name": "caller-bucket",
+    }
+
+
+def test_litellm_proxy_forwards_only_the_deployment_settings_a_litellm_proxy_reads(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://next-proxy.internal/chat/completions").respond(
+        200, json=dict(CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="litellm_proxy/some-chat-model",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://next-proxy.internal",
+        api_key="test-key",
+        **DEPLOYMENT_SETTING_VALUES,
+    )
+
+    assert set(json.loads(upstream.calls.last.request.content)) == {
+        "model",
+        "messages",
+        "vector_store_id",
+        "allow_legacy_cloud_file_ids",
+        "azure_ad_token",
+        "watsonx_region_name",
+        "workspace_id",
     }
 
 
