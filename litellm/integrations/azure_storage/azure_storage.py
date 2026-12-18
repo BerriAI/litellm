@@ -211,6 +211,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
             self._cold_storage_token_lock: Final = asyncio.Lock()
+            self._token_refresh: asyncio.Task[None] | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
@@ -474,9 +475,22 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     ####### Helper methods to managing Authentication to Azure Storage #######
     ##########################################################################
 
-    async def set_valid_azure_ad_token(self):
+    async def set_valid_azure_ad_token(self) -> None:
+        """Callers share the refresh in flight, and one that gives up leaves it running for the next caller instead
+        of tying up another worker thread on an identity that has not answered"""
+        await asyncio.shield(self._token_refresh_in_flight())
+
+    def _token_refresh_in_flight(self) -> asyncio.Task[None]:
+        running: Final = self._token_refresh
+        if running is not None and not running.done():
+            return running
+        started: Final = asyncio.create_task(self._refresh_azure_ad_token())
+        self._token_refresh = started
+        return started
+
+    async def _refresh_azure_ad_token(self) -> None:
         """
-        Wrapper to set self.azure_auth_token to a valid Azure AD token, refreshing if necessary
+        Sets self.azure_auth_token to a valid Azure AD token, refreshing if necessary
 
         Without a service principal configured, the credential chain provider is read every
         time; it caches internally and refreshes against the token's real expiry. The read runs

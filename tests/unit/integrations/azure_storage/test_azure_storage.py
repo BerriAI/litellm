@@ -304,8 +304,8 @@ async def test_empty_string_service_principal_vars_still_use_the_credential_chai
 
 @pytest.mark.asyncio
 async def test_storage_scoped_service_principal_yields_to_the_event_loop(mock_env_vars):
-    loop = asyncio.get_running_loop()
-    loop_was_free = threading.Event()
+    loop: Final = asyncio.get_running_loop()
+    loop_was_free: Final = threading.Event()
 
     def provider() -> str:
         loop.call_soon_threadsafe(loop_was_free.set)
@@ -1125,6 +1125,50 @@ async def test_cold_storage_read_of_a_missing_or_unreadable_file_is_empty_and_ne
         assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) is None
 
     assert "prompt-kept-out-of-postgres" not in repr(warning.call_args_list)
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_cold_storage_reads_that_give_up_on_a_silent_identity_wait_on_one_token_request(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    store: Final = _DataLakeOverRest()
+    store.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"] = b'{"response": {"id": "resp_YWJjZA=="}}'
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.1)
+    first_asked: Final = threading.Event()
+    identity_answers: Final = threading.Event()
+    counting: Final = threading.Lock()
+    asked_while_silent: Final[list[int]] = []
+
+    def silent_identity() -> str:
+        with counting:
+            if not identity_answers.is_set():
+                asked_while_silent.append(1)
+        first_asked.set()
+        identity_answers.wait(timeout=30)
+        return "late-token"
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: silent_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: silent_identity)
+
+    first_open: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+    await asyncio.to_thread(first_asked.wait, 30)
+    later_opens: Final = [
+        await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(4)
+    ]
+    with counting:
+        identity_answers.set()
+    await asyncio.wait_for(logger.set_valid_azure_ad_token(), timeout=5)
+    reopened: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+
+    assert (first_open, later_opens, len(asked_while_silent), reopened) == (
+        None,
+        [None] * 4,
+        1,
+        {"response": {"id": "resp_YWJjZA=="}},
+    )
 
 
 @pytest.mark.asyncio
