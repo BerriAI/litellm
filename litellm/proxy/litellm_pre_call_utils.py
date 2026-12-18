@@ -127,6 +127,7 @@ from litellm.proxy.common_utils.callback_config_validation import has_invalid_lo
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     get_metadata_variable_name_from_kwargs,
+    is_sensitive_callback_key,
     key_logging_entries,
     stored_logging_entries,
     strip_callback_config,
@@ -1592,7 +1593,12 @@ def _invalid_logging_callback_fields(error: PydanticValidationError, item: Mappi
 
 def _detached_logging_entry(entry: Mapping[str, object]) -> Mapping[str, object]:
     variables: Final = as_str_mapping(entry.get("callback_vars"))
-    return entry if variables is None else {**entry, "callback_vars": dict(variables)}
+    if variables is None:
+        return entry
+    set_variables: Final = {
+        name: value for name, value in variables.items() if value is not None or is_sensitive_callback_key(name)
+    }
+    return {**entry, "callback_vars": set_variables}
 
 
 def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCallback | None:
