@@ -1169,6 +1169,44 @@ def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int
         _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, depth=depth + 1)
 
 
+def _is_not_forbidden(subschema: JsonValue) -> bool:
+    return subschema is not False
+
+
+def _any_value_as_empty_schema(subschema: JsonValue) -> JsonValue:
+    return {} if subschema is True else subschema
+
+
+def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    properties: Final = schema.get("properties")
+    if isinstance(properties, dict):
+        forbidden: Final = {name for name, subschema in properties.items() if subschema is False}
+        required: Final = schema.get("required")
+        if forbidden and isinstance(required, list):
+            schema["required"] = [  # rebind-ok: the schema builders edit their own copy in place
+                name for name in required if not (isinstance(name, str) and name in forbidden)
+            ]
+        schema["properties"] = {  # rebind-ok: the schema builders edit their own copy in place
+            name: _any_value_as_empty_schema(subschema)
+            for name, subschema in properties.items()
+            if _is_not_forbidden(subschema)
+        }
+    if isinstance(schema.get("items"), bool):
+        schema["items"] = {}  # rebind-ok: the schema builders edit their own copy in place
+    for keyword in ("anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            allowed = [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
+            if allowed:
+                schema[keyword] = allowed  # rebind-ok: the schema builders edit their own copy in place
+            else:
+                del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _replace_boolean_subschemas(subschema, depth + 1)
+
+
 def build_vertex_schema(
     parameters: dict,
     add_property_ordering: bool = False,
@@ -1216,6 +1254,9 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
+    _replace_boolean_subschemas(
+        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+    )
     if pin_consts:
         _pin_scalar_consts(
             cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
