@@ -1,6 +1,7 @@
 import type { components } from "@/lib/http/schema";
 
 import type { AlertType, CallbackFormValues, SlackFormValues } from "./schema";
+import type { SlackWebhook } from "./types";
 
 type ConfigPayload = components["schemas"]["ConfigYAML"];
 
@@ -31,15 +32,72 @@ export const callbackToPayload = (formValues: CallbackFormValues, callbackName: 
 });
 
 type SlackPayload = {
-  general_settings: Pick<NonNullable<ConfigPayload["general_settings"]>, "alert_to_webhook_url" | "alert_types">;
+  general_settings: {
+    alerting?: string[];
+    alert_to_webhook_url?: Record<string, SlackWebhook>;
+    alert_types?: AlertType[];
+  };
+};
+
+export type SavedSlackAlerting = {
+  alertTypes: readonly AlertType[];
+  webhooks: Readonly<Record<string, SlackWebhook>>;
+  catchAllWebhook: string;
+  destinations: readonly string[];
+  destinationsSetInConfig: boolean;
+};
+
+export const webhookText = (webhook: unknown): string => {
+  if (typeof webhook === "string") {
+    return webhook;
+  }
+  return Array.isArray(webhook) ? webhook.filter((url: unknown) => typeof url === "string").join(",") : "";
+};
+
+const toWebhook = (text: string): SlackWebhook => {
+  const trimmed = text.replace(/[\s,]+$/, "");
+  const queryStart = trimmed.includes("?") ? trimmed.indexOf("?") : trimmed.length;
+  const parts = trimmed
+    .slice(0, queryStart)
+    .split(/,\s*(?=https?:\/\/|os\.environ\/)/)
+    .map((url) => url.trim());
+  const urls = [...parts.slice(0, -1), parts[parts.length - 1] + trimmed.slice(queryStart)];
+  return urls.length > 1 ? urls : urls[0];
+};
+
+const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  return leftSet.size === rightSet.size && left.every((alert) => rightSet.has(alert));
+};
+
+const changedWebhooks = (
+  webhookUrls: Omit<SlackFormValues, "activeAlerts">,
+  rows: readonly AlertType[],
+  { webhooks, catchAllWebhook }: SavedSlackAlerting,
+): Record<string, SlackWebhook> | undefined => {
+  const typed = (key: AlertType): string => {
+    const url = webhookUrls[key];
+    return typeof url === "string" && url !== catchAllWebhook ? url : "";
+  };
+  const changed = rows.filter((key) => typed(key) !== webhookText(webhooks[key]));
+  if (changed.length === 0) {
+    return undefined;
+  }
+  return { ...webhooks, ...Object.fromEntries(changed.map((key) => [key, toWebhook(typed(key))])) };
 };
 
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
-  alertTypes: AlertType[],
-): SlackPayload => ({
-  general_settings: {
-    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
-    alert_types: activeAlerts,
-  },
-});
+  rows: readonly AlertType[],
+  saved: SavedSlackAlerting,
+): SlackPayload => {
+  const webhooks = changedWebhooks(webhookUrls, rows, saved);
+  return {
+    general_settings: {
+      ...(saved.destinations.length === 0 && !saved.destinationsSetInConfig ? { alerting: ["slack"] } : {}),
+      ...(webhooks === undefined ? {} : { alert_to_webhook_url: webhooks }),
+      ...(sameAlertTypes(activeAlerts, saved.alertTypes) ? {} : { alert_types: activeAlerts }),
+    },
+  };
+};
