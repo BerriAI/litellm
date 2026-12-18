@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gc as _gc
+import sys as _sys
 import threading as _threading
+from types import ModuleType as _ModuleType
 from typing import Final as _Final
 
 _gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
@@ -246,6 +248,8 @@ token: Optional[str] = (
 )
 max_tokens: int = DEFAULT_MAX_TOKENS  # OpenAI Defaults
 drop_params = drop_params_env_flag(os.environ, verbose_logger)
+if TYPE_CHECKING:
+    best_effort: bool
 modify_params = env_flag(os.environ, "LITELLM_MODIFY_PARAMS", verbose_logger)
 bedrock_neutralize_orphaned_tool_blocks: bool = True
 use_chat_completions_url_for_anthropic_messages: bool = bool(
@@ -511,6 +515,7 @@ prometheus_end_user_metrics_ttl_seconds: Optional[float] = 3600.0
 prometheus_end_user_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 prometheus_metrics_max_series_per_metric: Optional[int] = None
 prometheus_metrics_ttl_seconds: Optional[float] = None
+prometheus_metrics_export_mode: Literal["prometheus", "otlp", "both"] = "prometheus"
 prometheus_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 disable_add_prefix_to_prompt: bool = False  # used by anthropic, to disable adding prefix to prompt
 disable_copilot_system_to_assistant: bool = False  # If false (default), converts all 'system' role messages to 'assistant' for GitHub Copilot compatibility. Set to true to disable this behavior.
@@ -2683,3 +2688,16 @@ mark_litellm_import_complete()
 
 if _gc_paused:
     _gc.set_threshold(*_gc_thresholds)
+
+
+class _LiteLLMModule(_ModuleType):
+    @property
+    def best_effort(self) -> bool:
+        return drop_params
+
+    @best_effort.setter
+    def best_effort(self, value: bool) -> None:
+        self.drop_params = value
+
+
+_sys.modules[__name__].__class__ = _LiteLLMModule

@@ -15,6 +15,7 @@ from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.types.utils import LlmProvidersSet, ModelInfo, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -64,7 +65,7 @@ def get_provider_for_cost_calc(
     if model is None:
         return None
     try:
-        _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
+        _, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
     except Exception as e:
         verbose_logger.debug(
             "litellm.cost.dispatch.py::_get_provider_for_cost_calc() - Error inferring custom_llm_provider - %s", e
@@ -626,8 +627,10 @@ def pricing_entry_for_cost_calc(
     router_model_id: str | None,
     region_name: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    invoked_model_id: str | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
     call: Final = logged_call(litellm_logging_obj)
+    invoked: Final = invoked_model_id or invoked_model_id_for_cost(None, call)
     deployment_entry: Final = deployment_model_info(call, custom_pricing, router_model_id)
     deployment_key: Final = router_model_id or model
     if deployment_entry is not None and deployment_key is not None:
@@ -640,11 +643,11 @@ def pricing_entry_for_cost_calc(
         custom_llm_provider=custom_llm_provider,
         router_model_id=router_model_id,
         region_name=region_name,
-        invoked_model_id=invoked_model_id_for_cost(None, call),
+        invoked_model_id=invoked,
     )
     bedrock_model_info: Final = bedrock_pricing_info(
         model or _get_response_model(completion_response),
-        invoked_model_id_for_cost(None, call),
+        invoked,
         get_provider_for_cost_calc(model, custom_llm_provider),
         custom_pricing is True or base_model_for_pricing(base_model) is not None,
     )

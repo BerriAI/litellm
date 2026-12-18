@@ -218,7 +218,7 @@ def _cost_request(
         subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
     )
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
-    caller_set_prices: Final = provider_cost_is_overridden or priced_base_model is not None
+    caller_set_prices: Final = provider_cost_is_overridden
     custom_priced_request_model: Final = model if custom_pricing is True else None
     base_model_provider: Final = (
         base_model_pricing_provider(
