@@ -282,7 +282,12 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     from litellm.proxy.common_request_processing import serialize_http_exception_detail
 
     detail: Final = _plain_error_detail(exc.detail)
-    message: Final = serialize_http_exception_detail(exc.detail if detail is None else detail)[0]
+    error: Final = None if detail is None else detail.get("error")
+    message: Final = (
+        error
+        if isinstance(error, str)
+        else serialize_http_exception_detail(exc.detail if detail is None else detail)[0]
+    )
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -307,9 +312,9 @@ def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None, message: str) -
         return {}
     top_level: Final = {key: value for key, value in detail.items() if key not in ("error", "message")}
     error: Final = detail.get("error")
-    if isinstance(error, str) and error != message:
-        return {**top_level, "error": error}
-    nested_error: Final = as_str_mapping(error) or {}
+    nested_error: Final = as_str_mapping(error)
+    if nested_error is None:
+        return top_level if error is None or error == message else {**top_level, "error": error}
     nested_fields: Final = {key: value for key, value in nested_error.items() if key != "message"}
     return {**top_level, "error": nested_fields} if nested_fields else top_level
 

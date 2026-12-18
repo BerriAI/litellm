@@ -1272,8 +1272,8 @@ class TestStreamingTransform:
         assert len(emitted) == 1
         payload = emitted[0]
         assert isinstance(payload, dict)
-        assert payload["error"]["message"] == "boom"
-        assert payload["error"]["data"] == {"error": "stream_transform_underflow"}
+        assert payload["error"]["message"] == "stream_transform_underflow"
+        assert payload["error"]["data"] == {}
         assert payload["id"] == "req-1"
 
     @pytest.mark.asyncio
@@ -1327,8 +1327,26 @@ class TestStreamingTransform:
             pytest.param(
                 {"error": 7, "guardrail_name": "g"},
                 '{"error": 7, "guardrail_name": "g"}',
-                {"guardrail_name": "g"},
+                {"guardrail_name": "g", "error": 7},
                 id="non-string-error",
+            ),
+            pytest.param(
+                {"error": 429, "message": "Too many requests", "guardrail_name": "g"},
+                "Too many requests",
+                {"guardrail_name": "g", "error": 429},
+                id="non-string-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": ["pii", "toxicity"], "message": "Blocked"},
+                "Blocked",
+                {"error": ["pii", "toxicity"]},
+                id="list-error-beside-a-message",
+            ),
+            pytest.param(
+                {"error": "content_policy_violation", "message": "Blocked by policy", "guardrail_name": "g"},
+                "content_policy_violation",
+                {"guardrail_name": "g"},
+                id="string-error-kind-stays-the-message",
             ),
             pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
             pytest.param(
@@ -1348,10 +1366,11 @@ class TestStreamingTransform:
     async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
         self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
     ):
-        """JSON-RPC requires a string `message`. A nested error object gives its own message, and its other
-        fields, its own `error` included, stay together under `data.error` beside the top-level ones, so a
-        shared field name loses neither value. Any shape without a string message falls back to the detail
-        as JSON text."""
+        """JSON-RPC requires a string `message`. A string `error` stays the message as before. A nested error
+        object gives its own message, and its other fields, its own `error` included, stay together under
+        `data.error` beside the top-level ones, so a shared field name loses neither value. Any other `error`
+        value stays in `data.error`, and a shape without a string message falls back to the detail as JSON
+        text."""
         exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
 
         emitted: Final = [
