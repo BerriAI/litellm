@@ -266,6 +266,7 @@ from litellm.utils import (
     get_standard_openai_params,
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
+    mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
@@ -1541,8 +1542,14 @@ def mock_completion(
         if stream is True:
             model_response = ModelResponseStream()
             count_prompt_tokens: Final = admitted_prompt_token_counter(prompt_tokens)
-            stream_tool_calls: Final = cast(  # cast-ok: mock_tool_calls is typed as a bare list
-                "Sequence[Mapping[str, object]] | None", mock_tool_calls
+            tool_calls_chunk: Final = (
+                mock_stream_tool_calls_chunk(
+                    model_response,
+                    cast("Sequence[Mapping[str, object]]", mock_tool_calls),  # cast-ok: mock_tool_calls is a bare list
+                    n,
+                )
+                if mock_tool_calls
+                else None
             )
             # don't try to access stream object,
             if kwargs.get("acompletion", False) is True:
@@ -1553,7 +1560,7 @@ def mock_completion(
                         model=model,
                         n=n,
                         prompt_tokens=prompt_tokens,
-                        mock_tool_calls=stream_tool_calls,
+                        tool_calls_chunk=tool_calls_chunk,
                     ),
                     model=model,
                     custom_llm_provider="openai",
@@ -1568,7 +1575,7 @@ def mock_completion(
                     model=model,
                     n=n,
                     prompt_tokens=prompt_tokens,
-                    mock_tool_calls=stream_tool_calls,
+                    tool_calls_chunk=tool_calls_chunk,
                 ),
                 model=model,
                 custom_llm_provider="openai",

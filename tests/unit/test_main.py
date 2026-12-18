@@ -7168,6 +7168,18 @@ def test_mock_tool_calls_reach_the_stream_like_the_non_streaming_response(n: int
     assert _rebuilt_choices(list(litellm.completion(**kwargs, stream=True))) == non_streaming
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_malformed_mock_tool_calls_are_rejected_before_any_chunk_is_sent(stream: bool) -> None:
+    with pytest.raises(litellm.APIConnectionError):
+        litellm.completion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="checking",
+            mock_tool_calls=[{"id": "call_a", "type": "function"}],
+            stream=stream,
+        )
+
+
 def test_mock_tool_calls_without_an_id_reach_the_stream_with_a_generated_id() -> None:
     chunks: Final = list(
         litellm.completion(
