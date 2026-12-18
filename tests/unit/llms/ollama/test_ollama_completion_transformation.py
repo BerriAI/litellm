@@ -865,10 +865,10 @@ def test_transform_request_sends_png_and_jpeg_images_without_pillow(
 def test_transform_request_sends_other_image_formats_as_received_without_pillow(
     image_format: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    image_base64 = _image_base64(image_format)
+    image_base64: Final = _image_base64(image_format)
     monkeypatch.setitem(sys.modules, "PIL", None)
 
-    data = _transform_image_request(image_base64, image_format.lower())
+    data: Final = _transform_image_request(image_base64, image_format.lower())
 
     assert data["images"] == [image_base64]
 
