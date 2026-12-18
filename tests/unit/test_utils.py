@@ -10777,6 +10777,25 @@ def test_trimming_should_not_change_original_messages():
     assert messages == messages_copy
 
 
+def test_trimming_shortens_a_long_refusal_part_like_the_same_words_in_a_text_part() -> None:
+    def trimmed(kind: str) -> list[dict[str, object]]:
+        history: Final = [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [{"type": kind, kind: "I cannot help with that request. " * 40}]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+        return trim_messages(history, model="gpt-4o", max_tokens=60)
+
+    as_text: Final = trimmed("text")
+    shortened: Final = as_text[0]["content"][0]["text"]
+
+    assert 0 < len(shortened) < len("I cannot help with that request. " * 40)
+    assert trimmed("refusal") == [
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": shortened}]},
+        *as_text[1:],
+    ]
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "claude-sonnet-4-6"])
 def test_trimming_with_model_cost_max_input_tokens(model):
     messages = [
