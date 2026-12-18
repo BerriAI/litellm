@@ -98,6 +98,7 @@ _CLOUD_METADATA_EXCEPTIONS: Final = [
     ip_network("168.63.129.16/32"),  # Azure Wire Server
     ip_network("192.0.0.0/24"),
 ]
+_NAT64_WELL_KNOWN_PREFIX: Final = ip_network("64:ff9b::/96")  # RFC 6052
 
 _ALLOWED_SCHEMES: Final = ("http", "https")
 
@@ -212,9 +213,12 @@ def _is_blocked_ip(addr: str) -> bool:
         ip = ip_address(addr)
     except ValueError:
         return True  # fail-closed: unparseable addresses are blocked
-    if ip.version == 6 and hasattr(ip, "ipv4_mapped") and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    if not ip.is_global or ip.is_multicast:
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN_PREFIX:
+            ip = ip_address(ip.packed[-4:])
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         return True
     return any(ip in net for net in _CLOUD_METADATA_EXCEPTIONS)
 

@@ -5679,7 +5679,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio

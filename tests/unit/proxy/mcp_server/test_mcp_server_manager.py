@@ -111,6 +111,71 @@ _TSessionResult = TypeVar("_TSessionResult")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["config", "registry", "rediscovery", "unadmitted"])
+@pytest.mark.parametrize("refused", ["token_url", "registration_url"])
+async def test_discovery_accepts_only_endpoints_the_outbound_policy_allows(source: str, refused: str):
+    private_origin = "http://10.0.0.5"
+    advertised = {
+        "token_url": f"{private_origin}/token",
+        "registration_url": f"{private_origin}/register",
+        refused: "http://10.0.0.9/elsewhere",
+    }
+    document = {
+        "issuer": private_origin,
+        "authorization_endpoint": f"{private_origin}/authorize",
+        "token_endpoint": advertised["token_url"],
+        "registration_endpoint": advertised["registration_url"],
+        "scopes_supported": ["read"],
+    }
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/oauth-protected-resource/mcp":
+            return httpx.Response(200, json={"authorization_servers": [private_origin]})
+        if request.url.path == "/.well-known/oauth-authorization-server":
+            return httpx.Response(200, json=document)
+        return httpx.Response(401 if request.url.path == "/mcp" else 404)
+
+    manager = MCPServerManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        with patch(
+            "litellm.proxy._experimental.mcp_server.mcp_server_manager.get_async_httpx_client", return_value=client
+        ):
+            row = LiteLLM_MCPServerTable(
+                server_id="provider",
+                server_name="provider",
+                transport=MCPTransport.http,
+                url=f"{private_origin}/mcp",
+                auth_type=MCPAuth.oauth2,
+                approval_status="active",
+            )
+            if source == "config":
+                await manager.load_servers_from_config(
+                    {
+                        "provider": {
+                            "url": row.url,
+                            "transport": MCPTransport.http,
+                            "auth_type": MCPAuth.oauth2,
+                            "oauth2_flow": "authorization_code",
+                        }
+                    }
+                )
+                server = next(iter(manager.config_mcp_servers.values()))
+            elif source == "unadmitted":
+                server = await manager.build_mcp_server_from_table(row)
+            else:
+                server = await manager.build_mcp_server_from_table(row, for_registry=True)
+                if source == "rediscovery":
+                    server = manager._merge_discovered_oauth_metadata(
+                        server.model_copy(update={"token_url": None, "registration_url": None}),
+                        await manager._discover_oauth_metadata_for_server(server),
+                    )
+    kept = "registration_url" if refused == "token_url" else "token_url"
+    assert getattr(server, refused) is None
+    assert getattr(server, kept) == (None if source == "unadmitted" else advertised[kept])
+    assert server.scopes == ["read"]
+
+
+@pytest.mark.asyncio
 async def test_manager_sampling_preserves_explicit_headers_without_ambient_context():
     from litellm.proxy.mcp_server import server as legacy_server
 
@@ -11497,6 +11562,65 @@ class TestApprovalStatusGate:
         await manager.add_server(self._make_server(server_id, approval_status))
         assert (server_id in manager.registry) is expect_in_registry
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "config",
+            "admin_add",
+            "admin_update",
+            "reload",
+            "draft",
+            "preview",
+            "temporary",
+            "byom",
+            "byom_without_user",
+            "legacy",
+            "legacy_approved",
+        ],
+    )
+    async def test_oauth_uses_only_the_admitted_server_origin(self, source, monkeypatch):
+        import socket
+
+        from litellm.litellm_core_utils.url_utils import SSRFError
+        from litellm.proxy._experimental.mcp_server.oauth_utils import validate_mcp_oauth_endpoint
+
+        manager = MCPServerManager()
+        url = "https://original.example.org/mcp"
+        row = LiteLLM_MCPServerTable(
+            server_id="provider",
+            server_name="provider",
+            transport=MCPTransport.http,
+            url=url,
+            approval_status={"draft": "draft", "legacy": None, "legacy_approved": "approved"}.get(source, "active"),
+            submitted_by="test-user" if source == "byom" else None,
+            submitted_at=datetime(2024, 1, 15) if source in {"byom", "byom_without_user"} else None,
+        )
+        if source == "config":
+            await manager.load_servers_from_config({"provider": {"url": url, "transport": "http"}})
+            server = next(iter(manager.config_mcp_servers.values()))
+        elif source == "reload":
+            server = (await manager.catalog._stage_servers([row], reuse_unchanged=False))[row.server_id]
+        elif source == "preview":
+            server = MCPServer(server_id=row.server_id, name="preview", transport=MCPTransport.http, url=url)
+        elif source in {"admin_add", "admin_update", "byom", "byom_without_user", "legacy", "legacy_approved"}:
+            await manager.add_server(row)
+            if source == "admin_update":
+                await manager.update_server(row.model_copy(update={"url": "https://updated.example.org/mcp"}))
+            server = manager.registry[row.server_id]
+        else:
+            server = await manager.build_mcp_server_from_table(row)
+        monkeypatch.setattr(socket, "getaddrinfo", MagicMock(side_effect=socket.gaierror("no public DNS")))
+        assert server.url is not None
+        endpoint = server.url.replace("/mcp", "/token")
+        if source in {"config", "admin_add", "admin_update", "reload"}:
+            await validate_mcp_oauth_endpoint(endpoint, server, "token")
+        else:
+            with pytest.raises(SSRFError):
+                await validate_mcp_oauth_endpoint(endpoint, server, "token")
+        replaced = server.model_copy(update={"url": "https://replacement.example.org/mcp"})
+        with pytest.raises(SSRFError):
+            await validate_mcp_oauth_endpoint("https://replacement.example.org/token", replaced, "token")
+
     async def test_update_server_evicts_when_transitioned_away_from_active(self):
         # An admin updates a previously-active server to rejected (or pending).
         # The stale registry entry must be evicted so subsequent tool calls
@@ -13338,6 +13462,35 @@ def test_build_mcp_server_table_carries_null_oauth2_flow():
     table = manager._build_mcp_server_table(server)
 
     assert table.oauth2_flow is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_management_and_health_only_show_configured_oauth_endpoints(
+    explicit: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    manager: Final = MCPServerManager()
+    root: Final = "https://idp.example.org"
+    configured: Final = (root + "/auth", root + "/issue", root + "/clients") if explicit else (None, None, None)
+    server: Final = MCPServer(
+        server_id="management-test",
+        name="management-test",
+        url="https://mcp.example.org/service",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        authorization_url=root + "/authorize",
+        token_url=root + "/token",
+        registration_url=root + "/register",
+        configured_authorization_url=configured[0],
+        configured_token_url=configured[1],
+        configured_registration_url=configured[2],
+    )
+    manager.registry[server.server_id] = server
+    respx_mock.get("https://mcp.example.org/service").respond(401)
+
+    for view in (manager.build_mcp_server_table(server), await manager.health_check_server(server.server_id)):
+        assert (view.authorization_url, view.token_url, view.registration_url) == configured
 
 
 async def _mock_oauth_discovery(
@@ -16841,7 +16994,6 @@ def _pin_listing_clock(monkeypatch: pytest.MonkeyPatch, seconds_per_read: float 
 
 
 from mcp.types import JSONRPCMessage, ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
-from pydantic import TypeAdapter
 
 _JSONRPC_ADAPTER = TypeAdapter(JSONRPCMessage)
 

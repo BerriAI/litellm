@@ -33,6 +33,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
     resolve_upstream_resource,
+    validate_mcp_oauth_endpoint,
 )
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
 from litellm.proxy.mcp_server.outbound_credentials.token_cache_codec import OAuthTokenCacheCodec
@@ -155,8 +156,12 @@ class MCPOAuth2TokenCache(InMemoryCache):
             server.server_id,
         )
 
+        await validate_mcp_oauth_endpoint(token_url, server, "token")
+
         try:
-            response: Final = await client.post(token_url, data=data, headers=token_request.headers or None)
+            response: Final = await client.post(
+                token_url, data=data, headers=token_request.headers or None, follow_redirects=False
+            )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise ValueError(

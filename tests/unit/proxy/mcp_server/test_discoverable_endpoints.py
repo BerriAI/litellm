@@ -16044,3 +16044,173 @@ def test_root_metadata_owned_by_a_resolved_oauth2_server_never_lists_the_gateway
     assert JWT_BEARER_GRANT_TYPE not in document["grant_types_supported"]
     assert document["grant_types_supported"] == ["authorization_code", "refresh_token"]
     assert document["token_endpoint_auth_methods_supported"] == ["client_secret_post"]
+
+
+@pytest.mark.asyncio
+async def test_exchange_token_with_server_blocks_ssrf_token_url_and_disables_redirects():
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints
+
+    request = MagicMock(spec=Request)
+    request.base_url = "https://llm.example.com/"
+    request.headers = {}
+
+    ssrf_server = _create_oauth2_server()
+    ssrf_server.token_url = "http://169.254.169.254/latest/meta-data/"
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints.exchange_token_with_server(
+                request=request,
+                mcp_server=ssrf_server,
+                grant_type="authorization_code",
+                code="test-code",
+                redirect_uri="https://client.example.com/callback",
+                client_id="cid",
+                client_secret="sec",
+                code_verifier=None,
+            )
+    assert exc_info.value.status_code == 400
+    mock_client.post.assert_not_called()
+
+    pub_server = _create_oauth2_server()
+    pub_server.token_url = "https://idp.example.com/oauth/token"
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.headers = {"content-type": "application/json"}
+    ok_resp.json.return_value = {"access_token": "tok-ok", "token_type": "Bearer", "expires_in": 300}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints.exchange_token_with_server(
+            request=request,
+            mcp_server=pub_server,
+            grant_type="authorization_code",
+            code="test-code",
+            redirect_uri="https://client.example.com/callback",
+            client_id="cid",
+            client_secret="sec",
+            code_verifier=None,
+        )
+    assert resp.status_code == 200
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registration", "from_config", "stored", "permitted"),
+    [
+        ("https://mcp.example.org:443/register", False, None, True),
+        ("https://issuer.example.org/register", True, "https://issuer.example.org/register", True),
+        ("https://mcp.example.org:8443/register", False, None, False),
+        ("https://issuer.example.org/register", True, "https://issuer.example.org/other", False),
+        ("https://issuer.example.org/register", False, "https://issuer.example.org/register", False),
+    ],
+)
+async def test_dcr_uses_registered_origin_or_explicit_config_without_public_dns(
+    registration: str, from_config: bool, stored: str | None, permitted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    import httpx
+
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints as endpoints
+
+    server: Final = _bridge_server(
+        url="https://mcp.example.org/mcp",
+        registered_oauth_origin=("https", "mcp.example.org", 443),
+        registration_url=registration,
+        configured_registration_url=stored,
+        oauth_endpoints_from_config=from_config,
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", MagicMock(side_effect=socket.gaierror("no public DNS")))
+    client: Final = AsyncMock()
+    client.post.return_value = httpx.Response(201, request=httpx.Request("POST", registration))
+    monkeypatch.setattr(endpoints, "get_async_httpx_client", lambda **kw: client)
+    if permitted:
+        response: Final = await endpoints._post_dcr_registration(registration, {}, server)
+        assert response.status_code == 201
+        assert client.post.await_args.kwargs["follow_redirects"] is False
+    else:
+        with pytest.raises(HTTPException) as error:
+            await endpoints._post_dcr_registration(registration, {}, server)
+        assert error.value.status_code == 400
+        client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_post_dcr_registration_blocks_ssrf_registration_url_and_disables_redirects():
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints
+
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints._post_dcr_registration(
+                "http://169.254.169.254/latest/meta-data/",
+                {"client_name": "test"},
+                _bridge_server(),
+            )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Blocked OAuth registration endpoint URL"
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 201
+    ok_resp.json.return_value = {"client_id": "dcr-1"}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints._post_dcr_registration(
+            "https://idp.example.com/oauth/register",
+            {"client_name": "test"},
+            _bridge_server(),
+        )
+    assert resp.json()["client_id"] == "dcr-1"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_pinned_private_issuer_trusts_issuer_origin_and_blocks_off_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
+        MCPOAuthMetadata,
+        MCPServerManager,
+    )
+    from litellm.proxy._experimental.mcp_server.oauth_utils import validate_mcp_oauth_endpoint
+    from litellm.litellm_core_utils.url_utils import SSRFError
+
+    manager: Final = MCPServerManager()
+    manager._oauth_discovery_on_startup = True
+    monkeypatch.setattr(socket, "getaddrinfo", MagicMock(side_effect=socket.gaierror("no public DNS")))
+    monkeypatch.setattr(
+        manager,
+        "_fetch_issuer_anchored_oauth_metadata",
+        AsyncMock(
+            return_value=MCPOAuthMetadata(
+                authorization_url="https://idp.corp.internal/authorize",
+                token_url="https://idp.corp.internal/token",
+                registration_url="http://169.254.169.254/register",
+                discovered_issuer="https://idp.corp.internal",
+            )
+        ),
+    )
+
+    await manager.load_servers_from_config(
+        {
+            "pinned_private_idp": {
+                "url": "https://mcp.corp.internal/mcp",
+                "transport": "http",
+                "auth_type": "oauth2",
+                "oauth2_flow": "authorization_code",
+                "issuer": "https://idp.corp.internal",
+            }
+        }
+    )
+
+    server = next(iter(manager.config_mcp_servers.values()))
+    assert server.registered_oauth_origin == ("https", "idp.corp.internal", 443)
+    assert server.token_url == "https://idp.corp.internal/token"
+    assert server.registration_url is None
+    await validate_mcp_oauth_endpoint("https://idp.corp.internal/token", server, "token")
+    with pytest.raises(SSRFError):
+        await validate_mcp_oauth_endpoint("http://169.254.169.254/token", server, "token")
