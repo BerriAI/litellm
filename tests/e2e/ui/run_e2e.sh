@@ -149,7 +149,8 @@ export MOCK_LLM_URL="http://127.0.0.1:${MOCK_LLM_PORT}/v1"
 export E2E_MOCK_PRESIDIO_URL="http://127.0.0.1:${MOCK_PRESIDIO_PORT}"
 export DISABLE_SCHEMA_UPDATE="true"
 # The Prompt Caching and Provider Cost Reconciliation specs need the experimental cost features on.
-export LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES="true"
+export LITELLM_ENABLE_SPEND_RECONCILIATION="true"
+export LITELLM_ENABLE_PROMPT_CACHE_ALERTS="true"
 # The suite resolves its target from E2E_UI_BASE_URL (constants.ts), which
 # otherwise defaults to :4000 -- so without this a relocated stack would be
 # built and booted correctly and then tested against whatever happens to be

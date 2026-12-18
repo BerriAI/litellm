@@ -75,7 +75,7 @@ let monitoring = {
   thresholds,
 };
 let rejectMonitoring = false;
-let experimentalCostFeatures = true;
+let promptCacheAlertsFlag = true;
 function response(data: unknown, code = 200) {
   return new Response(JSON.stringify(data), { status: code, headers: { "Content-Type": "application/json" } });
 }
@@ -145,7 +145,7 @@ describe("Alerts", () => {
     includeDeprecation = false;
     deprecationStatus = "open";
     rejectMonitoring = false;
-    experimentalCostFeatures = true;
+    promptCacheAlertsFlag = true;
     monitoring = {
       model_deprecations_enabled: true,
       prompt_cache_alerts_enabled: false,
@@ -167,7 +167,9 @@ describe("Alerts", () => {
       calls.push(call);
       if (url.pathname === "/litellm/.well-known/litellm-ui-config") return response({});
       if (url.pathname === "/get/ui_settings")
-        return response({ values: { enable_experimental_cost_features: experimentalCostFeatures } });
+        return response({
+          values: { enable_spend_reconciliation: true, enable_prompt_cache_alerts: promptCacheAlertsFlag },
+        });
       if (url.pathname === "/management/v1/users/me") return response({ user_id: "example-admin", user_role: role });
       const retirement = deprecationResponse(url.pathname, request.method, body);
       if (retirement) return retirement;
@@ -486,8 +488,8 @@ describe("Alerts", () => {
     expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark resolved" })).not.toBeInTheDocument();
   });
-  it("hides the prompt cache alerts switch while experimental cost features are off", async () => {
-    experimentalCostFeatures = false;
+  it("hides the prompt cache alerts switch while only the spend reconciliation flag is on", async () => {
+    promptCacheAlertsFlag = false;
     const user = userEvent.setup();
     renderWithProviders(<Alerts />);
     await user.click(await screen.findByRole("button", { name: "Manage alerts" }));

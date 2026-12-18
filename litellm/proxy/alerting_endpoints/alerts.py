@@ -25,8 +25,8 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.repositories import AlertMonitoringRepositoryDep, AlertRepositoryDep
 from litellm.proxy.spend_tracking.experimental_cost_features import (
-    EXPERIMENTAL_COST_FEATURES_DISABLED_DETAIL,
-    experimental_cost_features_enabled,
+    PROMPT_CACHE_ALERTS_DISABLED_DETAIL,
+    prompt_cache_alerts_flag_enabled,
 )
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -81,7 +81,7 @@ async def update_open_alerts(data: AlertBulkUpdate, user: Auth, repository: Aler
 
 def _without_experimental(monitoring: AlertMonitoring) -> AlertMonitoring:
     """The saved prompt cache switch is kept but reads as off while the experimental cost features flag is off."""
-    if experimental_cost_features_enabled():
+    if prompt_cache_alerts_flag_enabled():
         return monitoring
     return monitoring.model_copy(update={"prompt_cache_alerts_enabled": False})
 
@@ -115,8 +115,8 @@ async def update_monitoring(
     if isinstance(data, ModelDeprecationMonitoringUpdate):
         return _without_experimental(await repository.set_model_deprecations_enabled(data.model_deprecations_enabled))
     if isinstance(data, PromptCacheMonitoringUpdate):
-        if not experimental_cost_features_enabled():
-            raise HTTPException(status_code=404, detail=EXPERIMENTAL_COST_FEATURES_DISABLED_DETAIL)
+        if not prompt_cache_alerts_flag_enabled():
+            raise HTTPException(status_code=404, detail=PROMPT_CACHE_ALERTS_DISABLED_DETAIL)
         return await repository.set_prompt_cache_alerts_enabled(data.prompt_cache_alerts_enabled)
     if data.enabled and (await repository.monitoring()).disabled_by_config:
         raise HTTPException(status_code=409, detail="Performance monitoring is disabled in proxy settings")

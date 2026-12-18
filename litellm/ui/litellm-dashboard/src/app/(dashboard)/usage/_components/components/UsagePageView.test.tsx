@@ -1,5 +1,8 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
-import { useExperimentalCostFeaturesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -253,8 +256,9 @@ vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
 }));
 
-vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled", () => ({
-  useExperimentalCostFeaturesEnabled: vi.fn(() => true),
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -1780,21 +1784,28 @@ describe("UsagePage", () => {
       expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
     });
 
-    it("hides Prompt Caching and Provider Cost Reconciliation while experimental cost features are off", async () => {
-      vi.mocked(useExperimentalCostFeaturesEnabled).mockReturnValue(false);
+    it.each([
+      { reconciliation: false, promptCaching: false },
+      { reconciliation: true, promptCaching: false },
+      { reconciliation: false, promptCaching: true },
+    ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
       const user = userEvent.setup();
       renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
 
-      await waitFor(() => {
-        expect(mockUserDailyActivityAggregatedCall).toHaveBeenCalled();
-      });
-
-      expect(screen.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
-      expect(screen.queryByRole("tab", { name: /Prompt Caching/ })).not.toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "More" }));
+      expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+        "aria-selected",
+        String(!reconciliation),
+      );
+      expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+      await user.click(screen.getByRole("button", { name: /More|Provider Cost Reconciliation/ }));
       expect(await screen.findByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
-      expect(screen.queryByRole("menuitem", { name: /Provider Cost Reconciliation/ })).not.toBeInTheDocument();
-      vi.mocked(useExperimentalCostFeaturesEnabled).mockReturnValue(true);
+      expect(screen.queryAllByRole("menuitem", { name: /Provider Cost Reconciliation/ })).toHaveLength(
+        reconciliation ? 1 : 0,
+      );
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
     });
 
     it("does not render the Wrapped banner on Usage", async () => {

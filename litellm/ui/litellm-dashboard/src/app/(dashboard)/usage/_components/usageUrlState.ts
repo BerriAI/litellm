@@ -23,7 +23,6 @@ export const USAGE_TABS = [
 export type UsageTab = (typeof USAGE_TABS)[number];
 export const DEFAULT_USAGE_TAB: UsageTab = "cost";
 const ADMIN_ONLY_TABS: readonly string[] = ["errors", "reconciliation"];
-const EXPERIMENTAL_COST_FEATURE_TABS: readonly string[] = ["prompt-caching", "reconciliation"];
 
 const entityIds = parseAsNativeArrayOf(parseAsString);
 
@@ -108,12 +107,10 @@ export const usageTabFromParams = (
   params: UsageUrlParams,
   isAdmin = true,
   canViewErrors = isAdmin,
-  experimentalCostFeatures = true,
+  disabledTabs: readonly UsageTab[] = [],
 ): UsageTab => {
   if (params.tab === "errors" && !canViewErrors) return DEFAULT_USAGE_TAB;
-  if (!experimentalCostFeatures && params.tab !== null && EXPERIMENTAL_COST_FEATURE_TABS.includes(params.tab)) {
-    return DEFAULT_USAGE_TAB;
-  }
+  if (disabledTabs.some((tab) => tab === params.tab)) return DEFAULT_USAGE_TAB;
   return isUsageTab(params.tab) && (isAdmin || !ADMIN_ONLY_TABS.includes(params.tab)) ? params.tab : DEFAULT_USAGE_TAB;
 };
 

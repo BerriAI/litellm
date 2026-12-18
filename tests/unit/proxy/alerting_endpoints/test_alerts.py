@@ -169,7 +169,7 @@ def test_deprecation_preference_updates_without_changing_performance(app: FastAP
 def test_prompt_cache_alerts_follow_the_saved_switch_and_fall_back_to_proxy_settings(
     app: FastAPI, configured: bool, saved: bool | None, shown: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", "true")
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_unique = AsyncMock(
         side_effect=lambda where: (
@@ -189,10 +189,10 @@ def test_prompt_cache_alerts_follow_the_saved_switch_and_fall_back_to_proxy_sett
     assert status.json()["prompt_cache_alerts_enabled"] is shown
 
 
-def test_prompt_cache_alerts_read_as_off_and_reject_writes_while_experimental_cost_features_are_off(
+def test_prompt_cache_alerts_read_as_off_and_reject_writes_while_the_flag_is_off(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", raising=False)
+    monkeypatch.delenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", raising=False)
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_unique = AsyncMock(
         side_effect=lambda where: (
@@ -214,7 +214,7 @@ def test_prompt_cache_alerts_read_as_off_and_reject_writes_while_experimental_co
     assert response.json() == {
         "detail": (
             "This feature is experimental and disabled. "
-            "Set LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES=true to enable it."
+            "Set LITELLM_ENABLE_PROMPT_CACHE_ALERTS=true to enable it."
         )
     }
     prisma.writer_db.litellm_config.upsert.assert_not_awaited()

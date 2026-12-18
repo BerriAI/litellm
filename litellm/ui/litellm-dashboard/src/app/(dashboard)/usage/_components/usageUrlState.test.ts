@@ -90,10 +90,12 @@ describe("usage view and tab", () => {
   });
 
   it.each(["prompt-caching", "reconciliation"] as const)(
-    "falls back from the %s tab while experimental cost features are off",
+    "falls back from the %s tab only while that tab is disabled",
     (tab) => {
-      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, false)).toBe("cost");
-      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, true)).toBe(tab);
+      const other = tab === "reconciliation" ? "prompt-caching" : "reconciliation";
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [tab])).toBe("cost");
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [other])).toBe(tab);
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [])).toBe(tab);
     },
   );
 

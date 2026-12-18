@@ -1096,7 +1096,10 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
-from litellm.proxy.spend_tracking.experimental_cost_features import experimental_cost_features_enabled
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    prompt_cache_alerts_flag_enabled,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -1826,7 +1829,7 @@ async def register_prompt_cache_alerts(
     config: Final = ConfigRepository(prisma, use_writer=True)
 
     async def enabled() -> bool:
-        if not experimental_cost_features_enabled():
+        if not prompt_cache_alerts_flag_enabled():
             return False
         saved: Final = await config.prompt_cache_alerts_enabled()
         return settings.get("prompt_cache_alerts") is True if saved is None else saved
@@ -12414,7 +12417,7 @@ class ProxyStartupEvent:
 
         async def check() -> None:
             settings: Final = cls._spend_capture_rate_check_settings(read_general_settings())
-            if settings is None or not experimental_cost_features_enabled():
+            if settings is None or not spend_reconciliation_flag_enabled():
                 providers: Final[tuple[SpendCaptureProvider, ...]] = get_args(SpendCaptureProvider)
                 for provider in providers:
                     publish(provider, None)

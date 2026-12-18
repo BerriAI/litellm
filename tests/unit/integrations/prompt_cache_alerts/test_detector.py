@@ -468,14 +468,14 @@ async def test_a_failed_completion_resets_its_deployment(respx_mock: respx.MockR
         (False, True, True, False),
     ],
 )
-async def test_registration_needs_experimental_cost_features_then_follows_the_saved_switch_then_the_config(
+async def test_registration_needs_the_flag_then_follows_the_saved_switch_then_the_config(
     monkeypatch: pytest.MonkeyPatch, experimental: bool, saved: bool | None, configured: bool, registered: bool
 ) -> None:
     from litellm.proxy.proxy_server import register_prompt_cache_alerts
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", str(experimental))
+    monkeypatch.setenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", str(experimental))
     record: Final = None if saved is None else SimpleNamespace(param_value=json.dumps(saved))
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=record)

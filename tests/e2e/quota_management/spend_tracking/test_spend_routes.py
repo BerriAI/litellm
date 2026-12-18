@@ -174,5 +174,5 @@ def test_capture_rate_reports_or_names_the_missing_billing_key_or_the_experiment
     assert (
         result.status_code == 200
         or (result.status_code == 503 and "OPENAI_ADMIN_KEY is not set" in result.body)
-        or (result.status_code == 404 and "LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES=true" in result.body)
+        or (result.status_code == 404 and "LITELLM_ENABLE_SPEND_RECONCILIATION=true" in result.body)
     ), f"{_CAPTURE_RATE_ROUTE} -> {result.status_code}\n{result.body[:600]}"

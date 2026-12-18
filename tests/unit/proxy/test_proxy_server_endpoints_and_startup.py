@@ -17504,7 +17504,7 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
 
 
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
 
     from litellm.constants import SPEND_CAPTURE_RATE_CHECK_JOB_ID
@@ -17549,7 +17549,7 @@ def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(monkeypatch):
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17589,7 +17589,7 @@ async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(m
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is_removed(monkeypatch):
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17631,10 +17631,10 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
 
 
 @pytest.mark.asyncio
-async def test_spend_capture_rate_check_job_clears_the_gauge_once_experimental_cost_features_are_turned_off(
+async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reconciliation_flag_is_turned_off(
     monkeypatch,
 ):
-    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17661,7 +17661,7 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_experimental_c
     check = scheduler.add_job.call_args.args[0]
 
     await check()
-    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_COST_FEATURES")
+    monkeypatch.delenv("LITELLM_ENABLE_SPEND_RECONCILIATION")
     await check()
 
     assert len(scheduled_checks) == 1

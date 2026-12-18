@@ -87,7 +87,10 @@ import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
 import TopKeyView, { type TopKeyItem } from "@/components/UsagePage/components/EntityUsage/TopKeyView";
 import { getGlobalTopKeys } from "./EntityUsage/entityUsageAggregations";
 import { AriaUsageTrigger } from "@/components/liteadmin/LiteAdmin";
-import { useExperimentalCostFeaturesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import ProviderCostReconciliation from "./ProviderCostReconciliation/ProviderCostReconciliation";
 import { allowedUsageOptions, UsageViewSelect } from "./UsageViewSelect/UsageViewSelect";
 import UserRecordLink from "./UserRecordLink";
@@ -180,8 +183,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const experimentalCostFeatures = useExperimentalCostFeaturesEnabled();
-  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors, experimentalCostFeatures);
+  const spendReconciliationEnabled = useSpendReconciliationEnabled();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
+  const disabledTabs = useMemo(
+    () => [
+      ...(spendReconciliationEnabled ? [] : (["reconciliation"] as const)),
+      ...(promptCacheAlertsEnabled ? [] : (["prompt-caching"] as const)),
+    ],
+    [spendReconciliationEnabled, promptCacheAlertsEnabled],
+  );
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors, disabledTabs);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
@@ -464,7 +475,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         tooltip: controlPlane ? t("controlPlane.actionUnavailable") : undefined,
       };
       items.push(errorsTab);
-      if (experimentalCostFeatures) {
+      if (spendReconciliationEnabled) {
         items.push({
           value: "reconciliation",
           label: t("usage.pageView.tabs.providerCostReconciliation"),
@@ -473,7 +484,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
       }
     }
     return items;
-  }, [t, isAdmin, canViewErrors, controlPlane, experimentalCostFeatures]);
+  }, [t, isAdmin, canViewErrors, controlPlane, spendReconciliationEnabled]);
   const activeOverflowTab = overflowTabs.find((tab) => tab.value === selectedTab) ?? null;
 
   const fetchTopApiKeys = useCallback(
@@ -613,7 +624,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         <TabsTrigger value="models" className="flex-none px-3">
                           {t("usage.pageView.tabs.modelActivity")}
                         </TabsTrigger>
-                        {experimentalCostFeatures && (
+                        {promptCacheAlertsEnabled && (
                           <TabsTrigger value="prompt-caching" className="flex-none px-3">
                             <span className="inline-flex items-center gap-1.5">
                               <span>{t("usage.pageView.tabs.promptCaching")}</span>
@@ -698,7 +709,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       onOpenUsers={openUsers}
                       onOpenErrors={canViewErrors && effectiveUserId === null ? openErrors : undefined}
                       promptCachingAlert={
-                        experimentalCostFeatures && !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
+                        promptCacheAlertsEnabled && !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <div
                             role="alert"
                             className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3 dark:border-warning/40 dark:bg-warning/15"
@@ -929,7 +940,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       />
                     </TabsContent>
                   )}
-                  {isAdmin && experimentalCostFeatures && (
+                  {isAdmin && spendReconciliationEnabled && (
                     <TabsContent value="reconciliation">
                       <ProviderCostReconciliation />
                     </TabsContent>

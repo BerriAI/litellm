@@ -13,7 +13,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { backgroundFetchClient } from "@/lib/http/api";
-import { useExperimentalCostFeaturesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeaturesEnabled";
+import { usePromptCacheAlertsEnabled } from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import { getProxyBaseUrl } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
 import AlertThresholds from "./AlertThresholds";
@@ -30,7 +30,7 @@ function statusMessage(data: components["schemas"]["AlertMonitoring"]) {
 
 export default function ManageAlerts({ scope, readOnly }: { scope: string; readOnly: boolean }) {
   const { t } = useTranslation();
-  const experimentalCostFeatures = useExperimentalCostFeaturesEnabled();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
   const client = useQueryClient();
   const queryKey = ["alert-monitoring", getProxyBaseUrl(), scope];
   const queryOptions = {
@@ -111,7 +111,7 @@ export default function ManageAlerts({ scope, readOnly }: { scope: string; readO
                     onCheckedChange={(enabled) => mutation.mutate({ model_deprecations_enabled: enabled })}
                   />
                 </div>
-                {experimentalCostFeatures && (
+                {promptCacheAlertsEnabled && (
                   <div className="flex items-start justify-between gap-6 py-4">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
