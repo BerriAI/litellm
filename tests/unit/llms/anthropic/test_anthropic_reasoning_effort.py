@@ -154,3 +154,57 @@ class TestMapReasoningEffort:
             reasoning_effort="none", model="claude-4-sonnet-20250514", custom_llm_provider="anthropic"
         )
         assert result is None
+
+
+def test_per_request_drop_params_drops_unsupported_output_config_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`drop_params` on the call/deployment drops effort like the global flag.
+
+    Regression test: `_apply_output_config` only consulted the global
+    `litellm.drop_params`, so a Router fallback to a model without effort
+    support (e.g. Claude Haiku 4.5) still sent `output_config.effort` and
+    failed with a 400 even when the call set `drop_params=True`.
+    """
+    monkeypatch.setattr(litellm, "drop_params", False)
+    data: dict[str, object] = {"output_config": {"effort": "low"}}
+    optional_params: dict[str, object] = {"output_config": {"effort": "low"}}
+    AnthropicConfig()._apply_output_config(
+        data=data,
+        model="claude-haiku-4-5",
+        optional_params=optional_params,
+        drop_params=True,
+    )
+    assert "output_config" not in data
+    assert "output_config" not in optional_params
+
+
+def test_per_request_drop_params_preserves_output_config_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    output_format: Final = {"type": "json_schema", "schema": {"type": "object"}}
+    data: dict[str, object] = {"output_config": {"effort": "low", "format": output_format}}
+    optional_params: dict[str, object] = {"output_config": {"effort": "low", "format": output_format}}
+    AnthropicConfig()._apply_output_config(
+        data=data,
+        model="claude-haiku-4-5",
+        optional_params=optional_params,
+        drop_params=True,
+    )
+    assert data["output_config"] == {"format": output_format}
+    assert optional_params["output_config"] == {"format": output_format}
+
+
+def test_unsupported_output_config_effort_kept_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    data: dict[str, object] = {}
+    optional_params: dict[str, object] = {"output_config": {"effort": "low"}}
+    AnthropicConfig()._apply_output_config(
+        data=data,
+        model="claude-haiku-4-5",
+        optional_params=optional_params,
+    )
+    assert data["output_config"] == {"effort": "low"}
