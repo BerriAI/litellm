@@ -159,12 +159,20 @@ _INDEX_READY: Final = """SELECT 1 AS resource_id FROM pg_index WHERE indexrelid 
 
 
 class PerformanceAlertRepository:
-    def __init__(self, prisma_client: "PrismaClient", *, enterprise: bool = False, configured: bool = True) -> None:
+    def __init__(
+        self,
+        prisma_client: "PrismaClient",
+        *,
+        enterprise: bool = False,
+        configured: bool = True,
+        prompt_cache_configured: bool = False,
+    ) -> None:
         self._database: Final = cast(  # cast-ok: generated Prisma transactions expose the bounded SQL surface
             _Database, prisma_client.writer_db
         )
         self._enterprise: Final = enterprise
         self._configured: Final = configured
+        self._prompt_cache_configured: Final = prompt_cache_configured
         self._config: Final = ConfigRepository(prisma_client, use_writer=True)
 
     async def _monitoring(self, transaction: _Transaction, *, lock: bool = False) -> AlertMonitoring:
@@ -197,9 +205,11 @@ class PerformanceAlertRepository:
     async def monitoring(self) -> AlertMonitoring:
         async with self._transaction() as transaction:
             monitoring: Final = await self._monitoring(transaction)
+        prompt_cache: Final = await self._config.prompt_cache_alerts_enabled()
         return monitoring.model_copy(
             update={
                 "model_deprecations_enabled": await self._config.model_deprecations_enabled(),
+                "prompt_cache_alerts_enabled": self._prompt_cache_configured if prompt_cache is None else prompt_cache,
                 "thresholds": await self._thresholds(),
             }
         )
@@ -218,6 +228,10 @@ class PerformanceAlertRepository:
 
     async def set_model_deprecations_enabled(self, enabled: bool) -> AlertMonitoring:
         await self._config.set_model_deprecations_enabled(enabled)
+        return await self.monitoring()
+
+    async def set_prompt_cache_alerts_enabled(self, enabled: bool) -> AlertMonitoring:
+        await self._config.set_prompt_cache_alerts_enabled(enabled)
         return await self.monitoring()
 
     async def set_enabled(self, enabled: bool) -> AlertMonitoring:
