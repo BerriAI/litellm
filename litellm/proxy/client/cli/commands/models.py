@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 import click
 import rich
 import yaml
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -347,16 +347,34 @@ def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | N
     return kinds[0] if len(kinds) == 1 and kinds[0] in (int, float, bool) else None
 
 
-_SCALAR_CHAT_PARAMS: Final = {
-    name: TypeAdapter[int | float | bool](kind)
+_CHAT_PARAMS: Final = {
+    name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
+    if (kind := _scalar_type(parameter.annotation)) is not None
+    else None
     for name, parameter in inspect.signature(litellm.completion).parameters.items()
-    if (kind := _scalar_type(parameter.annotation)) is not None and name not in updateLiteLLMParams.model_fields
 }
+_INTEGER: Final = re.compile(r"-?\d+")
+_DECIMAL: Final = re.compile(r"-?\d+\.\d+")
+_PARAM_HELP: Final = (
+    "Model parameters in key=value format (can be specified multiple times). "
+    "A number or true/false is sent as that type unless the parameter takes text, "
+    """and a value in JSON quotes, like -p guardrailVersion='"1"', is always sent as text"""
+)
 
 
 def _typed_param_value(name: str, value: str) -> str | int | float | bool:
-    """The proxy converts the params it declares and stores the rest as sent, so a chat param needs its type here"""
-    adapter: Final = _SCALAR_CHAT_PARAMS.get(name)
+    """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
+    if len(value) > 1 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    if name in updateLiteLLMParams.model_fields:
+        return value
+    if name not in _CHAT_PARAMS:
+        if value in ("true", "false"):
+            return value == "true"
+        if _INTEGER.fullmatch(value):
+            return int(value)
+        return float(value) if _DECIMAL.fullmatch(value) else value
+    adapter: Final = _CHAT_PARAMS[name]
     if adapter is None:
         return value
     try:
@@ -371,7 +389,7 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
     "--param",
     "-p",
     multiple=True,
-    help="Model parameters in key=value format (can be specified multiple times)",
+    help=_PARAM_HELP,
 )
 @click.option(
     "--info",
