@@ -659,7 +659,11 @@ pub(crate) fn build(
         Some(found @ Value::Dict(_)) => text_of(get_or_none(found, "namespaced_tool_name")),
         _ => None,
     };
-    let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
+    let agent_id = if truthy(&kwargs.agent_id) {
+        text_of(&kwargs.agent_id)
+    } else {
+        auth.agent_id.clone()
+    };
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
     let metadata_json = safe_dumps(&clean.into_value(), true)?;
