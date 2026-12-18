@@ -26,6 +26,14 @@ from litellm.router_strategy.complexity_router.fuse_presets import get_fuse_pres
 from litellm.router_strategy.complexity_router.jev_classifier import DEFAULT_JEV_INSTRUCTIONS
 
 COMPLEXITY_FIELDS = frozenset({"complexity_router_config"})
+EMISSARY_VALID: Final = {
+    "router_model": "emissary-model-router-shared-v4",
+    "default": "claude-opus-5.5",
+    "models": [
+        {"label": "claude-opus-5.5", "model_group": "claude-opus", "effort_routing": True},
+        {"label": "claude-haiku-5.5", "model_group": "claude-haiku"},
+    ],
+}
 SEMANTIC_FIELDS = frozenset({"auto_router_config", "auto_router_default_model", "auto_router_embedding_model"})
 
 
@@ -99,6 +107,7 @@ def test_only_non_default_open_source_instructions_claim_the_shared_customizatio
         ("auto_router/complexity_router-eu", "complexity"),
         ("auto_router/adaptive_router", "adaptive"),
         ("auto_router/quality_router", "quality"),
+        ("auto_router/emissary", "emissary"),
         ("auto_router/auto_router/complexity_router", "semantic"),
         ("auto_router/", "semantic"),
     ],
@@ -532,6 +541,24 @@ def test_strategy_router_dependencies_never_raises_on_a_malformed_config(config)
         strategy_router_dependencies({"model": "auto_router/complexity_router", "complexity_router_config": config})
         == ()
     )
+
+
+@pytest.mark.parametrize("config", ["not-a-dict", None, {"models": "x"}, {"models": [7, {"model_group": 3}]}])
+def test_emissary_dependencies_never_raise_on_a_malformed_config(config):
+    assert strategy_router_dependencies({"model": "auto_router/emissary", "emissary_router_config": config}) == ()
+
+
+def test_emissary_write_dependencies_are_the_mapped_groups() -> None:
+    assert strategy_router_dependencies(
+        {"model": "auto_router/emissary", "emissary_router_config": EMISSARY_VALID}, include_inline_targets=True
+    ) == (StrategyRouterDependency("claude-opus", "tier"), StrategyRouterDependency("claude-haiku", "tier"))
+
+
+def test_emissary_write_dependencies_reject_an_invalid_config() -> None:
+    assert strategy_router_dependencies(
+        {"model": "auto_router/emissary", "emissary_router_config": {**EMISSARY_VALID, "router_model": ""}},
+        include_inline_targets=True,
+    ) == StrategyRouterDependencyFailure("invalid_config")
 
 
 @pytest.mark.parametrize(

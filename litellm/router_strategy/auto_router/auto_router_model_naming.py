@@ -28,11 +28,12 @@ from litellm.router_strategy.complexity_router.config import (
     configured_local_heuristic,
     normalize_classifier_config_aliases,
 )
+from litellm.router_strategy.emissary_router.config import EmissaryRouterConfig
 from litellm.router_strategy.switchyard_router.config import SwitchyardRouterConfig
 
 AUTO_ROUTER_MODEL_PREFIX: Final = "auto_router/"
 
-StrategyRouterKind: TypeAlias = Literal["semantic", "complexity", "adaptive", "quality", "switchyard"]
+StrategyRouterKind: TypeAlias = Literal["semantic", "complexity", "adaptive", "quality", "switchyard", "emissary"]
 
 StrategyRouterDependencyRole: TypeAlias = Literal[
     "tier", "default", "classifier", "embedding", "evaluation", "compactor"
@@ -55,6 +56,7 @@ class StrategyRouterDependencyFailure:
 STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "switchyard_router_config",
+        "emissary_router_config",
         "auto_router_config",
         "auto_router_config_path",
         "auto_router_default_model",
@@ -70,6 +72,7 @@ STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
 
 _REQUIRED_FIELD_GROUPS: Final[Mapping[StrategyRouterKind, tuple[tuple[str, ...], ...]]] = {
     "switchyard": (("switchyard_router_config",),),
+    "emissary": (("emissary_router_config",),),
     "semantic": (
         ("auto_router_config", "auto_router_config_path"),
         ("auto_router_default_model",),
@@ -93,6 +96,8 @@ def classify_strategy_router_model(model: str) -> StrategyRouterKind | None:
     remainder: Final = model[len(AUTO_ROUTER_MODEL_PREFIX) :]
     if remainder.startswith("switchyard"):
         return "switchyard"
+    if remainder.startswith("emissary"):
+        return "emissary"
     if remainder.startswith("complexity_router"):
         return "complexity"
     if remainder.startswith("adaptive_router"):
@@ -158,6 +163,16 @@ def _switchyard_write_dependencies(
     return _named(models.capable, "tier") + _named(models.efficient, "tier") + _named(models.judge, "classifier")
 
 
+def _emissary_write_dependencies(
+    config: object,
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure:
+    try:
+        models: Final = EmissaryRouterConfig.model_validate(config).models
+    except ValidationError:
+        return StrategyRouterDependencyFailure("invalid_config")
+    return tuple(StrategyRouterDependency(mapping.model_group, "tier") for mapping in models)
+
+
 @overload
 def strategy_router_dependencies(
     litellm_params: Mapping[str, object], *, include_inline_targets: Literal[False] = False
@@ -204,6 +219,16 @@ def strategy_router_dependencies(
             _named(models.get("capable"), "tier")
             + _named(models.get("efficient"), "tier")
             + _named(models.get("judge"), "classifier")
+        )
+    if kind == "emissary":
+        emissary_config: Final = litellm_params.get("emissary_router_config")
+        if include_inline_targets:
+            return _emissary_write_dependencies(emissary_config)
+        emissary_models: Final = _mapping(emissary_config).get("models")
+        if isinstance(emissary_models, str) or not isinstance(emissary_models, Sequence):
+            return ()
+        return tuple(
+            chain.from_iterable(_named(_mapping(mapping).get("model_group"), "tier") for mapping in emissary_models)
         )
     if kind == "semantic":
         if include_inline_targets and litellm_params.get("auto_router_config_path"):

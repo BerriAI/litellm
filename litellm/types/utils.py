@@ -3470,14 +3470,43 @@ class StandardLoggingHeuristicV2Forecast(TypedDict):
     request_type: ReadOnly[str]
 
 
+EmissaryFallbackReason: TypeAlias = Literal[
+    "timeout",
+    "connection_error",
+    "http_5xx",
+    "unauthorized",
+    "invalid_router_config",
+    "invalid_response",
+    "circuit_open",
+    "no_mapped_candidate",
+    "unsupported_request_type",
+    "decided_upstream",
+]
+
+
+class EmissaryLoggedCandidate(TypedDict):
+    label: ReadOnly[str]
+    model_group: ReadOnly[str]
+    confidence: ReadOnly[float | None]
+    effort: ReadOnly[str | None]
+
+
 class StandardLoggingRoutingDecision(TypedDict, total=False):
     """Per-request provenance for a pre-routing strategy (auto-router) decision."""
 
     router_model_name: str
-    router_type: ReadOnly[Literal["complexity", "adaptive", "quality", "semantic", "switchyard"]]
+    router_type: ReadOnly[Literal["complexity", "adaptive", "quality", "semantic", "switchyard", "emissary"]]
     switchyard_algorithm: ReadOnly[str]
     switchyard_evidence: ReadOnly[object]
     switchyard_fallback_reason: ReadOnly[str]
+    emissary_decision_id: ReadOnly[str]
+    emissary_router_model: ReadOnly[str]
+    emissary_reason: ReadOnly[str]
+    emissary_candidates: ReadOnly[Sequence[EmissaryLoggedCandidate]]
+    emissary_attempt: ReadOnly[int]
+    emissary_warnings: ReadOnly[Sequence[str]]
+    emissary_fallback_reason: ReadOnly[EmissaryFallbackReason]
+    emissary_error_status: ReadOnly[int]
     router_config_id: ReadOnly[str]
     router_config_updated_at: ReadOnly[str]
     router_config_fingerprint: ReadOnly[str]
@@ -3550,6 +3579,14 @@ DERIVED_ROUTING_DECISION_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "switchyard_algorithm",
         "switchyard_fallback_reason",
+        "emissary_decision_id",
+        "emissary_router_model",
+        "emissary_reason",
+        "emissary_candidates",
+        "emissary_attempt",
+        "emissary_warnings",
+        "emissary_fallback_reason",
+        "emissary_error_status",
         "router_model_name",
         "router_type",
         "router_config_id",
