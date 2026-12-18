@@ -5282,6 +5282,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     price_read_messages_stream: Callable[..., None] | None = None,
     failure_hook_runs: Callable[[], Awaitable[None]] | None = None,
     close_error: Exception | None = None,
+    customer_spend_webhook: AsyncMock | None = None,
 ) -> _BridgedMessagesStreamRefusal:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -5402,17 +5403,25 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             if close_error is not None:
                 raise close_error
 
+    proxy_logging_obj: Final = SlotRecordingProxyLogging(
+        user_api_key_cache=DualCache(), price_read_messages_stream=price_read_messages_stream
+    )
+    if customer_spend_webhook is not None:
+        proxy_logging_obj.slack_alerting_instance.update_values(alerting=["webhook"])
+        monkeypatch.setattr(proxy_logging_obj.slack_alerting_instance, "send_webhook_alert", customer_spend_webhook)
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=ProviderStreamClosedOnceItFinishes(),
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-1",
+            request_route="/v1/messages",
+            end_user_id=None if customer_spend_webhook is None else "end-user-1",
+        ),
         request_data={
             "model": "litellm-qa-msgstream",
             "litellm_logging_obj": logging_obj,
             **({} if request_messages is None else {"messages": request_messages}),
         },
-        proxy_logging_obj=SlotRecordingProxyLogging(
-            user_api_key_cache=DualCache(), price_read_messages_stream=price_read_messages_stream
-        ),
+        proxy_logging_obj=proxy_logging_obj,
     )
     return _BridgedMessagesStreamRefusal(
         relayed,
@@ -5534,6 +5543,57 @@ async def test_refused_messages_stream_answers_with_the_failure_hooks_error_befo
     assert refused.failure_spend_rows == [(True, 20)]
     assert [row[:3] for row in rows_once_shutdown_drained] == [("failure", 30, 20)]
     assert rows_once_shutdown_drained[0][3] == pytest.approx(_all_upstream_tokens_cost(model, custom_llm_provider))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [("bedrock", _BEDROCK_SONNET), ("anthropic", "claude-sonnet-4-5")],
+    ids=["bedrock", "anthropic"],
+)
+async def test_refused_messages_stream_sends_one_spend_tracked_alert_with_every_token_it_bills(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, model: str
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy import proxy_server
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", False)
+    monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", False)
+    sent_webhooks: Final = AsyncMock(return_value=True)
+    provider_finished: Final = asyncio.Event()
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        HTTPException(status_code=400, detail="Blocked by pii-output"),
+        relays_before_refusing=True,
+        provider_finished=provider_finished,
+        custom_llm_provider=custom_llm_provider,
+        model=model,
+        customer_spend_webhook=sent_webhooks,
+    )
+
+    async def read_the_client_stream() -> None:
+        _ = [chunk async for chunk in refused.relayed]
+
+    answered: Final = asyncio.ensure_future(read_the_client_stream())
+    await asyncio.wait((answered,), timeout=5)
+    alerts_before_the_provider_finished: Final = sent_webhooks.await_count
+    provider_finished.set()
+    await asyncio.wait_for(answered, timeout=10)
+    await asyncio.wait_for(GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01), timeout=10)
+    await worker.flush()
+    await drain_logging_tasks()
+    await worker.stop()
+    GracefulShutdownManager.reset()
+
+    sent_events: Final = [call.kwargs["webhook_event"] for call in sent_webhooks.await_args_list]
+    assert alerts_before_the_provider_finished == 0
+    assert [(event.customer_id, event.event) for event in sent_events] == [("end-user-1", "spend_tracked")]
+    assert sent_events[0].spend == pytest.approx(_all_upstream_tokens_cost(model, custom_llm_provider))
 
 
 @pytest.mark.asyncio

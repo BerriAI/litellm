@@ -5393,7 +5393,7 @@ class ProxyLogging:
                 ProxyLogging._log_failure_once_billed(
                     billing,
                     partial(
-                        ProxyLogging._log_and_bill_held_failure,
+                        self._log_and_bill_held_failure,
                         dict(request_data),  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
                         log_failure,
                         original_exception,
@@ -5407,10 +5407,10 @@ class ProxyLogging:
             )
 
             charged_costs_to_alert: Final = (
-                _charged_failure_costs(
+                self._charged_costs_to_alert(
                     _REQUEST_FIELDS.validate_python(request_data), original_exception, user_api_key_dict
                 )
-                if self._alerts_customer_spend(user_api_key_dict)
+                if held is None
                 else ()
             )
             redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
@@ -5521,8 +5521,8 @@ class ProxyLogging:
         ProxyLogging._warn_if_billing_failed(billing)
         await log_and_bill()
 
-    @staticmethod
     async def _log_and_bill_held_failure(
+        self,
         request_data: dict[str, object],  # mutable-ok: a copy the spend loggers stamp the failure row on
         log_failure: Callable[[dict[str, object]], Awaitable[None]],  # mutable-ok: _log_failure's request payload
         original_exception: Exception,
@@ -5535,7 +5535,18 @@ class ProxyLogging:
         await ProxyLogging._lift_failure_fields(
             request_data, original_exception, user_api_key_dict, dispatched_call_type
         )
+        charged_costs_to_alert: Final = self._charged_costs_to_alert(
+            request_data, original_exception, user_api_key_dict
+        )
         await bill_failure_on_spend_logs(user_api_key_dict, original_exception, request_data)
+        self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
+
+    def _charged_costs_to_alert(
+        self, request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
+    ) -> tuple[float, ...]:
+        if not self._alerts_customer_spend(user_api_key_dict):
+            return ()
+        return _charged_failure_costs(request_data, original_exception, user_api_key_dict)
 
     def _alerts_customer_spend(self, user_api_key_dict: UserAPIKeyAuth) -> bool:
         return (
