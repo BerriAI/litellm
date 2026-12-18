@@ -671,7 +671,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       onOpenModels={openModels}
                       onOpenKeys={openKeys}
                       onOpenUsers={openUsers}
-                      onOpenErrors={canViewErrors ? openErrors : undefined}
+                      onOpenErrors={canViewErrors && effectiveUserId === null ? openErrors : undefined}
                       promptCachingAlert={
                         !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <div

@@ -898,6 +898,15 @@ describe("UsagePage", () => {
     expect(updates.at(-1)?.queryString).toContain("to=2025-01-02");
   });
 
+  it.each(["?user=user-001", "?view=my-usage"])(
+    "does not offer deployment failure analytics in a user scope %s",
+    async (searchParams) => {
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams });
+      await waitFor(() => expect(totalRequestsCell()).toHaveTextContent("50 failed"));
+      expect(overview().queryByRole("button", { name: /Investigate .* failed requests/ })).not.toBeInTheDocument();
+    },
+  );
+
   it.each([
     ["View all models", "Model Activity"],
     ["View all virtual keys", "Key Activity"],
