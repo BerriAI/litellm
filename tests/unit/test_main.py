@@ -6984,6 +6984,66 @@ async def test_mock_completion_prices_azure_ai_router_deployment_with_custom_pri
     assert response._hidden_params["custom_llm_provider"] == "azure_ai"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ("flex", "priority"))
+@pytest.mark.parametrize("priced_in", ("litellm_params", "model_info"))
+async def test_a_tier_price_on_the_deployment_bills_a_call_whose_logging_object_predates_routing(
+    tier: str, priced_in: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_rate: Final = 1e-06
+    tier_rate: Final = 0.0005
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-tiered",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": catalog_rate,
+            "output_cost_per_token": catalog_rate,
+            f"input_cost_per_token_{tier}": catalog_rate,
+            f"output_cost_per_token_{tier}": catalog_rate,
+        },
+    )
+    price: Final = {f"input_cost_per_token_{tier}": tier_rate}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/acme-tiered",
+                    "api_key": "fake-key",
+                    **(price if priced_in == "litellm_params" else {}),
+                },
+                "model_info": {"id": f"tiered-{tier}-{priced_in}", **(price if priced_in == "model_info" else {})},
+            }
+        ]
+    )
+    answer: Final = {**_openai_chat_answer().json(), "model": "acme-tiered", "service_tier": tier}
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="tiered",
+        messages=[{"role": "user", "content": "hi"}],
+        service_tier=tier,
+        litellm_call_id=f"call-{tier}-{priced_in}",
+    )
+
+    response: Final = await router.acompletion(
+        **request,
+        litellm_logging_obj=logging_obj,
+        client=AsyncOpenAI(
+            api_key="fake-key",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=answer))),
+        ),
+    )
+
+    usage: Final = response.usage
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        usage.prompt_tokens * tier_rate + usage.completion_tokens * catalog_rate
+    )
+
+
 @pytest.mark.parametrize(
     ("model", "expected_provider"),
     (("anthropic/claude-sonnet-5", "anthropic"), ("no-such-provider-model", None)),
