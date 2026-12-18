@@ -4,6 +4,7 @@ import type { ParseKeys } from "i18next";
 import moment from "moment";
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { DataTablePagination, type DataTablePaginationProps } from "@/components/shared/DataTable";
 import { Button } from "@/components/ui/button";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { uiSpendLogsCall } from "@/components/networking";
@@ -61,6 +62,7 @@ interface LogViewerProps {
   accessToken?: string | null;
   startDate?: string;
   endDate?: string;
+  pagination?: Pick<DataTablePaginationProps, "page" | "pageSize" | "isLoading" | "onPageChange" | "onPageSizeChange">;
 }
 
 export function LogViewer({
@@ -72,6 +74,7 @@ export function LogViewer({
   accessToken = null,
   startDate = "",
   endDate = "",
+  pagination,
 }: LogViewerProps) {
   const { t } = useTranslation();
   const [sampleSize, setSampleSize] = useState(10);
@@ -80,7 +83,7 @@ export function LogViewer({
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const filteredLogs = logs.filter((log) => activeFilter === "all" || log.action === activeFilter);
-  const displayLogs = filteredLogs.slice(0, sampleSize);
+  const displayLogs = pagination ? filteredLogs : filteredLogs.slice(0, sampleSize);
   const total = totalLogs ?? logs.length;
   const sampleSizes = [10, 50, 100];
   const filters: Array<"all" | "blocked" | "flagged" | "passed"> = ["all", "blocked", "flagged", "passed"];
@@ -154,20 +157,26 @@ export function LogViewer({
                   </Button>
                 ))}
               </div>
-              <div className="h-4 w-px bg-border" />
-              <div className="flex items-center gap-1">
-                <span className="text-xs text-muted-foreground mr-1">{t("guardrailsMonitor.logViewer.sample")}</span>
-                {sampleSizes.map((size) => (
-                  <Button
-                    key={size}
-                    variant={sampleSize === size ? "default" : "outline"}
-                    size="sm"
-                    onClick={() => setSampleSize(size)}
-                  >
-                    {size}
-                  </Button>
-                ))}
-              </div>
+              {!pagination && (
+                <>
+                  <div className="h-4 w-px bg-border" />
+                  <div className="flex items-center gap-1">
+                    <span className="text-xs text-muted-foreground mr-1">
+                      {t("guardrailsMonitor.logViewer.sample")}
+                    </span>
+                    {sampleSizes.map((size) => (
+                      <Button
+                        key={size}
+                        variant={sampleSize === size ? "default" : "outline"}
+                        size="sm"
+                        onClick={() => setSampleSize(size)}
+                      >
+                        {size}
+                      </Button>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -216,6 +225,9 @@ export function LogViewer({
             );
           })}
         </div>
+      )}
+      {pagination && total > 0 && (
+        <DataTablePagination {...pagination} rowCount={total} pageSizeOptions={sampleSizes} className="border-t" />
       )}
 
       <LogDetailsDrawer

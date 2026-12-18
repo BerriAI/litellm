@@ -17166,6 +17166,70 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
 
 
+async def test_router_huggingface_rerank_bills_the_deployment_query_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_query_price: Final = 0.001
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rerank",
+                "litellm_params": {
+                    "model": "huggingface/tei-reranker",
+                    "api_base": "http://tei.test",
+                    "input_cost_per_query": per_query_price,
+                },
+            }
+        ]
+    )
+
+    with respx.mock() as tei:
+        tei.post(host="tei.test").mock(return_value=httpx.Response(200, json=[{"index": 0, "score": 0.9}]))
+        response: Final = await router.arerank(model="rerank", query="capital of France", documents=["Paris"])
+
+    assert response._hidden_params["response_cost"] == pytest.approx(per_query_price)
+
+
+def test_huggingface_row_with_only_unset_prices_keeps_the_free_chat_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "huggingface/tei-shared"
+    monkeypatch.setitem(
+        litellm.model_cost, model, {"litellm_provider": "huggingface", "input_cost_per_query": None, "mode": None}
+    )
+
+    with respx.mock() as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        info: Final = litellm.get_model_info(model)
+
+    assert (info["mode"], info["input_cost_per_token"]) == ("chat", 0)
+
+
+async def test_router_huggingface_embedding_bills_the_deployment_token_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_token_price: Final = 0.00001
+
+    with respx.mock(assert_all_called=False) as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        http.post(host="tei.test").mock(return_value=httpx.Response(200, json=[[0.1, 0.2]]))
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "embed",
+                    "litellm_params": {
+                        "model": "huggingface/tei-embedder",
+                        "api_base": "http://tei.test",
+                        "input_type": "feature-extraction",
+                        "input_cost_per_token": per_token_price,
+                    },
+                }
+            ]
+        )
+        response: Final = await router.aembedding(model="embed", input=["Paris is the capital of France"])
+        string_response: Final = await router.aembedding(model="embed", input="Paris is the capital of France")
+
+    assert response.usage.prompt_tokens > 0
+    assert string_response.usage.prompt_tokens == response.usage.prompt_tokens
+    assert response._hidden_params["response_cost"] == pytest.approx(response.usage.prompt_tokens * per_token_price)
+
+
 def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> None:
     assert cost_per_token(
         model="claude-sonnet-5-5",

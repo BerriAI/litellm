@@ -704,6 +704,24 @@ def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
     assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
 
 
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_custom_row_seeded_from_a_flagged_row_takes_its_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    base, custom = "gemini-2.5-flash", "vertex_ai/gemini-2.5-flash-001"
+    monkeypatch.setitem(litellm.model_cost, base, {**litellm.model_cost[base], key: row_value})
+    monkeypatch.setitem(litellm.model_cost, custom, {})
+    del litellm.model_cost[custom]
+
+    litellm.register_model({custom: {"input_cost_per_token": 1e-6}})
+
+    assert (
+        litellm.model_cost[custom].get(key),
+        gemini_row_flag(custom, key, custom_llm_provider="vertex_ai"),
+    ) == (row_value, row_value)
+
+
 @pytest.mark.parametrize("row_value", [True, False])
 def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
     monkeypatch: pytest.MonkeyPatch, row_value: bool
@@ -4195,3 +4213,97 @@ def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
     monkeypatch.setitem(litellm.model_cost, alias, row)
 
     assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
+
+
+@pytest.mark.parametrize(
+    "with_boolean_subschemas, equivalent",
+    [
+        pytest.param(
+            {"type": "object", "properties": {"anything": True, "name": {"type": "string"}}, "required": ["anything"]},
+            {"type": "object", "properties": {"anything": {}, "name": {"type": "string"}}, "required": ["anything"]},
+            id="a true property accepts any value like an empty schema",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}},
+                "required": ["blocked", "name"],
+            },
+            {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            id="a false property is dropped along with its required entry",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["blocked", "name", "age"],
+            },
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["name", "age"],
+            },
+            id="a false property is dropped from an explicit property ordering",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"tags": {"type": "array", "items": True}}},
+            {"type": "object", "properties": {"tags": {"type": "array", "items": {}}}},
+            id="true items accept any value like an empty schema",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, True, False]}}},
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, {}]}}},
+            id="a true branch stays as an empty schema and a false branch is dropped",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"description": "where", "anyOf": [False]}}},
+            {"type": "object", "properties": {"source": {"description": "where"}}},
+            id="a union left with no branches is dropped",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+                },
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": {}}}]}
+                },
+            },
+            id="a true property nested in a oneOf branch",
+        ),
+    ],
+)
+def test_build_vertex_schema_treats_boolean_subschemas_as_their_object_form(
+    with_boolean_subschemas: dict[str, object], equivalent: dict[str, object]
+) -> None:
+    assert build_vertex_schema(with_boolean_subschemas) == build_vertex_schema(equivalent)
+
+
+def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written() -> None:
+    source: Final = {"description": "where", "anyOf": []}
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"source": source}})
+
+    assert built["properties"]["source"] == source
+
+
+def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {
+            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+        },
+    }
+    tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
+
+    mapped: Final = litellm.GoogleAIStudioGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model="gemini-2.5-flash", drop_params=False
+    )
+
+    declared: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]
+    object_branch: Final = declared["properties"]["source"]["anyOf"][1]
+    assert "evidence" in object_branch["properties"]
