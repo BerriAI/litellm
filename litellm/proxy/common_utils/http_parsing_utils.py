@@ -1,7 +1,7 @@
 import json
 import re
 import sys
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, UnionType
 from typing import (
@@ -22,7 +22,8 @@ import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
 from starlette._utils import get_route_path
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, HTTPConnection
 from typing_extensions import NotRequired, ReadOnly, Required, assert_never
 
@@ -543,6 +544,23 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
         request.scope[_FORM_PAYLOAD_FAILURE_SCOPE_KEY] = str(e)  # rebind-ok: per-request cache the second read needs
         raise _invalid_form_payload(str(e))
     return form_data
+
+
+async def _single_chunk(body: bytes) -> AsyncGenerator[bytes, None]:
+    yield body
+
+
+async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[str, object]:
+    try:
+        form: Final = await MultiPartParser(Headers({"content-type": content_type}), _single_chunk(body)).parse()
+    except MultiPartException as e:
+        raise _invalid_form_payload(e.message) from e
+    try:
+        return MappingProxyType(
+            {field: _parse_form_field(field, value) for field, value in form.items() if isinstance(value, str)}
+        )
+    finally:
+        await form.close()
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:

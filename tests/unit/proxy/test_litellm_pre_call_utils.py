@@ -15052,18 +15052,20 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "query, logged_params",
+    "query, logged_query",
     [
         (
-            "upload_id=u1&key={key}&upload_protocol=resumable",
-            (("key", REDACTED_HEADER_VALUE), ("upload_id", "u1"), ("upload_protocol", "resumable")),
+            "upload_id=u1&key={key}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
+            f"?upload_id=u1&key={REDACTED_HEADER_VALUE}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
         ),
-        ("upload_id=u1&upload_protocol=resumable", (("upload_id", "u1"), ("upload_protocol", "resumable"))),
-        (None, ()),
+        ("k%65y={key}&upload_protocol=resumable", f"?k%65y={REDACTED_HEADER_VALUE}&upload_protocol=resumable"),
+        ("key={key}&key={key}", f"?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
+        ("upload_id=u1&q=a+b%2Bc&upload_protocol=resumable", "?upload_id=u1&q=a+b%2Bc&upload_protocol=resumable"),
+        (None, ""),
     ],
 )
 async def test_logged_request_urls_hide_a_query_key_and_keep_every_other_param(
-    query: str | None, logged_params: tuple[tuple[str, str], ...]
+    query: str | None, logged_query: str
 ) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
@@ -15089,6 +15091,4 @@ async def test_logged_request_urls_hide_a_query_key_and_keep_every_other_param(
     metadata_key: Final = get_metadata_variable_name(request, enriched)
     logged_urls: Final = (enriched["proxy_server_request"]["url"], enriched[metadata_key]["endpoint"])
 
-    assert all(caller_key not in url for url in logged_urls)
-    assert {tuple(sorted(httpx.URL(url).params.multi_items())) for url in logged_urls} == {logged_params}
-    assert {httpx.URL(url).path for url in logged_urls} == {"/gemini/upload/v1beta/files"}
+    assert logged_urls == (f"http://localhost:4000/gemini/upload/v1beta/files{logged_query}",) * 2

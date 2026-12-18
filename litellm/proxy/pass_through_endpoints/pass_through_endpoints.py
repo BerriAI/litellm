@@ -1482,6 +1482,10 @@ def _v2_requires_inference_controls(callback: object) -> bool:
 def _check_opaque_content(raw_response: bool) -> None:
     if not raw_response:
         return
+    refuse_opaque_content_under_content_checks()
+
+
+def refuse_opaque_content_under_content_checks() -> None:
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
     from litellm.proxy.utils import ProxyLogging
 

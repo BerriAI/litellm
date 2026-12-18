@@ -20,11 +20,12 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import unquote_plus
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
-from starlette.datastructures import URL, Headers, QueryParams
+from starlette.datastructures import Headers
 from starlette.requests import HTTPConnection
 from typing_extensions import ReadOnly, TypedDict
 
@@ -3623,11 +3624,17 @@ def logging_safe_request_headers(
     )
 
 
+def _query_param_with_key_redacted(param: str) -> str:
+    name, separator, _ = param.partition("=")
+    return f"{name}={REDACTED_HEADER_VALUE}" if separator and unquote_plus(name) == "key" else param
+
+
 def logging_safe_request_url(request: Request) -> str:
-    url: Final = URL(str(request.url))
-    if "key" not in QueryParams(url.query):
-        return str(url)
-    return str(url.include_query_params(key=REDACTED_HEADER_VALUE))
+    url: Final = str(request.url)
+    path, separator, query = url.partition("?")
+    if not separator:
+        return url
+    return f"{path}?{'&'.join(_query_param_with_key_redacted(param) for param in query.split('&'))}"
 
 
 async def add_litellm_data_to_request(
