@@ -54,7 +54,7 @@ def _langfuse_destination(params: StandardCallbackDynamicParams) -> "_Destinatio
     host: Final = tenant_host or LangfuseOtelLogger._get_langfuse_otel_host()  # pyright: ignore[reportPrivateUsage]  # reuse the backend's own env host resolver rather than duplicating it
     if not host:
         return (LANGFUSE_CLOUD_US_ENDPOINT, None)
-    endpoint: Final = _langfuse_otel_endpoint(host)
+    endpoint: Final = langfuse_otel_endpoint(host)
     if tenant_host is None:
         return (endpoint, None)
     if not _tenant_url_is_allowlisted(endpoint):
@@ -121,13 +121,17 @@ def _tenant_host_refused_by_otel_v2(tenant_host: object, url_called: Callable[[s
     return True
 
 
-def _langfuse_otel_endpoint(host: str) -> str:
+_LANGFUSE_OTEL_PATH: Final = "/api/public/otel"
+
+
+def langfuse_otel_endpoint(host: str) -> str:
     normalized: Final = host if host.startswith("http") else f"https://{host}"
-    return f"{normalized.rstrip('/')}/api/public/otel"
+    base: Final = normalized.rstrip("/").removesuffix("/v1/traces").removesuffix(_LANGFUSE_OTEL_PATH)
+    return f"{base.rstrip('/')}{_LANGFUSE_OTEL_PATH}"
 
 
 def langfuse_tenant_host_refused_by_otel_v2(params: StandardCallbackDynamicParams) -> bool:
-    return _tenant_host_refused_by_otel_v2(params.get("langfuse_host"), _langfuse_otel_endpoint)
+    return _tenant_host_refused_by_otel_v2(params.get("langfuse_host"), langfuse_otel_endpoint)
 
 
 def langfuse_sdk_tenant_host_refused_by_otel_v2(params: StandardCallbackDynamicParams) -> bool:

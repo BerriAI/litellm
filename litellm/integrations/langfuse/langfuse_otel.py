@@ -614,8 +614,9 @@ class LangfuseOtelLogger(OpenTelemetry):
         given host (US cloud when no host is provided), authorized with the given keys.
         """
         if langfuse_host:
-            normalized_host: Final = langfuse_host if langfuse_host.startswith("http") else f"https://{langfuse_host}"
-            endpoint = f"{normalized_host.rstrip('/')}/api/public/otel"
+            from litellm.integrations.otel.presets.destinations import langfuse_otel_endpoint
+
+            endpoint = langfuse_otel_endpoint(langfuse_host)
             verbose_logger.debug("Using Langfuse OTEL endpoint from host: %s", endpoint)
         else:
             endpoint = LANGFUSE_CLOUD_US_ENDPOINT

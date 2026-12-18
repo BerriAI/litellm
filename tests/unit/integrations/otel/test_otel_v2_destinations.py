@@ -2614,6 +2614,38 @@ class TestDestinationResolution:
 
         assert [d.endpoint for d in resolve_tenant_otel_destinations(auth)] == ["http://key.local/api/public/otel"]
 
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "http://key.local",
+            "http://key.local/api/public/otel",
+            "http://key.local/api/public/otel/",
+            "http://key.local/api/public/otel/v1/traces",
+        ],
+    )
+    def test_a_langfuse_host_that_already_names_the_otlp_path_is_not_doubled(self, monkeypatch, host):
+        monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+        is_otel_v2_enabled.cache_clear()
+        auth = UserAPIKeyAuth(
+            metadata={
+                "logging": [
+                    {
+                        "callback_name": "langfuse_otel",
+                        "callback_type": "success",
+                        "callback_vars": {
+                            "langfuse_public_key": "pk",
+                            "langfuse_secret_key": "sk",
+                            "langfuse_host": host,
+                        },
+                    }
+                ]
+            }
+        )
+
+        endpoints = [d.endpoint for d in resolve_tenant_otel_destinations(auth)]
+
+        assert endpoints == ["http://key.local/api/public/otel"], host
+
     def test_nothing_resolves_while_otel_v2_is_off(self, monkeypatch):
         monkeypatch.delenv("LITELLM_OTEL_V2", raising=False)
         is_otel_v2_enabled.cache_clear()

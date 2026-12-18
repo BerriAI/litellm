@@ -667,6 +667,28 @@ class TestLangfuseOtelKeyDynamicConfig:
         ]
 
     @pytest.mark.parametrize(
+        "langfuse_host",
+        [
+            "https://langfuse.example.com",
+            "https://langfuse.example.com/",
+            "https://langfuse.example.com/api/public/otel",
+            "https://langfuse.example.com/api/public/otel/",
+            "https://langfuse.example.com/api/public/otel/v1/traces",
+            "langfuse.example.com/api/public/otel/v1/traces",
+        ],
+    )
+    def test_host_that_already_names_the_otlp_path_exports_to_it_once(self, langfuse_host):
+        with self._clean_env():
+            logger = LangfuseOtelLogger()
+            tracer = logger.get_tracer_to_use_for_request(
+                {"standard_callback_dynamic_params": self._dynamic_params(langfuse_host=langfuse_host)}
+            )
+
+        provider = next(iter(logger._tracer_provider_cache.values())).provider
+        exported_urls = [url for url, _ in _auth_headers_exported_by(tracer, provider)]
+        assert exported_urls == ["https://langfuse.example.com/api/public/otel/v1/traces"], langfuse_host
+
+    @pytest.mark.parametrize(
         ("otel_v2", "allowed_hosts", "exports_to_key_host"),
         [
             ("true", [], False),
