@@ -1124,6 +1124,12 @@ class _MessageCountParams:
     def media_models(self) -> tuple[str, ...]:
         return (self._model,) if self._model else ()
 
+    @cached_property
+    def text_field_by_block_type(self) -> Mapping[str, str]:
+        if _is_openai_or_azure_model(self._model or ""):
+            return _TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL
+        return _TEXT_FIELD_BY_BLOCK_TYPE
+
 
 def _tool_choice_tokens(
     model: str, tool_section: ChatTemplateToolSection | None, bills_no_tool_choice: bool
@@ -1416,6 +1422,7 @@ def _count_messages(
                     default_token_count,
                     params.pdf_pricing,
                     media_models=params.media_models,
+                    text_field_by_block_type=params.text_field_by_block_type,
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -2549,13 +2556,15 @@ def _count_anthropic_content(
 _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
     {
         "text": "text",
-        "refusal": "refusal",
         "thinking": "thinking",
         "redacted_thinking": "thinking",
         "compaction": "content",
         "fallback": "text",
     }
 )
+
+
+_TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL: Final = MappingProxyType({**_TEXT_FIELD_BY_BLOCK_TYPE, "refusal": "refusal"})
 
 
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
@@ -2615,6 +2624,7 @@ def _count_content_list(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     media_models: Sequence[str] = (),
+    text_field_by_block_type: Mapping[str, str] = _TEXT_FIELD_BY_BLOCK_TYPE,
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2622,8 +2632,8 @@ def _count_content_list(
         for c in content_list:
             if isinstance(c, str):
                 num_tokens += count_function(c)
-            elif c["type"] in _TEXT_FIELD_BY_BLOCK_TYPE:
-                block_text = str(c.get(_TEXT_FIELD_BY_BLOCK_TYPE[c["type"]]) or "")
+            elif c["type"] in text_field_by_block_type:
+                block_text = str(c.get(text_field_by_block_type[c["type"]]) or "")
                 if block_text:
                     num_tokens += count_function(block_text)
             elif c["type"] == "image_url":
