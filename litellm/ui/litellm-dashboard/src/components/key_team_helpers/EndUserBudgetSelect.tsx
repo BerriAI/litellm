@@ -16,6 +16,7 @@ interface EndUserBudgetSelectProps {
   readonly value: string | null;
   readonly onChange: (next: string | null) => void;
   readonly canEdit: boolean;
+  readonly excludeWindowBudgets?: boolean;
 }
 
 const budgetSublabel = (budget: budgetItem, t: TFunction): string | undefined => {
@@ -34,10 +35,14 @@ export const EndUserBudgetSelect: React.FC<EndUserBudgetSelectProps> = ({
   value,
   onChange,
   canEdit,
+  excludeWindowBudgets = false,
 }) => {
   const { t } = useTranslation();
   const { data: budgets } = useBudgetOptions(accessToken, canEdit);
-  const options: SearchSelectOption[] = (budgets ?? []).map((budget) => ({
+  const visibleBudgets = excludeWindowBudgets
+    ? (budgets ?? []).filter((budget) => !budget.budget_limits?.length)
+    : budgets ?? [];
+  const options: SearchSelectOption[] = visibleBudgets.map((budget) => ({
     label: budget.budget_id,
     value: budget.budget_id,
     sublabel: budgetSublabel(budget, t),

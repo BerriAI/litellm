@@ -31,6 +31,7 @@ import { BUDGET_TABLE_HIDDEN_COLUMNS, getBudgetTableColumns } from "./BudgetTabl
 interface BudgetTableProps {
   list: ResourceListResult<budgetItem>;
   canModify: boolean;
+  onAssignClick?: (budget: budgetItem) => void;
   onEditClick: (budget: budgetItem) => void;
   onDeleteClick: (budget: budgetItem) => void;
 }
@@ -226,14 +227,14 @@ function BudgetFilterFields({ get, set }: FilterDraft) {
   );
 }
 
-const BudgetTable: React.FC<BudgetTableProps> = ({ list, canModify, onEditClick, onDeleteClick }) => {
+const BudgetTable: React.FC<BudgetTableProps> = ({ list, canModify, onAssignClick, onEditClick, onDeleteClick }) => {
   const { t } = useTranslation();
   const [filtersOpen, setFiltersOpen] = useState(false);
 
-  const columns = useMemo(
-    () => getBudgetTableColumns({ canModify, onEditClick, onDeleteClick }, t),
-    [canModify, onEditClick, onDeleteClick, t],
-  );
+  const columns = useMemo(() => {
+    const columnDeps = { canModify, onAssignClick, onEditClick, onDeleteClick };
+    return getBudgetTableColumns(columnDeps, t);
+  }, [canModify, onAssignClick, onEditClick, onDeleteClick, t]);
 
   const filterLabels = Object.fromEntries(Object.entries(FILTER_LABELS).map(([id, labelKey]) => [id, t(labelKey)]));
   const hasQuery = list.searchValue.trim() !== "" || list.columnFilters.length > 0;
