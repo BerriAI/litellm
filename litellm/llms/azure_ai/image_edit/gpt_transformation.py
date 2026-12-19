@@ -25,17 +25,17 @@ class AzureFoundryGPTImageEditConfig(AzureImageEditConfig):
 
     def validate_environment(
         self,
-        headers: Mapping[str, str],
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:  # mutable-ok: llm_http_handler adds extra_headers to the returned dict in place
+    ) -> dict[str, object]:  # mutable-ok: llm_http_handler adds extra_headers to the returned dict in place
         params: Final = GenericLiteLLMParams(**(litellm_params or {}))
         return {
             **headers,
             **get_azure_ai_auth_headers(
-                api_key=AzureFoundryModelInfo.get_api_key(params.api_key or api_key),
+                api_key=AzureFoundryModelInfo.get_api_key(params.api_key or api_key, litellm_params=litellm_params),
                 litellm_params=litellm_params,
                 api_key_header="api-key",
             ),

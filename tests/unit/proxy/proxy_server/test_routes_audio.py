@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio.lowlevel
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
@@ -43,7 +43,9 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd, StreamFailed
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy.common_utils.http_parsing_utils import get_form_data
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
@@ -249,6 +251,34 @@ def test_audio_speech_happy_path(client, auth_as, patched_speech, path):
 
 
 @pytest.mark.parametrize(
+    ("response_cost", "expected_header"), [(0.0, "0.0"), (0.25, "0.25"), (None, None), (math.nan, None)]
+)
+@pytest.mark.usefixtures("patched_speech")
+def test_audio_speech_reports_a_free_clip_as_zero_cost(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    response_cost: float | None,
+    expected_header: str | None,
+) -> None:
+    async def _priced_speech(*args: object, **kwargs: object) -> HttpxBinaryResponseContent:
+        clip: Final = HttpxBinaryResponseContent(httpx.Response(status_code=200, content=b"\x00\x01\x02"))
+        clip._hidden_params = {"response_cost": response_cost}
+        return clip
+
+    async def _route_request(*args: object, **kwargs: object) -> Awaitable[HttpxBinaryResponseContent]:
+        return _priced_speech()
+
+    monkeypatch.setattr(proxy_server, "route_request", _route_request)
+
+    with auth_as():
+        response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": "Hi", "voice": "alloy"})
+
+    assert response.status_code == 200, response.text
+    assert response.headers.get("x-litellm-response-cost") == expected_header
+
+
+@pytest.mark.parametrize(
     ("patched_speech", "response_format", "expected_content_type"),
     [
         ("audio/wav", "wav", "audio/wav"),
@@ -322,6 +352,39 @@ def test_audio_transcription_happy_path(client, auth_as, patched_transcription, 
     }
 
 
+def _transcription_form_with(monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, str]) -> None:
+    async def _form_data(request: Request) -> FormData:
+        upload: Final = UploadFile(filename="audio.mp3", file=io.BytesIO(b"\x00\x01\x02"))
+        return FormData([("file", upload), ("model", "whisper-1"), *fields.items()])
+
+    monkeypatch.setattr(proxy_server, "get_form_data", _form_data)
+
+
+@pytest.mark.parametrize("field", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [('[{"whisper-1": ["backup"]}]', [{"whisper-1": ["backup"]}]), ("backup", "backup")],
+)
+def test_audio_transcription_routes_json_array_form_fallbacks_as_a_list(
+    client, auth_as, patched_transcription, monkeypatch, field, raw, expected
+):
+    routed: Final[list[Mapping[str, object]]] = []
+
+    async def _llm_call() -> Mapping[str, str]:
+        return {"text": "hello world"}
+
+    async def _capture_route_request(*, data: Mapping[str, object], **_: object) -> Awaitable[Mapping[str, str]]:
+        routed.append(data)
+        return _llm_call()
+
+    monkeypatch.setattr(proxy_server, "route_request", _capture_route_request)
+    _transcription_form_with(monkeypatch, {field: raw})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 200, response.text
+    assert [data[field] for data in routed] == [expected]
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request(
     client, auth_as, patched_transcription, monkeypatch, path
@@ -343,6 +406,26 @@ def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request
     error = response.json()["error"]
     assert "File size is too large" in error["message"]
     assert error["param"] == "file"
+
+
+def test_audio_speech_answers_only_its_own_call_id_when_the_raised_error_carries_one(
+    client, auth_as, patched_speech_error, monkeypatch
+):
+    async def _busy(*args, **kwargs):
+        raise HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+        )
+
+    monkeypatch.setattr(proxy_server, "route_request", _busy)
+    with auth_as():
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "tts-1", "input": "Hi", "voice": "alloy"},
+            headers={"x-litellm-call-id": "speech-call-1"},
+        )
+    assert response.status_code == 429, response.text
+    assert response.headers.get_list("x-litellm-call-id") == ["speech-call-1"]
+    assert response.headers.get("retry-after") == "3"
 
 
 def test_audio_speech_tag_routing_denial_is_typed_as_a_proxy_auth_error(
@@ -431,6 +514,166 @@ def test_audio_transcription_error(client, auth_as, patched_transcription_error,
     assert len(response.content) > 0
 
 
+_PROVIDER_API_BASE: Final = "https://transcription-provider.example/v1"
+_SUBTITLES: Final = "1\n00:00:00,000 --> 00:00:02,000\nGrüße, 世界\n\n"
+
+
+@pytest.fixture
+def patched_transcription_formats(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, patched_transcription: None
+) -> None:
+    monkeypatch.setattr(proxy_server, "get_form_data", get_form_data)
+    proxy_server.proxy_logging_obj.post_call_response_headers_hook = AsyncMock(
+        return_value={"x-callback-trace": "callback-value"}
+    )
+
+    def _provider_reply(request: httpx.Request) -> httpx.Response:
+        bodies: Final = {"text": "hello world\n", "srt": _SUBTITLES, "vtt": f"WEBVTT\n\n{_SUBTITLES}"}
+        requested: Final = next(
+            (name for name in bodies if f'name="response_format"\r\n\r\n{name}\r\n'.encode() in request.content), None
+        )
+        if requested is None:
+            return httpx.Response(200, json={"text": "hello world"})
+        return httpx.Response(200, text=bodies[requested], headers={"content-type": "text/plain; charset=utf-8"})
+
+    respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(side_effect=_provider_reply)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "whisper-1",
+                    "litellm_params": {
+                        "model": "openai/whisper-1",
+                        "api_base": _PROVIDER_API_BASE,
+                        "api_key": "provider-key",
+                        "max_retries": 0,
+                    },
+                    "model_info": {"id": "transcription-model-id"},
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "route_request", route_request)
+
+
+@pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"], ids=["v1", "alias"])
+@pytest.mark.parametrize(
+    ("response_format", "expected_body"),
+    [("text", "hello world\n"), ("srt", _SUBTITLES), ("vtt", f"WEBVTT\n\n{_SUBTITLES}")],
+)
+def test_audio_transcription_text_formats_return_the_bare_body_as_plain_text(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+    path: str,
+    response_format: str,
+    expected_body: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            path,
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1", "response_format": response_format},
+        )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.content == expected_body.encode("utf-8")
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "transcription-model-id"
+    assert response.headers["x-callback-trace"] == "callback-value"
+
+
+@pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"], ids=["v1", "alias"])
+@pytest.mark.parametrize("response_format", [None, "json", "verbose_json"])
+def test_audio_transcription_json_formats_keep_the_json_body_and_headers(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+    path: str,
+    response_format: str | None,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            path,
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1"} | ({} if response_format is None else {"response_format": response_format}),
+        )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json()["text"] == "hello world"
+    assert response.headers["x-litellm-model-id"] == "transcription-model-id"
+    assert response.headers["x-callback-trace"] == "callback-value"
+
+
+@pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"], ids=["v1", "alias"])
+def test_audio_transcription_text_format_failure_stays_a_json_error(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "route_request", AsyncMock(side_effect=ValueError("transcription boom")))
+    with auth_as():
+        response: Final = client.post(
+            path,
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1", "response_format": "text"},
+        )
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == "application/json"
+    assert response.json()["error"]["message"] == "transcription boom"
+
+
+@pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"], ids=["v1", "alias"])
+def test_audio_transcription_provider_failure_names_the_deployment_that_failed(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    path: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", add_litellm_data_to_request)
+    respx_mock.post(url__startswith=_PROVIDER_API_BASE).mock(
+        return_value=httpx.Response(500, json={"error": {"type": "api_error", "message": "boom"}})
+    )
+    with auth_as():
+        response: Final = client.post(
+            path,
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1"},
+        )
+
+    assert response.status_code == 500, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert response.headers["x-litellm-model-id"] == "transcription-model-id"
+
+
+def test_audio_transcription_failure_before_a_deployment_is_picked_names_no_deployment(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription_formats: None,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "not-a-configured-model"},
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.headers["x-litellm-call-id"]
+    assert "x-litellm-model-id" not in response.headers
+
+
 class _RecordingAudioStream(httpx.AsyncByteStream):
     def __init__(self, chunks: list[bytes], produced: list[bytes]):
         self._chunks = chunks
@@ -468,7 +711,7 @@ async def test_audio_speech_chunk_generator_forwards_an_unread_upstream_stream()
 
 
 def _speech_request(payload: Mapping[str, str | bool]) -> Request:
-    body: Final = orjson.dumps(payload)
+    body: Final = meteorjson.dumps(payload)
 
     async def _receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}

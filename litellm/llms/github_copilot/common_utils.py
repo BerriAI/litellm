@@ -3,11 +3,12 @@ Constants for Copilot integration
 """
 
 import os
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from typing import Final
 from uuid import uuid4
 
 import httpx
+from openai import Omit
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
@@ -20,6 +21,26 @@ DEFAULT_GITHUB_COPILOT_API_BASE: Final = "https://api.githubcopilot.com"
 DEFAULT_GITHUB_CLIENT_ID: Final = "Iv1.b507a08c87ecfe98"
 VSCODE_CHAT_INTEGRATION_ID: Final = "vscode-chat"
 COPILOT_CLI_INTEGRATION_ID: Final = "copilot-developer-cli"
+# Families VS Code's Copilot client forwards to Copilot (microsoft/vscode anthropicBetas.ts and chatEndpoint.ts),
+# plus mid-conversation-output-config, which BerriAI/litellm#44174 showed Copilot accepts.
+_COPILOT_ANTHROPIC_BETA_PREFIXES: Final = tuple(
+    f"{family}-"
+    for family in (
+        "interleaved-thinking",
+        "context-management",
+        "advanced-tool-use",
+        "per-turn-control",
+        "thinking-display-updates",
+        "extended-cache-ttl",
+        "mid-conversation-output-config",
+    )
+)
+
+
+def copilot_supported_anthropic_betas(header_value: str) -> str | None:
+    """Keep the ``anthropic-beta`` values Copilot is known to accept, or None when none remain."""
+    betas: Final = (beta.strip() for beta in header_value.split(","))
+    return ",".join(beta for beta in betas if beta.startswith(_COPILOT_ANTHROPIC_BETA_PREFIXES)) or None
 
 
 def custom_github_app_hint() -> str | None:
@@ -37,11 +58,11 @@ def custom_github_app_hint() -> str | None:
 class GithubCopilotError(BaseLLMException):
     def __init__(
         self,
-        status_code,
-        message,
+        status_code: int,
+        message: str,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
-        headers: httpx.Headers | dict | None = None,
+        headers: httpx.Headers | dict[str, str] | None = None,
         body: dict | None = None,
     ):
         super().__init__(
@@ -92,8 +113,25 @@ def get_copilot_default_headers(
     }
 
 
+def with_caller_headers(
+    defaults: Mapping[str, str], *caller_headers: Mapping[str, object] | None
+) -> dict[str, object]:  # mutable-ok: callers pin the session identity into the returned dict
+    """Later mappings win. Names match case-insensitively and keep the first spelling seen, so a default
+    and its override can never both reach the wire. An `Omit` keeps the caller's spelling, because the
+    OpenAI SDK only drops a header whose name matches exactly."""
+    merged: Final = dict[str, object](defaults)
+    names: Final = {name.lower(): name for name in defaults}
+    for overrides in caller_headers:
+        for name, value in (overrides or {}).items():
+            if isinstance(value, Omit):
+                _ = merged.pop(names.get(name.lower(), name), None)
+                names[name.lower()] = name
+            merged[names.setdefault(name.lower(), name)] = value
+    return merged
+
+
 def pin_session_authorization(
-    headers: MutableMapping[str, str],  # mutable-ok: the helper fixes caller-owned headers in place
+    headers: MutableMapping[str, str] | MutableMapping[str, object],  # mutable-ok: fixes caller-owned headers in place
     session_token: str,
     integration_id: str | None = None,
 ) -> None:

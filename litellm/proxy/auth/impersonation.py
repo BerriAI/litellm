@@ -150,11 +150,12 @@ def _email_matches(claimed: str | None, actual: str | None) -> bool:
 
 
 def _as_subject(actor: UserAPIKeyAuth, subject: LiteLLM_UserTable, grants: _SubjectGrants) -> UserAPIKeyAuth:
-    """Only the key identity survives, while subject grants and budgets come from the user row."""
+    """Keep the key identity and IP restriction while taking grants and budgets from the subject."""
     return UserAPIKeyAuth(
         api_key=None,
         token=actor.token,
         key_alias=actor.key_alias,
+        allowed_ips=actor.allowed_ips,
         allowed_routes=None,
         user_id=subject.user_id,
         user_email=subject.user_email,
@@ -162,7 +163,7 @@ def _as_subject(actor: UserAPIKeyAuth, subject: LiteLLM_UserTable, grants: _Subj
         models=list(grants.models),
         user_tpm_limit=subject.tpm_limit,
         user_rpm_limit=subject.rpm_limit,
-        user_max_budget=subject.max_budget,
+        user_max_budget=subject.effective_max_budget(),
         user_spend=subject.spend,
         user_model_max_budget=grants.model_max_budget,
         parent_otel_span=actor.parent_otel_span,

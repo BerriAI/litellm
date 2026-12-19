@@ -1,6 +1,7 @@
-//! `billable_input_since_newest_compaction` from
-//! `litellm/responses/litellm_completion_transformation/compaction_items.py`: the Responses input a
-//! request is charged for once a compaction item stands in for the turns before it.
+//! `without_gemini_web_search_calls(billable_input_since_newest_compaction(input))` from
+//! `litellm/proxy/hooks/parallel_request_limiter_v3.py`: the Responses input a request is charged
+//! for once a compaction item stands in for the turns before it, without the Gemini web search
+//! calls a client resends, which LiteLLM's Responses routes never send to the provider.
 
 use serde_json::{Map, Value};
 
@@ -11,6 +12,15 @@ use super::{
 
 const WRAPPED_PREFIX: &str = "litellm_enc:";
 const INSTRUCTION_ROLES: [&str; 2] = ["system", "developer"];
+const GEMINI_WEB_SEARCH_CALL_ID_PREFIX: &str = "ws_gsearch_";
+const WEB_SEARCH_CALL_KEYS: [&str; 6] = [
+    "action",
+    "id",
+    "status",
+    "type",
+    "cache_control",
+    "provider_specific_fields",
+];
 
 /// `_json_object`: the item when it is a mapping.
 fn object(value: &Value) -> Out<Option<&Map<String, Value>>> {
@@ -195,7 +205,7 @@ fn call_ids<'a>(items: &[&'a Value]) -> Out<Vec<&'a str>> {
 
 /// `_earlier_turn_indices_answered_later`: the indices of the earlier turns holding a call whose
 /// last occurrence is answered after the compaction, with that turn's non-call items.
-fn moved_indices(earlier: &[&Value], answered: &[&str]) -> Out<Vec<usize>> {
+fn moved_indices(earlier: &[&Value], responded: &[&str]) -> Out<Vec<usize>> {
     let mut last_index: Vec<(&str, usize)> = Vec::new();
     for (index, item) in earlier.iter().enumerate() {
         if let Some(id) = call_id(item)? {
@@ -205,17 +215,17 @@ fn moved_indices(earlier: &[&Value], answered: &[&str]) -> Out<Vec<usize>> {
             }
         }
     }
-    let answered_later: Vec<usize> = last_index
+    let responded_later: Vec<usize> = last_index
         .iter()
-        .filter(|(id, _)| answered.contains(id))
+        .filter(|(id, _)| responded.contains(id))
         .map(|(_, index)| *index)
         .collect();
     let mut moved = Vec::new();
     let mut turn: Vec<usize> = Vec::new();
     let close = |turn: &mut Vec<usize>, moved: &mut Vec<usize>| -> Out<()> {
-        if turn.iter().any(|index| answered_later.contains(index)) {
+        if turn.iter().any(|index| responded_later.contains(index)) {
             for &index in turn.iter() {
-                if call_id(earlier[index])?.is_none() || answered_later.contains(&index) {
+                if call_id(earlier[index])?.is_none() || responded_later.contains(&index) {
                     moved.push(index);
                 }
             }
@@ -248,10 +258,10 @@ fn since_newest_compaction(input: &[Value]) -> Out<Vec<&Value>> {
     let moved = moved_indices(&earlier, &call_ids(&later)?)?;
     let moved_items: Vec<&Value> = moved.iter().map(|&index| earlier[index]).collect();
     let moved_call_ids = call_ids(&moved_items)?;
-    let mut first_answer = later.len();
+    let mut first_response = later.len();
     for (index, item) in later.iter().enumerate() {
         if call_id(item)?.is_some_and(|id| moved_call_ids.contains(&id)) {
-            first_answer = index;
+            first_response = index;
             break;
         }
     }
@@ -261,14 +271,29 @@ fn since_newest_compaction(input: &[Value]) -> Out<Vec<&Value>> {
             kept.push(*item);
         }
     }
-    kept.extend(&later[..first_answer]);
+    kept.extend(&later[..first_response]);
     kept.extend(moved_items);
-    kept.extend(&later[first_answer..]);
+    kept.extend(&later[first_response..]);
     Ok(kept)
 }
 
-/// `billable_input_since_newest_compaction`: a list input from its newest compaction on, each
-/// compaction item replaced by its summary text; any other input unchanged.
+/// `is_gemini_web_search_call` from `litellm/llms/vertex_ai/gemini/web_search_calls.py`.
+fn is_gemini_web_search_call(item: &Value) -> Out<bool> {
+    let Some(fields) = object(item)? else {
+        return Ok(false);
+    };
+    Ok(
+        member_text(fields, "type", None)? == Some("web_search_call")
+            && member_text(fields, "id", None)?
+                .is_some_and(|id| id.starts_with(GEMINI_WEB_SEARCH_CALL_ID_PREFIX))
+            && fields
+                .keys()
+                .all(|key| WEB_SEARCH_CALL_KEYS.contains(&key.as_str())),
+    )
+}
+
+/// A list input from its newest compaction on, without Gemini web search calls, each compaction
+/// item replaced by its summary text; any other input unchanged.
 pub fn billable_input(input: &Value) -> Out<Value> {
     let Py::List(items) = py(input)? else {
         return Ok(input.clone());
@@ -276,6 +301,9 @@ pub fn billable_input(input: &Value) -> Out<Value> {
     let kept = since_newest_compaction(items)?;
     let mut billable = Vec::with_capacity(kept.len());
     for item in kept {
+        if is_gemini_web_search_call(item)? {
+            continue;
+        }
         billable.push(match summary(item)? {
             Some(summary) => Value::String(summary),
             None => item.clone(),
@@ -355,6 +383,48 @@ mod tests {
                 {"type": "function_call", "call_id": "c1", "name": "f"},
                 {"type": "function_call_output", "call_id": "c1", "output": "ok"},
             ]))
+        );
+    }
+
+    #[rstest]
+    #[case::gemini_search("ws_gsearch_resp_1_0123abcd", false)]
+    #[case::openai_search("ws_67f0a1b2", true)]
+    #[case::gemini_tool_id_without_the_call_prefix("gsearch_resp_1_0123abcd", true)]
+    fn only_gemini_web_search_calls_are_left_out(#[case] id: &str, #[case] billed: bool) {
+        let search = json!({"type": "web_search_call", "id": id, "status": "completed"});
+        let question = json!({"role": "user", "content": "q"});
+        let expected = if billed {
+            json!([search.clone(), question.clone()])
+        } else {
+            json!([question.clone()])
+        };
+        assert_eq!(billable_input(&json!([search, question])), Ok(expected));
+    }
+
+    #[rstest]
+    #[case::role_and_content(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "role": "developer", "content": "c"})
+    )]
+    #[case::content(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed", "content": "c"})
+    )]
+    fn a_gemini_search_id_on_an_item_with_other_fields_is_billed(#[case] item: Value) {
+        let input = json!([item, {"role": "user", "content": "q"}]);
+        assert_eq!(billable_input(&input), Ok(input));
+    }
+
+    #[rstest]
+    #[case::cache_control(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "cache_control": {"type": "ephemeral"}})
+    )]
+    #[case::provider_specific_fields(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "provider_specific_fields": {"k": "v"}})
+    )]
+    fn a_gemini_search_with_an_item_mark_is_left_out(#[case] item: Value) {
+        let question = json!({"role": "user", "content": "q"});
+        assert_eq!(
+            billable_input(&json!([item, question.clone()])),
+            Ok(json!([question]))
         );
     }
 

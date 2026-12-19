@@ -7,16 +7,16 @@ use litellm_redis_store::{
 use pyo3::{prelude::*, types::PyTuple};
 
 use super::{
-    NativePending, PyData, PyNumber, duration, kind_error, pending, policy::router_tier_policies,
-    redis_async, redis_sync, remote, request::NativeSend,
+    PyData, PyNumber, RustPending, duration, kind_error, pending, policy::router_tier_policies,
+    redis_async, redis_sync, remote, request::RustSend,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// One router's cooldown store. The router's sync completion path calls `put`, `active_sync`,
 /// `minimum` and `increment_allowed_fails`, so those block with the GIL released like redis-py; the
 /// `async_` twins return awaitables for async callers.
-#[pyclass(frozen, name = "NativeRouterCooldowns")]
-pub(crate) struct NativeRouterCooldowns(Arc<RouterCooldowns>);
+#[pyclass(frozen, name = "RustRouterCooldowns")]
+pub(crate) struct RustRouterCooldowns(Arc<RouterCooldowns>);
 
 /// `[(model_id, cooldown), ...]` the way `RedisCache` hands the router its batch read.
 struct PyActive(Vec<(String, Cooldown)>);
@@ -52,16 +52,16 @@ fn active_to_py(
 }
 
 #[pymethods]
-impl NativeRouterCooldowns {
+impl RustRouterCooldowns {
     #[new]
-    fn new(py: Python<'_>, client: Option<PyRef<'_, NativeRedisClient>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, client: Option<PyRef<'_, PyRedisClient>>) -> PyResult<Self> {
         let remote = client.map(|client| remote(&client));
-        let policy = router_tier_policies(py)?.cooldowns;
+        let policy = router_tier_policies(py)?.cooldowns();
         Ok(Self(Arc::new(RouterCooldowns::new(remote, policy))))
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -131,7 +131,7 @@ impl NativeRouterCooldowns {
     }
 
     /// The deployments still cooling down, read on the batch `send` picks.
-    fn active(&self, model_ids: Vec<String>, send: &NativeSend) -> PyResult<NativePending> {
+    fn active(&self, model_ids: Vec<String>, send: &RustSend) -> PyResult<RustPending> {
         let active = self.0.active(send.send(), &model_ids).map_err(kind_error)?;
         Ok(pending(
             "async_batch_get_cache",
@@ -152,11 +152,15 @@ impl NativeRouterCooldowns {
         active_to_py(py, active)
     }
 
-    fn minimum(&self, py: Python<'_>, model_ids: Vec<String>) -> PyResult<Option<PyNumber>> {
+    fn get_min_cooldown(
+        &self,
+        py: Python<'_>,
+        model_ids: Vec<String>,
+    ) -> PyResult<Option<PyNumber>> {
         let store = self.0.clone();
         redis_sync(py, "batch_get_cache", kind_error, async move {
             store
-                .minimum(&model_ids)
+                .get_min_cooldown(&model_ids)
                 .await
                 .map(|minimum| minimum.map(PyNumber))
         })
@@ -178,5 +182,9 @@ impl NativeRouterCooldowns {
             .into_iter()
             .map(|(key, cooldown)| (key, PyData(cooldown)))
             .collect())
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 }
