@@ -686,6 +686,28 @@ async def test_logs_reports_post_call_flag_when_pre_call_allowed():
     ]
 
 
+@pytest.mark.asyncio
+async def test_logs_reports_the_reason_of_a_guardrail_that_logged_one_response_per_scan():
+    scans = [{"filterMatchState": "NO_MATCH_FOUND"}, {"filterMatchState": "MATCH_FOUND"}]
+    log = _spend_log("r-scans", "guardrail_intervened")
+    log.metadata["guardrail_information"][0]["guardrail_response"] = scans
+    prisma = _prisma(index_find_many=[_index_row("r-scans")])
+    prisma.db.litellm_spendlogs.find_many = AsyncMock(return_value=[log])
+    p1, p2 = _patches(prisma, _config_handler())
+    with p1, p2:
+        resp = await guardrails_usage_logs(
+            guardrail_id="cc-flag",
+            policy_id=None,
+            page=1,
+            page_size=50,
+            action=None,
+            start_date=START,
+            end_date=END,
+            user_api_key_dict=ADMIN,
+        )
+    assert [(log.id, log.action, log.reason) for log in resp.logs] == [("r-scans", "blocked", str(scans))]
+
+
 # ---- date window cap (LIT-5762) ---------------------------------------------
 
 

@@ -677,6 +677,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             guardrail_json_response=guardrail_response,
             request_data=request_data,
             guardrail_status=guardrail_status,
+            guardrail_provider="model_armor",
             duration=duration,
             start_time=start_time,
             end_time=end_time,

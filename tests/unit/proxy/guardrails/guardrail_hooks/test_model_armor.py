@@ -6858,6 +6858,27 @@ async def test_pre_call_scans_the_user_prompt_and_each_current_turn_tool_output_
     assert len(metadata["_model_armor_response"]) == 3
 
 
+@pytest.mark.asyncio
+async def test_a_pre_call_with_several_scans_logs_them_under_the_model_armor_provider():
+    guardrail = _tool_turn_guardrail([_clean_armor_response(), _clean_armor_response()], GuardrailEventHooks.pre_call)
+    data: Final[dict[str, object]] = {
+        "messages": [
+            {"role": "user", "content": "look it up"},
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+        ],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    await _run_request_hook(guardrail, data)
+
+    metadata: Final = cast(dict[str, object], data["metadata"])
+    entries: Final = cast(list[dict[str, object]], metadata["standard_logging_guardrail_information"])
+    assert [entry["guardrail_provider"] for entry in entries] == ["model_armor"]
+    assert len(cast(list[object], entries[0]["guardrail_response"])) == 2
+
+
 @pytest.mark.parametrize(
     ("messages", "responses", "expected_messages"),
     [
