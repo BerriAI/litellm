@@ -16,7 +16,7 @@ from ...openai_like.chat.transformation import OpenAILikeChatConfig
 
 
 class AmazonNovaChatConfig(OpenAILikeHandlerCall, OpenAILikeChatConfig):
-    handler_provider = "amazon_nova"
+    _handler_provider = "amazon_nova"
 
     max_completion_tokens: int | None = None
     max_tokens: int | None = None

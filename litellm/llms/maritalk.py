@@ -22,7 +22,7 @@ class MaritalkError(BaseLLMException):
 
 
 class MaritalkConfig(OpenAILikeHandlerCall, OpenAIGPTConfig):
-    handler_provider = "maritalk"
+    _handler_provider = "maritalk"
 
     def __init__(
         self,
@@ -69,8 +69,5 @@ class MaritalkConfig(OpenAILikeHandlerCall, OpenAIGPTConfig):
         api_base: Final = (
             target.api_base or litellm.api_base or get_secret("MARITALK_API_BASE") or "https://chat.maritaca.ai/api"
         )
-        return replace(
-            target,
-            api_key=api_key if isinstance(api_key, str) else None,
-            api_base=api_base if isinstance(api_base, str) else None,
-        )
+        # FIXME: a key or base that is not a string (`MARITALK_API_KEY=true` reads as a bool) is sent as its `str()`
+        return replace(target, api_key=api_key, api_base=api_base)  # pyright: ignore[reportArgumentType]  # the dispatch function passed them on untyped

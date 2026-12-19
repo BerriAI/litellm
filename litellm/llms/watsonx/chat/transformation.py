@@ -227,8 +227,7 @@ class IBMWatsonXChatConfig(OpenAILikeHandlerStreamCall, IBMWatsonXMixin, OpenAIG
         return ModelResponseIterator(streaming_response=streaming_response, sync_stream=sync_stream)
 
     def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
-        model_id: Final = optional_params.get("model_id")
-        return model_id if isinstance(model_id, str) else ""
+        return "" if model.startswith("deployment/") else model
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers

@@ -585,6 +585,14 @@ class BaseConfig(ABC):
         """
         return True
 
+    def own_sync_client(self, timeout: float | httpx.Timeout) -> HTTPHandler | None:
+        """The client a sync non-stream call is sent with when the caller gave none. None means the shared cached client."""
+        return None
+
+    def own_async_client(self) -> AsyncHTTPHandler | None:
+        """The client an async non-stream call is sent with when the caller gave none. None means the shared cached client."""
+        return None
+
     def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
         """The model name streamed chunks report."""
         return model

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
+import litellm
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -25,6 +26,10 @@ from .transformation import OpenAILikeChatConfig
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+
+
+def new_sync_client(timeout: float | httpx.Timeout) -> HTTPHandler:
+    return HTTPHandler(timeout=timeout)
 
 
 class OpenAILikeHandlerStreamCall:
@@ -49,6 +54,24 @@ class OpenAILikeHandlerStreamCall:
     @property
     def tracks_async_llm_api_timing(self) -> bool:
         return False
+
+    # FIXME: the handler sent each sync call with a new client and each async call with the module client,
+    # neither of which reads the call's `ssl_verify`
+    def own_sync_client(self, timeout: float | httpx.Timeout) -> HTTPHandler | None:
+        return new_sync_client(timeout)
+
+    def own_async_client(self) -> AsyncHTTPHandler | None:
+        return litellm.module_level_aclient
+
+    # FIXME: the handler let `extra_body` decide a sync stream's `stream` field and overrode it on an async stream
+    def add_stream_param_to_request_body(
+        self,
+        data: dict[str, object],  # mutable-ok: the http handler sends this dict as the request body
+        fake_stream: bool,
+    ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
+        if fake_stream is True:
+            return {name: value for name, value in data.items() if name != "stream"}
+        return data
 
     # FIXME: the handler's streams carried no response headers and raised httpx errors unwrapped
     @property
@@ -105,6 +128,7 @@ class OpenAILikeHandlerStreamCall:
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         chunk_model: Final = self.streamed_chunk_model(model=model, optional_params=data)
+        data["stream"] = True
         return CustomStreamWrapper(
             completion_stream=await make_call(
                 client=client,
@@ -125,7 +149,7 @@ class OpenAILikeHandlerStreamCall:
 class OpenAILikeHandlerCall(OpenAILikeHandlerStreamCall):
     """The whole handler call, for providers whose dispatch function passed it a key and a base and nothing else."""
 
-    handler_provider: str
+    _handler_provider: str
 
     # FIXME: the handler raised every failure without an HTTP status as a 500, so a refused connection
     # reaches the caller as `InternalServerError`
@@ -166,8 +190,8 @@ class OpenAILikeHandlerCall(OpenAILikeHandlerStreamCall):
         stream: bool | None = None,
     ) -> str:
         if optional_params.pop("custom_endpoint", None):
-            return str(api_base)
-        return join_api_base(str(api_base), "chat/completions")
+            return api_base  # pyright: ignore[reportReturnType]  # `validate_environment` raised on a missing base
+        return join_api_base(api_base, "chat/completions")  # pyright: ignore[reportArgumentType]  # same
 
     def transform_request(
         self,
@@ -217,6 +241,6 @@ class OpenAILikeHandlerCall(OpenAILikeHandlerStreamCall):
             print_verbose=None,
             encoding=encoding,
             json_mode=json_mode,
-            custom_llm_provider=self.handler_provider,
+            custom_llm_provider=self._handler_provider,
             base_model=None,
         )

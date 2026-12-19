@@ -1321,7 +1321,7 @@ class BaseLLMHTTPHandler:
             verbose_logger.debug(
                 "Creating HTTP client with shared_session: %s", id(shared_session) if shared_session else None
             )
-            async_httpx_client = get_async_httpx_client(
+            async_httpx_client = provider_config.own_async_client() or get_async_httpx_client(
                 llm_provider=litellm.LlmProviders(custom_llm_provider),
                 params=_build_async_client_params(litellm_params),
                 shared_session=shared_session,
@@ -1601,7 +1601,7 @@ class BaseLLMHTTPHandler:
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(
+            sync_httpx_client = provider_config.own_sync_client(timeout) or get_httpx_client(
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
             )
         else:
