@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final
@@ -44,6 +45,10 @@ class CooldownCache:
 
     def get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
         return self.cooldown_store.minimum(model_ids, self.default_cooldown_time)
+
+    def seconds_left(self, cooldown: CooldownCacheValue) -> int:
+        """Whole seconds until ``cooldown`` ends, at least one while it is still listed as active."""
+        return max(math.ceil(cooldown["timestamp"] + cooldown["cooldown_time"] - self._clock()), 1)
 
     def get_active_cooldowns(
         self, model_ids: Sequence[str], parent_otel_span: Span | None

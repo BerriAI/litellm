@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     safe_convert_created_field,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.transformation import STANDARD_MODE_REASONING_FIELD_VALUES, ReasoningFieldValues
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.openai.common_utils import OpenAIError
@@ -38,6 +39,7 @@ from ..common_utils import (
     get_chatgpt_default_headers,
     get_chatgpt_default_instructions,
     strip_chatgpt_client_credential_headers,
+    with_usage_limit_cooldown,
 )
 
 if TYPE_CHECKING:
@@ -320,6 +322,17 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> str:
         api_base = api_base or self.authenticator.get_api_base() or CHATGPT_API_BASE
         return join_api_base(api_base, "responses")
+
+    def get_error_class(
+        self,
+        error_message: str,
+        status_code: int,
+        headers: dict[str, object] | httpx.Headers,  # mutable-ok: inherited contract
+    ) -> BaseLLMException:
+        try:
+            return super().get_error_class(error_message, status_code, headers)
+        except BaseLLMException as error:
+            raise with_usage_limit_cooldown(error, error_message, status_code, headers)
 
     def supports_native_websocket(self) -> bool:
         """ChatGPT does not support native WebSocket for Responses API"""

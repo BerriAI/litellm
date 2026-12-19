@@ -71,6 +71,7 @@ import respx
 import litellm
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
 from litellm.llms.chatgpt.chat.transformation import ChatGPTConfig
 from litellm.types.router import GenericLiteLLMParams
 
@@ -415,6 +416,108 @@ async def test_one_client_limit_does_not_cool_down_other_subscriptions(
         route.mock(side_effect=_subscription_response)
         response: Final = await router.aresponses(model="pool", input="Hello")
         assert response.output[0].content[0].text in ("acct-a", "acct-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reset_headers", "reset_body", "expected_cooldown"),
+    [
+        pytest.param(
+            {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
+            {"resets_in_seconds": 4885, "resets_at": 1700009999},
+            4885,
+            id="body-resets-in-seconds",
+        ),
+        pytest.param({}, {"resets_at": 1700004885}, 4885, id="body-resets-at"),
+        pytest.param(
+            {
+                "x-codex-primary-used-percent": "100",
+                "x-codex-primary-reset-after-seconds": "4886",
+                "x-codex-secondary-used-percent": "42",
+                "x-codex-secondary-reset-after-seconds": "449237",
+            },
+            {},
+            4886,
+            id="exhausted-primary-window-header",
+        ),
+        pytest.param(
+            {
+                "x-codex-primary-used-percent": "12",
+                "x-codex-primary-reset-after-seconds": "4886",
+                "x-codex-secondary-used-percent": "100",
+                "x-codex-secondary-reset-after-seconds": "449237",
+            },
+            {},
+            449237,
+            id="exhausted-secondary-window-header",
+        ),
+        pytest.param(
+            {"retry-after": "30", "x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
+            {"resets_in_seconds": 4885},
+            30,
+            id="retry-after-header-wins",
+        ),
+        pytest.param(
+            {},
+            {"resets_in_seconds": 20},
+            60,
+            id="reset-within-a-retry-sleep-keeps-router-cooldown",
+        ),
+        pytest.param(
+            {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
+            {"resets_at": 1700004885000},
+            4886,
+            id="implausibly-distant-reset-is-ignored",
+        ),
+        pytest.param(
+            {},
+            {"resets_in_seconds": 10**400},
+            60,
+            id="unreadable-reset-keeps-router-cooldown",
+        ),
+        pytest.param(
+            {"x-codex-primary-used-percent": "12", "x-codex-primary-reset-after-seconds": "4886"},
+            {"resets_at": 1699999000},
+            60,
+            id="no-usable-reset-keeps-router-cooldown",
+        ),
+    ],
+)
+async def test_usage_limit_cools_the_subscription_down_until_its_reported_reset(
+    auth_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    reset_headers: dict[str, str],
+    reset_body: dict[str, int],
+    expected_cooldown: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {"model": "chatgpt/gpt-6.1-sol", "chatgpt_auth_file": str(path)},
+                "model_info": {"id": path.parent.name},
+            }
+            for path in auth_files
+        ],
+        num_retries=0,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    with respx.mock as transport:
+        transport.post("https://chatgpt.com/backend-api/codex/responses").respond(
+            429,
+            headers=reset_headers,
+            json={"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", **reset_body}},
+        )
+        with pytest.raises(litellm.RateLimitError) as raised:
+            await router.aresponses(model="pool", input="Hello")
+        await asyncio.sleep(0)
+
+    client_headers: Final = _get_response_headers(raised.value) or {}
+    assert client_headers.get("retry-after") == reset_headers.get("retry-after")
+    cooldowns: Final = await router.health().cooldowns.async_get_active_cooldowns(["account-a", "account-b"], None)
+    assert [cooldown["cooldown_time"] for _, cooldown in cooldowns] == [expected_cooldown]
 
 
 @pytest.mark.parametrize("endpoint", ["chat", "responses"])
