@@ -275,6 +275,8 @@ def test_unknown_unserved_and_excluded_entries_behave_like_the_same_database_too
         servers: Final = rig.gateway.request("GET", "/v1/mcp/server", key=parity_key)
         eventually(lambda: b"not-a-config-mcp-server" in rig.log.read_bytes(), bool)
         log: Final = rig.log.read_bytes()
+        raw_nul_bytes: Final = log.count(b"\x00")
+        repr_warnings: Final = log.count(b"MCP Server '\\x00not-a-config-mcp-server' not found")
 
         assert from_config == from_database
         assert from_config[0] == ((f"{CONFIG_B}-add",),) * 3, from_config
@@ -283,8 +285,8 @@ def test_unknown_unserved_and_excluded_entries_behave_like_the_same_database_too
         assert tool_calls(rig.second.drain()) == ()
         assert "MCP toolset 'parity' in config.yaml names nowhere," in rig.log.read_text()
         assert servers.status_code == 200, servers.text
-        assert log.count(b"\x00") == 0
-        assert log.count(b"MCP Server '\\x00not-a-config-mcp-server' not found") > 0
+        assert raw_nul_bytes == 0
+        assert repr_warnings > 0
 
 
 def test_a_config_toolset_never_reaches_a_database_server_named_in_its_tools(rig: Rig) -> None:
