@@ -371,9 +371,9 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
     )
 
 
-def _unsent_note(scanned: str, sent: str, held: str) -> str:
-    if scanned.startswith(sent):
-        return scanned[len(sent) :].removeprefix("\n\n")
+def _unsent_note(scanned: str, released: str, held: str) -> str:
+    if scanned.startswith(released):
+        return scanned[len(released) :].lstrip()
     return "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
 
 
@@ -389,14 +389,16 @@ def _write_note_once(deltas: Iterable[object], note: str) -> None:
         write_message_commentary(delta, note if position == 0 else "")
 
 
-def _release_scanned_notes(held: Sequence[object], scanned: Sequence[object], sent: Sequence[object]) -> None:
+def _release_scanned_notes(
+    held: Sequence[object], scanned: Sequence[object], released_notes: Mapping[object, str]
+) -> Mapping[object, str]:
     scanned_notes: Final = _joined_notes(scanned)
-    sent_notes: Final = _joined_notes(sent)
     for index, note in _joined_notes(held).items():
         _write_note_once(
             _noted_deltas(held, index),
-            _unsent_note(scanned_notes.get(index, ""), sent_notes.get(index, ""), note),
+            _unsent_note(scanned_notes.get(index, ""), released_notes.get(index, ""), note),
         )
+    return scanned_notes
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -1525,6 +1527,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         verdict_settled = False  # rebind-ok: set once the end-of-stream scan or a block owns the verdict
         reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
+        released_notes: Mapping[object, str] = MappingProxyType({})  # rebind-ok: the newest released scan's notes
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
         scanned_responses: Final[list[object]] = []  # mutable-ok: grows with the scanned stream
@@ -1743,7 +1746,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         )
                         withheld_items[:] = original_items
                         continue
-                    _release_scanned_notes(original_items, responses_so_far, responses_yielded)
+                    released_notes = _release_scanned_notes(original_items, responses_so_far, released_notes)
                     for original_item in original_items:
                         chunks_yielded = True
                         responses_yielded.append(original_item)

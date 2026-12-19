@@ -2586,6 +2586,11 @@ class _LaterNoteJoiningGuardrail(_NewestMarkerGuardrail):
         return text.replace("Fetching\n\nnow.", "Fetching now.") if "Still" in text else text
 
 
+class _StatelessNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return " ".join(text.split("\n\n"))
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3145,18 +3150,34 @@ class TestStreamingScanDedup:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("guardrail_type", "first_note", "later_note", "expected_notes"),
+        ("guardrail_type", "notes", "expected_notes"),
         [
-            (_NewestMarkerGuardrail, "Fetching BLOCKME now.", None, "[withheld]"),
-            (_NewestMarkerGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
-            (_NewestMarkerMaskingGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\nStill [masked]."),
-            (_NewestMarkerTaggingGuardrail, "Fetching now.", "Still fetching.", "[reviewed] Fetching now.\n\nStill fetching."),
-            (_LaterNoteJoiningGuardrail, "Fetching\n\nnow.", "Still fetching.", "Fetching\n\nnow.\n\nStill fetching."),
+            (_NewestMarkerGuardrail, ("Fetching BLOCKME now.",), "[withheld]"),
+            (_NewestMarkerGuardrail, ("Fetching now.", None, "Still BLOCKME."), "Fetching now.\n\n[withheld]"),
+            (
+                _NewestMarkerMaskingGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now.\n\nStill [masked].",
+            ),
+            (
+                _NewestMarkerTaggingGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "[reviewed] Fetching now.\n\nStill fetching.",
+            ),
             (
                 _LaterNoteJoiningGuardrail,
-                "Fetching\n\nnow.",
-                "Still\n\nfetching.",
+                ("Fetching\n\nnow.", None, "Still fetching."),
+                "Fetching\n\nnow.\n\nStill fetching.",
+            ),
+            (
+                _LaterNoteJoiningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nfetching."),
                 "Fetching\n\nnow.\n\nStill\n\nfetching.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "Fetching.\n\nStill fetching.\n\nAlmost done.",
             ),
         ],
         ids=[
@@ -3166,13 +3187,13 @@ class TestStreamingScanDedup:
             "sent-note-rewritten-again-by-a-later-scan",
             "sent-note-joined-by-a-later-scan",
             "sent-note-joined-by-a-later-scan-before-a-two-paragraph-note",
+            "every-note-joined-again-by-each-scan",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
         self,
         guardrail_type: type[_NewestMarkerGuardrail],
-        first_note: str,
-        later_note: str | None,
+        notes: tuple[str | None, ...],
         expected_notes: str,
     ):
         def noted_chunk(content: str, note: str) -> ModelResponseStream:
@@ -3186,11 +3207,8 @@ class TestStreamingScanDedup:
             )
 
         chunks: Final = [
-            noted_chunk("{", first_note),
-            _stream_chunk('"a"'),
-            noted_chunk(":", later_note) if later_note else _stream_chunk(":"),
-            _stream_chunk("1"),
-            _stream_chunk("}"),
+            noted_chunk(content, note) if note else _stream_chunk(content)
+            for content, note in itertools.zip_longest(("{", '"a"', ":", "1", "}"), notes)
         ]
 
         out: Final = await _drive_stream(
@@ -3203,6 +3221,40 @@ class TestStreamingScanDedup:
             expected_notes,
             '{"a":1}',
         )
+
+    @pytest.mark.asyncio
+    async def test_chat_notes_held_with_a_tool_call_reach_the_client_once_as_the_guardrail_rewrote_them(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        def tool_chunk(note: str, arguments: str) -> ModelResponseStream:
+            tool_call: Final = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0, delta=Delta(tool_calls=[tool_call], provider_specific_fields={"commentary": note})
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            tool_chunk("Looking up", '{"city":'),
+            tool_chunk("the weather.", ' "Paris"}'),
+            _stream_chunk(None, finish_reason="tool_calls"),
+        ]
+
+        guardrail: Final = _StatelessNoteJoiningGuardrail(sampling_rate=3)
+        guardrail.streaming_buffer_until_moderated = True
+        guardrail.streaming_buffer_release_on_scan = True
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks, as_sent=True)
+
+        assert [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out] == [
+            "Looking up the weather.",
+            "",
+            None,
+        ]
 
     @pytest.mark.asyncio
     async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
