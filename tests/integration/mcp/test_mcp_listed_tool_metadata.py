@@ -237,6 +237,60 @@ def test_scoped_listings_keep_prefixes_by_default_and_still_accept_native_calls(
         assert McpCaller(rig, key, "mcp", headers={"x-mcp-servers": alias}).list_tools().tools == expected
 
 
+_NAME_SETTING: Final = "mcp_unprefixed_single_server_tools"
+
+
+def _name_setting(gateway: Gateway) -> tuple[object, ...]:
+    response: Final = gateway.request("GET", "/config/list", params={"config_type": "general_settings"})
+    assert response.status_code == 200, response.text
+    rows: Final = TypeAdapter(list[dict[str, object]]).validate_json(response.content)
+    (row,) = (entry for entry in rows if entry["field_name"] == _NAME_SETTING)
+    return tuple(row[key] for key in ("field_type", "field_default_value", "field_value", "source", "editable"))
+
+
+def test_general_settings_switch_changes_scoped_listings_on_both_workers_and_resets(rig: Gateway) -> None:
+    alias: Final = "toggle" + uuid.uuid4().hex[:8]
+    field: Final = {"config_type": "general_settings", "field_name": _NAME_SETTING}
+    unset: Final = ("Boolean", False, None, "unset", True)
+    with scripted_peer(_lookup_tool()) as peer, ExitStack() as stack:
+        (first, first_pid), (other, other_pid) = _two_workers(stack, rig)
+        scenario: Final = stack.enter_context(first.scenario())
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        callers: Final = tuple(McpCaller(worker, key, "server_mcp", alias) for worker in (first, other))
+
+        def listings() -> tuple[tuple[str, ...], ...]:
+            return tuple(caller.list_tools().tools for caller in callers)
+
+        prefixed: Final = ((f"{alias}-lookup",),) * 2
+        assert _name_setting(first) == unset
+        assert first.request("POST", "/config/field/update", {**field, "field_value": "true"}).status_code == 400
+        assert _name_setting(first) == unset
+        assert listings() == prefixed
+        first.post("/config/field/update", {**field, "field_value": True})
+        try:
+            eventually(listings, lambda names: names == (("lookup",),) * 2, seconds=30)
+            assert _name_setting(other) == ("Boolean", False, True, "db", True)
+            assert McpCaller(other, key, "mcp").list_tools().tools == prefixed[0]
+            first.post("/config/field/update", {**field, "field_value": False})
+            eventually(listings, lambda names: names == prefixed, seconds=30)
+            assert _name_setting(other) == ("Boolean", False, False, "db", True)
+            first.post("/config/field/update", {**field, "field_value": True})
+            eventually(listings, lambda names: names == (("lookup",),) * 2, seconds=30)
+        finally:
+            first.post("/config/field/delete", field)
+        eventually(listings, lambda names: names == prefixed, seconds=30)
+        assert _name_setting(other) == unset
+        assert (_worker(first), _worker(other)) == (first_pid, other_pid)
+
+
+def test_general_settings_cannot_override_single_server_names_set_in_yaml(unprefixed_rig: Gateway) -> None:
+    field: Final = {"config_type": "general_settings", "field_name": _NAME_SETTING}
+    assert unprefixed_rig.request("POST", "/config/field/update", {**field, "field_value": False}).status_code == 400
+    assert unprefixed_rig.request("POST", "/config/field/delete", field).status_code == 400
+    assert _name_setting(unprefixed_rig) == ("Boolean", False, True, "config", False)
+
+
 def test_scoped_names_and_old_prefixed_calls_reach_the_same_tool_on_another_worker(unprefixed_rig: Gateway) -> None:
     alias: Final = "catalog" + uuid.uuid4().hex[:8]
     prefixed: Final = f"{alias}-lookup"
