@@ -32,6 +32,7 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus_helpers import (
     PrometheusLabelFactoryContext,
@@ -384,6 +385,7 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 
 
 class PrometheusLogger(CustomLogger):
+    logs_billed_stream_failures = True
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
@@ -2679,6 +2681,15 @@ class PrometheusLogger(CustomLogger):
                 label_context=PrometheusLabelFactoryContext(enum_values),
             )
             self.set_llm_deployment_failure_metrics(kwargs)
+            billed_usage: Final = billed_stream_failure_usage(kwargs)
+            if billed_usage is not None:
+                self._increment_billed_usage_metrics(
+                    billed_usage,
+                    standard_logging_payload["response_cost"],
+                    _logged_fields(standard_logging_payload),
+                    replace(enum_values, org_id=user_api_key_org_id),
+                    use_billed_model_group=True,
+                )
             await self._set_org_budget_metrics_after_api_request(
                 org_id=user_api_key_org_id,
                 response_cost=0,
@@ -2968,6 +2979,19 @@ class PrometheusLogger(CustomLogger):
         if not isinstance(response_cost, (int, float)) or response_cost <= 0:
             return
         logged: Final = _logged_fields(request_data.get("standard_logging_object"))
+        self._increment_billed_usage_metrics(
+            usage, float(response_cost), logged, enum_values, use_billed_model_group=answered_without_an_image
+        )
+
+    def _increment_billed_usage_metrics(
+        self,
+        usage: litellm.Usage,
+        response_cost: float,
+        logged: Mapping[str, object],
+        enum_values: UserAPIKeyLabelValues,
+        *,
+        use_billed_model_group: bool,
+    ) -> None:
         billed_model: Final = logged.get("model")
         provider: Final = logged.get("custom_llm_provider")
         billed_group: Final = logged.get("model_group")
@@ -2977,7 +3001,7 @@ class PrometheusLogger(CustomLogger):
             if isinstance(billed_model, str)
             else None,
             requested_model=billed_group
-            if answered_without_an_image and isinstance(billed_group, str)
+            if use_billed_model_group and isinstance(billed_group, str)
             else enum_values.requested_model,
         )
         label_context: Final = PrometheusLabelFactoryContext(billed_values)
