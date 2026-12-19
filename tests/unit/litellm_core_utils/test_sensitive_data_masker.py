@@ -123,6 +123,44 @@ def test_lists_with_sensitive_keys_are_masked():
     assert masked["tags"] == ["prod", "test"]
 
 
+def test_plural_and_url_credential_keys_are_masked():
+    masker = SensitiveDataMasker()
+    data = {
+        "api_keys": ["supersecretvalue123"],
+        "database_url": "postgres://user:hunter2pass@host/db",
+        "credentials": {"passphrase": "correcthorsebatterystaple"},
+        "model": "gpt-4o-mini",
+    }
+
+    masked = masker.mask_dict(data)
+
+    assert "supersecretvalue123" not in str(masked)
+    assert "hunter2pass" not in str(masked)
+    assert "correcthorsebatterystaple" not in str(masked)
+    assert "*" in masked["api_keys"][0]
+    assert "*" in masked["database_url"]
+    assert "*" in masked["credentials"]["passphrase"]
+    assert masked["model"] == "gpt-4o-mini"
+
+
+def test_mask_credentials_in_payload_masks_plural_and_url_credential_keys():
+    from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+
+    result = mask_credentials_in_payload(
+        {
+            "api_keys": ["supersecretvalue123"],
+            "webhook_url": "https://hooks.example.com/services/T000/B000/secretvalue123",
+            "model": "gpt-4o-mini",
+        }
+    )
+
+    assert "supersecretvalue123" not in str(result)
+    assert "secretvalue123" not in str(result)
+    assert "*" in result["api_keys"][0]
+    assert "*" in result["webhook_url"]
+    assert result["model"] == "gpt-4o-mini"
+
+
 def test_short_secrets_are_fully_masked():
     """
     Regression test: secrets at or below the reveal threshold (visible_prefix +
