@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import refuse_a_cal
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_utils import speech_request_body, track_llm_api_timing
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import MockResponseIterator
 from litellm.types.utils import (
@@ -57,6 +57,7 @@ from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
     BaseOpenAILLM,
     OpenAIError,
+    RelayOnlyBodyOpenAIError,
     build_output_token_limit_response,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
@@ -356,15 +357,17 @@ class OpenAIConfig(BaseConfig):
         )
 
 
+_STREAM_CHUNK: Final = TypeAdapter(Mapping[str, object])
+
+
 class OpenAIChatCompletionResponseIterator(BaseModelResponseIterator):
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
-        """
-        {'choices': [{'delta': {'content': '', 'role': 'assistant'}, 'finish_reason': None, 'index': 0, 'logprobs': None}], 'created': 1735763082, 'id': 'a83a2b0fbfaf4aab9c2c93cb8ba346d7', 'model': 'mistral-large', 'object': 'chat.completion.chunk'}
-        """
-        try:
-            return ModelResponseStream(**chunk)
-        except Exception as e:
-            raise e
+        error_frame: Final = stream_error_frame(_STREAM_CHUNK.validate_python(chunk)) if "error" in chunk else None
+        if error_frame is not None:
+            raise RelayOnlyBodyOpenAIError(
+                status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
+            ) from InBodyStreamError(error_frame)
+        return ModelResponseStream(**chunk)
 
 
 _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, str] | None)
