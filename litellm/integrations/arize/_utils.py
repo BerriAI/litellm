@@ -12,6 +12,7 @@ from litellm.integrations.opentelemetry_utils.base_otel_llm_obs_attributes impor
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     has_attributes,
     iter_items,
     length_of,
@@ -23,6 +24,7 @@ from litellm.litellm_core_utils.redact_messages import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+from litellm.types.decisions import DecisionsResponse
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardLoggingPayload
 
 if TYPE_CHECKING:
@@ -76,6 +78,23 @@ def _getter_of(value: object) -> _SupportsGetWithDefault:
 
 def _as_dict(value: object) -> Mapping[object, object] | None:
     return value if isinstance(value, dict) else None
+
+
+def should_redact_span_content(kwargs: Mapping[str, object]) -> bool:
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    routed_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
+    if routed_metadata is None or "headers" in routed_metadata:
+        return should_redact_message_logging(dict(kwargs))
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    return should_redact_message_logging(
+        {
+            **kwargs,
+            "litellm_params": {
+                **params,
+                "litellm_metadata": {**routed_metadata, "headers": metadata.get("headers", {})},
+            },
+        }
+    )
 
 
 class ArizeOTELAttributes(BaseLLMObsOTELAttributes):
@@ -330,11 +349,17 @@ def _set_usage_outputs(span: "Span", response_obj: _SupportsGetWithDefault | Non
         return
 
     safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_TOTAL, _safe_get(usage, "total_tokens"))
-    completion_tokens: Final = _safe_get(usage, "completion_tokens") or _safe_get(usage, "output_tokens")
-    if completion_tokens:
+    reported_completion_tokens: Final = _safe_get(usage, "completion_tokens")
+    completion_tokens: Final = (
+        reported_completion_tokens if reported_completion_tokens is not None else _safe_get(usage, "output_tokens")
+    )
+    if completion_tokens is not None:
         safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_COMPLETION, completion_tokens)
-    prompt_tokens: Final = _safe_get(usage, "prompt_tokens") or _safe_get(usage, "input_tokens")
-    if prompt_tokens:
+    reported_prompt_tokens: Final = _safe_get(usage, "prompt_tokens")
+    prompt_tokens: Final = (
+        reported_prompt_tokens if reported_prompt_tokens is not None else _safe_get(usage, "input_tokens")
+    )
+    if prompt_tokens is not None:
         safe_set_attribute(span, span_attrs.LLM_TOKEN_COUNT_PROMPT, prompt_tokens)
 
     # Reasoning tokens live in `completion_tokens_details` for Chat Completions
@@ -690,6 +715,10 @@ def _coerce_response_obj_for_attrs(response_obj: object) -> object:
       `id`, `model`, and `usage`. On failure the original object is returned
       so behavior is no worse than today.
     """
+    if isinstance(response_obj, DecisionsResponse):
+        from litellm.cost_calculator import get_usage_object
+
+        return {**response_obj.model_dump(), "usage": get_usage_object(response_obj)}
     if response_obj is None or hasattr(response_obj, "get"):
         return response_obj
     dumped: Final = _to_plain_dict(response_obj)
@@ -1222,7 +1251,7 @@ def _maybe_set_mcp_tool_attrs(
     if tool_name:
         safe_set_attribute(span, SpanAttributes.TOOL_NAME, tool_name)
 
-    if should_redact_message_logging(kwargs):  # pyright: ignore[reportArgumentType]  # reads, never mutates
+    if should_redact_span_content(kwargs):
         return
 
     arguments: Final[object] = mcp_meta.get("arguments")
