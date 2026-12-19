@@ -325,6 +325,36 @@ def _claude_settings_blank_auth_token(
     return next((token for token in tokens if token is not None), None) == ""
 
 
+def _claude_settings_override_auth_token(
+    read_settings: Callable[[Path], Mapping[str, JsonValue]],
+    environ: Mapping[str, str],
+    project_dir: Path,
+    api_key: str,
+) -> bool:
+    """Whether Claude Code's settings files pin an ANTHROPIC_AUTH_TOKEN different from this launch's key."""
+    tokens: Final = (
+        _settings_env(settings).get(ANTHROPIC_AUTH_TOKEN_ENV)
+        for settings in _readable_settings_files(read_settings, environ, project_dir)
+    )
+    saved: Final = next((token for token in tokens if token is not None), None)
+    return saved is not None and saved != api_key
+
+
+def _claude_settings_override_proxy(
+    read_settings: Callable[[Path], Mapping[str, JsonValue]],
+    environ: Mapping[str, str],
+    project_dir: Path,
+    base_url: str,
+) -> bool:
+    """Whether Claude Code's settings files pin a different ANTHROPIC_BASE_URL than this launch's proxy."""
+    urls: Final = (
+        _settings_env(settings).get(ANTHROPIC_BASE_URL_ENV)
+        for settings in _readable_settings_files(read_settings, environ, project_dir)
+    )
+    saved: Final = next((url for url in urls if isinstance(url, str) and url.strip()), None)
+    return saved is not None and saved.rstrip("/") != base_url.rstrip("/")
+
+
 def _launch_key_overlay_args(
     command: Sequence[str],
     base_url: str,
@@ -1214,6 +1244,9 @@ def _windows_command(path: str, args: Sequence[str]) -> str | tuple[str, ...]:
     return f'cmd.exe /d /e:on /v:off /s /c "{inner}"'
 
 
+windows_command: Final = _windows_command
+
+
 def _spawn_and_wait(command: str | Sequence[str], env: Mapping[str, str]) -> int:
     return subprocess.run(command, env=dict(env), check=False).returncode
 
@@ -1328,6 +1361,8 @@ def run_agent(
         and (
             is_lite_api_key_helper(settings_helper)
             or _claude_settings_blank_auth_token(read_settings, env_before_sync, project)
+            or _claude_settings_override_auth_token(read_settings, env_before_sync, project, api_key)
+            or _claude_settings_override_proxy(read_settings, env_before_sync, project, base_url)
         )
     )
     synced: Final = (
@@ -1402,6 +1437,11 @@ def resolve_api_key(ctx: click.Context) -> str:
 
 
 _SKIP_VERIFY_HELP: Final = "Skip the pre-launch key check against the proxy."
+_LOCAL_HELP: Final = (
+    "Connect to a zero-config local LiteLLM proxy on 127.0.0.1 "
+    "(auto-starts one if `litellm[proxy]` is installed) and pick any model interactively."
+)
+_LOCAL_PORT_HELP: Final = "Port for the --local LiteLLM proxy (default: 4000)."
 _SUBSCRIPTION_HELP: Final = MappingProxyType(
     {
         "claude": (
@@ -1418,31 +1458,137 @@ _SUBSCRIPTION_HELP: Final = MappingProxyType(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _LaunchTarget:
+    base_url: str
+    api_key: str
+    key_from_stored_login: bool
+    skip_verify: bool
+    spawned_proxy: subprocess.Popen[bytes] | None
+    extra_env: Mapping[str, str]
+    launch_args: tuple[str, ...]
+    launcher: Callable[[str, Sequence[str], Mapping[str, str]], None]
+
+
+def _resolve_launch_target(
+    ctx: click.Context,
+    binary: str,
+    args: Sequence[str],
+    *,
+    skip_verify: bool,
+    started_interactive: bool,
+    local: bool,
+    local_port: int,
+) -> _LaunchTarget:
+    if not local:
+        ctx_obj: Final = cli_context_obj(ctx)
+        return _LaunchTarget(
+            base_url=ctx_obj["base_url"],
+            api_key=resolve_api_key(ctx),
+            key_from_stored_login=ctx_obj.get("api_key_from_token_file", False) or not ctx_obj.get("api_key"),
+            skip_verify=skip_verify,
+            spawned_proxy=None,
+            extra_env={},
+            launch_args=tuple(args),
+            launcher=_hand_off,
+        )
+
+    from .local_proxy import (
+        LocalProxyError,
+        ensure_local_proxy,
+        explicit_cli_api_key,
+        has_explicit_model_arg,
+        local_model_launch_overrides,
+        pick_local_model,
+        run_managed_subprocess,
+    )
+
+    explicit_key: Final = explicit_cli_api_key(ctx)
+    try:
+        local_base_url, local_api_key, local_proc = ensure_local_proxy(
+            port=local_port,
+            explicit_api_key=explicit_key,
+        )
+    except LocalProxyError as e:
+        raise click.ClickException(str(e)) from None
+
+    def _make_managed_launcher(
+        managed: subprocess.Popen[bytes],
+    ) -> Callable[[str, Sequence[str], Mapping[str, str]], None]:
+        def _managed_launcher(resolved_binary: str, argv: Sequence[str], env: Mapping[str, str]) -> None:
+            run_managed_subprocess(resolved_binary, argv, env, managed)
+
+        return _managed_launcher
+
+    resolved_launcher: Final = _make_managed_launcher(local_proc) if local_proc is not None else _hand_off
+    selected_model: Final = (
+        pick_local_model(local_base_url, binary=binary, api_key=local_api_key, interactive=started_interactive)
+        if not has_explicit_model_arg(args) and started_interactive
+        else None
+    )
+    empty_overrides: Final[tuple[Mapping[str, str], tuple[str, ...]]] = ({}, ())
+    model_env, model_args = (
+        local_model_launch_overrides(binary, selected_model) if selected_model is not None else empty_overrides
+    )
+    return _LaunchTarget(
+        base_url=local_base_url,
+        api_key=local_api_key,
+        key_from_stored_login=False,
+        skip_verify=skip_verify,
+        spawned_proxy=local_proc,
+        extra_env=model_env,
+        launch_args=(*model_args, *args),
+        launcher=resolved_launcher,
+    )
+
+
 def _launch(
-    ctx: click.Context, binary: str, args: Sequence[str], *, skip_verify: bool, subscription: bool | None = None
+    ctx: click.Context,
+    binary: str,
+    args: Sequence[str],
+    *,
+    skip_verify: bool,
+    subscription: bool | None = None,
+    local: bool = False,
+    local_port: int = 4000,
 ) -> None:
-    ctx_obj: Final = cli_context_obj(ctx)
-    base_url: Final = ctx_obj["base_url"]
     started_interactive: Final = _is_interactive()
-    key_from_stored_login: Final = ctx_obj.get("api_key_from_token_file", False) or not ctx_obj.get("api_key")
-    api_key: Final = resolve_api_key(ctx)
+    target: Final = _resolve_launch_target(
+        ctx,
+        binary,
+        args,
+        skip_verify=skip_verify,
+        started_interactive=started_interactive,
+        local=local,
+        local_port=local_port,
+    )
 
     display_name, _profiles = agent_profile(binary)
     use_subscription: Final = subscription if subscription is not None else subscription_default(binary)
     login_note: Final = f" (keeping your {_SUBSCRIPTION_LOGINS[binary]} login)" if use_subscription else ""
-    click.echo(f"litellm: routing {display_name} through proxy at {base_url.rstrip('/')}{login_note}")
+    click.echo(f"litellm: routing {display_name} through proxy at {target.base_url.rstrip('/')}{login_note}")
+
+    base_env_override: Final[Mapping[str, str] | None] = (
+        {**os.environ, **target.extra_env} if target.extra_env else None
+    )
 
     try:
         run_agent(
-            base_url,
-            api_key,
-            [binary, *args],
-            skip_verify=skip_verify,
+            target.base_url,
+            target.api_key,
+            [binary, *target.launch_args],
+            skip_verify=target.skip_verify,
             subscription=use_subscription,
+            base_env=base_env_override,
+            launcher=target.launcher,
             reattach_terminal=(_restore_controlling_terminal if started_interactive else None),
-            key_from_stored_login=key_from_stored_login,
+            key_from_stored_login=target.key_from_stored_login,
         )
     except AgentRunError as e:
+        if target.spawned_proxy is not None:
+            from .local_proxy import stop_local_proxy as _stop_proxy
+
+            _stop_proxy(target.spawned_proxy)
         raise click.ClickException(str(e))
 
 
@@ -1463,11 +1609,28 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
         hidden=binary in _HIDDEN_AGENTS,
     )
     @click.option("--skip-verify", is_flag=True, default=False, help=_SKIP_VERIFY_HELP)
+    @click.option("--local", is_flag=True, default=False, help=_LOCAL_HELP)
+    @click.option("--local-port", default=4000, type=int, help=_LOCAL_PORT_HELP)
     @_subscription_option(binary)
     @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @click.pass_context
-    def _command(ctx: click.Context, skip_verify: bool, args: Sequence[str], subscription: bool | None = None) -> None:
-        _launch(ctx, binary, list(args), skip_verify=skip_verify, subscription=subscription)
+    def _command(
+        ctx: click.Context,
+        skip_verify: bool,
+        local: bool,
+        local_port: int,
+        args: Sequence[str],
+        subscription: bool | None = None,
+    ) -> None:
+        _launch(
+            ctx,
+            binary,
+            list(args),
+            skip_verify=skip_verify,
+            subscription=subscription,
+            local=local,
+            local_port=local_port,
+        )
 
     _command.help = (
         f"Run {display_name} routed through your LiteLLM proxy.\n\n"
