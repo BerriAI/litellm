@@ -3321,3 +3321,82 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 
     assert models == ["gemini-4-example"]
     assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+
+
+def test_openai_chat_request_drops_anthropic_thinking_blocks_and_keeps_string_reasoning() -> None:
+    messages = [
+        {"role": "user", "content": "What is 6*7?"},
+        {
+            "role": "assistant",
+            "content": "42.",
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "6*7=42.", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+            ],
+            "reasoning_content": "6*7=42.",
+            "tool_calls": [
+                {
+                    "id": "toolu_01234",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"location": "Boston"}'},
+                }
+            ],
+        },
+        {"role": "user", "content": "Now multiply that by 2."},
+    ]
+    snapshot = copy.deepcopy(messages)
+
+    body = OpenAIGPTConfig().transform_request(
+        model="mock-model",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant = body["messages"][1]
+    assert messages == snapshot
+    assert assistant["role"] == "assistant"
+    assert assistant["content"] == "42."
+    assert assistant["reasoning_content"] == "6*7=42."
+    assert assistant["tool_calls"][0]["id"] == "toolu_01234"
+    assert "thinking_blocks" not in assistant
+    assert body["messages"][0] == {"role": "user", "content": "What is 6*7?"}
+    assert body["messages"][2] == {"role": "user", "content": "Now multiply that by 2."}
+
+
+def test_openai_chat_request_drops_signed_thinking_parts_and_non_string_reasoning() -> None:
+    body = OpenAIGPTConfig().transform_request(
+        model="mock-model",
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hidden reasoning", "signature": "sigABC"},
+                    {"type": "redacted_thinking", "data": "REDACTED"},
+                    {"type": "text", "text": "answer"},
+                    {
+                        "type": "thinking",
+                        "thinking": [{"type": "text", "text": "Mistral keeps this chunk."}],
+                        "closed": True,
+                    },
+                ],
+                "reasoning_content": [{"type": "text", "text": "hidden reasoning"}],
+            }
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant = body["messages"][0]
+    assert assistant["content"] == [
+        {"type": "text", "text": "answer"},
+        {
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": "Mistral keeps this chunk."}],
+            "closed": True,
+        },
+    ]
+    assert "reasoning_content" not in assistant
+    assert "thinking_blocks" not in assistant
