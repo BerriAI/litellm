@@ -126,7 +126,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
     safe_get_request_query_params,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import alias_target_models
+from litellm.proxy.common_utils.latest_alias_model_group import alias_target_model
 from litellm.proxy.common_utils.model_listing_utils import alias_map
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
@@ -5247,7 +5247,7 @@ def _can_object_call_model(
         else None
     )
     alias_targets: Final = (
-        alias_target_models(global_alias_target, llm_router, team_id)
+        (alias_target_model(global_alias_target, llm_router),)
         if global_alias_target
         else ((router_alias_target,) if router_alias_target else ())
     )
@@ -5269,7 +5269,7 @@ def _can_object_call_model(
     )
     key_alias_applied: Final = after_key_alias != after_team_alias or dispatched_model != after_global_alias
     potential_models: Final = (
-        alias_target_models(dispatched_model, llm_router, team_id)
+        (alias_target_model(dispatched_model, llm_router),)
         if key_alias_applied
         else (*((model, compaction_parent) if compaction_parent is not None else (model,)), *alias_targets)
     )
@@ -5342,7 +5342,7 @@ def _live_team_alias_target(
         and target.startswith(f"model_name_{team_id}_")
         and target not in llm_router.registry().index("model_name")
     )
-    return model if deleted_team_deployment else target
+    return model if deleted_team_deployment else alias_target_model(target, llm_router)
 
 
 async def can_agent_call_model(

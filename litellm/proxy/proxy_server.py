@@ -556,7 +556,6 @@ from litellm.proxy.auth.model_checks import (
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     fetch_global_spend_with_event_coordination,
-    served_alias_target,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
     user_api_key_auth_live_websocket,
@@ -643,6 +642,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import alias_target_model
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
@@ -16272,7 +16272,7 @@ async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, 
     prepared: Final = request_served_model(model, caller, None, llm_router)
     if llm_router is None:
         return prepared
-    served: Final = prepared if prepared == model else await served_alias_target(prepared, caller, llm_router)
+    served: Final = prepared if prepared == model else alias_target_model(prepared, llm_router)
     return await resolve_per_request_model_group_alias(served, settings, caller, llm_router) or served
 
 

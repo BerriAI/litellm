@@ -1027,7 +1027,8 @@ async def test_an_open_circuit_breaker_keeps_reservations_in_memory_without_a_wa
     assert sum("circuit breaker is open" in record.getMessage() for record in caplog.records) == 3
 
 
-_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+_ELSEWHERE: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": _ELSEWHERE, "api_key": "k"}}
 
 
 def _router_for_latest_alias(mapping: str, alias: str, target: str) -> Router | None:

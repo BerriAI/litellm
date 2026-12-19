@@ -296,7 +296,6 @@ async def test_count_for_an_alias_to_a_latest_name_runs_on_its_versioned_config_
         "llm_router",
         Router(
             model_list=[
-                {"model_name": latest, "litellm_params": {"model": latest, "api_key": "k"}},
                 {"model_name": "pinned", "litellm_params": {"model": versioned, "api_key": "k"}},
             ]
         ),

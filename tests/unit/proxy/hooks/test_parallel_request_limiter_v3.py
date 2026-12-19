@@ -19,7 +19,7 @@ import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT, INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias, get_model_latest_aliases
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
@@ -3116,13 +3116,14 @@ async def test_success_tpm_accounting_ignores_a_client_supplied_model_group_with
 
 LATEST_ALIAS: Final = "anthropic/claude-opus-latest"
 LATEST_TARGET: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-opus-latest']}"
-_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+_ELSEWHERE: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": _ELSEWHERE, "api_key": "k"}}
 
 
 def _team_model_named(team_id: str, public_name: str) -> dict[str, object]:
     return {
         "model_name": f"ours_{team_id}",
-        "litellm_params": {"model": "openai/gpt-x", "api_key": "k"},
+        "litellm_params": {"model": _ELSEWHERE, "api_key": "k"},
         "model_info": {"team_id": team_id, "team_public_model_name": public_name},
     }
 
@@ -3187,6 +3188,80 @@ async def test_a_latest_name_is_held_to_its_cost_map_models_rpm_limit_only_when_
     )
     admission: Final = handler.async_pre_call_hook(auth, DualCache(), {"model": LATEST_ALIAS}, "acompletion")
     if mapping in _MAPPED_ELSEWHERE:
+        assert await admission is None
+        return
+    with pytest.raises(ProxyRateLimitError) as exc:
+        await admission
+    assert exc.value.status_code == 429
+
+
+_BEDROCK_SONNET: Final = expand_model_latest_alias("bedrock/claude-sonnet-latest")[-1]
+_ANTHROPIC_SONNET: Final = expand_model_latest_alias("anthropic/claude-sonnet-latest")[-1]
+_DEEPSEEK_PRO: Final = expand_model_latest_alias("deepseek/deepseek-pro-latest")[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("latest", "deployment", "counted"),
+    [
+        pytest.param("claude-sonnet-latest", {"model": _BEDROCK_SONNET}, True, id="bedrock cross-region model"),
+        pytest.param(
+            "claude-sonnet-latest",
+            {"model": _BEDROCK_SONNET.replace("/global.", "/us.")},
+            True,
+            id="bedrock regional model",
+        ),
+        pytest.param(
+            "claude-sonnet-latest", {"model": "bedrock/claude-sonnet-latest"}, True, id="bedrock latest name"
+        ),
+        pytest.param(
+            "claude-opus-latest", {"model": "databricks/claude-opus-latest"}, True, id="databricks latest name"
+        ),
+        pytest.param(
+            "gpt-mini-latest",
+            {"model": "azure/my-deployment", "base_model": expand_model_latest_alias("azure/gpt-mini-latest")[-1]},
+            True,
+            id="azure deployment with its base_model",
+        ),
+        pytest.param(
+            "gpt-mini-latest", {"model": "azure/my-deployment"}, True, id="deployment the cost map cannot name"
+        ),
+        pytest.param(
+            "claude-sonnet-latest",
+            {"model": f"perplexity/{_ANTHROPIC_SONNET}"},
+            True,
+            id="host without a latest row serving the model on a nested vendor path",
+        ),
+        pytest.param(
+            "claude-sonnet-latest",
+            {"model": f"openrouter/{_DEEPSEEK_PRO}"},
+            False,
+            id="nested vendor path to another model",
+        ),
+    ],
+)
+async def test_a_latest_name_is_held_to_its_cost_map_models_rpm_limit_only_when_its_deployment_serves_that_model(
+    latest: str, deployment: dict[str, str], counted: bool
+) -> None:
+    model_info: Final = {"base_model": deployment["base_model"]} if "base_model" in deployment else {}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": latest,
+                "litellm_params": {"model": deployment["model"], "api_key": "k", "api_base": "https://example.com"},
+                "model_info": model_info,
+            }
+        ]
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-latest-hosted"),
+        team_id="team-1",
+        metadata={"model_rpm_limit": {expand_model_latest_alias(latest)[-1]: 0}},
+    )
+    admission: Final = _latest_alias_limiter(router).async_pre_call_hook(
+        auth, DualCache(), {"model": latest}, "acompletion"
+    )
+    if not counted:
         assert await admission is None
         return
     with pytest.raises(ProxyRateLimitError) as exc:

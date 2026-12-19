@@ -198,7 +198,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import alias_target_models, latest_alias_versioned_models
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -686,11 +686,6 @@ async def _first_callable_model(
         if await is_model_allowed_for_key(candidate, valid_token, llm_router):
             return candidate
     return candidates[-1]
-
-
-async def served_alias_target(target: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router) -> str:
-    candidates: Final = alias_target_models(target, llm_router, valid_token.team_id)
-    return await _first_callable_model(candidates, valid_token, llm_router)
 
 
 async def is_model_allowed_for_key(

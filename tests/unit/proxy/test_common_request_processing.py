@@ -20239,6 +20239,8 @@ def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_respon
 
 _LATEST_NAME: Final = "anthropic/claude-opus-latest"
 _LATEST_NAME_VERSION: Final = expand_model_latest_alias(_LATEST_NAME)[1]
+_VERSIONED_CONFIG_MODELS: Final = (("a", _LATEST_NAME_VERSION), ("b", _LATEST_NAME_VERSION), ("c", _LATEST_NAME_VERSION))
+_WITH_A_LATEST_NAME_CONFIG_MODEL: Final = ((_LATEST_NAME, _LATEST_NAME), *_VERSIONED_CONFIG_MODELS)
 
 
 class _ModelSeenByPreCallHooks(CustomLogger):
@@ -20268,19 +20270,18 @@ def _alias_caller(
 
 
 async def _authorized_then_served(
-    monkeypatch: pytest.MonkeyPatch, key: ProxyUserAPIKeyAuth, requested: str, google_action: str | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    key: ProxyUserAPIKeyAuth,
+    requested: str,
+    config_models: tuple[tuple[str, str], ...],
+    google_action: str | None = None,
 ) -> tuple[object, object, list[object]]:
     from litellm.proxy import proxy_server
 
     router: Final = Router(
         model_list=[
             {"model_name": name, "litellm_params": {"model": underlying, "api_key": "k"}}
-            for name, underlying in (
-                (_LATEST_NAME, _LATEST_NAME),
-                ("a", _LATEST_NAME_VERSION),
-                ("b", _LATEST_NAME_VERSION),
-                ("c", _LATEST_NAME_VERSION),
-            )
+            for name, underlying in config_models
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -20337,39 +20338,85 @@ async def _authorized_then_served(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mapping", "target", "requested", "models", "authorized", "served"),
+    ("mapping", "target", "requested", "models", "config_models", "authorized", "served"),
     [
-        pytest.param("key aliases", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="key alias to a latest name"),
         pytest.param(
-            "team model_aliases", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="team alias to a latest name"
+            "key aliases",
+            _LATEST_NAME,
+            "my-chain",
+            (),
+            _VERSIONED_CONFIG_MODELS,
+            "my-chain",
+            _LATEST_NAME_VERSION,
+            id="key alias to a latest name",
         ),
         pytest.param(
-            "global model_alias_map", _LATEST_NAME, "my-chain", (), "my-chain", "a", id="global alias to a latest name"
+            "team model_aliases",
+            _LATEST_NAME,
+            "my-chain",
+            (),
+            _VERSIONED_CONFIG_MODELS,
+            "my-chain",
+            _LATEST_NAME_VERSION,
+            id="team alias to a latest name",
+        ),
+        pytest.param(
+            "global model_alias_map",
+            _LATEST_NAME,
+            "my-chain",
+            (),
+            _VERSIONED_CONFIG_MODELS,
+            "my-chain",
+            _LATEST_NAME_VERSION,
+            id="global alias to a latest name",
         ),
         pytest.param(
             "global model_alias_map",
             _LATEST_NAME,
             "my-chain",
             ("my-chain", "b"),
+            _WITH_A_LATEST_NAME_CONFIG_MODEL,
             "my-chain",
-            "b",
-            id="first versioned model the key may call",
+            _LATEST_NAME,
+            id="global alias to a latest name with its own config model",
         ),
-        pytest.param("key aliases", "c", "my-chain", (), "my-chain", "c", id="key alias to a versioned model"),
-        pytest.param(None, _LATEST_NAME, _LATEST_NAME, (), "a", "a", id="latest name requested directly"),
+        pytest.param(
+            "key aliases",
+            _LATEST_NAME,
+            "my-chain",
+            (),
+            _WITH_A_LATEST_NAME_CONFIG_MODEL,
+            "my-chain",
+            _LATEST_NAME,
+            id="key alias to a latest name with its own config model",
+        ),
+        pytest.param(
+            "key aliases", "c", "my-chain", (), _VERSIONED_CONFIG_MODELS, "my-chain", "c", id="key alias to a config model"
+        ),
+        pytest.param(
+            None,
+            _LATEST_NAME,
+            _LATEST_NAME,
+            (),
+            _WITH_A_LATEST_NAME_CONFIG_MODEL,
+            "a",
+            "a",
+            id="latest name requested directly",
+        ),
     ],
 )
-async def test_an_alias_to_a_latest_name_is_authorized_on_the_alias_then_served_and_hooked_as_its_versioned_model(
+async def test_an_alias_to_a_latest_name_is_authorized_on_the_alias_then_served_and_hooked_as_the_model_it_names(
     monkeypatch: pytest.MonkeyPatch,
     mapping: str | None,
     target: str,
     requested: str,
     models: tuple[str, ...],
+    config_models: tuple[tuple[str, str], ...],
     authorized: str,
     served: str,
 ) -> None:
     key: Final = _alias_caller(monkeypatch, mapping, target, models)
-    assert await _authorized_then_served(monkeypatch, key, requested) == (authorized, served, [served])
+    assert await _authorized_then_served(monkeypatch, key, requested, config_models) == (authorized, served, [served])
 
 
 @pytest.mark.asyncio
@@ -20378,4 +20425,8 @@ async def test_a_google_native_url_naming_a_key_alias_to_a_latest_name_is_served
     monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
     key: Final = _alias_caller(monkeypatch, "key aliases", _LATEST_NAME, ())
-    assert await _authorized_then_served(monkeypatch, key, "my-chain", action) == ("my-chain", "a", ["a"])
+    assert await _authorized_then_served(monkeypatch, key, "my-chain", _VERSIONED_CONFIG_MODELS, action) == (
+        "my-chain",
+        _LATEST_NAME_VERSION,
+        [_LATEST_NAME_VERSION],
+    )

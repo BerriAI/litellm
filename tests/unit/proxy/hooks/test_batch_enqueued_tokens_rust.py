@@ -544,7 +544,8 @@ async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_ca
     from litellm.router import Router
 
     alias, target = next(iter(get_model_latest_aliases()["openai"].items()))
-    other_model: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+    elsewhere: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+    other_model: Final = {"model_name": "ours", "litellm_params": {"model": elsewhere, "api_key": "k"}}
     team_model: Final = {
         **other_model,
         "model_name": "ours_team-1",

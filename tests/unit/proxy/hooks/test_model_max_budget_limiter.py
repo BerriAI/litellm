@@ -1683,7 +1683,8 @@ async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidd
 
 LATEST_ALIAS: Final = "anthropic/claude-opus-latest"
 LATEST_TARGET: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-opus-latest']}"
-_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+_ELSEWHERE: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+_OTHER_MODEL: Final = {"model_name": "ours", "litellm_params": {"model": _ELSEWHERE, "api_key": "k"}}
 
 
 def _router_for_latest_alias(mapping: str) -> Router | None:
@@ -1775,7 +1776,7 @@ async def test_a_latest_name_spends_its_cost_map_models_budget_only_when_nothing
         {
             "call_type": "acompletion",
             "standard_logging_object": {
-                "model": "openai/gpt-x",
+                "model": _ELSEWHERE,
                 "model_group": LATEST_ALIAS,
                 "response_cost": CHAT_COST,
                 "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},

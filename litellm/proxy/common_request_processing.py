@@ -198,6 +198,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     get_tags_from_request_body,
     resolve_inference_model,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import alias_target_model
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     SHOULD_RETRY_HEADER,
@@ -1524,17 +1525,13 @@ def saved_router_weights(router_settings: Mapping[str, object]) -> RouterWeights
         return None
 
 
-async def _alias_served_model(
+def _alias_served_model(
     unaliased: object, prepared: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None
 ) -> object:
     if not isinstance(prepared, str):
         return prepared
-    from litellm.proxy.auth.user_api_key_auth import served_alias_target
-
     target: Final = global_then_key_alias_target(prepared, user_api_key_dict)
-    if llm_router is None or target == unaliased:
-        return target
-    return await served_alias_target(target, user_api_key_dict, llm_router)
+    return target if target == unaliased else alias_target_model(target, llm_router)
 
 
 async def hierarchical_router_settings_updates(
@@ -4020,7 +4017,7 @@ class ProxyBaseLLMRequestProcessing:
         # check if model name in model alias map
         # get the actual model name
         prepared_model: Final[object] = self.data["model"]
-        self.data["model"] = await _alias_served_model(
+        self.data["model"] = _alias_served_model(
             resolve_inference_model(requested_model, general_settings, user_model, model, kind=inference_model_kind),
             prepared_model,
             user_api_key_dict,

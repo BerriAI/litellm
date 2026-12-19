@@ -15,10 +15,10 @@ from litellm.proxy.auth.user_api_key_auth import (
     _resolve_latest_alias_before_jwt_auth,
     is_model_allowed_for_key,
     normalize_model_for_auth,
-    served_alias_target,
     user_api_key_auth,
 )
 from litellm.proxy.common_utils.latest_alias_model_group import (
+    alias_target_model,
     latest_alias_counted_models,
     latest_alias_versioned_models,
 )
@@ -463,13 +463,15 @@ async def test_a_jwt_is_authenticated_on_the_versioned_config_model_a_latest_ali
 
 
 BARE_ALIAS: Final = ALIAS.split("/", 1)[1]
-OURS: Final = {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}}
+OTHER_ALIAS: Final = "anthropic/claude-sonnet-latest"
+ELSEWHERE: Final = expand_model_latest_alias(OTHER_ALIAS)[1]
+OURS: Final = {"model_name": "ours", "litellm_params": {"model": ELSEWHERE, "api_key": "k"}}
 
 
 def _team_model(team_id: str, public_name: str) -> dict[str, object]:
     return {
         "model_name": f"ours_{team_id}",
-        "litellm_params": {"model": "openai/gpt-x", "api_key": "k"},
+        "litellm_params": {"model": ELSEWHERE, "api_key": "k"},
         "model_info": {"team_id": team_id, "team_public_model_name": public_name},
     }
 
@@ -486,7 +488,7 @@ def _operator_router(mapping: str, alias: str) -> litellm.Router | None:
         case "the caller's team model":
             return litellm.Router(model_list=[OURS, _team_model("team-1", alias)])
         case "config model named after it":
-            return _router((alias, "openai/gpt-x"))
+            return _router((alias, ELSEWHERE))
         case "nothing":
             return litellm.Router(model_list=[OURS])
         case "config model on the alias":
@@ -608,10 +610,7 @@ async def test_a_jwt_request_for_a_latest_name_the_proxy_maps_is_authenticated_o
     assert await _jwt_auth_checks(monkeypatch, router, ALIAS) == (ALIAS, ALIAS)
 
 
-OTHER_ALIAS: Final = "anthropic/claude-sonnet-latest"
-
-
-CALLER_ROUTER_ENTRIES: Final = (("ours", "openai/gpt-x"), (ALIAS, ALIAS), ("pinned", VERSIONED))
+CALLER_ROUTER_ENTRIES: Final = (("ours", ELSEWHERE), ("pinned", VERSIONED))
 
 
 def _granted(names: tuple[str, ...], source: str) -> tuple[str, ...]:
@@ -649,8 +648,8 @@ async def _alias_authorized(
         pytest.param("global model_alias_map", ("the alias name",), (), True, id="global alias, key on the alias"),
         pytest.param("global model_alias_map", (), ("the alias name",), True, id="global alias, team on the alias"),
         pytest.param("team model_aliases", ("the alias name",), (), True, id="team alias, key on the alias"),
-        pytest.param("global model_alias_map", ("pinned",), (), True, id="global alias, key on the versioned model"),
-        pytest.param("key aliases", ("pinned",), (), True, id="key alias, key on the versioned model"),
+        pytest.param("global model_alias_map", (VERSIONED,), (), True, id="global alias, key on the versioned model"),
+        pytest.param("key aliases", (VERSIONED,), (), True, id="key alias, key on the versioned model"),
         pytest.param("key aliases", ("the alias name",), (), False, id="key alias, key on the alias"),
         pytest.param("key aliases", ("other",), (), False, id="key alias, key on another model"),
         pytest.param("global model_alias_map", ("other",), (), False, id="global alias, key on another model"),
@@ -665,8 +664,50 @@ async def test_a_name_the_caller_aliases_to_a_latest_name_is_authorized_like_an_
     authorized: bool,
 ) -> None:
     to_latest: Final = await _alias_authorized(monkeypatch, mapping, source, ALIAS, models, team_models)
-    to_versioned: Final = await _alias_authorized(monkeypatch, mapping, source, "pinned", models, team_models)
+    to_versioned: Final = await _alias_authorized(monkeypatch, mapping, source, VERSIONED, models, team_models)
     assert to_latest == to_versioned == (source, authorized)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "team_models", "agent_models", "authorized"),
+    [
+        pytest.param((BARE_ALIAS,), (), None, True, id="key on the latest name"),
+        pytest.param(("opus-b",), (), None, False, id="key on a versioned config model"),
+        pytest.param(("my-opus-map",), ("opus-a",), None, False, id="key on the alias, team on a versioned model"),
+        pytest.param(("opus-a",), ("opus-b",), None, False, id="key and team on different versioned models"),
+        pytest.param(("my-opus-map",), ("my-opus-map",), None, True, id="key and team on the alias"),
+        pytest.param(("my-opus-map",), (BARE_ALIAS,), None, True, id="key on the alias, team on the latest name"),
+        pytest.param(("my-opus-map",), (), ("opus-a",), False, id="key on the alias, agent on a versioned model"),
+        pytest.param(("my-opus-map",), (), (BARE_ALIAS,), True, id="key on the alias, agent on the latest name"),
+    ],
+)
+async def test_an_alias_to_a_latest_name_with_its_own_config_model_is_authorized_on_that_config_model(
+    monkeypatch: pytest.MonkeyPatch,
+    models: tuple[str, ...],
+    team_models: tuple[str, ...],
+    agent_models: tuple[str, ...] | None,
+    authorized: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"my-opus-map": BARE_ALIAS})
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    router: Final = _router((BARE_ALIAS, ALIAS), ("opus-a", VERSIONED), ("opus-b", VERSIONED))
+    key: Final = UserAPIKeyAuth(
+        token="t",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(team_models),
+        agent_id=None if agent_models is None else "agent-1",
+    )
+    if agent_models is not None:
+        key.managed_agent_policy = AgentResponse(
+            agent_id="agent-1",
+            agent_name="agent",
+            agent_card_params={},
+            object_permission={"models": list(agent_models)},
+        )
+    assert await is_model_allowed_for_key("my-opus-map", key, router) is authorized
 
 
 @pytest.mark.asyncio
@@ -677,7 +718,7 @@ async def test_a_name_the_caller_aliases_to_a_latest_name_the_operator_maps_is_l
     router: Final = _operator_router(mapping, ALIAS) or litellm.Router(model_list=[OURS])
     key: Final = _caller_aliasing(monkeypatch, "key aliases", OTHER_ALIAS, ALIAS)
     assert await _model_auth_sees(monkeypatch, router, OTHER_ALIAS, key) == OTHER_ALIAS
-    assert await served_alias_target(ALIAS, key, router) == ALIAS
+    assert alias_target_model(ALIAS, router) == ALIAS
 
 
 async def _team_may_call(model: str, team: LiteLLM_TeamTable, router: litellm.Router) -> bool:
@@ -692,7 +733,7 @@ async def _team_may_call(model: str, team: LiteLLM_TeamTable, router: litellm.Ro
 @pytest.mark.parametrize("source", [OTHER_ALIAS, "my-chain"], ids=["latest name", "other name"])
 @pytest.mark.parametrize(
     ("team_models", "authorized"),
-    [(("the alias name",), True), (("pinned",), True), (("other",), False)],
+    [(("the alias name",), True), ((VERSIONED,), True), (("other",), False)],
     ids=["team on the alias", "team on the versioned model", "team on another model"],
 )
 async def test_a_jwt_request_for_a_name_the_proxy_aliases_to_a_latest_name_is_authorized_on_the_name(

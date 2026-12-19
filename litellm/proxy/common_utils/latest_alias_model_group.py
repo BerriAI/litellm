@@ -1,11 +1,15 @@
 import itertools
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias, is_model_latest_alias
+from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.router_api import RegistryReader, RouterRegistry
+from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
 
 
 def _underlying_models(deployments: Iterable[Mapping[str, object]] | None) -> Iterator[tuple[str, str]]:
@@ -55,20 +59,54 @@ def _own_deployments(model: str, registry: RouterRegistry, team_id: str | None) 
     return registry.deployments(model, team_id=team_id) or ()
 
 
-def _models_serving(name: str, registry: RouterRegistry) -> tuple[str, ...]:
-    served: Final = tuple(
-        underlying for _, underlying in _underlying_models(registry.deployments(name, source="named"))
+@dataclass(frozen=True, slots=True)
+class _ServingModel:
+    names: tuple[str, ...]
+    custom_llm_provider: str | None
+
+
+def _serving_model(deployment: Mapping[str, object]) -> _ServingModel:
+    provider: Final = str_keyed(deployment.get("litellm_params")).get("custom_llm_provider")
+    return _ServingModel(deployment_pricing_models(deployment), provider if isinstance(provider, str) else None)
+
+
+def _models_serving(name: str, registry: RouterRegistry) -> tuple[_ServingModel, ...]:
+    deployments: Final = registry.deployments(name, source="named")
+    return tuple(map(_serving_model, deployments)) if deployments else (_ServingModel((name,), None),)
+
+
+def _without_providers(model: str) -> str:
+    segments: Final = model.split("/")
+    first_model_segment: Final = next(
+        (index for index, segment in enumerate(segments[:-1]) if segment not in litellm.provider_list),
+        len(segments) - 1,
     )
-    return served or (name,)
+    return "/".join(segments[first_model_segment:])
 
 
-def _without_provider(model: str) -> str:
-    provider, separator, name = model.partition("/")
-    return name if separator and provider in litellm.provider_list else model
+def _provider_of(model: str, custom_llm_provider: str | None) -> str | None:
+    provider, separator, _ = model.partition("/")
+    return provider if separator and provider in litellm.provider_list else custom_llm_provider
 
 
-def _versioned_name(model: str) -> str:
-    return _without_provider(expand_model_latest_alias(model)[-1])
+def _cost_map_model(model: str, provider: str | None) -> str | None:
+    info: Final = lookup_catalog_model_info(expand_model_latest_alias(model)[-1], provider)
+    if isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations():
+        return None
+    return get_bedrock_base_model(_without_providers(info["key"]))
+
+
+def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
+    providers: Final = tuple(_provider_of(name, serving.custom_llm_provider) for name in serving.names)
+    identified: Final = frozenset(
+        identity
+        for name, provider in zip(serving.names, providers, strict=True)
+        if (identity := _cost_map_model(name, provider)) is not None
+    )
+    if not identified:
+        return True
+    hosted: Final = (f"{provider}/{_without_providers(model)}" for provider in providers if provider is not None)
+    return not identified.isdisjoint(_cost_map_model(name, None) for name in (model, *hosted))
 
 
 def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
@@ -76,7 +114,8 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     The names per-model rate limits, budgets and batch token limits count a request for ``model`` from ``team_id``
     under: a latest alias and its versioned model, or only ``model`` when the operator serves the name with another
     model through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
-    caller's team model included
+    caller's team model included. A deployment serves the versioned model when its ``base_model`` or model resolves
+    through the cost map to it, a host's own latest alias row included, and when the cost map cannot identify it
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:
@@ -84,12 +123,11 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     registry: Final = llm_router.registry()
     mapped: Final = _router_mapped_names(model, registry)
     served: Final = (
-        tuple(underlying for _, underlying in _underlying_models(_own_deployments(model, registry, team_id)))
+        tuple(map(_serving_model, _own_deployments(model, registry, team_id)))
         if mapped is None
         else tuple(itertools.chain.from_iterable(_models_serving(name, registry) for name in mapped))
     )
-    versioned: Final = _versioned_name(model)
-    return expanded if all(_versioned_name(name) == versioned for name in served) else (model,)
+    return expanded if all(_serves_latest_alias_target(serving, model) for serving in served) else (model,)
 
 
 def latest_alias_versioned_models(
@@ -121,10 +159,21 @@ def latest_alias_versioned_models(
     )
 
 
-def alias_target_models(target: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
+def _named_by(model: str, registry: RouterRegistry) -> bool:
+    return bool(registry.deployments(model, source="named")) or any(
+        public_name == model for _, public_name in registry.index("team_model")
+    )
+
+
+def alias_target_model(target: str, llm_router: RegistryReader | None) -> str:
+    """The model a caller's alias to ``target`` is served as, for every caller alike: the versioned model of a latest
+    alias no config model, team model, ``model_group_alias`` or routing group answers to, else ``target`` itself"""
     if llm_router is None or not is_model_latest_alias(target):
-        return (target,)
-    return latest_alias_versioned_models(target, llm_router, team_id) or (target,)
+        return target
+    registry: Final = llm_router.registry()
+    if _router_mapped_names(target, registry) is not None or _named_by(target, registry):
+        return target
+    return expand_model_latest_alias(target)[-1]
 
 
 def latest_alias_config_models(llm_router: RegistryReader) -> Mapping[str, tuple[str, ...]]:
