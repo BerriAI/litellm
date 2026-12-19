@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 struct SleepingHost {
     script: Mutex<Vec<(String, VecDeque<AttemptError>)>>,
     sleeps: Mutex<Vec<Duration>>,
+    /// The deployment of every attempt, in order.
+    attempted: Mutex<Vec<String>>,
     cache: InMemoryRouterCache,
     /// A pick of this name is answered this way, as a pre-routing hook reroutes it.
     pre_routes: Option<(&'static str, PreRouted)>,
@@ -46,6 +48,7 @@ impl RouterHost for SleepingHost {
     type Cache = InMemoryRouterCache;
 
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<()>> {
+        self.attempted.lock().push(attempt.deployment.id.clone());
         let next = self
             .script
             .lock()
@@ -104,6 +107,15 @@ impl Randomness for CountedDraws {
     }
 }
 
+/// Answers the queued draws in turn, then 0.0.
+struct QueuedDraws(Mutex<VecDeque<f64>>);
+
+impl Randomness for QueuedDraws {
+    fn next_f64(&self) -> f64 {
+        self.0.lock().pop_front().unwrap_or(0.0)
+    }
+}
+
 /// Three groups of one deployment each.
 fn lone_groups() -> RouterConfig {
     serde_json::from_value(json!({
@@ -114,6 +126,31 @@ fn lone_groups() -> RouterConfig {
         ]
     }))
     .unwrap()
+}
+
+/// One group of two deployments at the same weight, with weighted failover on.
+fn weighted_pair() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "pair", "litellm_params": {"model": "openai/p"}, "model_info": {"id": "p1"}},
+            {"model_name": "pair", "litellm_params": {"model": "openai/p"}, "model_info": {"id": "p2"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap()
+}
+
+/// [`weighted_pair`] with `num_retries`, whose picks take `draws` in turn: a draw of 0.0 picks
+/// `p1` and one of 0.5 picks `p2` while both are candidates.
+fn pair_router(num_retries: u32, draws: &[f64]) -> Router {
+    let dynamic: RouterDynamicConfig =
+        serde_json::from_value(json!({"num_retries": num_retries})).unwrap();
+    Router::builder(weighted_pair(), dynamic)
+        .randomness(Arc::new(QueuedDraws(Mutex::new(
+            draws.iter().copied().collect(),
+        ))))
+        .build()
+        .unwrap()
 }
 
 fn router(config: RouterConfig, dynamic: Value, draws: Arc<CountedDraws>) -> Router {
@@ -173,7 +210,7 @@ async fn a_lone_deployments_retry_waits_at_least_the_routers_retry_after() {
 }
 
 #[tokio::test]
-async fn the_unary_loop_sleeps_once_more_after_its_last_failed_retry() {
+async fn the_unary_loop_ends_without_a_last_sleep() {
     let host = SleepingHost::failing("solo", vec![server_error(), server_error()]);
     let router = router(lone_groups(), json!({"num_retries": 1}), Arc::default());
     let failed = router
@@ -182,11 +219,88 @@ async fn the_unary_loop_sleeps_once_more_after_its_last_failed_retry() {
     assert!(failed.is_err());
     assert_eq!(
         *host.sleeps.lock(),
-        [
-            Duration::from_millis(500) + HALF_JITTER,
-            Duration::from_secs(1) + HALF_JITTER
-        ]
+        [Duration::from_millis(500) + HALF_JITTER]
     );
+}
+
+/// Both deployments answer 500 and the retries tried each of them, so weighted failover has no
+/// deployment left to move to: the call ends on the last retry's error, without a wait after it.
+#[rstest]
+#[case::one_retry(1, &[0.0, 0.5], &["p1", "p2"])]
+#[case::two_retries(2, &[0.0, 0.5, 0.0], &["p1", "p2", "p1"])]
+#[tokio::test]
+async fn weighted_failover_leaves_out_every_deployment_the_retries_tried(
+    #[case] num_retries: u32,
+    #[case] draws: &[f64],
+    #[case] attempted: &[&str],
+) {
+    let host = SleepingHost::failing("pair", vec![server_error(); 6]);
+    let failed = pair_router(num_retries, draws)
+        .call(&host, Op::from("acompletion"), request_for("pair"))
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(*host.attempted.lock(), attempted);
+    assert_eq!(
+        *host.sleeps.lock(),
+        vec![Duration::ZERO; num_retries as usize]
+    );
+}
+
+/// The retries stay on `p1`, so weighted failover still moves to `p2`, which they did not try.
+#[tokio::test]
+async fn weighted_failover_after_the_retries_moves_to_the_deployment_they_did_not_try() {
+    let host = SleepingHost::failing("pair", vec![server_error(), server_error()]);
+    let response = pair_router(1, &[])
+        .call(&host, Op::from("acompletion"), request_for("pair"))
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, "p2");
+    assert_eq!(*host.attempted.lock(), ["p1", "p1", "p2"]);
+}
+
+/// A stream from `p1` fails before content and its retries fail on `p2`, then on `p1` again: the
+/// take-over has no deployment left to fail over to.
+#[rstest]
+#[case::one_retry(1, &[0.5], &["p2"])]
+#[case::two_retries(2, &[0.5, 0.0], &["p2", "p1"])]
+#[tokio::test]
+async fn a_stream_take_over_leaves_out_every_deployment_its_retries_tried(
+    #[case] num_retries: u32,
+    #[case] draws: &[f64],
+    #[case] attempted: &[&str],
+) {
+    let host = SleepingHost::failing("pair", vec![server_error(); 6]);
+    let router = pair_router(num_retries, draws);
+    let request = request_for("pair");
+    let origin: StreamOrigin =
+        serde_json::from_value(json!({"group": "pair", "deployment_id": "p1"})).unwrap();
+    let ended = router
+        .take_over_stream(&request, &origin, &server_error())
+        .unwrap()
+        .run(&host, Op::from("acompletion"))
+        .await;
+    assert!(ended.is_err());
+    assert_eq!(*host.attempted.lock(), attempted);
+}
+
+/// The call fails on `p1` and `p2` answers its retry with a stream that fails before content: the
+/// stream's take-over has no deployment left that the call did not try.
+#[tokio::test]
+async fn a_stream_take_over_leaves_out_the_deployments_the_call_tried_before_the_stream() {
+    let host = SleepingHost::failing("pair", vec![server_error()]);
+    let router = pair_router(1, &[0.0, 0.5]);
+    let request = request_for("pair");
+    let response = router
+        .call(&host, Op::from("acompletion"), request.clone())
+        .await
+        .unwrap();
+    let ended = router
+        .take_over_stream(&request, &response.origin, &server_error())
+        .unwrap()
+        .run(&host, Op::from("acompletion"))
+        .await;
+    assert!(ended.is_err());
+    assert_eq!(*host.attempted.lock(), ["p1", "p2"]);
 }
 
 #[rstest]

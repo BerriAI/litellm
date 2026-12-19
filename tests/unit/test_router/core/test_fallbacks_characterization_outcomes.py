@@ -5,11 +5,13 @@ fallback access and budget checks, fallback events, content-filter responses and
 """
 
 from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.rust_bridge.host import randomness
 from tests.unit.test_router.core.fallbacks_helpers import (
     GROUP_A_OF_THREE,
     MakeCore,
@@ -688,3 +690,110 @@ async def test_weighted_failover_on_a_single_deployment_group_goes_straight_to_t
     await complete(core)
 
     assert host.deployments_called("acompletion") == ["a1", "b"]
+
+
+GROUP_A_OF_TWO: Final = [deployment("a", "a1"), deployment("a", "a2")]
+
+
+def picks_in_order(monkeypatch: pytest.MonkeyPatch, *indexes: int) -> None:
+    """The core's uniform picks take ``indexes`` in turn, then the first candidate."""
+    remaining: Final = iter(indexes)
+
+    def index_below(length: int) -> int:
+        return min(next(remaining, 0), length - 1)
+
+    monkeypatch.setattr(randomness, "index_below", index_below)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("num_retries", "indexes", "called"),
+    [(1, (0, 1), ["a1", "a2"]), (2, (0, 1, 0), ["a1", "a2", "a1"])],
+    ids=["one-retry", "two-retries"],
+)
+async def test_weighted_failover_leaves_out_every_deployment_the_retries_tried(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    num_retries: int,
+    indexes: tuple[int, ...],
+    called: list[str],
+) -> None:
+    picks_in_order(monkeypatch, *indexes)
+    core: Final = build(make_core, model_list=GROUP_A_OF_TWO, num_retries=num_retries, enable_weighted_failover=True)
+    host.answer("*", server_error())
+
+    with pytest.raises(litellm.InternalServerError):
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == called
+    assert host.sleeps == [0] * num_retries
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_after_the_retries_moves_to_the_deployment_they_did_not_try(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picks_in_order(monkeypatch, 0, 0)
+    core: Final = build(make_core, model_list=GROUP_A_OF_TWO, num_retries=1, enable_weighted_failover=True)
+    host.answer("openai/a1", server_error())
+
+    response: Final = await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a1", "a1", "a2"]
+    assert hidden(response)["model_id"] == "a2"
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_in_a_fallback_group_keeps_a_deployment_that_shares_an_id_with_a_tried_one(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The registry allows a deployment id to repeat on distinct rows. Group A's "x" failed, so the
+    # fallback to group B must still reach B's own healthy "x": A's tried ids name A's deployments,
+    # not B's.
+    picks_in_order(monkeypatch, 0, 0)
+    host.answer("openai/ax", server_error())
+    host.answer("openai/by", server_error())
+    host.answer("openai/bx", completion_response("ok"))
+    core: Final = make_core(
+        model_list=[
+            deployment("A", "x", model="openai/ax"),
+            deployment("B", "y", model="openai/by"),
+            deployment("B", "x", model="openai/bx"),
+        ],
+        fallbacks=[{"A": ["B"]}],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+    response: Final = await core.acompletion(model="A", messages=[{"role": "user", "content": "hi"}])
+
+    assert host.deployments_called("acompletion") == ["x", "y", "x"]
+    assert hidden(response)["model_id"] == "x"
+
+
+@pytest.mark.asyncio
+async def test_weighted_failover_in_a_wildcard_fallback_group_offers_a_deployment_a_sibling_name_tried(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One wildcard pattern serves both names, so k1 and k2 belong to each. wild/a's context-window
+    # error leaves A with no failover hop but records k1; the context-window fallback to wild/b then
+    # fails on k2, and B's weighted failover must still offer k1, which wild/a tried under its own name.
+    picks_in_order(monkeypatch, 0, 1, 0)
+    host.answer("*", context_window(), server_error(), completion_response("ok"))
+    core: Final = make_core(
+        model_list=[
+            deployment("wild/*", "k1", model="openai/*"),
+            deployment("wild/*", "k2", model="openai/*"),
+        ],
+        context_window_fallbacks=[{"wild/a": ["wild/b"]}],
+        num_retries=0,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+
+    response: Final = await core.acompletion(model="wild/a", messages=[{"role": "user", "content": "hi"}])
+
+    assert host.deployments_called("acompletion") == ["k1", "k2", "k1"]
+    assert hidden(response)["model_id"] == "k1"

@@ -18,6 +18,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
 from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+from litellm.rust_bridge.host import randomness
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.scripted_host import (
@@ -449,6 +450,98 @@ async def test_spent_stream_retries_hand_over_to_the_fallback_chain(make_core: M
     assert frames == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "a", "b"]
     assert len(host.sleeps) == 1
+
+
+async def test_weighted_failover_skips_the_stream_and_retry_deployments(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picks: Final = iter((0, 1))
+    monkeypatch.setattr(randomness, "index_below", lambda length: min(next(picks, 0), length - 1))
+    host.answer("openai/a1", anthropic_stream(MESSAGE_START, error_frame()), answered_ok())
+    host.answer("openai/a2", server_error())
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a2"]
+
+
+async def test_weighted_failover_skips_the_streams_that_failed_before_content(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picks: Final = iter((0, 1))
+    monkeypatch.setattr(randomness, "index_below", lambda length: min(next(picks, 0), length - 1))
+    host.answer("openai/a1", anthropic_stream(MESSAGE_START, error_frame()), answered_ok())
+    host.answer("openai/a2", anthropic_stream(MESSAGE_START, error_frame()), answered_ok())
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a2"]
+
+
+async def test_weighted_failover_skips_the_deployment_that_failed_before_the_stream_opened(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picks: Final = iter((0, 1))
+    monkeypatch.setattr(randomness, "index_below", lambda length: min(next(picks, 0), length - 1))
+    host.answer("openai/a1", server_error(), answered_ok())
+    host.answer("openai/a2", anthropic_stream(MESSAGE_START, error_frame()))
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a2"]
+
+
+async def test_stream_weighted_failover_still_moves_to_an_untried_deployment(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(randomness, "index_below", lambda length: 0)
+    host.answer("openai/a1", anthropic_stream(MESSAGE_START, error_frame()), server_error())
+    host.answer("openai/a2", answered_ok())
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a1", "a2"]
+    assert text_delta("A") in frames
+
+
+async def test_a_stream_a_failover_opened_recovers_only_on_deployments_the_request_did_not_try(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a1 and a2 stream then cut, so weighted failover opens a3. a3 cuts too: its recovery must stay
+    # on a3, the only deployment the request has not tried, and never reopen a1 or a2.
+    monkeypatch.setattr(randomness, "index_below", lambda length: 0)
+    cut: Final = anthropic_stream(MESSAGE_START, error_frame())
+    host.answer("openai/a1", cut, cut, cut)
+    host.answer("openai/a2", cut, cut, cut)
+    host.answer("openai/a3", cut, cut, cut)
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2"), deployment("a", "a3")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a1", "a2", "a2", "a3", "a3"]
 
 
 async def test_a_superseded_attempt_and_every_later_stream_are_closed(make_core: MakeCore, host: ScriptedHost) -> None:
