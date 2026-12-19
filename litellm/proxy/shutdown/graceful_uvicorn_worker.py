@@ -28,7 +28,6 @@ def build_graceful_shutdown_uvicorn_worker(
             self.CONFIG_KWARGS = {
                 **UvicornWorker.CONFIG_KWARGS,
                 **({"http": protocol} if protocol is not None else {}),
-                "access_log": False,
                 "timeout_graceful_shutdown": timeout_graceful_shutdown,
                 "h11_max_incomplete_event_size": (
                     max_request_header_size if max_request_header_size is not None else DEFAULT_MAX_REQUEST_HEADER_SIZE

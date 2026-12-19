@@ -1840,7 +1840,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     existing_database: Final = await _own_database(resources, prisma_client)
 
     init_verbose_loggers()
-    configure_logging_facilities(None, env_level=os.getenv("LITELLM_LOG"))
+    configure_logging_facilities(None)
 
     running_loop: Final = asyncio.get_running_loop()
     _bind_lens_callback_loop(resources, running_loop)
@@ -7179,7 +7179,7 @@ class ProxyConfig:
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
 
-        configure_logging_facilities(config.get("logging_settings"), env_level=os.getenv("LITELLM_LOG"))
+        configure_logging_facilities(_GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings"))
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(

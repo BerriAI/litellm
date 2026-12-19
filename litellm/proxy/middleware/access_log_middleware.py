@@ -15,7 +15,7 @@ from litellm._logging import disabled_access_log_paths, verbose_access_logger, v
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_client_ip
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.request_auth_context import REQUEST_AUTH
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 EXCLUDED_PATH_PREFIXES: Final = (
     "/health",
@@ -35,7 +35,7 @@ EXCLUDED_PATH_PREFIXES: Final = (
 
 _CALL_ID_HEADER: Final = b"x-litellm-call-id"
 _USER_AGENT_HEADER: Final = b"user-agent"
-_HASHED_TOKEN: Final = re.compile(r"(?:hashed-jwt-)?[0-9a-f]{64}")
+_STORED_KEY_HASH: Final = re.compile(r"[0-9a-f]{64}")
 
 Headers: TypeAlias = Sequence[tuple[bytes, bytes]]
 
@@ -88,9 +88,13 @@ def is_excluded_path(path: str, root_path: str = "") -> bool:
     return is_default_excluded or path in disabled_access_log_paths()
 
 
-def key_hash(token: str) -> str:
-    """The key's hash as the proxy stores it. A token that is not already a hash is hashed, never logged raw."""
-    return token if _HASHED_TOKEN.fullmatch(token) else hash_token(token)
+def stored_key_hash(auth: UserAPIKeyAuth) -> str | None:
+    """Only a virtual key the proxy verified carries its stored hash as ``token``. Any other token, a custom auth
+    credential say, can be the raw secret whatever its shape, so it is never logged."""
+    token: Final = auth.token
+    if not auth.via_virtual_key or token is None or _STORED_KEY_HASH.fullmatch(token) is None:
+        return None
+    return token
 
 
 def _caller_fields(auth: UserAPIKeyAuth | None) -> Iterator[tuple[str, str]]:
@@ -98,7 +102,7 @@ def _caller_fields(auth: UserAPIKeyAuth | None) -> Iterator[tuple[str, str]]:
         return
     candidates: Final = (
         ("key_alias", auth.key_alias),
-        ("key_hash", key_hash(auth.token) if auth.token else None),
+        ("key_hash", stored_key_hash(auth)),
         ("user_id", auth.user_id),
         ("end_user_id", auth.end_user_id),
         ("team_id", auth.team_id),

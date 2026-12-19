@@ -48,10 +48,8 @@ _FACILITY_BY_LOGGER: Final[Mapping[str, LogFacility]] = MappingProxyType(dict(_f
 
 
 def _dotted_ancestors(logger_name: str) -> Iterator[str]:
-    yield logger_name
-    parent: Final = logger_name.rpartition(".")[0]
-    if parent:
-        yield from _dotted_ancestors(parent)
+    parts: Final = logger_name.split(".")
+    return (".".join(parts[:end]) for end in range(len(parts), 0, -1))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -96,33 +94,16 @@ class LoggingSettings(BaseModel):
     )
 
 
-def _env_level(env_level: str | None) -> LogLevelName | None:
-    upper: Final = (env_level or "").upper()
-    return next((name for name in _LEVELS if name == upper), None)
-
-
-def _facility_level(
-    facility: LogFacility, settings: LoggingSettings, env_level: LogLevelName | None
-) -> LogLevelName | None:
+def _facility_level(facility: LogFacility, settings: LoggingSettings) -> int | None:
     explicit: Final = settings.facilities.get(facility)
-    if explicit is not None:
-        return explicit
-    if settings.level is not None:
-        return settings.level
-    if facility is LogFacility.ACCESS:
-        return env_level or "INFO"
-    return None
+    name: Final = explicit if explicit is not None else settings.level
+    return None if name is None else _LEVELS[name]
 
 
-def resolve_facility_levels(settings: LoggingSettings, env_level: str | None) -> Mapping[LogFacility, int]:
-    """The level to set on each facility. A facility left out keeps whatever level its loggers already have.
-
-    The access facility always gets one, so the proxy writes an access line per request at the level the
-    uvicorn access line used before it: LITELLM_LOG, else INFO.
-    """
-    parsed_env_level: Final = _env_level(env_level)
-    resolved: Final = ((facility, _facility_level(facility, settings, parsed_env_level)) for facility in LogFacility)
-    return MappingProxyType({facility: _LEVELS[name] for facility, name in resolved if name is not None})
+def resolve_facility_levels(settings: LoggingSettings) -> Mapping[LogFacility, int]:
+    """The level to set on each facility. A facility left out keeps whatever level its loggers already have."""
+    resolved: Final = ((facility, _facility_level(facility, settings)) for facility in LogFacility)
+    return MappingProxyType({facility: level for facility, level in resolved if level is not None})
 
 
 def _handlers_reached(logger: logging.Logger) -> Iterator[logging.Handler]:
@@ -152,16 +133,23 @@ def apply_facility_levels(
                 handler.setLevel(level)
 
 
+ACCESS_LOG_OFF: Final = logging.CRITICAL + 1
+
+
 def configure_logging_facilities(
-    raw_settings: object, env_level: str | None, get_logger: Callable[[str], logging.Logger] = logging.getLogger
+    raw_settings: object, get_logger: Callable[[str], logging.Logger] = logging.getLogger
 ) -> LoggingSettings:
     """Validate the ``logging_settings`` config block (None when absent) and apply its levels.
 
-    The proxy's access facility writes the access log, so the server's own access logger is switched off.
-    uvicorn's ``access_log=False`` alone does not hold: a dictConfig applied in each worker afterwards, such as
-    the JSON log config or ``--log_config``, hands ``uvicorn.access`` a handler again.
+    The structured access log is opt-in. Only an access level from the block turns it on, and then the server's
+    own access line goes off through ``disabled``, since a dictConfig applied in each worker, such as the JSON log
+    config or ``--log_config``, hands ``uvicorn.access`` a handler again.
     """
     settings: Final = LoggingSettings.model_validate(raw_settings if raw_settings is not None else {})
-    apply_facility_levels(resolve_facility_levels(settings, env_level), get_logger)
-    get_logger(SERVER_ACCESS_LOGGER_NAME).disabled = True
+    levels: Final = resolve_facility_levels(settings)
+    apply_facility_levels(levels, get_logger)
+    if LogFacility.ACCESS in levels:
+        get_logger(SERVER_ACCESS_LOGGER_NAME).disabled = True
+    else:
+        get_logger(ACCESS_LOGGER_NAME).setLevel(ACCESS_LOG_OFF)
     return settings

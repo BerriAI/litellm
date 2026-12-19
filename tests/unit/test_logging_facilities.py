@@ -18,26 +18,17 @@ def _settings(raw: Mapping[str, object]) -> LoggingSettings:
 
 
 @pytest.mark.parametrize(
-    ("raw", "env_level", "expected"),
+    ("raw", "expected"),
     [
-        pytest.param({}, None, {LogFacility.ACCESS: logging.INFO}, id="nothing configured: only access, at INFO"),
-        pytest.param({}, "error", {LogFacility.ACCESS: logging.ERROR}, id="access follows LITELLM_LOG like uvicorn"),
-        pytest.param({}, "bogus", {LogFacility.ACCESS: logging.INFO}, id="unparsable LITELLM_LOG falls back to INFO"),
-        pytest.param(
-            {"level": "warning"},
-            "DEBUG",
-            dict.fromkeys(LogFacility, logging.WARNING),
-            id="global level covers every facility and beats LITELLM_LOG",
-        ),
+        pytest.param({}, {}, id="nothing configured: every level stays as it is"),
+        pytest.param({"level": "warning"}, dict.fromkeys(LogFacility, logging.WARNING), id="global level"),
         pytest.param(
             {"facilities": {"database": "error", "router": "Debug"}},
-            None,
-            {LogFacility.ACCESS: logging.INFO, LogFacility.DATABASE: logging.ERROR, LogFacility.ROUTER: logging.DEBUG},
+            {LogFacility.DATABASE: logging.ERROR, LogFacility.ROUTER: logging.DEBUG},
             id="explicit facilities only, the rest untouched",
         ),
         pytest.param(
             {"level": "ERROR", "facilities": {"access": "INFO", "proxy": "DEBUG"}},
-            "WARNING",
             {
                 LogFacility.ACCESS: logging.INFO,
                 LogFacility.DATABASE: logging.ERROR,
@@ -50,10 +41,8 @@ def _settings(raw: Mapping[str, object]) -> LoggingSettings:
         ),
     ],
 )
-def test_resolve_facility_levels_precedence(
-    raw: Mapping[str, object], env_level: str | None, expected: Mapping[LogFacility, int]
-):
-    assert dict(resolve_facility_levels(_settings(raw), env_level)) == expected
+def test_resolve_facility_levels_precedence(raw: Mapping[str, object], expected: Mapping[LogFacility, int]):
+    assert dict(resolve_facility_levels(_settings(raw))) == expected
 
 
 @pytest.mark.parametrize(
@@ -127,24 +116,44 @@ def test_a_facility_left_out_keeps_the_level_its_logger_already_had():
     assert manager.getLogger("LiteLLM Proxy").level == logging.NOTSET
 
 
-def test_configuring_facilities_silences_the_server_access_line_even_with_a_handler_attached():
-    manager, _ = _isolated_loggers()
-    server_access = manager.getLogger("uvicorn.access")
+def _server_access_lines(manager: logging.Manager) -> _Collect:
     lines = _Collect(logging.NOTSET)
-    server_access.addHandler(lines)
+    manager.getLogger("uvicorn.access").setLevel(logging.INFO)
+    manager.getLogger("uvicorn.access").addHandler(lines)
+    return lines
 
-    configure_logging_facilities(None, env_level=None, get_logger=manager.getLogger)
-    server_access.info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
 
-    assert lines.messages == []
+@pytest.mark.parametrize("raw", [None, {}, {"facilities": {"database": "ERROR"}}])
+def test_without_an_access_level_the_server_access_line_stays_and_the_proxy_writes_none(raw: object):
+    manager, handler = _isolated_loggers()
+    server_lines = _server_access_lines(manager)
+    manager.getLogger("LiteLLM Proxy").setLevel(logging.DEBUG)
+
+    configure_logging_facilities(raw, get_logger=manager.getLogger)
+    manager.getLogger("uvicorn.access").info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert server_lines.messages == ['uvicorn.access:INFO:127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200']
+    assert handler.messages == []
+
+
+@pytest.mark.parametrize("raw", [{"facilities": {"access": "INFO"}}, {"level": "INFO"}])
+def test_an_access_level_turns_on_the_proxy_access_line_and_silences_the_server_one(raw: Mapping[str, object]):
+    manager, handler = _isolated_loggers()
+    server_lines = _server_access_lines(manager)
+
+    configure_logging_facilities(raw, get_logger=manager.getLogger)
+    manager.getLogger("uvicorn.access").info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert server_lines.messages == []
+    assert handler.messages == ["LiteLLM Proxy.access:INFO:access line"]
 
 
 def test_configuring_facilities_applies_the_config_block():
     manager, handler = _isolated_loggers()
 
-    configure_logging_facilities(
-        {"level": "ERROR", "facilities": {"access": "INFO"}}, env_level="DEBUG", get_logger=manager.getLogger
-    )
+    configure_logging_facilities({"level": "ERROR", "facilities": {"access": "INFO"}}, get_logger=manager.getLogger)
     manager.getLogger("LiteLLM Proxy").warning("proxy warning")
     manager.getLogger("LiteLLM Proxy.access").info("access line")
 

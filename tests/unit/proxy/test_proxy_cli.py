@@ -124,8 +124,8 @@ def test_request_header_size_preserves_parser_selection(server: str, limit: int 
 
 
 @pytest.mark.parametrize("server", ["uvicorn", "gunicorn"])
-def test_server_access_line_is_off_so_the_proxy_access_facility_is_the_only_access_log(server: str) -> None:
-    assert _request_header_test_config(server, None).access_log is False
+def test_server_access_line_stays_on_by_default(server: str) -> None:
+    assert _request_header_test_config(server, None).access_log is True
 
 
 @pytest.mark.asyncio

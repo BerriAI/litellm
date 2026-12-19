@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import json
 import logging
@@ -12,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from litellm._logging import JsonFormatter
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware, key_hash
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 
 _RAW_KEY = "-".join(("sk", "access", "log", "test", "key"))
@@ -38,8 +39,8 @@ def _access_logger(level: int = logging.INFO) -> tuple[logging.Logger, _Lines]:
     return logger, lines
 
 
-async def _authenticated() -> UserAPIKeyAuth:
-    auth = UserAPIKeyAuth(
+def _virtual_key_auth() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
         api_key=_RAW_KEY,
         key_alias="ci-key",
         user_id="user-1",
@@ -47,16 +48,23 @@ async def _authenticated() -> UserAPIKeyAuth:
         team_id="team-1",
         team_alias="platform",
         org_id="org-1",
-    )
-    REQUEST_AUTH.set(auth)
-    return auth
+    ).model_copy(update={"via_virtual_key": True})
 
 
-def _app(logger: logging.Logger, trusted_proxy_cidrs: Callable[[], Sequence[str]] = lambda: ()) -> FastAPI:
+def _app(
+    logger: logging.Logger,
+    trusted_proxy_cidrs: Callable[[], Sequence[str]] = lambda: (),
+    authenticate: Callable[[], UserAPIKeyAuth] = _virtual_key_auth,
+) -> FastAPI:
     app = FastAPI()
 
+    async def authenticated() -> UserAPIKeyAuth:
+        auth = authenticate()
+        REQUEST_AUTH.set(auth)
+        return auth
+
     @app.post("/v1/chat/completions")
-    async def chat(_: UserAPIKeyAuth = Depends(_authenticated)) -> JSONResponse:
+    async def chat(_: UserAPIKeyAuth = Depends(authenticated)) -> JSONResponse:
         return JSONResponse({"ok": True}, headers={"x-litellm-call-id": "call-123"})
 
     @app.get("/key/{key_id}")
@@ -264,17 +272,20 @@ async def test_the_otel_trace_id_of_the_active_span_is_logged():
     assert lines.lines[0]["otel_trace_id"] == trace_id
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("token", "expected"),
-    [
-        pytest.param("a" * 64, "a" * 64, id="already a sha256 hash"),
-        pytest.param("hashed-jwt-" + "b" * 64, "hashed-jwt-" + "b" * 64, id="already a hashed jwt"),
-        pytest.param("plain-master-key", hashlib.sha256(b"plain-master-key").hexdigest(), id="raw token is hashed"),
-        pytest.param("A" * 64, hashlib.sha256(b"A" * 64).hexdigest(), id="uppercase hex is not a stored hash"),
-    ],
+    "credential",
+    [pytest.param("c0ffee" * 10 + "c0de", id="hex secret"), pytest.param("plain-custom-secret", id="plain secret")],
 )
-def test_key_hash_never_returns_a_raw_token(token: str, expected: str):
-    assert key_hash(token) == expected
+async def test_a_custom_auth_credential_is_never_logged_raw_or_as_a_key_hash(credential: str):
+    logger, lines = _access_logger()
+    custom_auth = functools.partial(UserAPIKeyAuth, api_key=credential, user_id="custom-user")
+    async with _client(_app(logger, authenticate=custom_auth)) as client:
+        await client.post("/v1/chat/completions", json={})
+
+    assert credential not in lines.texts[0], lines.texts[0]
+    assert "key_hash" not in lines.lines[0], lines.lines[0]
+    assert lines.lines[0]["user_id"] == "custom-user"
 
 
 @pytest.mark.asyncio
