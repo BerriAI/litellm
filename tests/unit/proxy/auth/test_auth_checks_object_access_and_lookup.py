@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -85,6 +85,7 @@ from litellm.proxy.auth.auth_checks import (
     common_checks,
     load_key_object,
     get_key_object,
+    get_team_object,
     get_user_object,
     read_email_verified,
     invalidate_team_member_spend_state,
@@ -114,6 +115,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.proxy.management_endpoints.ui_sso import DefaultTeamSSOParams
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 from pydantic import BaseModel
@@ -122,7 +124,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from tests.unit.proxy.rust_auth_stores import FakeBudgetStore, FakeEndUserStore, FakeUserStore
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
@@ -2231,6 +2233,32 @@ async def test_get_team_db_check_calls_new_team_on_upsert(mock_new_team, monkeyp
     assert data_arg.max_budget is None
 
 
+@pytest.mark.parametrize(
+    ("default_team_params", "expected_models"),
+    [
+        ({"models": ["approved-model"], "max_budget": 10.0}, ["approved-model"]),
+        (DefaultTeamSSOParams(models=["approved-model"]), ["approved-model"]),
+        ({"max_budget": 10.0}, []),
+        (None, []),
+    ],
+    ids=["dict-defaults", "typed-defaults", "defaults-without-models", "no-defaults"],
+)
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_get_team_db_check_upserts_the_team_with_only_the_default_team_models(
+    mock_new_team, monkeypatch, default_team_params, expected_models
+):
+    monkeypatch.setattr(litellm, "default_team_params", default_team_params)
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
+    mock_prisma_client = MagicMock()
+    mock_new_team.return_value = {"team_id": "new-jwt-team"}
+
+    await _get_team_db_check(team_id="new-jwt-team", prisma_client=mock_prisma_client, team_id_upsert=True)
+
+    created: Final = mock_new_team.call_args.kwargs["data"]
+    assert (created.team_id, created.models, created.max_budget) == ("new-jwt-team", expected_models, None)
+
+
 @pytest.mark.asyncio
 @patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
 async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team, monkeypatch):
@@ -2250,6 +2278,71 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
     )
 
     # Verify that `new_team` was NEVER called, because the team was found.
+    mock_new_team.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_the_organization_refuses_reads_as_unavailable_and_logs_the_organizations_reason(
+    mock_new_team, monkeypatch, caplog
+):
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
+
+    async def refuse_as_new_team_does(**kwargs: object) -> None:
+        try:
+            raise HTTPException(
+                status_code=400, detail={"error": "Model 'approved-model' not in organization's allowed models."}
+            )
+        except HTTPException as refusal:
+            raise handle_exception_on_proxy(refusal)
+
+    mock_new_team.side_effect = refuse_as_new_team_does
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as raised:
+        await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
+
+    assert raised.value.status_code == 503
+    assert (
+        "team_id_upsert could not create Team=new-dept. Model 'approved-model' not in organization's allowed models."
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_that_loses_the_creation_race_returns_the_team_the_winner_created(
+    mock_new_team, monkeypatch
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        writer=AsyncMock(return_value=_team_json(team_id="new-dept", models=["approved-model"])),
+    )
+    mock_new_team.side_effect = ProxyException(
+        message="Team id = new-dept already exists.", type=ProxyErrorTypes.bad_request_error, param=None, code=400
+    )
+
+    team: Final = await _get_team_db_check(team_id="new-dept", prisma_client=MagicMock(), team_id_upsert=True)
+
+    assert team is not None
+    assert (team.team_id, team.models) == ("new-dept", ["approved-model"])
+
+
+@pytest.mark.parametrize("models", ["approved-model", [1, 2]], ids=["string", "integers"])
+@pytest.mark.asyncio
+@patch("litellm.proxy.management_endpoints.team_endpoints.new_team", new_callable=AsyncMock)
+async def test_a_team_upsert_with_malformed_default_models_logs_the_setting_and_creates_no_team(
+    mock_new_team, monkeypatch, caplog, models
+):
+    monkeypatch.setattr(litellm, "default_team_params", {"models": models})
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as raised:
+        await get_team_object("new-dept", MagicMock(), UserApiKeyCache(), check_db_only=True, team_id_upsert=True)
+
+    assert raised.value.status_code == 503
+    assert "litellm_settings.default_team_params.models must be a list of model names" in caplog.text
     mock_new_team.assert_not_called()
 
 
