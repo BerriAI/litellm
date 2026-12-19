@@ -273,6 +273,19 @@ describe("AdminPanel", () => {
       expect(deleteButtons.length).toBe(0);
     });
 
+    it("should show every address as allowed after the last allowed IP is deleted", async () => {
+      const user = userEvent.setup();
+      mockGetAllowedIPs.mockResolvedValueOnce(["192.168.1.1"]).mockResolvedValue(null);
+      await user.click(screen.getByRole("button", { name: /allowed ips/i }));
+      await user.click(await screen.findByRole("button", { name: /delete/i }));
+      await user.click(await screen.findByRole("button", { name: "Yes" }));
+      await waitFor(() => {
+        expect(mockDeleteAllowedIP).toHaveBeenCalledWith("test-token", "192.168.1.1");
+        expect(screen.getByText("All IP Addresses Allowed")).toBeInTheDocument();
+      });
+      expect(screen.queryByText("192.168.1.1")).not.toBeInTheDocument();
+    });
+
     it("should handle error when fetching allowed IPs fails", async () => {
       const user = userEvent.setup();
       mockGetAllowedIPs.mockRejectedValue(new Error("Network error"));
