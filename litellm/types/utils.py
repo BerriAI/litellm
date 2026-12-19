@@ -4974,6 +4974,7 @@ class LlmProviders(str, Enum):
     INFERENCEAPIS = "inferenceapis"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
+    KADO = "kado"
     DARKBLOOM = "darkbloom"
     META = "meta"
     SAIL = "sail"
