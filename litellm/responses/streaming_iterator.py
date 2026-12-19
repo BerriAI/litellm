@@ -496,6 +496,7 @@ class BaseResponsesAPIStreamingIterator:
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
+    _completed_response_cache_hit: bool | None = None
 
     def __init__(
         self,
@@ -532,7 +533,6 @@ class BaseResponsesAPIStreamingIterator:
         self._reading_on_after_consumer_left = False
         self._ended_in_a_failed_response = False
         self._success_handed_to_logging = False
-        self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
 
@@ -797,6 +797,7 @@ class BaseResponsesAPIStreamingIterator:
             usage_with_service_tier(usage, served_service_tier(response, usage)),
             price.cost or 0.0,
             price.cost_breakdown,
+            cache_hit=self._completed_response_cache_hit is True,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
 
@@ -1314,6 +1315,10 @@ class BaseResponsesAPIStreamingIterator:
     def started_tool_call(self) -> bool:
         """Whether the stream began a tool call, which a text continuation could never finish."""
         return self._started_tool_call
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._completed_response_cache_hit is True
 
     @property
     def _relayed_billable_output(self) -> bool:

@@ -32,9 +32,11 @@ RUN: Final = uuid.uuid4()
 INFERENCE_KEY: Final = f"ca-inference-{RUN}"
 INFO_ONLY_KEY: Final = f"ca-info-only-{RUN}"
 OUTSIDER_KEY: Final = f"ca-outsider-{RUN}"
+CACHED_KEY: Final = f"ca-cached-{RUN}"
 INFERENCE_ALIAS: Final = f"alias-inference-{RUN}"
 INFO_ONLY_ALIAS: Final = f"alias-info-only-{RUN}"
 OUTSIDER_ALIAS: Final = f"alias-outsider-{RUN}"
+CACHED_ALIAS: Final = f"alias-cached-{RUN}"
 INFERENCE_MODEL: Final = f"gpt-5.4-mini-{RUN}"
 INFO_ONLY_MODEL: Final = f"ghost-model-{RUN}"
 NO_FILTER: Final = "[]"
@@ -60,12 +62,13 @@ async def _spend_log(
     error_code: str = "",
     user: str = "",
     team_id: str = "",
+    cache_hit: bool = False,
 ) -> None:
     metadata: Final = {"error_information": {"error_code": error_code, "error_class": "ProxyException"}}
     await db.execute_raw(
         'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "api_key", "startTime", "endTime", "model", '
-        '"status", "metadata", "user", "team_id") '
-        "VALUES ($1, $2, $3, $4::timestamp, $4::timestamp, $5, $6, $7::jsonb, $8, $9)",
+        '"status", "metadata", "user", "team_id", "cache_hit") '
+        "VALUES ($1, $2, $3, $4::timestamp, $4::timestamp, $5, $6, $7::jsonb, $8, $9, $10)",
         str(uuid.uuid4()),
         call_type,
         api_key,
@@ -75,6 +78,7 @@ async def _spend_log(
         json.dumps(metadata if status == "failure" else {}),
         user,
         team_id,
+        str(cache_hit),
     )
 
 
@@ -84,6 +88,7 @@ async def seeded(db):
         (INFERENCE_KEY, INFERENCE_ALIAS),
         (INFO_ONLY_KEY, INFO_ONLY_ALIAS),
         (OUTSIDER_KEY, OUTSIDER_ALIAS),
+        (CACHED_KEY, CACHED_ALIAS),
     ):
         await db.execute_raw(
             'INSERT INTO "LiteLLM_VerificationToken" ("token", "key_alias") VALUES ($1, $2)', token, alias
@@ -97,8 +102,11 @@ async def seeded(db):
     await _spend_log(db, INFO_ONLY_KEY, "/v1/models", "failure", model=INFO_ONLY_MODEL, error_code="401", user=OUTSIDER)
     await _spend_log(db, INFO_ONLY_KEY, "/key/info", "success", user=OUTSIDER)
     await _spend_log(db, OUTSIDER_KEY, "acompletion", "success", model=INFERENCE_MODEL, user=OUTSIDER)
+    await _spend_log(db, CACHED_KEY, "acompletion", "success", model=INFERENCE_MODEL)
+    await _spend_log(db, CACHED_KEY, "acompletion", "success", model=INFERENCE_MODEL, cache_hit=True)
+    await _spend_log(db, CACHED_KEY, "acompletion", "failure", model=INFERENCE_MODEL, error_code="400", cache_hit=True)
     yield
-    keys: Final = [INFERENCE_KEY, INFO_ONLY_KEY, OUTSIDER_KEY]
+    keys: Final = [INFERENCE_KEY, INFO_ONLY_KEY, OUTSIDER_KEY, CACHED_KEY]
     await db.execute_raw('DELETE FROM "LiteLLM_SpendLogs" WHERE "api_key" = ANY($1::text[])', keys)
     await db.execute_raw('DELETE FROM "LiteLLM_VerificationToken" WHERE "token" = ANY($1::text[])', keys)
 
@@ -113,6 +121,12 @@ async def test_groups_drop_info_routes_and_keep_unknown_for_rows_without_an_endp
     assert set(groups) == {"acompletion", "Unknown"}
     assert (groups["acompletion"]["api_requests"], groups["acompletion"]["failed_requests"]) == (1, 1)
     assert (groups["Unknown"]["api_requests"], groups["Unknown"]["failed_requests"]) == (0, 1)
+
+
+async def test_a_blocked_cached_reply_counts_once_as_a_failed_request(db):
+    groups: Final = await _groups(db, [CACHED_ALIAS])
+    completions: Final = groups["acompletion"]
+    assert (completions["api_requests"], completions["cache_hits"], completions["failed_requests"]) == (1, 1, 1)
 
 
 async def test_key_with_only_info_route_traffic_has_no_groups(db):
