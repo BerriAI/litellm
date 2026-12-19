@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.proxy import proxy_server
+from litellm.proxy._lazy_features import attach_lazy_features
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.admin_mcp import admin_mcp_lifespan, get_admin_mcp_permissions
 from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header, user_api_key_auth
@@ -75,15 +76,16 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
             user_id=user_id, user_role=role,
             allowed_routes=["/user/info"] if credential == "admin-b-limited" else None,
         )
+        permissions: Final = await get_admin_mcp_permissions(
+            auth, request, request.query_params.get("mcp_tool"), request.query_params.get("mcp_path")
+        )
         return {
             "user_id": user_id,
             "user_info": {
                 "user_id": user_id,
                 "user_role": role.value,
             },
-            "admin_mcp_permissions": get_admin_mcp_permissions(
-                auth, request, request.query_params.get("mcp_tool"), request.query_params.get("mcp_path")
-            ).model_dump(mode="json"),
+            "admin_mcp_permissions": permissions.model_dump(mode="json"),
         }
 
     @app.get("/key/list", operation_id="list_keys_key_list_get")
@@ -612,7 +614,7 @@ def permissions_request() -> Request:
         (["info_routes"], True, False),
     ],
 )
-def test_admin_mcp_uses_credential_routes_without_removing_full_access(
+async def test_admin_mcp_uses_credential_routes_without_removing_full_access(
     routes: list[str] | None, session: bool, can_write: bool, permissions_request: Request
 ) -> None:
     auth: Final = UserAPIKeyAuth(
@@ -621,7 +623,7 @@ def test_admin_mcp_uses_credential_routes_without_removing_full_access(
         allowed_routes=routes,
         is_session_token=session,
     )
-    permissions: Final = get_admin_mcp_permissions(auth, permissions_request, "create_key", "/key/generate")
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request, "create_key", "/key/generate")
     assert permissions.action_allowed is can_write
     assert ("create_key" in permissions.tools) is can_write
 
@@ -637,7 +639,7 @@ def test_admin_mcp_uses_credential_routes_without_removing_full_access(
         ("org/team-a", "/team/org/team-a/call*"),
     ],
 )
-def test_admin_mcp_checks_the_concrete_resource_even_when_the_tool_is_visible(
+async def test_admin_mcp_checks_the_concrete_resource_even_when_the_tool_is_visible(
     team_id: str, grant: str, permissions_request: Request
 ) -> None:
     auth: Final = UserAPIKeyAuth(
@@ -646,9 +648,9 @@ def test_admin_mcp_checks_the_concrete_resource_even_when_the_tool_is_visible(
         allowed_routes=["/user/info", grant],
         metadata={"is_session_token": True, "user_role": "proxy_admin"},
     )
-    own: Final = get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", f"/team/{team_id}/callback")
-    other: Final = get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/team/other/callback")
-    wrong_route: Final = get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/key/generate")
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", f"/team/{team_id}/callback")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/team/other/callback")
+    wrong_route: Final = await get_admin_mcp_permissions(auth, permissions_request, "get_team_callbacks", "/key/generate")
     assert "get_team_callbacks" in own.tools
     assert own.action_allowed is True
     assert other.action_allowed is False
@@ -691,9 +693,9 @@ async def test_user_info_decodes_mcp_path_after_query_parsing(
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 @pytest.mark.parametrize("grant", ["/te?m/*", "/[t]eam/*", "/te*m/*"])
-def test_admin_mcp_does_not_invent_glob_permissions(grant: str, permissions_request: Request) -> None:
+async def test_admin_mcp_does_not_invent_glob_permissions(grant: str, permissions_request: Request) -> None:
     auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", grant])
-    permissions: Final = get_admin_mcp_permissions(
+    permissions: Final = await get_admin_mcp_permissions(
         auth, permissions_request, "get_team_callbacks", "/team/team-a/callback"
     )
     assert "get_team_callbacks" not in permissions.tools
@@ -701,7 +703,7 @@ def test_admin_mcp_does_not_invent_glob_permissions(grant: str, permissions_requ
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
-def test_admin_mcp_discovery_respects_disabled_management_routes(
+async def test_admin_mcp_discovery_respects_disabled_management_routes(
     permissions_request: Request, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -709,7 +711,7 @@ def test_admin_mcp_discovery_respects_disabled_management_routes(
     auth: Final = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/key/key-a/reset_spend"]
     )
-    permissions: Final = get_admin_mcp_permissions(
+    permissions: Final = await get_admin_mcp_permissions(
         auth, permissions_request, "reset_key_spend", "/key/key-a/reset_spend"
     )
     assert permissions.tools == ()
@@ -717,10 +719,10 @@ def test_admin_mcp_discovery_respects_disabled_management_routes(
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
-def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Request) -> None:
+async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Request) -> None:
     auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/key/list"])
-    own: Final = get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend", "/key/list/reset_spend")
-    other: Final = get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend", "/key/other/reset_spend")
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend", "/key/list/reset_spend")
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, "reset_key_spend", "/key/other/reset_spend")
     assert "reset_key_spend" in own.tools
     assert own.action_allowed is True
     assert other.action_allowed is False
@@ -755,3 +757,27 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     }
 
     assert served == {operation.name: operation.operation_id for operation in OPERATIONS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "grant,visible",
+    [
+        ("/v1/mcp/server", {"create_mcp_server"}),
+        ("/skill-hub/skills/upload", {"upload_skill"}),
+        ("/key/list", set()),
+    ],
+)
+async def test_first_admin_mcp_discovery_respects_route_grants_on_a_cold_worker(
+    user_info_http_app: FastAPI, visible: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    attach_lazy_features(user_info_http_app)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=user_info_http_app), base_url="https://gateway.example.org"
+    ) as client:
+        response: Final = await client.get("/user/info", params={"admin_mcp": "true"})
+    assert response.status_code == 200, response.text
+    tools: Final = response.json()["admin_mcp_permissions"]["tools"]
+    assert {"create_mcp_server", "upload_skill"}.intersection(tools) == visible
