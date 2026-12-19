@@ -13271,6 +13271,7 @@ async def model_info(
         only_model_access_groups=False,
         return_wildcard_routes=False,
         user_api_key_cache=user_api_key_cache,
+        healthy_only=healthy_only,
         include_undiscoverable=True,
     )
     all_models = list(available.names)

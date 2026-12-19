@@ -611,7 +611,11 @@ async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_
 
     healthy: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None, healthy_only=True)
     assert [row["id"] for row in healthy["data"]] == ["gpt-4.1-mini"]
+    with pytest.raises(HTTPException) as retrieval:
+        await proxy_server.model_info(model_id="fast", user_api_key_dict=caller, healthy_only=True)
+    assert retrieval.value.status_code == 404
     assert sorted(await _v1_models(caller)) == ["fast", "gpt-4.1-mini"]
+    assert (await proxy_server.model_info(model_id="fast", user_api_key_dict=caller))["id"] == "fast"
 
 
 def _agent_ceiling(models: frozenset[str]) -> CeilingResolver:
