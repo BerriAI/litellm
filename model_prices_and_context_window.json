@@ -122636,8 +122636,6 @@
         ]
     },
     "fal_ai/fal-ai/decart/lucy-5b/image-to-video": {
-        "deprecation_date": "2026-12-27",
-        "deprecation_source": "https://api.fal.ai/v1/models",
         "alias_of": "fal_ai/decart/lucy-5b/image-to-video"
     },
     "github_copilot/gemini-4-hydrogen": {
