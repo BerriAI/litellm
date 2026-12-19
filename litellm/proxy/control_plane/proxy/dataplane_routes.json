@@ -928,6 +928,7 @@
 {"path": "/v1/logs", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/mcp/access_groups", "methods": ["GET"], "category": "management"},
 {"path": "/v1/mcp/discover", "methods": ["GET"], "category": "management"},
+{"path": "/v1/mcp/logs", "methods": ["GET"], "category": "management"},
 {"path": "/v1/mcp/make_public", "methods": ["POST"], "category": "management"},
 {"path": "/v1/mcp/network/client-ip", "methods": ["GET"], "category": "dataplane_local"},
 {"path": "/v1/mcp/oauth/authorize", "methods": ["GET"], "category": "auth"},

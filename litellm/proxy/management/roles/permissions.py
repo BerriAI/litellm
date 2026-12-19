@@ -13,6 +13,7 @@ class Permission(str, Enum):
     MCP_SERVER_READ = "mcp.server.read"
     MCP_SERVER_CONFIG_READ = "mcp.server.config.read"
     MCP_SERVER_HEALTH_RUN = "mcp.server.health.run"
+    MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
 
 
@@ -35,6 +36,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_READ: PermissionInfo("See every MCP server and its tools, without connection settings"),
         Permission.MCP_SERVER_CONFIG_READ: PermissionInfo("See a server's host, header names and sign-in settings"),
         Permission.MCP_SERVER_HEALTH_RUN: PermissionInfo("Run a health check on any server"),
+        Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }
 )
@@ -53,8 +55,8 @@ BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
             BuiltInRole(
                 "mcp-auditor",
                 "MCP Auditor",
-                "Reads the history of changes",
-                _INSPECTOR | {Permission.MCP_AUDIT_READ},
+                "Reads tool calls and the history of changes",
+                _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
             ),
         )
     }
@@ -67,6 +69,7 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("GET", "/v1/mcp/server/{server_id}"): _VIEWER,
         ("GET", "/v1/mcp/server/{server_id}/tools"): _VIEWER,
         ("GET", "/v1/mcp/server/health"): frozenset({Permission.MCP_SERVER_HEALTH_RUN}),
+        ("GET", "/v1/mcp/logs"): frozenset({Permission.MCP_LOGS_READ}),
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),
     }

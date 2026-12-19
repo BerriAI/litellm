@@ -3239,6 +3239,7 @@ async def call_gateway_native_tool(
         name=name,
         arguments=dict(logged_arguments),
         mcp_server_name=server_name,
+        mcp_server_id=rate_limit_server.server_id if rate_limit_server is not None else None,
         namespaced_tool_name=f"{server_name}/{name}",
         mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
     )
@@ -3738,6 +3739,7 @@ def _get_standard_logging_mcp_tool_call(
             name=name,
             arguments=arguments,
             mcp_server_name=mcp_info.get("server_name"),
+            mcp_server_id=mcp_server.server_id,
             mcp_server_logo_url=mcp_info.get("logo_url"),
             namespaced_tool_name=namespaced_tool_name,
             mcp_session_id=session_id,

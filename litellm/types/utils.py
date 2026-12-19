@@ -3258,6 +3258,11 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
     Name of the MCP server that the tool call was made to
     """
 
+    mcp_server_id: ReadOnly[str | None]
+    """
+    Id of the MCP server that the tool call was made to. Unlike the name, it never changes
+    """
+
     mcp_server_logo_url: str | None
     """
     Optional logo URL of the MCP server that the tool call was made to

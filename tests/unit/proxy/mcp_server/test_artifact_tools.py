@@ -12,7 +12,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
-from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
+from litellm.proxy.mcp_server.artifact_tools import (
+    ARTIFACTS_MCP_ID,
+    artifact_tool_definitions,
+    dispatch_artifact_tool,
+)
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
@@ -251,6 +255,7 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
             (
                 tool["name"],
                 tool["mcp_server_name"],
+                tool["mcp_server_id"],
                 "Payroll for alice" in response.content[0].text,
                 user_api_key_dict,
             )
@@ -262,7 +267,7 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
     listed = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
 
     assert listed is redacted
-    assert seen == [("litellm_list_artifacts", "litellm_artifacts", True, OWNER_KEY)]
+    assert seen == [("litellm_list_artifacts", "litellm_artifacts", ARTIFACTS_MCP_ID, True, OWNER_KEY)]
 
 
 @pytest.mark.asyncio

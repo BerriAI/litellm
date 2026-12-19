@@ -15,13 +15,14 @@ from litellm.proxy.management.roles.permissions import (
 INSPECTOR: Final = {"mcp.server.read", "mcp.server.config.read", "mcp.server.health.run"}
 ROLES: Final = {
     "mcp-viewer": {"mcp.server.read"},
-    "mcp-auditor": {*INSPECTOR, "mcp.audit.read"},
+    "mcp-auditor": {*INSPECTOR, "mcp.logs.read", "mcp.audit.read"},
 }
 OPENED: Final = {
     "GET /v1/mcp/server": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}/tools": {"mcp.server.read"},
     "GET /v1/mcp/server/health": {"mcp.server.health.run"},
+    "GET /v1/mcp/logs": {"mcp.logs.read"},
     "GET /audit": {"mcp.audit.read"},
     "GET /audit/{id}": {"mcp.audit.read"},
 }

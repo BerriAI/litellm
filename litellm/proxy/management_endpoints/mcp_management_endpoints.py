@@ -23,6 +23,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -284,6 +285,7 @@ if MCP_AVAILABLE:
         authorize_mcp_server,
         resolve_mcp_server,
     )
+    from litellm.proxy.mcp_server.tool_call_logs import ToolCallFilters, ToolCallPage, read_tool_calls
     from litellm.proxy.mcp_server.ui_session_utils import (
         admitted_user_context,
         build_effective_auth_contexts,
@@ -2035,6 +2037,36 @@ if MCP_AVAILABLE:
                 "last_health_check": datetime.now(timezone.utc),
                 "health_check_error": hide_upstream_details(error, running),
             }
+        )
+
+    @router.get(
+        "/logs",
+        description="Everyone's MCP calls, newest first, without arguments or results",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @catalog_operation(lambda: global_mcp_server_manager)
+    @management_endpoint_wrapper
+    async def fetch_mcp_tool_calls(
+        filters: Annotated[ToolCallFilters, Query()],
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        roles: RolesOfCaller = NO_ROLES,
+    ) -> ToolCallPage:
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY:
+            await require(
+                user_api_key_dict,
+                roles,
+                NeedsPermissions(frozenset({Permission.MCP_LOGS_READ})),
+                HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "You do not have permission to view MCP tool calls."},
+                ),
+            )
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        from litellm.proxy.utils import query_raw_within_statement_timeout
+
+        return await read_tool_calls(
+            filters,
+            partial(query_raw_within_statement_timeout, prisma_client),
         )
 
     @router.get(

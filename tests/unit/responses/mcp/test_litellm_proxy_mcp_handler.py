@@ -3106,3 +3106,18 @@ async def test_access_groups_that_grant_no_server_are_dropped_from_the_scoped_re
     )
 
     assert (scoped.access_group_ids or []) == groups_kept
+
+
+@pytest.mark.asyncio
+async def test_a_model_driven_tool_call_is_logged_with_its_servers_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    call_tool_mock: Final = _setup_mcp_call_environment(monkeypatch)
+    _serve_local_server_the_key_holds()
+
+    await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={"echo": "local"},
+        tool_calls=[{"id": "call-1", "function": {"name": "echo", "arguments": "{}"}}],
+        user_api_key_auth=None,
+    )
+
+    logged: Final = call_tool_mock.await_args.kwargs["litellm_logging_obj"].model_call_details
+    assert logged["mcp_tool_call_metadata"]["mcp_server_id"] == "local"

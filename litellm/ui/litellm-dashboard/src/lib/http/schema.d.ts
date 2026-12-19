@@ -23338,6 +23338,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch Mcp Tool Calls
+         * @description Everyone's MCP calls, newest first, without arguments or results
+         */
+        get: operations["fetch_mcp_tool_calls_v1_mcp_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/make_public": {
         parameters: {
             query?: never;
@@ -54857,6 +54877,47 @@ export interface components {
             tokenizer_type: string;
             /** Total Tokens */
             total_tokens: number;
+        };
+        /**
+         * ToolCall
+         * @description One MCP call as a role shows it.
+         */
+        ToolCall: {
+            /** Call Type */
+            call_type: string;
+            /**
+             * Ended At
+             * Format: date-time
+             */
+            ended_at: string;
+            /** Error Code */
+            error_code: string | null;
+            /** Request Id */
+            request_id: string;
+            /** Server Id */
+            server_id: string | null;
+            /** Server Name */
+            server_name: string | null;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Status */
+            status: string;
+            /** Team Id */
+            team_id: string | null;
+            /** Tool */
+            tool: string | null;
+            /** User Id */
+            user_id: string | null;
+        };
+        /** ToolCallPage */
+        ToolCallPage: {
+            /** Calls */
+            calls: components["schemas"]["ToolCall"][];
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /**
          * ToolChoiceAllowedParam
@@ -93631,6 +93692,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_mcp_tool_calls_v1_mcp_logs_get: {
+        parameters: {
+            query: {
+                start_date: string;
+                end_date: string;
+                user_id?: string | null;
+                team_id?: string | null;
+                /** @description A server's name or id */
+                server?: string | null;
+                tool?: string | null;
+                status?: ("success" | "failure") | null;
+                page_size?: number;
+                /** @description next_cursor of the previous page */
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolCallPage"];
                 };
             };
             /** @description Validation Error */
