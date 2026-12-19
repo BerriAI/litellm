@@ -56,7 +56,8 @@ def _expect_model_response(response: object) -> ModelResponse:
 
 def _assistant_tool_call(tool_call: ChatCompletionMessageToolCall) -> ChatCompletionAssistantToolCall:
     provider_fields: Final[object] = getattr(tool_call, "provider_specific_fields", None)
-    return cast(  # cast-ok: dict literal with provider_specific_fields spread in only when set
+    caller: Final[object] = getattr(tool_call, "caller", None)
+    return cast(  # cast-ok: dict literal with provider_specific_fields and caller spread in only when set
         "ChatCompletionAssistantToolCall",
         {
             "id": tool_call.id,
@@ -65,6 +66,7 @@ def _assistant_tool_call(tool_call: ChatCompletionMessageToolCall) -> ChatComple
                 name=tool_call.function.name, arguments=tool_call.function.arguments
             ),
             **({"provider_specific_fields": provider_fields} if provider_fields else {}),
+            **({"caller": caller} if caller else {}),
         },
     )
 
@@ -137,11 +139,11 @@ def _replays_provider_specific_fields(
     client_tool_calls: tuple[ChatCompletionMessageToolCall, ...],
 ) -> bool:
     from litellm.completion_extras.litellm_responses_transformation.transformation import carries_tool_search_items
-    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+    from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
 
     return (
         client_tool_calls != tool_calls
-        or bool(anthropic_server_tool_call_params(message))
+        or carries_anthropic_server_state(message)
         or carries_tool_search_items(getattr(message, "provider_specific_fields", None))
     )
 

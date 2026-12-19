@@ -321,6 +321,7 @@ class _ToolCallAccumulator:
     id: str | None = None
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -810,7 +811,7 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
@@ -824,6 +825,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
+
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -892,6 +896,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -1703,6 +1708,11 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
 
 
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:

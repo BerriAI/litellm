@@ -2825,6 +2825,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
         from litellm.litellm_core_utils.prompt_templates.factory import (
             anthropic_messages_pt,
+            awaits_code_execution_result,
+            replayed_container_id,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
 
@@ -3087,11 +3089,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if output_format is not None and not isinstance(output_format, Mapping) and drop_params:
             request_params.pop("output_format")
 
+        carried_container_id: Final = (
+            replayed_container_id(messages)
+            if "container" not in request_params
+            and "container" not in extra_body
+            and awaits_code_execution_result(anthropic_messages)
+            else None
+        )
         request_body: Final = {
             "model": model,
             "messages": anthropic_messages,
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
+            **({} if carried_container_id is None else {"container": carried_container_id}),
         }
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
