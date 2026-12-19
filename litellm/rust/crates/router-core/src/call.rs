@@ -1456,7 +1456,11 @@ impl<H: RouterHost> Call<'_, H> {
         let pick_started = self.health().now_time();
         let (deployment, candidates) = match self.pick_for_attempt(level, inputs, retry).await {
             Ok(picked) => picked,
-            Err(failed) if request.passthrough_on_no_deployment => {
+            Err(failed)
+                if request.passthrough_on_no_deployment
+                    && !(request.keep_callback_filter_refusal
+                        && failed.error.is_callback_filter_refusal()) =>
+            {
                 self.pick_failed(level, &failed.error);
                 return self.unrouted_attempt(level, (retry, max_retries)).await;
             }
@@ -1650,7 +1654,7 @@ impl<H: RouterHost> Call<'_, H> {
                                     failure.num_retries = Some(0);
                                 }
                             }
-                            RaisedBy::Host(_) | RaisedBy::Core
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter
                                 if !failure.recorded && !failure.queue_rejected() =>
                             {
                                 self.record_failure(
@@ -1662,7 +1666,7 @@ impl<H: RouterHost> Call<'_, H> {
                                 )
                                 .await;
                             }
-                            RaisedBy::Host(_) | RaisedBy::Core => {}
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter => {}
                         }
                         Some(deployment.id.clone())
                     }

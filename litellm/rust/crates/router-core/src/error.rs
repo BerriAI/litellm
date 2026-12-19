@@ -153,6 +153,42 @@ impl Error {
         }
     }
 
+    /// A callback filter turned the group's candidates away: the group is served, so the failure
+    /// is the caller's answer and never a missing deployment.
+    pub fn is_callback_filter_refusal(&self) -> bool {
+        match self {
+            Self::Attempt { raised_by, .. } => match raised_by {
+                RaisedBy::CallbackFilter => true,
+                RaisedBy::Host(_) | RaisedBy::PreCallCheck(_) | RaisedBy::Core => false,
+            },
+            Self::Config(_)
+            | Self::Refused(_)
+            | Self::UnknownModel { .. }
+            | Self::NoHealthyDeployments { .. }
+            | Self::Cache(_)
+            | Self::Retired
+            | Self::Paused { .. }
+            | Self::NotPassThrough { .. }
+            | Self::NoPassThroughDeployments { .. }
+            | Self::OnlyMarkers { .. }
+            | Self::EndpointNotSupported { .. }
+            | Self::PtuReserved { .. }
+            | Self::MultipleTeams { .. }
+            | Self::MultipleModelGroups { .. }
+            | Self::Reserved { .. }
+            | Self::ContextWindowExceeded { .. }
+            | Self::UnsupportedParams { .. }
+            | Self::RoutingPluginsLeftNothing { .. }
+            | Self::InvalidRouterWeights
+            | Self::NonNumericWeight { .. }
+            | Self::RoutingPluginsNeedAsync
+            | Self::MissingRoutingGroup { .. }
+            | Self::DefaultDeploymentRaises { .. }
+            | Self::IndexOutOfRange { .. }
+            | Self::ModelInfo { .. } => false,
+        }
+    }
+
     /// The failed attempt behind this error, when a deployment was called.
     pub fn attempt(&self) -> Option<&AttemptError> {
         match self {
@@ -410,6 +446,9 @@ pub enum RaisedBy {
     /// (`async_routing_strategy_pre_call_checks`): the deployment cools down for the router's
     /// `cooldown_time` and nothing else is recorded.
     PreCallCheck(Box<Refused>),
+    /// A deployment filter callback (`async_filter_deployments`) refused the group's candidates,
+    /// before any deployment was picked.
+    CallbackFilter,
     /// The core with no host error behind it, or a failure handed in from outside the call.
     Core,
 }
