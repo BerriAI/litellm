@@ -142,6 +142,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                     "drop_params": drop_params,
                     **kwargs,
                 },
+                caller_request=kwargs,
             )
 
             advisor_use_block = _find_advisor_tool_use(executor_response)
@@ -183,6 +184,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         "metadata": advisor_metadata,
                         **advisor_drop_params,
                     },
+                    caller_request=kwargs,
                 )
             except Exception as advisor_sub_call_exception:
                 mark_advisor_orchestration_failure(advisor_sub_call_exception)

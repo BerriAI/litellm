@@ -482,3 +482,86 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+_THINKING_HISTORY: Final = [
+    {"role": "user", "content": "What does the wiki cover?"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "The wiki tool lists it.", "signature": "sig-earlier"},
+            {"type": "text", "text": "It covers the API."},
+        ],
+    },
+    {"role": "user", "content": "And the SDK?"},
+]
+
+_PINNED_ERROR_THINKING: Final = {
+    "type": "enabled",
+    "budget_tokens": 1024,
+    "block_binding": {"prefix_mismatch_behavior": "error"},
+}
+
+
+async def _run_mcp_loop_rejecting_earlier_thinking(thinking: dict | None) -> tuple[object, list[bool]]:
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    sent_thinking: Final[list[bool]] = []
+    replies: Final = iter(
+        [
+            {
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "read_wiki_structure", "input": {}}],
+            },
+            {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+        ]
+    )
+
+    async def backend(**request: object) -> object:
+        sent_thinking.append("sig-earlier" in str(request["messages"]))
+        if sent_thinking[-1]:
+            raise litellm.BadRequestError(
+                message="messages.1.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation.",
+                model="claude-fable-5-2",
+                llm_provider="anthropic",
+            )
+        return next(replies)
+
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=([], {})),
+        ),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            new=AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "read_wiki_structure"}]),
+        ),
+        patch("litellm.anthropic_messages", new=backend),
+    ):
+        result = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=_THINKING_HISTORY,
+            model="claude-fable-5-2",
+            tools=[MCP_REFERENCE],
+            thinking=thinking,
+        )
+    return result, sent_thinking
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_resends_each_tool_turn_without_thinking_on_a_binding_mismatch():
+    result, sent_thinking = await _run_mcp_loop_rejecting_earlier_thinking(thinking=None)
+
+    assert sent_thinking == [True, False, True, False]
+    assert result == {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_returns_a_binding_mismatch_when_the_caller_pinned_error():
+    with pytest.raises(litellm.BadRequestError, match="bound to a different conversation"):
+        await _run_mcp_loop_rejecting_earlier_thinking(thinking=_PINNED_ERROR_THINKING)

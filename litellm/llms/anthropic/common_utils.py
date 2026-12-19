@@ -2822,16 +2822,41 @@ def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -
 
 
 async def resend_without_thinking_on_a_binding_mismatch(
-    send: Callable[[Mapping[str, object]], Awaitable[_SentT]], request: Mapping[str, object]
+    send: Callable[[Mapping[str, object]], Awaitable[_SentT]],
+    request: Mapping[str, object],
+    *,
+    caller_request: Mapping[str, object],
 ) -> _SentT:
     """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent."""
     try:
         return await send(request)
     except litellm.BadRequestError as error:
         unbound: Final = anthropic_messages_request_without_thinking(request)
-        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or unbound == request:
+        if (
+            not is_anthropic_thinking_binding_mismatch_error(str(error))
+            or anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
+            or unbound == request
+        ):
             raise
+        _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)
         return await send(unbound)
+
+
+def _record_thinking_strip(logging_obj: object, error: Exception) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.recovered_provider_errors import build_recovered_provider_error_from_exception
+
+    if not isinstance(logging_obj, Logging):
+        return
+    existing: Final = tuple(logging_obj.recovered_provider_errors or ())
+    logging_obj.record_recovered_provider_errors(
+        (
+            *existing,
+            build_recovered_provider_error_from_exception(
+                error=error, attempt=len(existing) + 1, trigger="thinking_strip"
+            ),
+        )
+    )
 
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:

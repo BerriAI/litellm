@@ -8,6 +8,7 @@ Tests:
 4. strip_advisor_blocks_from_messages with replace_with_text=True
 """
 
+import datetime
 import json
 import logging
 import sys
@@ -20,6 +21,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router import Router
 
 ADVISOR_TOOL = {
@@ -1430,7 +1432,20 @@ def _bad_request(model: str, message: str) -> litellm.BadRequestError:
     return litellm.BadRequestError(message=message, model=model, llm_provider="vertex_ai")
 
 
-async def _advise_on_executor_thinking(mock_call) -> dict:
+_BINDING_MISMATCH: Final = (
+    "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+)
+
+_PINNED_ERROR_THINKING: Final = {
+    "type": "enabled",
+    "budget_tokens": 1024,
+    "block_binding": {"prefix_mismatch_behavior": "error"},
+}
+
+
+async def _advise_on_executor_thinking(
+    mock_call, thinking: dict | None = None, litellm_logging_obj: LitellmLogging | None = None
+) -> dict:
     from litellm.llms.anthropic.messages.native.interceptors.advisor import (
         AdvisorOrchestrationHandler,
     )
@@ -1446,30 +1461,76 @@ async def _advise_on_executor_thinking(mock_call) -> dict:
             stream=False,
             max_tokens=512,
             custom_llm_provider="vertex_ai",
+            thinking=thinking,
+            litellm_logging_obj=litellm_logging_obj,
         )
 
 
-async def test_advisor_sub_calls_resend_once_without_thinking_on_a_binding_mismatch():
+def _backend_rejecting_executor_thinking():
     sent_thinking = []
 
     async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
         sent_thinking.append("sig-executor" in str(messages))
         if sent_thinking[-1]:
-            raise _bad_request(
-                model,
-                "messages.3.content.0: Invalid `signature` in `thinking` block. "
-                "The block is bound to a different conversation.",
-            )
+            raise _bad_request(model, _BINDING_MISMATCH)
         if tools is None:
             return _make_text_response("Advice.", model="claude-opus-4-6")
         if len(sent_thinking) == 2:
             return _make_advisor_tool_use_response()
         return _make_text_response("Final answer.")
 
+    return mock_call, sent_thinking
+
+
+async def test_advisor_sub_calls_resend_once_without_thinking_on_a_binding_mismatch():
+    mock_call, sent_thinking = _backend_rejecting_executor_thinking()
+
     result = await _advise_on_executor_thinking(mock_call)
 
     assert sent_thinking == [True, False, True, False, True, False]
     assert "Final answer." in result["content"][0]["text"]
+
+
+async def test_advisor_sub_call_resends_are_reported_as_recovered_provider_errors():
+    mock_call, _ = _backend_rejecting_executor_thinking()
+    logging_obj: Final = LitellmLogging(
+        model="vertex_ai/claude-fable-5-2",
+        messages=_EXECUTOR_THINKING_HISTORY,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="advisor-recovery",
+        function_id="advisor-recovery",
+    )
+
+    await _advise_on_executor_thinking(mock_call, litellm_logging_obj=logging_obj)
+
+    assert [(error["attempt"], error["trigger"]) for error in logging_obj.recovered_provider_errors or ()] == [
+        (1, "thinking_strip"),
+        (2, "thinking_strip"),
+        (3, "thinking_strip"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rejecting_call", "expected_calls"),
+    [("executor", ["executor"]), ("advisor", ["executor", "advisor"])],
+)
+async def test_advisor_sub_calls_return_a_binding_mismatch_when_the_caller_pinned_error(
+    rejecting_call: str, expected_calls: list[str]
+):
+    sent = []
+
+    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
+        sent.append("executor" if tools is not None else "advisor")
+        if sent[-1] == rejecting_call:
+            raise _bad_request(model, _BINDING_MISMATCH)
+        return _make_advisor_tool_use_response()
+
+    with pytest.raises(litellm.BadRequestError, match="bound to a different conversation"):
+        await _advise_on_executor_thinking(mock_call, thinking=_PINNED_ERROR_THINKING)
+
+    assert sent == expected_calls
 
 
 async def test_advisor_sub_calls_raise_other_bad_requests_without_a_resend():

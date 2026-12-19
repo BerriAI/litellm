@@ -780,7 +780,9 @@ async def _acreate_anthropic_agentic_follow_up(
 ) -> AnthropicMessagesResponse | AsyncIterator[object]:
     from litellm.llms.anthropic.common_utils import resend_without_thinking_on_a_binding_mismatch
 
-    return await resend_without_thinking_on_a_binding_mismatch(_acreate_anthropic_messages, request)
+    return await resend_without_thinking_on_a_binding_mismatch(
+        _acreate_anthropic_messages, request, caller_request=request
+    )
 
 
 _GOAWAY_RETRY_MESSAGE: Final = "Vector store search connection was closed by an HTTP/2 GOAWAY, retrying once"
