@@ -1,6 +1,7 @@
 import asyncio
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -132,6 +133,21 @@ def test_respawn_never_turns_on_once_granian_is_shutting_down() -> None:
         assert not on.wait(timeout=0.5)
 
 
+def test_a_replacement_that_exits_more_than_5_5_s_after_its_startup_leaves_respawn_on() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(
+        _switch(on, off),
+        _no_exit,
+        _not_shutting_down,
+        worker_is_running=_only_other_processes_run,
+        clock=lambda: time.monotonic_ns() + 6_000_000_000,
+    ):
+        report_worker_started()
+        assert on.wait(timeout=10)
+        report_worker_started()
+        assert not off.wait(timeout=0.5)
+
+
 def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() -> None:
     on, off = threading.Event(), threading.Event()
     with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
@@ -147,11 +163,6 @@ NO_SUCH_PID: Final = 2**22 + 1
 @pytest.mark.parametrize(("pid", "running"), [(os.getpid(), True), (1, True), (NO_SUCH_PID, False)])
 def test_process_is_running(pid: int, running: bool) -> None:
     assert process_is_running(pid) is running
-
-
-def test_process_is_running_never_signals_a_windows_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "name", "nt")
-    assert process_is_running(NO_SUCH_PID)
 
 
 def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:
@@ -174,10 +185,12 @@ class _Server:
     def __init__(self, *interrupt_children: int) -> None:
         self.respawn_failed_workers: bool = False
         self.interrupt_children: Final = interrupt_children
+        self.served: Final = threading.Event()
         self.replaced_after_start: threading.Event = threading.Event()
         self.respawn_on_after_a_failed_startup: threading.Event = threading.Event()
 
     def serve(self) -> None:
+        self.served.set()
         report_worker_started()
         for _ in range(20):
             if self.respawn_failed_workers:
@@ -232,7 +245,7 @@ def test_serve_ignores_a_replacement_that_exits_right_after_its_startup_only_whi
 ) -> None:
     server: Final = _ServerWhoseReplacementExitsRightAfterItsStartup(shutting_down)
     serve_replacing_dead_workers(
-        server, process_workers=False, start_reaper=MagicMock(), worker_is_running=_only_other_processes_run
+        server, process_workers=True, start_reaper=MagicMock(), worker_is_running=_only_other_processes_run
     )
     assert server.respawn_on_after_the_replacement_exited.is_set() is respawn_stays_on
 
@@ -242,8 +255,19 @@ def test_serve_replaces_dead_workers_and_reaps_only_for_process_workers(process_
     server: Final = _Server()
     reaper: Final = MagicMock()
     serve_replacing_dead_workers(server, process_workers=process_workers, start_reaper=reaper)
-    assert server.replaced_after_start.is_set()
+    assert server.served.is_set()
+    assert server.replaced_after_start.is_set() is process_workers
     assert reaper.called is process_workers
+
+
+def test_serve_on_windows_keeps_granian_stopping_on_the_first_worker_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "name", "nt")
+    server: Final = _Server()
+    reaper: Final = MagicMock()
+    serve_replacing_dead_workers(server, process_workers=True, start_reaper=reaper)
+    assert server.served.is_set()
+    assert not server.replaced_after_start.is_set()
+    assert not reaper.called
 
 
 def test_serve_stops_replacing_once_a_replacement_fails_its_startup() -> None:

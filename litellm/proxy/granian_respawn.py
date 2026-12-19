@@ -7,7 +7,8 @@ a worker has started with none exited and Granian not shutting down. A worker th
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
 startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
-reported its startup also turns respawn off, unless Granian is shutting down.
+reported its startup also turns respawn off, unless Granian is shutting down. Thread workers and Windows keep
+Granian's default of stopping on the first exit, since their workers share one process id or run as one worker.
 """
 
 import asyncio
@@ -31,7 +32,7 @@ STOP_WARNING: Final = "LiteLLM Proxy: a Granian worker failed its startup, so th
 CRASH_LOOP_WARNING: Final = (
     "LiteLLM Proxy: a Granian worker exited right after its startup, so the next worker exit stops the proxy"
 )
-_CRASH_LOOP_SECONDS: Final = 5.5
+_CRASH_LOOP_NS: Final = 5_500_000_000
 _POLL_SECONDS: Final = 0.1
 _ACKNOWLEDGE_POLLS: Final = 20
 _STARTED: Final = "started-"
@@ -59,7 +60,7 @@ def _report(name: str) -> Path | None:
 
 def report_worker_started() -> None:
     prefix: Final = _REPLACED if REPLACEMENT_ENV in os.environ else _STARTED
-    _ = _report(f"{prefix}{os.getpid()}-{uuid4().hex}")
+    _ = _report(f"{prefix}{os.getpid()}-{time.monotonic_ns()}-{uuid4().hex}")
 
 
 async def report_worker_failed() -> None:
@@ -73,8 +74,6 @@ async def report_worker_failed() -> None:
 
 
 def process_is_running(pid: int) -> bool:
-    if os.name == "nt":
-        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -84,17 +83,15 @@ def process_is_running(pid: int) -> bool:
     return True
 
 
-def _exited_right_after_its_startup(report: Path, now: float, worker_is_running: Callable[[int], bool]) -> bool:
-    pid: Final = int(report.name.removeprefix(_REPLACED).partition("-")[0])
-    return now - _started_at(report) <= _CRASH_LOOP_SECONDS and not worker_is_running(pid)
+def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running: Callable[[int], bool]) -> bool:
+    pid, started_ns, _ = report.name.removeprefix(_REPLACED).split("-")
+    return now_ns - int(started_ns) <= _CRASH_LOOP_NS and not worker_is_running(int(pid))
 
 
-def _started_at(report: Path) -> float:
-    return report.stat().st_mtime
-
-
-def _a_replacement_exited_right_after_its_startup(directory: Path, worker_is_running: Callable[[int], bool]) -> bool:
-    now: Final = time.time()
+def _a_replacement_exited_right_after_its_startup(
+    directory: Path, worker_is_running: Callable[[int], bool], clock: Callable[[], int]
+) -> bool:
+    now: Final = clock()
     return any(
         _exited_right_after_its_startup(report, now, worker_is_running) for report in directory.glob(f"{_REPLACED}*")
     )
@@ -135,6 +132,7 @@ def _replace_until_a_startup_fails(
     directory: Path,
     shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool],
+    clock: Callable[[], int],
     stopped: threading.Event,
 ) -> None:
     os.environ[REPLACEMENT_ENV] = "1"
@@ -143,7 +141,7 @@ def _replace_until_a_startup_fails(
     while not stopped.wait(_POLL_SECONDS):
         if _stopped_after_a_failure(turn_respawn, directory):
             return
-        if not shutting_down() and _a_replacement_exited_right_after_its_startup(directory, worker_is_running):
+        if not shutting_down() and _a_replacement_exited_right_after_its_startup(directory, worker_is_running, clock):
             turn_respawn(False)
             print_startup_warning(f"{CRASH_LOOP_WARNING}\n")
             return
@@ -155,10 +153,11 @@ def _supervise(
     a_worker_exited: Callable[[], bool],
     shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool],
+    clock: Callable[[], int],
     stopped: threading.Event,
 ) -> None:
     if _a_worker_started(directory, a_worker_exited, shutting_down, stopped):
-        _replace_until_a_startup_fails(turn_respawn, directory, shutting_down, worker_is_running, stopped)
+        _replace_until_a_startup_fails(turn_respawn, directory, shutting_down, worker_is_running, clock, stopped)
     while not stopped.wait(_POLL_SECONDS):
         _acknowledge(_failures(directory))
 
@@ -170,6 +169,7 @@ def respawn_after_startup(
     shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool] = process_is_running,
     temp_root: str | None = None,
+    clock: Callable[[], int] = time.monotonic_ns,
 ) -> Generator[None, None, None]:
     try:
         directory: Final = Path(tempfile.mkdtemp(prefix="litellm_granian_startup_", dir=temp_root))
@@ -181,7 +181,7 @@ def respawn_after_startup(
     stopped: Final = threading.Event()
     watcher: Final = threading.Thread(
         target=_supervise,
-        args=(turn_respawn, directory, a_worker_exited, shutting_down, worker_is_running, stopped),
+        args=(turn_respawn, directory, a_worker_exited, shutting_down, worker_is_running, clock, stopped),
         name="granian-respawn",
         daemon=True,
     )
@@ -202,8 +202,10 @@ def serve_replacing_dead_workers(
     start_reaper: Callable[[], object],
     worker_is_running: Callable[[int], bool] = process_is_running,
 ) -> None:
-    if process_workers:
-        start_reaper()
+    if not process_workers or os.name == "nt":
+        server.serve()
+        return
+    start_reaper()
 
     def turn_respawn(enabled: bool) -> None:
         server.respawn_failed_workers = enabled

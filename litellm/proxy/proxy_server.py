@@ -1801,7 +1801,7 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
-            except Exception:
+            except (Exception, SystemExit):
                 await report_worker_failed()
                 raise
             report_worker_started()

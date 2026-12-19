@@ -793,7 +793,7 @@ class ProxyInitializationHelpers:
         serve_replacing_dead_workers(
             server,  # pyright: ignore[reportUnknownArgumentType]  # granian is not type-checked
             process_workers=isinstance(server, MPServer),
-            start_reaper=start_query_engine_reaper,
+            start_reaper=functools.partial(start_query_engine_reaper, reap_adopted_zombies=True),
         )
 
     _init_granian_server = init_granian_server

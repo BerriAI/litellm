@@ -9,6 +9,7 @@ from typing import Final
 
 import httpx
 import psutil
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -26,6 +27,7 @@ MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_
 CALLBACK_TYPO_CONFIG: Final = "litellm_settings:\n  callbacks: custom_callbacks_typo.proxy_handler_instance\n"
 STARTUP_SWITCH_CONFIG: Final = "litellm_settings:\n  callbacks: startup_switch.proxy_handler_instance\n"
 FAILS_ONCE_BROKEN_CALLBACK: Final = """\
+import sys
 import time
 from pathlib import Path
 
@@ -33,8 +35,16 @@ from litellm.integrations.custom_logger import CustomLogger
 
 if (Path(__file__).parent / "broken").exists():
     time.sleep(7)
-    raise RuntimeError("the config broke after the workers started")
+    {failure}("the config broke after the workers started")
 
+proxy_handler_instance = CustomLogger()
+"""
+BACKGROUND_PROCESS_CALLBACK: Final = """\
+import subprocess
+
+from litellm.integrations.custom_logger import CustomLogger
+
+subprocess.run(["sh", "-c", "sleep 5 </dev/null >/dev/null 2>&1 &"], check=True)
 proxy_handler_instance = CustomLogger()
 """
 SLOW_START_CALLBACK: Final = """\
@@ -122,6 +132,18 @@ def _worker_pids(supervisor: psutil.Process) -> frozenset[int]:
 def _query_engine_pids(worker: psutil.Process) -> frozenset[int]:
     with suppress(psutil.NoSuchProcess):
         return frozenset(child.pid for child in worker.children() if child.name().startswith("query-engine"))
+    return frozenset()
+
+
+def _is_sleep(process: psutil.Process) -> bool:
+    with suppress(psutil.NoSuchProcess):
+        return process.name() == "sleep"
+    return False
+
+
+def _sleep_children(supervisor: psutil.Process) -> frozenset[int]:
+    with suppress(psutil.NoSuchProcess):
+        return frozenset(child.pid for child in supervisor.children() if _is_sleep(child))
     return frozenset()
 
 
@@ -240,8 +262,9 @@ def test_granian_stops_instead_of_retrying_workers_that_fail_their_startup(tmp_p
     assert "Respawning worker" not in _console(log)
 
 
-def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path) -> None:
-    _ = (tmp_path / "startup_switch.py").write_text(FAILS_ONCE_BROKEN_CALLBACK)
+@pytest.mark.parametrize("failure", ["raise RuntimeError", "sys.exit"])
+def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path, failure: str) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(FAILS_ONCE_BROKEN_CALLBACK.format(failure=failure))
     port: Final = allocate_port()
     log: Final = tmp_path / "proxy.log"
     proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
@@ -260,6 +283,31 @@ def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path) -> N
     assert proxy.returncode == 1
     assert _console(log).count("Respawning worker-") == 1
     assert STOP_WARNING in _console(log)
+
+
+def test_granian_reaps_a_background_process_a_worker_left_behind_once_it_exits(tmp_path: Path) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(BACKGROUND_PROCESS_CALLBACK)
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
+    try:
+        supervisor: Final = psutil.Process(proxy.pid)
+        wait_until(
+            lambda: bool(_sleep_children(supervisor)),
+            message="the proxy adopting the background process a worker started",
+            timeout_s=300,
+            interval_s=0.1,
+        )
+        wait_until(
+            lambda: not _sleep_children(supervisor),
+            message="the proxy reaping the background process once it exited",
+            timeout_s=60,
+            interval_s=0.5,
+        )
+        assert proxy.poll() is None, f"the proxy exited with {proxy.returncode}"
+        _wait_until_serving(log, port, started=WORKERS)
+    finally:
+        stop_process_group(proxy, 10)
 
 
 def _write_tls_identity(directory: Path) -> None:
