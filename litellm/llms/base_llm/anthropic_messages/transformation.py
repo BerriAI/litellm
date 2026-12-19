@@ -149,6 +149,9 @@ class BaseAnthropicMessagesConfig(ABC):
     def supports_safeguards(self) -> bool:
         return True
 
+    def runs_context_management_in_gateway(self) -> bool:
+        return False
+
     def supports_message_threads(self) -> bool:
         return False
 

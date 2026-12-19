@@ -215,6 +215,7 @@ export enum Providers {
   ZAI = "Z.AI (Zhipu AI)",
   BIGMODEL = "BigModel (Zhipu AI)",
   ZeroGPU = "ZeroGPU",
+  ZEROG = "0G Private Computer",
 }
 
 export const provider_map: Record<string, string> = {
@@ -355,6 +356,7 @@ export const provider_map: Record<string, string> = {
   ZAI: "zai",
   BIGMODEL: "bigmodel",
   ZeroGPU: "zerogpu",
+  ZEROG: "0g",
 };
 
 const standaloneSubproviderSlugs = new Set<string>([
@@ -553,6 +555,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.BIGMODEL]: "bigmodel/glm-5.3",
   [Providers.RESETDATA]: "resetdata/zai/glm-5.3",
   [Providers.ZeroGPU]: "zerogpu/gpt-oss-120b",
+  [Providers.ZEROG]: "0g/glm-5.3-flash",
 };
 
 export const getPlaceholder = (selectedProvider: string): string => {

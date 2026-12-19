@@ -7,9 +7,12 @@ import importlib
 import os
 from unittest import mock
 
+from typing import Final
+
 import pytest
 
 import litellm
+from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 CRUSOE_API_BASE = "https://api.inference.crusoecloud.com/v1"
@@ -63,6 +66,43 @@ def test_crusoe_get_openai_compatible_provider_info():
         api_base, api_key = config.get_openai_compatible_provider_info("https://param.crusoecloud.com/v1", "param-key")
         assert api_base == "https://param.crusoecloud.com/v1"
         assert api_key == "param-key"
+
+
+_ROUTED_BY_MODEL: Final = SimpleProviderConfig(
+    "routed",
+    {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "ROUTED_API_KEY",
+        "supported_endpoints": ["/v1/chat/completions"],
+        "model_supported_endpoints": {
+            "claude-*": ["/v1/messages"],
+            "claude-opus-*": ["/v1/messages", "/v1/responses"],
+            "claude-opus-legacy": [],
+            "gpt-5": ["/v1/responses"],
+        },
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "endpoint", "served"),
+    [
+        pytest.param("routed/claude-sonnet-9", "/v1/messages", True, id="prefix_key_covers_an_unlisted_model"),
+        pytest.param("claude-sonnet-9", "/v1/messages", True, id="model_without_the_provider_prefix"),
+        pytest.param("routed/claude-sonnet-9", "/v1/responses", False, id="prefix_key_adds_only_its_endpoints"),
+        pytest.param("routed/claude-opus-9", "/v1/responses", True, id="longest_prefix_key_wins"),
+        pytest.param("routed/claude-opus-legacy", "/v1/messages", False, id="exact_key_wins_over_prefix_keys"),
+        pytest.param("routed/gpt-5", "/v1/responses", True, id="exact_key"),
+        pytest.param("routed/gpt-5-mini", "/v1/responses", False, id="exact_key_is_not_a_prefix"),
+        pytest.param("routed/my-claude-9", "/v1/messages", False, id="prefix_must_start_the_name"),
+        pytest.param(None, "/v1/messages", False, id="no_model"),
+        pytest.param("routed/claude-opus-legacy", "/v1/chat/completions", True, id="provider_endpoints_still_apply"),
+    ],
+)
+def test_model_supported_endpoints_match_exact_names_then_the_longest_prefix(
+    model: str | None, endpoint: str, served: bool
+):
+    assert _ROUTED_BY_MODEL.serves_endpoint(model, endpoint) is served
 
 
 def test_get_llm_provider_crusoe():

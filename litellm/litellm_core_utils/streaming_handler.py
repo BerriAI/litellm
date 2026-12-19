@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     has_attributes,
     json_contains,
+    provider_reported_body_cost,
     provider_reported_usage_cost,
     require_attributes,
     stamp_litellm_bill_on_usage,
@@ -618,6 +619,7 @@ def _provider_hidden_params(
     chunk: object,
     provider_response_model: str | None,
     upstream_provider: str | None,
+    custom_llm_provider: str | None,
 ) -> Mapping[str, object] | None:
     hidden: Final = get_hidden_params(chunk)
     parsed: Final = _parsed_provider_hidden_params(hidden)
@@ -635,6 +637,7 @@ def _provider_hidden_params(
                     parsed.upstream_provider if parsed is not None and parsed.upstream_provider else upstream_provider,
                 ),
                 ("anthropic_message_start", True if parsed is not None and parsed.anthropic_message_start else None),
+                (UPSTREAM_USAGE_COST, provider_reported_body_cost(chunk, custom_llm_provider)),
             )
             if value is not None
         }
@@ -2282,6 +2285,7 @@ class CustomStreamWrapper:
                 chunk,
                 self._provider_response_model,
                 self._upstream_provider,
+                self._cached_logging_llm_provider,
             ),
             delta=prebuilt_delta,
         )
@@ -2812,10 +2816,13 @@ class CustomStreamWrapper:
     def _record_usage_only_chunk(self, model_response: "ModelResponseStream") -> None:
         """
         Keep provider usage-only chunks (e.g. OpenRouter's post-finish chunk, which carries a
-        provider-reported cost) available to cost tracking. They are never returned to the
-        caller; ``stream_options.include_usage`` only controls what the caller sees.
+        provider-reported cost) and charge-only chunks (0G's trailing billing chunk) available to
+        cost tracking. They are never returned to the caller; ``stream_options.include_usage`` only
+        controls what the caller sees.
         """
-        if getattr(model_response, "usage", None) is None:
+        if getattr(model_response, "usage", None) is None and UPSTREAM_USAGE_COST not in (
+            get_hidden_params(model_response) or {}
+        ):
             return
         self.chunks.append(model_response.model_copy(update={"choices": []}))
 

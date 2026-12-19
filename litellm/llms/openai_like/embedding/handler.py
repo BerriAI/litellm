@@ -14,7 +14,11 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import keyword_arguments
+from litellm.litellm_core_utils.core_helpers import (
+    keyword_arguments,
+    provider_reported_body_cost,
+    set_upstream_usage_cost_in_hidden_params,
+)
 from litellm.llms.base_llm.embedding.transformation import split_extra_body
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -94,6 +98,14 @@ def _extra_headers_as_text(extra_headers: Mapping[str, object], model: str, drop
     return MappingProxyType({name: text for name, text in named.items() if name not in unsendable})
 
 
+def _embedding_response(response_json: object, custom_llm_provider: str | None) -> EmbeddingResponse:
+    response: Final = EmbeddingResponse(
+        **_EmbeddingResponseFields(**keyword_arguments(response_json, EmbeddingResponse))
+    )
+    set_upstream_usage_cost_in_hidden_params(response, provider_reported_body_cost(response_json, custom_llm_provider))
+    return response
+
+
 class OpenAILikeEmbeddingHandler(OpenAILikeBase):
     def __init__(self, **kwargs: object):
         pass
@@ -109,6 +121,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
         logging_obj: _CallLogger,
         headers: Mapping[str, object],
         client: AsyncHTTPHandler | HTTPHandler | None = None,
+        custom_llm_provider: str | None = None,
     ) -> EmbeddingResponse:
         response = None
         try:
@@ -146,7 +159,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
                 additional_args={"complete_input_dict": data},
                 original_response=response_json,
             )
-            return EmbeddingResponse(**_EmbeddingResponseFields(**keyword_arguments(response_json, EmbeddingResponse)))
+            return _embedding_response(response_json, custom_llm_provider)
         except Exception as e:
             ## LOGGING
             logging_obj.post_call(
@@ -171,6 +184,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
         custom_endpoint: bool | None = None,
         headers: dict | None = None,
         drop_params: bool = False,
+        custom_llm_provider: str | None = None,
     ) -> EmbeddingResponse:
         api_base, headers = self._validate_environment(
             api_base=api_base,
@@ -215,6 +229,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
                 timeout=timeout,
                 client=client,
                 headers=request_headers,
+                custom_llm_provider=custom_llm_provider,
             )
         if client is None or isinstance(client, AsyncHTTPHandler):
             self.client = HTTPHandler(timeout=timeout)
@@ -250,4 +265,4 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
             original_response=response_json,
         )
 
-        return EmbeddingResponse(**_EmbeddingResponseFields(**keyword_arguments(response_json, EmbeddingResponse)))
+        return _embedding_response(response_json, custom_llm_provider)
