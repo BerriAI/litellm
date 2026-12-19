@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlencode
 
@@ -10,6 +11,7 @@ from typing_extensions import Self
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
+from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.realtime_guardrails import RealtimeMessageText, realtime_guarded_item
@@ -50,6 +52,13 @@ from litellm.types.llms.openai import (
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 
 _PATH: Final = "/v1/text-to-dialogue/stream-input"
+_OPENAI_OUTPUT_FORMATS: Final = MappingProxyType(
+    {
+        "pcm_24000": frozenset({"pcm16", "audio/pcm"}),
+        "ulaw_8000": frozenset({"g711_ulaw", "audio/pcmu"}),
+        "alaw_8000": frozenset({"g711_alaw", "audio/pcma"}),
+    }
+)
 
 
 def _voice_id(voice: str) -> str:
@@ -61,6 +70,52 @@ def _voice_id(voice: str) -> str:
 
 def _registration(voice: str) -> str:
     return json.dumps({"voices": [voice]})
+
+
+def _requested_format(value: JsonValue) -> str | None:
+    match value:
+        case str():
+            return value
+        case {"type": "audio/pcm", "rate": rate} if rate != 24000:
+            return None
+        case {"type": str(kind)}:
+            return kind
+        case _:
+            return None
+
+
+def _keeps_output_format(value: JsonValue, output_format: str) -> bool:
+    requested: Final = _requested_format(value)
+    return requested == output_format or requested in _OPENAI_OUTPUT_FORMATS.get(output_format, frozenset())
+
+
+def _honored(setting: str, value: JsonValue, output_format: str) -> bool:
+    match setting:
+        case "type" | "model" | "voice" | "audio" | "audio.output" | "audio.output.voice":
+            return True
+        case "modalities" | "output_modalities":
+            return isinstance(value, list) and "audio" in value
+        case "output_audio_format" | "audio.output.format":
+            return _keeps_output_format(value, output_format)
+        case _:
+            return value in (None, "", [], {})
+
+
+def _ignored_settings(session: Mapping[str, JsonValue], output_format: str) -> tuple[str, ...]:
+    audio: Final = json_mapping(session.get("audio"), "audio")
+    output: Final = json_mapping(audio.get("output"), "audio.output")
+    settings: Final = (
+        *session.items(),
+        *((f"audio.{key}", value) for key, value in audio.items()),
+        *((f"audio.output.{key}", value) for key, value in output.items()),
+    )
+    return tuple(setting for setting, value in settings if not _honored(setting, value, output_format))
+
+
+def _error_type(status_code: int) -> str:
+    if status_code == 429:
+        return "rate_limit_exceeded"
+    return "server_error" if status_code >= 500 else "invalid_request_error"
 
 
 def _dialogue_error(message: ElevenLabsDialogueMessage) -> ElevenLabsException:
@@ -87,9 +142,11 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         options: ElevenLabsDialogueOptions | None = None,
         *,
         connect: RealtimeConnect = open_realtime_websocket,
+        drop_params: bool = False,
     ) -> None:
         self._options: Final = options or ElevenLabsDialogueOptions()
         self._connect: Final = connect
+        self._drop_params: Final = drop_params
         self._voice = _voice_id(self._options.voice)
         self._session_id = ""
         self._registered = False
@@ -103,11 +160,12 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._refusal: ElevenLabsException | None = None
 
     @classmethod
-    def from_params(cls, params: Mapping[str, object]) -> Self:
+    def from_params(cls, params: Mapping[str, object], *, drop_params: bool = False) -> Self:
         return cls(
             ElevenLabsDialogueOptions.model_validate(
                 {key: params[key] for key in ElevenLabsDialogueOptions.model_fields if params.get(key) is not None}
-            )
+            ),
+            drop_params=drop_params,
         )
 
     def validate_environment(
@@ -174,6 +232,13 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         requested: Final = json_string(session.get("model"), "model")
         if requested is not None and normalize_model(requested) != normalize_model(model):
             return SessionUpdateRejected("The session model cannot be changed")
+        ignored: Final = _ignored_settings(session, self._options.output_format)
+        if ignored and not self._drop_params:
+            return SessionUpdateRejected(
+                f"ElevenLabs dialogue cannot apply {', '.join(ignored)}. Leave them out or set drop_params"
+            )
+        if ignored:
+            verbose_logger.warning("ElevenLabs dialogue: dropping unsupported session settings %s", ignored)
         audio: Final = json_mapping(session.get("audio"), "audio")
         output: Final = json_mapping(audio.get("output"), "audio.output")
         voice: Final = json_string(output.get("voice", session.get("voice")), "voice")
@@ -190,6 +255,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
         return client_event.get("type") == "conversation.item.create"
+
+    def has_assistant_turn(self) -> bool:
+        return False
 
     def transform_realtime_request(
         self, message: str, model: str, session_configuration_request: str | None = None
@@ -219,6 +287,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 )
                 return (*self._setup(), json.dumps({"inputs": inputs}))
             case {"type": "response.create"}:
+                if not self._characters:
+                    raise ElevenLabsProtocolError("Send text with conversation.item.create before response.create")
                 return self._flush()
             case {"type": "session.close"}:
                 return self._close()
@@ -228,6 +298,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 return self._close()
             case {"keep_alive": True} if len(event) == 1:
                 return (*self._setup(), DIALOGUE_KEEP_ALIVE)
+            case {"type": event_type} if self._drop_params:
+                verbose_logger.warning("ElevenLabs dialogue: dropping unsupported client event %s", event_type)
+                return ()
             case _:
                 raise ElevenLabsProtocolError("Unsupported ElevenLabs dialogue event")
 
@@ -292,7 +365,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         }
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
-        remaining: Final = sum(self._flushed) + self._characters
+        speaking_unflushed: Final = self._received_audio and not self._flushed
+        remaining: Final = sum(self._flushed) + (self._characters if speaking_unflushed else 0)
         if self._refusal is not None or not remaining:
             return None
         self._flushed.clear()
@@ -325,9 +399,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         if message.error:
             error: Final = _dialogue_error(message)
             self._reject(error)
-            return (
-                error_event(error.message, "server_error" if error.status_code >= 500 else "invalid_request_error"),
-            )
+            return (error_event(error.message, _error_type(error.status_code)),)
         if message.voices:
             return (self._session(model, "session.updated"),)
         if message.audio:

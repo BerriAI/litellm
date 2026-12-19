@@ -121,6 +121,58 @@ def test_session_cannot_change_the_routed_model_or_registered_voice() -> None:
     assert json.loads(text) == {"inputs": [{"voice_id": "one", "text": "Hi"}]}
 
 
+@pytest.mark.parametrize(
+    ("session", "ignored"),
+    (
+        ({"instructions": "Sound cheerful"}, "instructions"),
+        ({"output_audio_format": "g711_ulaw"}, "output_audio_format"),
+        ({"audio": {"output": {"format": {"type": "audio/pcmu"}}}}, "audio.output.format"),
+        ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}}, "audio.output.format"),
+        ({"audio": {"output": {"speed": 1.5}}}, "audio.output.speed"),
+        ({"turn_detection": {"type": "server_vad"}}, "turn_detection"),
+        ({"modalities": ["text"]}, "modalities"),
+    ),
+)
+def test_a_session_setting_elevenlabs_cannot_apply_is_refused_unless_drop_params(
+    session: dict[str, object], ignored: str
+) -> None:
+    update: Final = json.dumps({"type": "session.update", "session": {"voice": "one", **session}})
+    with pytest.raises(ElevenLabsProtocolError, match=ignored):
+        ElevenLabsDialogueConfig().transform_realtime_request(update, MODEL)
+    (registration,) = ElevenLabsDialogueConfig(drop_params=True).transform_realtime_request(update, MODEL)
+    assert json.loads(registration) == {"voices": ["one"]}
+
+
+@pytest.mark.parametrize(
+    "session",
+    (
+        {"output_audio_format": "pcm16", "modalities": ["audio", "text"], "instructions": ""},
+        {"type": "realtime", "output_modalities": ["audio"], "audio": {"output": {"format": {"type": "audio/pcm"}}}},
+        {"audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}, "tools": []},
+        {"output_audio_format": "pcm_24000"},
+    ),
+)
+def test_settings_that_match_the_deployment_register_the_voice(session: dict[str, object]) -> None:
+    update: Final = json.dumps({"type": "session.update", "session": {"voice": "one", **session}})
+    (registration,) = ElevenLabsDialogueConfig().transform_realtime_request(update, MODEL)
+    assert json.loads(registration) == {"voices": ["one"]}
+
+
+def test_an_unsupported_client_event_is_dropped_only_with_drop_params() -> None:
+    cancel: Final = '{"type":"response.cancel"}'
+    with pytest.raises(ElevenLabsProtocolError, match="Unsupported"):
+        ElevenLabsDialogueConfig().transform_realtime_request(cancel, MODEL)
+    assert ElevenLabsDialogueConfig(drop_params=True).transform_realtime_request(cancel, MODEL) == ()
+
+
+def test_response_create_without_new_text_is_answered_with_an_error_and_the_session_continues() -> None:
+    config: Final = ElevenLabsDialogueConfig()
+    with pytest.raises(ElevenLabsProtocolError, match=r"conversation\.item\.create"):
+        config.transform_realtime_request('{"type":"response.create"}', MODEL)
+    registration, text = config.transform_realtime_request(_append("Hi"), MODEL)
+    assert json.loads(text) == {"inputs": [{"voice_id": json.loads(registration)["voices"][0], "text": "Hi"}]}
+
+
 @pytest.mark.parametrize("control", ("keep_alive", "flush", "close_socket"))
 def test_mixed_control_frames_cannot_silently_discard_input(control: str) -> None:
     config: Final = ElevenLabsDialogueConfig()
@@ -144,6 +196,7 @@ async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audi
         await _send(config, backend, _append("你好"))
         await _send(config, backend, '{"flush":true}')
         await _send(config, backend, _append("Last"))
+        await _send(config, backend, '{"type":"response.create"}')
         first: Final = _events(config, logger, '{"is_final_audio_for_turn":true}')
         second: Final = _events(config, logger, '{"is_final_audio_for_turn":true}')
     interrupted: Final = config.unbilled_response_on_session_close(MODEL)
@@ -167,6 +220,36 @@ async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audi
         completion_response=logged,
     )
     assert cost == pytest.approx(characters * litellm.get_model_info(f"elevenlabs/{MODEL}")["input_cost_per_character"])
+
+
+async def test_unflushed_text_is_billed_on_disconnect_only_once_elevenlabs_speaks_it(logger: Logging) -> None:
+    silent: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    silent_backend: Final = await silent.open_backend("wss://example.test", {})
+    async with silent_backend:
+        await _send(silent, silent_backend, _append("Never spoken"))
+
+    speaking: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    speaking_backend: Final = await speaking.open_backend("wss://example.test", {})
+    async with speaking_backend:
+        await _send(speaking, speaking_backend, _append("Already speaking"))
+        (delta,) = _events(speaking, logger, '{"audio":"AQI="}')
+
+    queued: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    queued_backend: Final = await queued.open_backend("wss://example.test", {})
+    async with queued_backend:
+        await _send(queued, queued_backend, _append("First"))
+        await _send(queued, queued_backend, '{"type":"response.create"}')
+        _events(queued, logger, '{"audio":"AQI="}')
+        await _send(queued, queued_backend, _append("Typed next"))
+
+    assert silent.unbilled_response_on_session_close(MODEL) is None
+    spoken: Final = speaking.unbilled_response_on_session_close(MODEL)
+    assert spoken is not None
+    assert spoken["response"]["id"] == delta["response_id"]
+    assert spoken["response"]["usage"]["input_characters"] == len("Already speaking")
+    first_only: Final = queued.unbilled_response_on_session_close(MODEL)
+    assert first_only is not None
+    assert first_only["response"]["usage"]["input_characters"] == len("First")
 
 
 async def test_a_failed_write_does_not_count_as_synthesized_text() -> None:
@@ -260,23 +343,30 @@ async def test_provider_refusal_is_redacted_and_does_not_create_spend(logger: Lo
 
 
 @pytest.mark.parametrize(
-    ("frame", "status_code", "client_message"),
+    ("frame", "status_code", "error_type", "client_message"),
     (
         (
             '{"error":"too_many_concurrent_requests","message":"limit details","code":1008}',
             429,
+            "rate_limit_exceeded",
             "ElevenLabs dialogue limit exceeded",
         ),
-        ('{"error":"system_busy","message":"busy details","code":1008}', 429, "ElevenLabs dialogue limit exceeded"),
+        (
+            '{"error":"system_busy","message":"busy details","code":1008}',
+            429,
+            "rate_limit_exceeded",
+            "ElevenLabs dialogue limit exceeded",
+        ),
         (
             '{"error":"voice_not_found","message":"voice details","code":1008}',
             400,
+            "invalid_request_error",
             "ElevenLabs rejected the dialogue request: voice_not_found",
         ),
     ),
 )
 async def test_provider_refusal_tells_the_client_why_without_the_provider_text(
-    logger: Logging, frame: str, status_code: int, client_message: str
+    logger: Logging, frame: str, status_code: int, error_type: str, client_message: str
 ) -> None:
     config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
     backend: Final = await config.open_backend("wss://example.test", {})
@@ -284,7 +374,7 @@ async def test_provider_refusal_tells_the_client_why_without_the_provider_text(
         await _send(config, backend, _append("Hello"))
         (error,) = _events(config, logger, frame)
     assert error["type"] == "error"
-    assert error["error"]["message"] == client_message
+    assert error["error"] == {"type": error_type, "message": client_message}
     refusal: Final = config.session_refusal()
     assert isinstance(refusal, ElevenLabsException)
     assert refusal.status_code == status_code

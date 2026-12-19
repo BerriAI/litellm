@@ -5373,6 +5373,59 @@ async def test_dialogue_rejection_after_registration_reports_one_error_and_no_sp
     assert "private" not in client.close.await_args.kwargs["reason"]
 
 
+async def test_a_guardrail_blocked_line_on_a_dialogue_session_is_refused_and_the_next_line_is_spoken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class BlockingGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            if any("forbidden" in text for text in inputs.get("texts", [])):
+                raise HTTPException(status_code=403, detail={"error": "blocked word"})
+            return inputs
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [BlockingGuardrail(guardrail_name="word-blocker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    def line(text: str) -> str:
+        item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+        return json.dumps({"type": "conversation.item.create", "item": item})
+
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    client: Final = _client_ws_that_never_sends()
+    client.receive_text = AsyncMock(
+        side_effect=[
+            line("Say the forbidden word"),
+            '{"type":"response.create"}',
+            line("Hello there"),
+            '{"type":"response.create"}',
+            WebSocketDisconnect(code=1000),
+        ]
+    )
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    async with backend:
+        streaming: Final = RealTimeStreaming(
+            client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo"
+        )
+        await streaming.client_ack_messages()
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["type"] == "guardrail_violation"
+    texts_sent_upstream: Final = [
+        part["text"] for frame in upstream.sent for part in json.loads(frame).get("inputs", ())
+    ]
+    assert texts_sent_upstream == ["Hello there"]
+    assert {"flush": True} in [json.loads(frame) for frame in upstream.sent]
+
+
 @pytest.mark.asyncio
 async def test_an_elevenlabs_error_before_session_started_logs_a_failure_and_no_success():
     provider_config: Final = ElevenLabsRealtimeConfig()

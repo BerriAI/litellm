@@ -1791,7 +1791,7 @@ class RealTimeStreaming:
         return True
 
     async def _send_blocked_turn_to_backend(self, pre_block_backend_message: str | None, item_id: str | None) -> None:
-        if pre_block_backend_message is None and self._is_transcription_session:
+        if pre_block_backend_message is None and not self._has_assistant_turn:
             return
         await self._send_setup_before_content("conversation.item.create")
         # Deliver any caller-supplied backend message FIRST so that
@@ -1801,7 +1801,7 @@ class RealTimeStreaming:
         # clientContent / cancel messages are sent.
         if pre_block_backend_message is not None:
             await self._send_to_backend(pre_block_backend_message)
-        if not self._is_transcription_session:
+        if self._has_assistant_turn:
             await self._withdraw_blocked_turn(item_id)
 
     async def _withdraw_blocked_turn(self, item_id: str | None) -> None:
@@ -1886,12 +1886,16 @@ class RealTimeStreaming:
 
         return self._has_realtime_guardrails_for_event_hooks([GuardrailEventHooks.realtime_input_transcription])
 
+    @property
+    def _has_assistant_turn(self) -> bool:
+        return not self._is_transcription_session and (
+            self.provider_config is None or self.provider_config.has_assistant_turn()
+        )
+
     def _should_disable_vad_auto_response(self) -> bool:
         """Transcription and translation sessions have no assistant turn to gate and reject realtime session updates."""
         return (
-            not self._is_transcription_session
-            and not self._is_translation_session
-            and self._has_audio_transcription_guardrails()
+            self._has_assistant_turn and not self._is_translation_session and self._has_audio_transcription_guardrails()
         )
 
     def _refuses_unscreened_audio(self, msg_type: object) -> bool:
@@ -1991,7 +1995,7 @@ class RealTimeStreaming:
             return block
         await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
         await self.websocket.send_text(guardrail_violation_error_event(block.message))
-        if not self._is_transcription_session:
+        if self._has_assistant_turn:
             await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
 
         self._violation_count += 1

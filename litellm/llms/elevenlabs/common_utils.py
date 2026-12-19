@@ -26,9 +26,5 @@ def realtime_kind(model: str) -> Literal["transcription", "dialogue"] | None:
     return "transcription" if _REALTIME_ENDPOINT in (model_info.get("supported_endpoints") or ()) else None
 
 
-def supports_realtime(model: str) -> bool:
-    return realtime_kind(model) is not None
-
-
 def elevenlabs_health_check_mode(model: str) -> Literal["realtime"] | None:
     return "realtime" if realtime_kind(model) == "transcription" else None

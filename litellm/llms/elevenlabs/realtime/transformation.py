@@ -618,7 +618,7 @@ def elevenlabs_realtime_config(
     if model is not None and realtime_kind(model) == "dialogue":
         from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 
-        return ElevenLabsDialogueConfig.from_params(params)
+        return ElevenLabsDialogueConfig.from_params(params, drop_params=drop_params)
     return ElevenLabsRealtimeConfig(options=realtime_options_from_params(params), drop_params=drop_params)
 
 
