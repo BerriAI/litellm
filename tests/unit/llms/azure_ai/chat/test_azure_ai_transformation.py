@@ -23,7 +23,10 @@ from litellm.litellm_core_utils.get_model_cost_map import (
 from litellm.llms.azure_ai.azure_model_router.transformation import (
     AzureModelRouterConfig,
 )
-from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+from litellm.llms.azure_ai.chat.transformation import (
+    AzureAIChatCompletionResponseIterator,
+    AzureAIStudioConfig,
+)
 from litellm.llms.azure_ai.common_utils import AZURE_AI_AGENTS_SCOPE
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
@@ -3061,3 +3064,58 @@ def test_azure_ai_sends_tool_choice_only_with_tools(
     )
 
     assert request.get("tool_choice") == expected_tool_choice
+
+
+def test_azure_ai_streaming_chunk_keeps_text_beside_closed_thinking():
+    """A Mistral reasoning chunk on Foundry carries the first answer text in the
+    same list-of-parts delta that closes the thinking. That text must survive."""
+    iterator: Final = AzureAIChatCompletionResponseIterator(
+        streaming_response=iter([]), sync_stream=True, json_mode=False
+    )
+    chunk: Final = {
+        "id": "chunk-1",
+        "object": "chat.completion.chunk",
+        "created": 123456,
+        "model": "mistral-large-4-latest",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": [{"type": "text", "text": "Counting."}],
+                            "closed": True,
+                        },
+                        {"type": "text", "text": "1"},
+                    ],
+                },
+                "finish_reason": None,
+            }
+        ],
+    }
+
+    parsed: Final = iterator.chunk_parser(chunk)
+
+    assert parsed.choices[0].delta.content == "1"
+    assert parsed.choices[0].delta.reasoning_content == "Counting."
+
+
+def test_azure_ai_streaming_chunk_leaves_plain_text_unchanged():
+    iterator: Final = AzureAIChatCompletionResponseIterator(
+        streaming_response=iter([]), sync_stream=True, json_mode=False
+    )
+    chunk: Final = {
+        "id": "chunk-2",
+        "object": "chat.completion.chunk",
+        "created": 123456,
+        "model": "mistral-large-4-latest",
+        "choices": [
+            {"index": 0, "delta": {"role": "assistant", "content": "2"}, "finish_reason": None}
+        ],
+    }
+
+    parsed: Final = iterator.chunk_parser(chunk)
+
+    assert parsed.choices[0].delta.content == "2"

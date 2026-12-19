@@ -56,6 +56,7 @@ from litellm.llms.azure_ai.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.fireworks_ai.common_utils import AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX
+from litellm.llms.mistral.chat.transformation import MistralChatResponseIterator
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.llms.openai.common_utils import drop_params_from_unprocessable_entity_error
 from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator, OpenAIConfig
@@ -195,6 +196,25 @@ class AzureAIChatCompletionResponseIterator(OpenAIChatCompletionResponseIterator
         usage: Final = chunk.get("usage")
         if isinstance(usage, dict):
             XAIChatConfig.fold_reasoning_tokens_into_completion(usage)
+        choices: Final = chunk.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta: Final = choice.get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                content: Final = delta.get("content")
+                if isinstance(content, list):
+                    # Foundry Mistral reasoning models stream delta content as
+                    # thinking/text parts, and the OpenAI parser drops the text.
+                    normalized_text, thinking_blocks, reasoning_content = (
+                        MistralChatResponseIterator._normalize_content_blocks(content)
+                    )
+                    delta["content"] = normalized_text
+                    if thinking_blocks:
+                        delta["thinking_blocks"] = thinking_blocks
+                        delta["reasoning_content"] = reasoning_content
         return super().chunk_parser(chunk)
 
 
