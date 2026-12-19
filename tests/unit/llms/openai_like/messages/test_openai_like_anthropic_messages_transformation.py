@@ -568,3 +568,14 @@ def test_safeguards_reach_an_openai_like_host_with_only_the_client_betas(
         api_base="https://host/v1",
     )
     assert headers.get("anthropic-beta") == expected_beta, headers
+
+
+def test_openai_like_host_answers_safeguards_unless_the_deployment_declines() -> None:
+    assert OpenAILikeAnthropicMessagesConfig().supports_safeguards() is True
+    assert OpenAILikeAnthropicMessagesConfig(safeguards=False).supports_safeguards() is False
+
+
+@pytest.mark.parametrize(("safeguards", "drop_params", "expected"), [(True, True, False), (False, True, True)])
+def test_declined_safeguards_drop_under_drop_params(safeguards: bool, drop_params: bool, expected: bool) -> None:
+    config: Final = OpenAILikeAnthropicMessagesConfig(safeguards=safeguards)
+    assert config.drops_safeguards(({"type": "dangerous_tool_use"},), drop_params) is expected
