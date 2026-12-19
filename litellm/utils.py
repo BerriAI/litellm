@@ -10206,7 +10206,7 @@ def _resolve_check_provider_endpoint(
     litellm_params: LiteLLM_Params,
 ) -> bool:
     if check_provider_endpoint is not None:
-        return bool(check_provider_endpoint or litellm.check_provider_endpoint)
+        return check_provider_endpoint
     deployment_setting: Final = getattr(litellm_params, "check_provider_endpoint", None)
     if isinstance(deployment_setting, bool):
         return deployment_setting
@@ -10224,7 +10224,8 @@ def get_valid_models(
     Returns a list of valid LLMs based on the set environment variables
 
     Args:
-        check_provider_endpoint: If True, will check the provider's endpoint for valid models.
+        check_provider_endpoint: Whether to check the provider's endpoint for valid models.
+            If None, use the deployment setting, then the global default.
         custom_llm_provider: If provided, will only check the provider's endpoint for valid models.
         api_key: If provided, will use the API key to get valid models.
         api_base: If provided, will use the API base to get valid models.
