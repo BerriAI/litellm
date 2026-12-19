@@ -12,6 +12,7 @@ from typing_extensions import ReadOnly, Required
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import PROVIDERS_WITH_UNRELIABLE_USAGE_COST
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -1333,10 +1334,15 @@ def _set_stream_builder_response_cost(response: ModelResponse, logging_obj: Opti
 def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
-    if isinstance(getattr(usage, "cost", None), (int, float)):
+    unreliable_usage_cost: Final = (
+        logging_obj.model_call_details.get("custom_llm_provider") in PROVIDERS_WITH_UNRELIABLE_USAGE_COST
+    )
+    if not unreliable_usage_cost and isinstance(getattr(usage, "cost", None), (int, float)):
         return
     computed_cost: Final = logging_obj.response_cost_calculator(result=response)
     if not isinstance(computed_cost, (int, float)) or computed_cost <= 0:
+        if unreliable_usage_cost and getattr(usage, "cost", None) is not None:
+            delattr(usage, "cost")
         return
     setattr(usage, "cost", computed_cost)
     _set_hidden_response_cost(response, float(computed_cost))
