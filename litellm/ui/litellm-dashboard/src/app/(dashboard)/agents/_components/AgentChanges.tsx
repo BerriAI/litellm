@@ -52,6 +52,7 @@ function Changes(props: Props) {
     props.onRefresh();
     void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
+    void queryClient.invalidateQueries({ queryKey: ["agentChangeTargets"] });
   };
   function start(button: HTMLButtonElement, view: "queue" | "history" | "propose") {
     trigger.current = button;

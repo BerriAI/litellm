@@ -20,6 +20,7 @@ from litellm.integrations.langfuse.langfuse_sdk import (
     build_langfuse_tracing,
     resolve_trace_id,
 )
+from litellm.integrations.SlackAlerting.change_alerts import ChangeAlerts
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
 from litellm.litellm_core_utils import litellm_logging
@@ -68,15 +69,15 @@ def _posted_texts(route: respx.Route) -> tuple[str, ...]:
 @pytest.mark.asyncio
 async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mock: respx.MockRouter) -> None:
     first, second = UUID(int=1), UUID(int=2)
-    delivered = asyncio.Event()
+    delivered: Final = asyncio.Event()
 
     def receive(request: httpx.Request) -> httpx.Response:
         if str(second) in _PAYLOAD.validate_json(request.content)["text"]:
             delivered.set()
         return httpx.Response(200)
 
-    route = respx_mock.post(_WEBHOOK).mock(side_effect=receive)
-    sender = SlackAlerting(
+    route: Final = respx_mock.post(_WEBHOOK).mock(side_effect=receive)
+    sender: Final = SlackAlerting(
         alerting=["slack"], alert_type_config={"agent_change_proposed": {"digest": True, "digest_interval": 0}}
     )
     for proposal in (first, second, second):
@@ -86,14 +87,14 @@ async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mo
             )
         )
     sender.flush_interval = 0
-    worker = asyncio.create_task(sender.periodic_flush())
+    worker: Final = asyncio.create_task(sender.periodic_flush())
     try:
         await asyncio.wait_for(delivered.wait(), 5)
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
     # A digest shows only the first message it merged, so both names appear only when each kept its own digest.
-    text = "\n".join(_posted_texts(route))
+    text: Final = "\n".join(_posted_texts(route))
     assert str(first) in text and str(second) in text
 
 
@@ -102,11 +103,11 @@ async def test_alert_burst_drops_overflow_and_keeps_working_after_failed_deliver
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
-    drained = asyncio.Event()
-    received: list[int] = []
+    drained: Final = asyncio.Event()
+    received: Final[list[int]] = []
 
     def receive(request: httpx.Request) -> httpx.Response:
-        number = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
+        number: Final = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
         received.append(number)
         if number == 0:
             return httpx.Response(503)
@@ -115,7 +116,7 @@ async def test_alert_burst_drops_overflow_and_keeps_working_after_failed_deliver
         return httpx.Response(200)
 
     respx_mock.post(_WEBHOOK).mock(side_effect=receive)
-    sender = SlackAlerting(alerting=["webhook"])
+    sender: Final = SlackAlerting(alerting=["webhook"])
     for number in range(260):
         sender.change_alerts.enqueue(
             AgentChangeEvent(
@@ -132,11 +133,12 @@ async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
-    answered = asyncio.Event()
-    received: list[int] = []
+    monkeypatch.setattr(ChangeAlerts, "ANSWER_SECONDS", 0.2)
+    answered: Final = asyncio.Event()
+    received: Final[list[int]] = []
 
     async def receive(request: httpx.Request) -> httpx.Response:
-        number = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
+        number: Final = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
         received.append(number)
         if number == 1:
             await asyncio.Event().wait()
@@ -144,7 +146,7 @@ async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
         return httpx.Response(200)
 
     respx_mock.post(_WEBHOOK).mock(side_effect=receive)
-    sender = SlackAlerting(alerting=["webhook"])
+    sender: Final = SlackAlerting(alerting=["webhook"])
 
     def enqueue(number: int) -> None:
         sender.change_alerts.enqueue(
@@ -163,6 +165,45 @@ async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
     enqueue(4)
     await asyncio.wait_for(answered.wait(), 15)
     assert received == [1, 2, 4]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_slack_holds_up_no_webhook_and_still_gets_every_message(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook: Final = "https://receiver.example/changes"
+    monkeypatch.setenv("WEBHOOK_URL", webhook)
+    monkeypatch.setattr(ChangeAlerts, "ANSWER_SECONDS", 0.2)
+    proposals: Final = (UUID(int=1), UUID(int=2))
+    slack_answers: Final = asyncio.Event()
+    both_received: Final = asyncio.Event()
+    both_posted: Final = asyncio.Event()
+
+    async def slack(request: httpx.Request) -> httpx.Response:
+        await slack_answers.wait()
+        if str(proposals[1]) in _PAYLOAD.validate_json(request.content)["text"]:
+            both_posted.set()
+        return httpx.Response(200)
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if AgentChangeEvent.model_validate_json(request.content).proposal_id == proposals[1]:
+            both_received.set()
+        return httpx.Response(200)
+
+    chat: Final = respx_mock.post(_WEBHOOK).mock(side_effect=slack)
+    respx_mock.post(webhook).mock(side_effect=receive)
+    sender: Final = SlackAlerting(alerting=["slack", "webhook"], batch_size=1)
+    for proposal in proposals:
+        sender.change_alerts.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
+            )
+        )
+    await asyncio.wait_for(both_received.wait(), 5)
+    slack_answers.set()
+    await asyncio.wait_for(both_posted.wait(), 5)
+    posted: Final = "\n".join(_posted_texts(chat))
+    assert [posted.count(str(proposal)) for proposal in proposals] == [1, 1]
 
 
 @pytest.mark.asyncio

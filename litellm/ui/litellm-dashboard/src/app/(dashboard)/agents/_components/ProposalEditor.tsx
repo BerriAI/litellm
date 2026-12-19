@@ -33,7 +33,7 @@ function Reconcile({
   return (
     <section className="grid min-w-0 gap-2">
       <p role="alert">{t("stale", { version: agent.version })}</p>
-      <ChangeValue value={proposalDraft(agent)} />
+      <ChangeValue value={{ agent_card_params: agent.agent_card_params, litellm_params: agent.litellm_params }} />
       <label className="flex items-start gap-2">
         <input type="checkbox" checked={accepted} onChange={(e) => onAccept(e.target.checked)} />
         {t("reconcile", { version: agent.version })}

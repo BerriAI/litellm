@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -18,6 +18,7 @@ from pydantic import JsonValue
 from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
+    Scenario,
     eventually,
     gateway_from_environment,
     held,
@@ -52,7 +53,7 @@ class Receiver:
 
 @pytest.fixture(scope="module")
 def alerts() -> Iterator[tuple[Wire, Receiver]]:
-    receiver = Receiver()
+    receiver: Final = Receiver()
     receiver.release.set()
     with wire_server(receiver.respond) as server:
         yield server, receiver
@@ -89,7 +90,7 @@ class Review:
     marker: str = field(repr=False)
 
     def propose(self, author: str, description: str, version: int = 3) -> str:
-        response = self.proxy.request(
+        response: Final = self.proxy.request(
             "POST",
             _ROOT,
             {
@@ -103,7 +104,7 @@ class Review:
         )
         assert response.status_code == 201, response.status_code
         assert self.marker not in response.text
-        body = JSON_OBJECT.validate_json(response.content)
+        body: Final = JSON_OBJECT.validate_json(response.content)
         assert body["actions"] == ["withdraw"]
         return f"{_ROOT}/{string_value(body['id'])}"
 
@@ -128,12 +129,12 @@ class Review:
 @contextmanager
 def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
     with proxy.scenario() as scenario:
-        team = scenario.team()
-        owner = scenario.key(user_id=scenario.member(team), team_id=team)
-        peer = scenario.key(user_id=scenario.member(team), team_id=team)
-        admin = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
-        marker = "test-protected-" + uuid4().hex[:10]
-        name = "review-" + uuid4().hex
+        team: Final = scenario.team()
+        owner: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        peer: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        marker: Final = "test-protected-" + uuid4().hex[:10]
+        name: Final = "review-" + uuid4().hex
         card: Final[dict[str, JsonValue]] = {
             "name": name,
             "description": "first",
@@ -145,7 +146,7 @@ def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
             "defaultInputModes": ["text"],
             "defaultOutputModes": ["text"],
         }
-        created = proxy.post(
+        created: Final = proxy.post(
             "/v1/agents",
             {
                 "agent_name": name,
@@ -156,16 +157,16 @@ def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
                 "object_permission": {"agents": ["granted"], "mcp_tool_permissions": {"server": ["search"]}},
             },
         )
-        agent = string_value(created["agent_id"])
+        agent: Final = string_value(created["agent_id"])
         for description in ("second", "third"):
             saved = proxy.request(
                 "PATCH", f"/v1/agents/{agent}", {"agent_card_params": {**card, "description": description}}
             )
             assert saved.status_code == 200
-        case = Review(proxy, team, agent, owner, peer, admin, marker)
+        case: Final = Review(proxy, team, agent, owner, peer, admin, marker)
         assert case.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
         yield case
-        deleted = proxy.request("DELETE", f"/v1/agents/{agent}")
+        deleted: Final = proxy.request("DELETE", f"/v1/agents/{agent}")
         assert deleted.json() == {"message": f"Agent {agent} deleted successfully"}
 
 
@@ -177,25 +178,25 @@ def review(proxy: Gateway) -> Iterator[Review]:
 
 def test_delegated_proposals_require_membership_in_the_selected_team(proxy: Gateway) -> None:
     with proxy.scenario() as scenario:
-        team = scenario.team()
-        member = scenario.member(team)
-        outsider = scenario.user(user_role="internal_user")
+        team: Final = scenario.team()
+        member: Final = scenario.member(team)
+        outsider: Final = scenario.user(user_role="internal_user")
         change: Final[dict[str, JsonValue]] = {
             "resource_type": "agent",
             "team_id": team,
             "change": {"agent_name": f"delegated-{uuid4()}"},
         }
-        unbound = proxy.request("POST", _ROOT, change, key=scenario.key(user_id=member))
+        unbound: Final = proxy.request("POST", _ROOT, change, key=scenario.key(user_id=member))
         assert unbound.status_code == 403
-        denied = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": outsider})
+        denied: Final = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": outsider})
         assert denied.status_code == 403
         assert denied.json()["detail"]["code"] == "membership_required"
 
-        response = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": member})
+        response: Final = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": member})
         assert response.status_code == 201, response.status_code
-        proposal = JSON_OBJECT.validate_json(response.content)
+        proposal: Final = JSON_OBJECT.validate_json(response.content)
         assert (proposal["created_by"], proposal["team_id"], proposal["status"]) == (member, team, "proposed")
-        agent = string_value(proposal["resource_id"])
+        agent: Final = string_value(proposal["resource_id"])
         assert proxy.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (agent,)) == []
 
 
@@ -216,18 +217,18 @@ def test_a_create_may_send_null_for_the_agent_it_does_not_have_yet(review: Revie
 
 def test_deployment_cannot_replace_a_configured_agent(review: Review) -> None:
     name: Final = "configuration-only"
-    listing = review.proxy.request("GET", "/v1/agents", key=review.admin)
+    listing: Final = review.proxy.request("GET", "/v1/agents", key=review.admin)
     assert listing.status_code == 200
     assert name in [object_value(agent)["agent_name"] for agent in list_value(listing.json())]
-    response = review.proxy.request(
+    response: Final = review.proxy.request(
         "POST",
         _ROOT,
         {"resource_type": "agent", "team_id": review.team, "change": {"agent_name": name}},
         key=review.owner,
     )
     assert response.status_code == 201
-    path = _ROOT + "/" + string_value(JSON_OBJECT.validate_json(response.content)["id"])
-    result = review.deploy(path)
+    path: Final = _ROOT + "/" + string_value(JSON_OBJECT.validate_json(response.content)["id"])
+    result: Final = review.deploy(path)
     assert result.status_code == 409
     assert result.json()["detail"]["code"] == "name_conflict"
     assert review.proxy.request("GET", path, key=review.admin).json()["status"] == "proposed"
@@ -348,10 +349,10 @@ def test_queue_pages_merge_tied_creates_and_edits_without_crossing_owners(review
 
 
 def test_only_one_review_deploys_and_rollback_creates_a_fresh_version(review: Review) -> None:
-    proxy = review.proxy
-    first = review.propose(review.owner, "first change")
-    second = review.propose(review.peer, "second change")
-    detail = proxy.request("GET", first, key=review.admin)
+    proxy: Final = review.proxy
+    first: Final = review.propose(review.owner, "first change")
+    second: Final = review.propose(review.peer, "second change")
+    detail: Final = proxy.request("GET", first, key=review.admin)
     assert review.marker not in detail.text
     assert detail.json()["diff"]["changed_public_fields"] == {
         "agent_card_params.description": {
@@ -363,77 +364,112 @@ def test_only_one_review_deploys_and_rollback_creates_a_fresh_version(review: Re
     with ThreadPoolExecutor(max_workers=2) as pool:
         with psycopg.connect(proxy.database_url) as lock:
             lock.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', (review.agent,))
-            winner = pool.submit(review.deploy, first)
+            winner: Final = pool.submit(review.deploy, first)
             review.wait_for_lock("LiteLLM_AgentsTable")
-            loser = pool.submit(review.deploy, second)
+            loser: Final = pool.submit(review.deploy, second)
             review.wait_for_lock("LiteLLM_TeamTable")
             assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
         assert winner.result(timeout=10).status_code == 200
-        stale = loser.result(timeout=10)
+        stale: Final = loser.result(timeout=10)
     assert stale.status_code == 409
     assert stale.json()["detail"]["code"] == "stale_version"
     assert stale.json()["detail"]["current_version"] == 4
     assert review.live() == [{"version": 4, "description": "first change", "rpm_limit": 500}]
-    pending = JSON_OBJECT.validate_json(proxy.request("GET", second, key=review.admin).content)
+    pending: Final = JSON_OBJECT.validate_json(proxy.request("GET", second, key=review.admin).content)
     assert pending["status"] == "proposed" and pending["actions"] == ["reject"]
     assert pending["suggested_change"] is None
-    draft = proxy.request("GET", second, key=review.peer)
+    draft: Final = proxy.request("GET", second, key=review.peer)
     assert review.marker not in draft.text
     assert draft.json()["current_version"] == 4
     assert draft.json()["suggested_change"] == {"agent_card_params": {"description": "second change"}}
     assert review.deploy(first).json()["detail"]["code"] == "already_decided"
-    rollback = f"/v1/agents/{review.agent}/rollback"
+    rollback: Final = f"/v1/agents/{review.agent}/rollback"
     body: Final[dict[str, JsonValue]] = {"version": 3, "expected_version": 4}
-    restored = proxy.post(rollback, body, key=review.admin)
+    restored: Final = proxy.post(rollback, body, key=review.admin)
     assert restored["restored_from"] == 3 and restored["version"] == 5
     assert proxy.request("POST", rollback, body, key=review.admin).status_code == 409
     assert review.deploy(second).status_code == 409
     assert review.live() == [{"version": 5, "description": "third", "rpm_limit": 500}]
-    history = proxy.request("GET", _ROOT, params={"status": "deployed", "resource_id": review.agent}, key=review.admin)
-    items = list_value(JSON_OBJECT.validate_json(history.content)["items"])
+    history: Final = proxy.request(
+        "GET", _ROOT, params={"status": "deployed", "resource_id": review.agent}, key=review.admin
+    )
+    items: Final = list_value(JSON_OBJECT.validate_json(history.content)["items"])
     assert [object_value(row)["version"] for row in items] == [5, 4, 3, 2, 1]
-    reconciled = review.propose(review.peer, "second change", version=5)
+    reconciled: Final = review.propose(review.peer, "second change", version=5)
     assert review.deploy(reconciled).status_code == 200
     assert review.live() == [{"version": 6, "description": "second change", "rpm_limit": 500}]
 
 
 def test_a_withdrawal_during_deployment_preparation_wins_without_a_live_write(review: Review) -> None:
-    proxy = review.proxy
-    proposal = review.propose(review.owner, "not deployed")
+    proxy: Final = review.proxy
+    proposal: Final = review.propose(review.owner, "not deployed")
     assert proxy.database_url
     with ThreadPoolExecutor(max_workers=1) as pool:
         with psycopg.connect(proxy.database_url) as lock:
             lock.execute('SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id=%s FOR UPDATE', (review.team,))
-            decision = pool.submit(review.deploy, proposal)
+            decision: Final = pool.submit(review.deploy, proposal)
             review.wait_for_lock("LiteLLM_TeamTable")
-            result = proxy.request("POST", f"{proposal}/withdraw", key=review.owner)
+            result: Final = proxy.request("POST", f"{proposal}/withdraw", key=review.owner)
             assert result.status_code == 200 and result.json()["status"] == "withdrawn"
-        response = decision.result(timeout=10)
+        response: Final = decision.result(timeout=10)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "already_decided"
     assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
 
 
-def test_nonowners_cannot_read_or_act_and_only_the_owner_can_withdraw(review: Review) -> None:
-    proxy = review.proxy
-    path = review.propose(review.owner, "rewrite")
+def _viewer(scenario: Scenario) -> str:
+    return scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
+
+
+def test_only_the_author_and_admins_can_read_a_proposal(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+    for reader, actions in ((review.owner, ["withdraw"]), (review.admin, ["deploy", "reject"])):
+        shown = proxy.request("GET", path, key=reader)
+        assert shown.status_code == 200, shown.text
+        assert (shown.json()["status"], shown.json()["actions"]) == ("proposed", actions)
+        assert review.marker not in shown.text
     with proxy.scenario() as scenario:
-        viewer = scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
-        for actor in (review.peer, viewer):
-            for suffix, payload in (("", None), ("/decide", {"deploy": True}), ("/withdraw", {})):
-                method = "POST" if suffix else "GET"
-                denied = proxy.request(method, path + suffix, payload, key=actor)
-                missing = proxy.request(method, f"{_ROOT}/absent{suffix}", payload, key=actor)
-                assert denied.status_code == missing.status_code == 404
-                assert denied.json() == missing.json() == {"detail": "Not Found"}
-    for actor, action, data in ((review.owner, "decide", {"deploy": True}), (review.admin, "withdraw", {})):
-        denied = proxy.request("POST", f"{path}/{action}", data, key=actor)
-        assert denied.status_code == 403
-        assert denied.json()["detail"]["code"] == "wrong_actor"
-    rejected = proxy.post(f"{path}/decide", {"deploy": False, "note": "Revise the title"}, key=review.admin)
+        for stranger in (review.peer, _viewer(scenario)):
+            for unseen in (path, f"{_ROOT}/absent"):
+                hidden = proxy.request("GET", unseen, key=stranger)
+                assert (hidden.status_code, hidden.json()) == (404, {"detail": "Not Found"})
+
+
+def test_only_the_author_can_withdraw_a_proposal_and_only_once(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+
+    def withdraw(key: str) -> tuple[int, JsonValue]:
+        response: Final = proxy.request("POST", f"{path}/withdraw", {}, key=key)
+        body: Final = JSON_OBJECT.validate_json(response.content)
+        if response.status_code == 200:
+            return 200, body["status"]
+        detail: Final = body["detail"]
+        return response.status_code, detail["code"] if isinstance(detail, dict) else detail
+
+    with proxy.scenario() as scenario:
+        for stranger in (review.peer, _viewer(scenario)):
+            assert withdraw(stranger) == (404, "Not Found")
+    assert withdraw(review.admin) == (403, "wrong_actor")
+    assert withdraw(review.owner) == (200, "withdrawn")
+    assert withdraw(review.owner) == (409, "already_decided")
+    assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
+def test_only_an_admin_decides_and_a_rejection_tells_the_author_why(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+    with proxy.scenario() as scenario:
+        for stranger in (review.peer, _viewer(scenario)):
+            denied = proxy.request("POST", f"{path}/decide", {"deploy": True}, key=stranger)
+            assert (denied.status_code, denied.json()) == (404, {"detail": "Not Found"})
+    own: Final = proxy.request("POST", f"{path}/decide", {"deploy": True}, key=review.owner)
+    assert (own.status_code, own.json()["detail"]["code"]) == (403, "wrong_actor")
+    rejected: Final = proxy.post(f"{path}/decide", {"deploy": False, "note": "Revise the title"}, key=review.admin)
     assert rejected["status"] == "rejected"
-    draft = JSON_OBJECT.validate_json(proxy.request("GET", path, key=review.owner).content)
-    assert draft["note"] == "Revise the title"
-    assert draft["suggested_change"] == {"agent_card_params": {"description": "rewrite"}}
+    seen: Final = JSON_OBJECT.validate_json(proxy.request("GET", path, key=review.owner).content)
+    assert seen["note"] == "Revise the title"
+    assert seen["suggested_change"] == {"agent_card_params": {"description": "rewrite"}}
     assert proxy.request("POST", f"{path}/withdraw", {}, key=review.owner).status_code == 409
     assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
 
@@ -472,14 +508,23 @@ def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Revie
     )
     assert granted.status_code == 200, granted.text
 
-    def visible() -> frozenset[str]:
-        listing: Final = proxy.request("GET", "/v1/agents", key=review.owner)
+    def visible(_: int) -> tuple[str, frozenset[str]]:
+        """What one worker lists. Both requests share a connection, so the same worker answers them."""
+        with httpx.Client(base_url=proxy.client.base_url, timeout=proxy.client.timeout) as connection:
+            worker: Final = connection.get("/health/integration-database").headers["x-integration-worker-pid"]
+            listing: Final = connection.get("/v1/agents", headers={"Authorization": f"Bearer {review.owner}"})
         assert listing.status_code == 200, listing.text
-        return frozenset(string_value(object_value(item)["agent_id"]) for item in list_value(listing.json()))
+        return worker, frozenset(string_value(object_value(item)["agent_id"]) for item in list_value(listing.json()))
 
-    # Both workers have to hold the team's old permission in memory before the deployment.
-    for _ in range(12):
-        assert visible() == {review.agent}
+    def lists() -> frozenset[tuple[str, frozenset[str]]]:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return frozenset(pool.map(visible, range(16)))
+
+    def every_worker_lists(*agents: str) -> Callable[[frozenset[tuple[str, frozenset[str]]]], bool]:
+        return lambda seen: len(seen) == proxy.workers and {found for _, found in seen} == {frozenset(agents)}
+
+    # Every worker has to hold the team's old permission in memory before the deployment.
+    eventually(lists, every_worker_lists(review.agent), seconds=20)
     proposed: Final = proxy.request(
         "POST",
         _ROOT,
@@ -491,8 +536,7 @@ def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Revie
     created: Final = string_value(body["resource_id"])
     assert review.deploy(f"{_ROOT}/{string_value(body['id'])}").status_code == 200
     try:
-        eventually(visible, lambda agents: agents == {review.agent, created}, seconds=20)
-        assert {visible() == {review.agent, created} for _ in range(12)} == {True}
+        eventually(lists, every_worker_lists(review.agent, created), seconds=20)
     finally:
         assert proxy.request("DELETE", f"/v1/agents/{created}").status_code == 200
 
@@ -514,17 +558,17 @@ def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Revie
 def test_withdrawal_only_accepts_no_bytes_or_an_empty_json_object(
     review: Review, content_type: str, raw: bytes, status: int
 ) -> None:
-    path = review.propose(review.owner, "new description")
-    response = review.proxy.client.post(
+    path: Final = review.propose(review.owner, "new description")
+    response: Final = review.proxy.client.post(
         f"{path}/withdraw",
         content=raw,
         headers={"Authorization": f"Bearer {review.owner}", "Content-Type": content_type},
     )
     assert response.status_code == status
     if status == 400:
-        detail = object_value(JSON_OBJECT.validate_json(response.content)["detail"])
+        detail: Final = object_value(JSON_OBJECT.validate_json(response.content)["detail"])
         assert detail["code"] == "invalid_body" and detail["field"] == "body" and detail["message"]
-    stored = review.proxy.request("GET", path, key=review.owner)
+    stored: Final = review.proxy.request("GET", path, key=review.owner)
     assert JSON_OBJECT.validate_json(stored.content)["status"] == ("withdrawn" if status == 200 else "proposed")
 
 
@@ -534,8 +578,10 @@ def test_bad_page_and_decision_note_identify_the_field_without_changing_the_prop
         assert response.status_code == 400
         detail = object_value(JSON_OBJECT.validate_json(response.content)["detail"])
         assert (detail["code"], detail["field"]) == ("invalid_page", parameter)
-    path = review.propose(review.owner, "pending")
-    decision = review.proxy.request("POST", path + "/decide", {"deploy": True, "note": "𐍈" * 2001}, key=review.admin)
+    path: Final = review.propose(review.owner, "pending")
+    decision: Final = review.proxy.request(
+        "POST", path + "/decide", {"deploy": True, "note": "𐍈" * 2001}, key=review.admin
+    )
     assert decision.status_code == 400
     assert decision.json()["detail"]["code"] == "invalid_note"
     assert review.proxy.request("GET", path, key=review.owner).json()["status"] == "proposed"
@@ -546,7 +592,7 @@ def test_only_committed_changes_notify_even_with_a_slow_or_unavailable_receiver(
     review: Review, alerts: tuple[Wire, Receiver]
 ) -> None:
     server, receiver = alerts
-    events: list[dict[str, JsonValue]] = []
+    events: Final[list[dict[str, JsonValue]]] = []
 
     def read() -> list[dict[str, JsonValue]]:
         for request in server.drain():
@@ -557,13 +603,13 @@ def test_only_committed_changes_notify_even_with_a_slow_or_unavailable_receiver(
 
     receiver.release.clear()
     try:
-        first = review.propose(review.owner, "first proposal")
-        ids = [first.rsplit("/", 1)[1]]
+        first: Final = review.propose(review.owner, "first proposal")
+        ids: Final = [first.rsplit("/", 1)[1]]
         eventually(read, lambda sent: len(sent) == 1)
         assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
     finally:
         receiver.release.set()
-    second = review.propose(review.peer, "second proposal")
+    second: Final = review.propose(review.peer, "second proposal")
     ids.append(second.rsplit("/", 1)[1])
     eventually(read, lambda sent: len(sent) == 2)
     assert review.deploy(first).status_code == 200
@@ -572,7 +618,7 @@ def test_only_committed_changes_notify_even_with_a_slow_or_unavailable_receiver(
     assert review.deploy(first).status_code == 409
     receiver.unavailable.set()
     try:
-        rejected = review.proxy.request(
+        rejected: Final = review.proxy.request(
             "POST", second + "/decide", {"deploy": False, "note": review.marker}, key=review.admin
         )
         assert rejected.status_code == 200

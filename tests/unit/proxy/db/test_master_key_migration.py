@@ -89,7 +89,7 @@ class _FakeDatabase:
             for row in self.tables.get(table, [])
             if row.get(column) is not None and (not row_filter or "litellm_enc::" in json.dumps(row[column]))
         ]
-        in_order = sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        in_order: Final = sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
         return [row for row in in_order if not after or str(row[primary_key]) > str(args[0])][: int(limit or len(rows))]
 
     async def execute_raw(self, query: str, *args: object) -> int:

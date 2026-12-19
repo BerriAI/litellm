@@ -115,9 +115,6 @@ def _while_held(
         return before, pending.result(timeout=20)
 
 
-# Proposing
-
-
 def _sized(world: World, create: bool, size: int) -> dict[str, JsonValue]:
     def change(description: str) -> dict[str, JsonValue]:
         return (
@@ -302,9 +299,6 @@ def _unreadable(world: World, query: str, *args: object) -> None:
 
 def _admin_save(world: World, **fields: JsonValue) -> None:
     world.admin("PATCH", f"/v1/agents/{world.agent}", fields)
-
-
-# Deciding
 
 
 def _state_of_proposal(world: World, state: str) -> str:
@@ -592,9 +586,6 @@ def _deploy_create(world: World, case: Case) -> Seen:
     return Seen(before, response)
 
 
-# Restoring
-
-
 def _rollback(world: World, case: Case) -> Seen:
     variation: Final = case.text("variation")
     body: dict[str, JsonValue] = {"version": 2, "expected_version": 3}  # rebind-ok: cases replace it
@@ -697,9 +688,6 @@ def _rollback(world: World, case: Case) -> Seen:
     if variation == "after_commit_error":
         _assert_refreshed(world)
     return Seen(before, response)
-
-
-# Existing admin routes and A2A traffic
 
 
 def _admin(world: World, case: Case) -> Seen:
@@ -825,9 +813,6 @@ def _call_agent(world: World, case: Case) -> Seen:
     return Seen(before, response)
 
 
-# Reading lists
-
-
 def _fill_queue(world: World) -> None:
     for author, copies in (("owner", 104), ("peer", 9)):
         source: Final = string_value(world.propose(author, {"agent_card_params": {"description": author}})["id"])
@@ -901,9 +886,6 @@ def _as_someone_else(world: World, admin: bool, params: Mapping[str, str]) -> ht
     return world.send("second_admin", "GET", ROOT, params=params)
 
 
-# The switch
-
-
 def _gated(world: World, case: Case) -> Seen:
     mode, operation = case.text("gate") or "", case.operation
     site: Final[Site] = "unreadable" if mode == "unreadable" else "off"
@@ -965,9 +947,6 @@ OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
 }
 
 
-# Naming the effect
-
-
 def _effect(world: World, case: Case, seen: Seen) -> str:
     after: Final = world.state()
     agents, revisions, teams, permissions, groups = (
@@ -975,7 +954,7 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
     )
     access: Final = (teams.shape, permissions.shape, groups.shape)
     untouched: Final = ((0, 0, 0),) * 3
-    body: Final = _ROW_OR_EMPTY(seen.response)
+    body: Final = _fields(seen.response)
     match agents.shape, revisions.shape:
         case (0, 0, 0), (0, 0, 0) if access == untouched:
             return _reading(world, case, seen) if seen.response.is_success else "none"
@@ -1003,16 +982,24 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
             raise AssertionError(f"Unexpected stored change {shape} {access}: {seen.response.text}")
 
 
-def _ROW_OR_EMPTY(response: httpx.Response) -> Mapping[str, JsonValue]:
+def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
     value: Final = response.json() if response.content else {}
     return value if isinstance(value, dict) else {}
 
 
 def _assert_matches_live(world: World, revision: Row, live: Row) -> None:
     config: Final = world.config(revision)
-    for column in ("agent_name", "agent_card_params", "enabled", "execution_mode", "rpm_limit", "tpm_limit"):
-        assert config[column] == live[column], column
-    assert set(object_value(config["litellm_params"] or {})) == set(object_value(live["litellm_params"] or {}))
+    for column in (
+        "agent_name",
+        "agent_card_params",
+        "litellm_params",
+        "static_headers",
+        "enabled",
+        "execution_mode",
+        "rpm_limit",
+        "tpm_limit",
+    ):
+        assert (config[column] or None) == (live[column] or None), column
 
 
 def _proposed(world: World, case: Case, row: Row, body: Mapping[str, JsonValue]) -> str:
@@ -1146,7 +1133,7 @@ def _reading(world: World, case: Case, seen: Seen) -> str:
     actor: Final = case.text("actor") or ("reviewer" if case.operation == "history" else "owner")
     shown: Final = tuple(_walk(world, actor, case.operation == "history", body))
     if case.operation == "history":
-        everything = world.db.execute(
+        everything: Final = world.db.execute(
             'SELECT id FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND status=%s ORDER BY version DESC',
             (world.agent, "deployed"),
         ).fetchall()

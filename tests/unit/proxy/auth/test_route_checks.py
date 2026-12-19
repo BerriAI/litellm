@@ -5651,3 +5651,27 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/change_requests",
+        "/v1/change_requests/abc-123",
+        "/v1/change_requests/abc-123/decide",
+        "/v1/change_requests/abc-123/withdraw",
+        "/v1/agents/abc-123/rollback",
+    ],
+)
+@pytest.mark.parametrize(
+    ("allowed", "reaches"),
+    [([], True), (["agent_routes"], True), (["management_routes"], True), (["llm_api_routes"], False)],
+)
+def test_a_key_for_model_calls_only_cannot_reach_agent_changes(route: str, allowed: list[str], reaches: bool) -> None:
+    key: Final = UserAPIKeyAuth(api_key="hashed", allowed_routes=allowed)
+    if reaches:
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=key) is True
+        return
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=key)
+    assert refused.value.status_code == 403

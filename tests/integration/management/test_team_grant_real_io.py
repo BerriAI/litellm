@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from datetime import timedelta
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
@@ -15,6 +16,9 @@ from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TEAM_C
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 _SETTINGS: Final = "litellm.proxy.proxy_server.general_settings"
 
@@ -147,3 +151,51 @@ async def test_a_review_refuses_a_team_that_was_deleted_and_made_again(
                 )
                 == expected
             )
+
+
+_ROWS_A_REVIEW_READS: Final = (
+    """SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id = 'held'""",
+    """SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = 'held'""",
+    """SELECT 1 FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = 'held'""",
+    """SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = 'held'""",
+)
+
+
+def _can_be_changed(database: str, row: str) -> bool:
+    with psycopg.connect(database) as db:
+        try:
+            return db.execute(f"{row} FOR NO KEY UPDATE NOWAIT").fetchone() is not None
+        except psycopg.errors.LockNotAvailable:
+            return False
+
+
+@pytest.mark.asyncio
+async def test_nobody_can_change_a_teams_access_until_the_review_that_read_it_ends(
+    database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_SETTINGS, {})
+    _team(database, "held", "held", ("held",))
+    with psycopg.connect(database) as db:
+        db.execute(
+            """INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, access_agent_ids, updated_at)
+               VALUES ('held', 'held', '{held}', now())"""
+        )
+        db.execute("""UPDATE "LiteLLM_TeamTable" SET access_group_ids = '{held}' WHERE team_id = 'held'""")
+        db.execute(
+            """INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, agent_access_groups,
+                   created_by, updated_by) VALUES ('held', 'held', '{}', '{held}', 'alice', 'alice')"""
+        )
+
+    async def changeable() -> tuple[bool, ...]:
+        return tuple([await asyncio.to_thread(_can_be_changed, database, row) for row in _ROWS_A_REVIEW_READS])
+
+    async with connected_proxy_prisma(database) as client:
+        access: Final = await _access(client, "held", "alice", "held", creating=False)
+        assert isinstance(access, TeamAccess)
+
+        async def review(tx: PrismaTransaction) -> tuple[TeamAccess | Refused, tuple[bool, ...]]:
+            current: Final = await team_grant.access_at_review(tx, access.team, "alice", "held", creating=False)
+            return current, await changeable()
+
+        assert await transaction(client, review) == (access, (False,) * 4)
+        assert await changeable() == (True,) * 4

@@ -8,13 +8,11 @@ const record = (value: unknown) => object.safeParse(value).data ?? {};
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const pretty = (value: unknown) => (value === undefined ? "" : JSON.stringify(value, null, 2));
 
-// Refuse a number that the browser would send as a different one.
-function exact(_key: string, value: unknown) {
-  if (typeof value !== "number") return value;
-  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
-    throw new Error("Number out of range");
-  }
-  return value;
+// Whether the browser would send a number as a different one.
+function inexact(value: unknown): boolean {
+  if (typeof value === "number")
+    return Number.isInteger(value) ? !Number.isSafeInteger(value) : !Number.isFinite(value);
+  return value !== null && typeof value === "object" && Object.values(value).some(inexact);
 }
 
 export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
@@ -42,7 +40,8 @@ type Section = { fields: Record<string, unknown> } | Invalid;
 
 function parse<T>(input: string, schema: z.ZodType<T>) {
   try {
-    return schema.safeParse(JSON.parse(input, exact)).data;
+    const value: unknown = JSON.parse(input);
+    return inexact(value) ? undefined : schema.safeParse(value).data;
   } catch {
     return undefined;
   }

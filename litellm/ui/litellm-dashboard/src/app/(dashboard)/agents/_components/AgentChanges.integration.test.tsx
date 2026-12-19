@@ -149,6 +149,18 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
 
+  it("opens a change from the list and returns to the same list", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(ui, { searchParams: { changes: "queue", changeStatus: "rejected" } });
+    await user.click(await screen.findByRole("button", { name: /a · t/ }));
+    expect(await screen.findByText('"after"')).toBeInTheDocument();
+    expect(requested).toHaveBeenLastCalledWith("GET", `${root}/p`, null);
+    await user.click(screen.getByRole("button", { name: "Back to list" }));
+    expect(await screen.findByRole("button", { name: /a · t/ })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("rejected");
+    expect(requested).toHaveBeenCalledWith("GET", `${root}?status=rejected`, null);
+  });
+
   it("shows the reviewed JSON without rounding numbers or confusing null with absence", async () => {
     respond({
       diff: {
@@ -290,9 +302,10 @@ describe("agent change requests", () => {
     expect(await screen.findByText(/agent list could not refresh/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
 
-    server.agents = [{ ...agent, version: 4 }];
+    server.agents = [{ ...agent, version: 4, litellm_params: { timeout: 30 } }];
     await user.click(screen.getByRole("button", { name: "Try again" }));
     const review = await screen.findByRole("checkbox", { name: /I reviewed v4/ });
+    expect(screen.getByText(/"timeout": 30/)).toBeInTheDocument();
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
     await user.click(review);
@@ -429,6 +442,19 @@ describe("agent change requests", () => {
     expect(requested).toHaveBeenLastCalledWith("GET", `${root}?status=deployed&resource_id=a`, null);
     await user.click(screen.getByRole("button", { name: /Version 1 · Created by an admin/ }));
     expect(await screen.findByRole("heading", { name: /Original · Deployed/ })).toBeInTheDocument();
+  });
+
+  it("offers the agents again once a refresh can list them", async () => {
+    const user = userEvent.setup();
+    server.agents = null;
+    const { container } = renderWithProviders(ui, { searchParams: { changes: "history" } });
+    await screen.findByLabelText("Agent ID");
+    await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+    server.agents = [agent];
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(container.ownerDocument.querySelector("#history-agents option")).toHaveValue(agent.agent_id),
+    );
   });
 
   it("restores only after confirmation, and a second restore builds on the first", async () => {
