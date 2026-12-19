@@ -47,10 +47,18 @@ from litellm.llms.elevenlabs.text_to_speech.transformation import ElevenLabsText
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.elevenlabs import ElevenLabsDialogueMessage, ElevenLabsDialogueOptions
 from litellm.types.llms.openai import (
+    OpenAIRealtimeContentPartDone,
     OpenAIRealtimeDoneEvent,
     OpenAIRealtimeEvents,
+    OpenAIRealtimeOutputItemDone,
     OpenAIRealtimeResponseAudioDone,
+    OpenAIRealtimeResponseContentPart,
+    OpenAIRealtimeResponseContentPartAdded,
     OpenAIRealtimeResponseDelta,
+    OpenAIRealtimeResponseDoneObject,
+    OpenAIRealtimeStreamResponseBaseObject,
+    OpenAIRealtimeStreamResponseOutputItem,
+    OpenAIRealtimeStreamResponseOutputItemAdded,
     OpenAIRealtimeStreamSessionEvents,
 )
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
@@ -197,6 +205,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._registered = False
         self._closing = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
+        self._response_started = False
         self._characters = 0
         self._unflushed_words = ""
         self._flushed: Final = deque[int]()
@@ -253,6 +262,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             keepalive_seconds=self._keepalive_seconds,
             max_idle_seconds=self._max_idle_seconds,
         )
+        backend.start_prewarm()
         self._backend = backend
         return backend
 
@@ -363,6 +373,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 if not self._characters:
                     raise ElevenLabsProtocolError("Send text with conversation.item.create before response.create")
                 return self._flush()
+            case {"type": "response.cancel"} if not self._drop_params:
+                raise ElevenLabsProtocolError("response.cancel is not supported by ElevenLabs Text to Dialogue")
             case {"type": "session.close"}:
                 return self._close()
             case {"flush": True} if len(event) == 1:
@@ -428,17 +440,69 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def session_refusal(self) -> Exception | None:
         return self._refusal
 
-    def _done(self, characters: int, status: Literal["completed", "incomplete"]) -> OpenAIRealtimeDoneEvent:
+    def _response_item(
+        self, status: Literal["completed", "incomplete", "in_progress"]
+    ) -> OpenAIRealtimeStreamResponseOutputItem:
         return {
-            "type": "response.done",
+            "id": f"item_{self._response_id}",
+            "object": "realtime.item",
+            "type": "message",
+            "role": "assistant",
+            "status": status,
+            "content": [{"type": "output_audio", "transcript": None}],
+        }
+
+    def _start_response(self) -> tuple[OpenAIRealtimeEvents, ...]:
+        if self._response_started:
+            return ()
+        self._response_started = True
+        response: Final[OpenAIRealtimeStreamResponseBaseObject] = {
+            "type": "response.created",
             "event_id": new_event_id(),
             "response": {
                 "id": self._response_id,
                 "object": "realtime.response",
-                "status": status,
+                "status": "in_progress",
+                "status_details": None,
                 "output": [],
-                "usage": {"input_characters": characters, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "output_modalities": ["audio"],
+                "usage": None,
             },
+        }
+        item: Final = self._response_item("in_progress")
+        item_added: Final[OpenAIRealtimeStreamResponseOutputItemAdded] = {
+            "type": "response.output_item.added",
+            "event_id": new_event_id(),
+            "response_id": self._response_id,
+            "output_index": 0,
+            "item": {**item, "content": []},
+        }
+        part: Final[OpenAIRealtimeResponseContentPart] = {"type": "audio", "transcript": None}
+        part_added: Final[OpenAIRealtimeResponseContentPartAdded] = {
+            "type": "response.content_part.added",
+            "event_id": new_event_id(),
+            "response_id": self._response_id,
+            "item_id": f"item_{self._response_id}",
+            "output_index": 0,
+            "content_index": 0,
+            "part": part,
+        }
+        return response, item_added, part_added
+
+    def _done(self, characters: int, status: Literal["completed", "incomplete"]) -> OpenAIRealtimeDoneEvent:
+        response: Final[OpenAIRealtimeResponseDoneObject] = {
+            "id": self._response_id,
+            "object": "realtime.response",
+            "status": status,
+            "status_details": None,
+            "output": [self._response_item(status)],
+            "output_modalities": ["audio"],
+            "usage": {"input_characters": characters, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
+        return {
+            "type": "response.done",
+            "event_id": new_event_id(),
+            "response": response,
         }
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
@@ -453,7 +517,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._unflushed_words = ""
         return self._done(remaining, "incomplete")
 
-    def _finish_turn(self, final: bool) -> tuple[OpenAIRealtimeEvents, ...]:
+    def _finish_turn(
+        self, final: bool, status: Literal["completed", "incomplete"] = "completed"
+    ) -> tuple[OpenAIRealtimeEvents, ...]:
         if not self._flushed and not self._characters:
             return ()
         drain: Final = final or not self._flushed
@@ -470,17 +536,39 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             "output_index": 0,
             "content_index": 0,
         }
-        done: Final = self._done(characters, "completed")
-        self._completed_turn = True
+        content_done: Final[OpenAIRealtimeContentPartDone] = {
+            "type": "response.content_part.done",
+            "event_id": new_event_id(),
+            "response_id": self._response_id,
+            "item_id": f"item_{self._response_id}",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "audio", "transcript": None},
+        }
+        item_done: Final[OpenAIRealtimeOutputItemDone] = {
+            "type": "response.output_item.done",
+            "event_id": new_event_id(),
+            "response_id": self._response_id,
+            "output_index": 0,
+            "item": self._response_item(status),
+        }
+        done: Final = self._done(characters, status)
+        self._completed_turn = status == "completed"
         self._received_audio = False
+        started: Final = self._start_response()
+        self._response_started = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
-        return audio_done, done
+        return (*started, audio_done, content_done, item_done, done)
 
     def _events(self, message: ElevenLabsDialogueMessage, model: str) -> tuple[OpenAIRealtimeEvents, ...]:
         if message.error:
             error: Final = _dialogue_error(message)
             self._reject(error)
-            return (error_event(error.message, _error_type(error.status_code)),)
+            completed: Final = self._finish_turn(final=True, status="incomplete") if self._response_started else ()
+            return (
+                *completed,
+                error_event(error.message, _error_type(error.status_code), code=message.error),
+            )
         if message.voices:
             return (self._session(model, "session.updated"),)
         if message.audio:
@@ -494,9 +582,10 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 "content_index": 0,
                 "delta": message.audio,
             }
+            started: Final = self._start_response()
             if message.is_final_audio_for_turn or message.is_final:
-                return (delta, *self._finish_turn(message.is_final))
-            return (delta,)
+                return (*started, delta, *self._finish_turn(message.is_final))
+            return (*started, delta)
         if message.is_final_audio_for_turn or message.is_final:
             return self._finish_turn(message.is_final)
         return ()

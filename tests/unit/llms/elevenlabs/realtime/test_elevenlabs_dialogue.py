@@ -225,7 +225,7 @@ async def test_response_options_that_match_the_session_flush_the_turn() -> None:
 
 def test_an_unsupported_client_event_is_dropped_only_with_drop_params() -> None:
     cancel: Final = '{"type":"response.cancel"}'
-    with pytest.raises(ElevenLabsProtocolError, match="Unsupported"):
+    with pytest.raises(ElevenLabsProtocolError, match=r"response\.cancel is not supported"):
         ElevenLabsDialogueConfig().transform_realtime_request(cancel, MODEL)
     assert ElevenLabsDialogueConfig(drop_params=True).transform_realtime_request(cancel, MODEL) == ()
 
@@ -287,6 +287,44 @@ async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audi
     assert cost == pytest.approx(characters * litellm.get_model_info(f"elevenlabs/{MODEL}")["input_cost_per_character"])
 
 
+async def test_audio_turn_emits_a_complete_realtime_response_lifecycle(logger: Logging) -> None:
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("Hello"))
+        events: Final = _events(config, logger, '{"audio":"AQI=","is_final_audio_for_turn":true}')
+    event_types: Final = tuple(event["type"] for event in events)
+    assert event_types == (
+        "response.created",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_audio.delta",
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    )
+    assert events[-1]["response"]["id"] == events[0]["response"]["id"]
+    assert {event["response_id"] for event in events if "response_id" in event} == {events[0]["response"]["id"]}
+    assert events[-1]["response"]["output"] == [
+        {
+            "id": events[1]["item"]["id"],
+            "object": "realtime.item",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_audio", "transcript": None}],
+        }
+    ]
+
+
+def test_response_cancel_returns_an_explicit_error_without_closing_the_session() -> None:
+    config: Final = ElevenLabsDialogueConfig()
+    with pytest.raises(ElevenLabsProtocolError, match=r"response.cancel is not supported"):
+        config.transform_realtime_request('{"type":"response.cancel"}', MODEL)
+    assert config.transform_realtime_request(_append("Still open"), MODEL)
+
+
 async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_starts_generating_it(
     logger: Logging,
 ) -> None:
@@ -299,7 +337,7 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
     speaking_backend: Final = await speaking.open_backend("wss://example.test", {})
     async with speaking_backend:
         await _send(speaking, speaking_backend, _append("Already speaking"))
-        (delta,) = _events(speaking, logger, '{"audio":"AQI="}')
+        *_, delta = _events(speaking, logger, '{"audio":"AQI="}')
 
     queued: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
     queued_backend: Final = await queued.open_backend("wss://example.test", {})
@@ -438,6 +476,7 @@ async def test_provider_refusal_is_redacted_and_does_not_create_spend(logger: Lo
             config, logger, '{"error":"authentication_required","message":"private details","code":1008}'
         )
     assert error["type"] == "error"
+    assert error["error"]["code"] == "authentication_required"
     assert "private details" not in str(error)
     refusal: Final = config.session_refusal()
     assert isinstance(refusal, ElevenLabsException)
@@ -477,7 +516,7 @@ async def test_provider_refusal_tells_the_client_why_without_the_provider_text(
         await _send(config, backend, _append("Hello"))
         (error,) = _events(config, logger, frame)
     assert error["type"] == "error"
-    assert error["error"] == {"type": error_type, "message": client_message}
+    assert error["error"] == {"type": error_type, "message": client_message, "code": json.loads(frame)["error"]}
     refusal: Final = config.session_refusal()
     assert isinstance(refusal, ElevenLabsException)
     assert refusal.status_code == status_code
@@ -512,7 +551,10 @@ async def test_a_rejected_followup_keeps_the_first_turn_and_does_not_bill_the_re
     async with backend:
         await _send(config, backend, _append("First"))
         await _send(config, backend, '{"type":"response.create"}')
-        delta, audio_done, done = _events(config, logger, '{"audio":"AQI=","is_final_audio_for_turn":true}')
+        events: Final = _events(config, logger, '{"audio":"AQI=","is_final_audio_for_turn":true}')
+        delta: Final = next(event for event in events if event["type"] == "response.output_audio.delta")
+        audio_done: Final = next(event for event in events if event["type"] == "response.output_audio.done")
+        done: Final = events[-1]
         assert delta["delta"] == "AQI="
         assert audio_done["response_id"] == done["response"]["id"]
         assert done["response"]["usage"]["input_characters"] == len("First")
@@ -531,7 +573,10 @@ async def test_socket_final_drains_turns_without_individual_end_markers(logger: 
         await _send(config, backend, '{"type":"response.create"}')
         await _send(config, backend, _append("Second"))
         await _send(config, backend, '{"type":"session.close"}')
-        delta, audio_done, done = _events(config, logger, '{"audio":"AQI=","is_final":true}')
+        events: Final = _events(config, logger, '{"audio":"AQI=","is_final":true}')
+        delta: Final = next(event for event in events if event["type"] == "response.output_audio.delta")
+        audio_done: Final = next(event for event in events if event["type"] == "response.output_audio.done")
+        done: Final = events[-1]
     assert delta["response_id"] == audio_done["response_id"] == done["response"]["id"]
     assert done["response"]["usage"]["input_characters"] == len("FirstSecond")
     assert _events(config, logger, '{"is_final":true}') == ()
@@ -544,15 +589,18 @@ async def test_interrupted_audio_does_not_bill_a_queued_turn_that_never_started(
     async with backend:
         await _send(config, backend, _append("First"))
         await _send(config, backend, '{"type":"response.create"}')
-        (delta,) = _events(config, logger, '{"audio":"AQI="}')
+        events: Final = _events(config, logger, '{"audio":"AQI="}')
+        delta: Final = next(event for event in events if event["type"] == "response.output_audio.delta")
         await _send(config, backend, _append("Rejected"))
         await _send(config, backend, '{"type":"response.create"}')
-        (error,) = _events(config, logger, '{"error":"quota_exceeded","code":1008}')
-        assert error["type"] == "error"
+        error_events: Final = _events(config, logger, '{"error":"quota_exceeded","code":1008}')
+        assert error_events[-1]["type"] == "error"
+        assert error_events[-1]["error"]["code"] == "quota_exceeded"
+        incomplete: Final = next(event for event in error_events if event["type"] == "response.done")
+        assert incomplete["response"]["id"] == delta["response_id"]
+        assert incomplete["response"]["status"] == "incomplete"
     interrupted: Final = config.unbilled_response_on_session_close(MODEL)
-    assert interrupted is not None
-    assert interrupted["response"]["id"] == delta["response_id"]
-    assert interrupted["response"]["usage"]["input_characters"] == len("First")
+    assert interrupted is None
     assert config.unbilled_response_on_session_close(MODEL) is None
 
 

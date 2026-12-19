@@ -2421,9 +2421,10 @@ class OpenAIRealtimeResponseDoneObject(TypedDict, total=False):
     modalities: list
     object: Literal["realtime.response"]
     output: list[OpenAIRealtimeStreamResponseOutputItem]
+    output_modalities: ReadOnly[Sequence[str]]
     output_audio_format: str
     status: Literal["completed", "cancelled", "failed", "incomplete"]
-    status_details: dict
+    status_details: ReadOnly[Mapping[str, builtins.object] | None]
     temperature: float
     usage: dict  # ResponseAPIUsage
     voice: str
@@ -2477,6 +2478,7 @@ class OpenAIRealtimeInputAudioBufferCleared(TypedDict):
 class OpenAIRealtimeErrorDetail(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
+    code: NotRequired[ReadOnly[str]]
 
 
 class OpenAIRealtimeErrorEvent(TypedDict):
