@@ -391,3 +391,41 @@ def test_run_agent_overlays_saved_remote_claude_proxy_for_local_launch(tmp_path:
     assert "--settings" in argv
     assert "--model" in argv
     assert "openai/gpt-4o" in argv
+
+
+def test_run_agent_overlays_stale_claude_token_on_same_local_url(tmp_path: object) -> None:
+    import json
+    from pathlib import Path
+
+    from litellm.proxy.client.cli.commands.agents import run_agent
+
+    assert isinstance(tmp_path, Path)
+    written: dict[str, str] = {}
+
+    def _read_settings(_path: Path) -> dict[str, object]:
+        return {
+            "env": {
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:4000",
+                "ANTHROPIC_AUTH_TOKEN": "stale-local-token",
+            },
+        }
+
+    def _write_overlay(name: str, text: str, _env: object) -> Path:
+        written[name] = text
+        return tmp_path / name
+
+    run_agent(
+        "http://127.0.0.1:4000",
+        "fresh-local-token",
+        ["claude"],
+        skip_verify=True,
+        which=lambda _name: "/usr/bin/claude",
+        read_settings=_read_settings,
+        write_overlay=_write_overlay,
+        launcher=lambda _binary, _argv, _env: None,
+        project_dir=tmp_path,
+    )
+
+    assert len(written) == 1
+    overlay = json.loads(next(iter(written.values())))
+    assert overlay["env"]["ANTHROPIC_AUTH_TOKEN"] == "fresh-local-token"

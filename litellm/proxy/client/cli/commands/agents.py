@@ -325,6 +325,21 @@ def _claude_settings_blank_auth_token(
     return next((token for token in tokens if token is not None), None) == ""
 
 
+def _claude_settings_override_auth_token(
+    read_settings: Callable[[Path], Mapping[str, JsonValue]],
+    environ: Mapping[str, str],
+    project_dir: Path,
+    api_key: str,
+) -> bool:
+    """Whether Claude Code's settings files pin an ANTHROPIC_AUTH_TOKEN different from this launch's key."""
+    tokens: Final = (
+        _settings_env(settings).get(ANTHROPIC_AUTH_TOKEN_ENV)
+        for settings in _readable_settings_files(read_settings, environ, project_dir)
+    )
+    saved: Final = next((token for token in tokens if token is not None), None)
+    return saved is not None and saved != api_key
+
+
 def _claude_settings_override_proxy(
     read_settings: Callable[[Path], Mapping[str, JsonValue]],
     environ: Mapping[str, str],
@@ -1343,6 +1358,7 @@ def run_agent(
         and (
             is_lite_api_key_helper(settings_helper)
             or _claude_settings_blank_auth_token(read_settings, env_before_sync, project)
+            or _claude_settings_override_auth_token(read_settings, env_before_sync, project, api_key)
             or _claude_settings_override_proxy(read_settings, env_before_sync, project, base_url)
         )
     )
