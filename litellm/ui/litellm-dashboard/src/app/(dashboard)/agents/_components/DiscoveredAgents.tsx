@@ -1,6 +1,6 @@
 import { createParser, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import type { components } from "@/lib/http/schema";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { validate as isUUID } from "uuid";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
@@ -21,6 +21,9 @@ const discoveryUnavailable = (error: unknown) =>
 type Inventory = components["schemas"]["DiscoveryInventory"];
 type Agent = Inventory["rows"][number];
 type InventoryPage = Inventory & { source: string; state: "listed" | "missing" };
+type Health = Pick<Inventory, "sources" | "stopped">;
+type SyncResults = Readonly<Record<string, { message: string; after: number; queued: boolean }>>;
+
 const filters = {
   agentSource: createParser({
     parse: (value) => (isUUID(value) ? value.toLowerCase() : null),
@@ -29,6 +32,10 @@ const filters = {
   agentState: parseAsStringLiteral(["listed", "missing"] as const).withDefault("listed"),
   agentCursor: parseAsString.withDefault(""),
 };
+
+// Inventory and coverage can change only when one of these does. Registrations are reread every minute.
+const version = ({ sources, stopped }: Health) =>
+  JSON.stringify([stopped, sources.map((s) => [s.source_id, s.state, s.inventory_revision, s.stale])]);
 
 const identity = (row: Agent) => JSON.stringify([row.source_id, row.external_id]);
 
@@ -44,7 +51,7 @@ function PreviousResults({ page }: { page: InventoryPage }) {
   );
 }
 
-export function DiscoveredAgents({ token }: { token: string }) {
+export function DiscoveredAgents({ token, canWrite }: { token: string; canWrite: boolean }) {
   const { t } = useTranslation();
   const localTime = (val: string) => t("format.timestamp", { val });
   const [{ agentSource: source, agentState: state, agentCursor: cursor }, setFilters] = useQueryStates(filters);
@@ -53,9 +60,13 @@ export function DiscoveredAgents({ token }: { token: string }) {
   const [selection, setSelection] = useState("");
   const [notice, setNotice] = useState("");
   const [advancing, setAdvancing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const lastLoad = useRef(0);
+  const [syncResults, setSyncResults] = useState<SyncResults>({});
   const [conflict, setConflict] = useState<string>();
   const [unknownSource, setUnknownSource] = useState<string>();
   const selectionKey = JSON.stringify([source, state, cursor, refresh]);
+  const healthOnly = conflict === selectionKey;
   const [revoked, setRevoked] = useState(false);
 
   function revoke() {
@@ -69,14 +80,35 @@ export function DiscoveredAgents({ token }: { token: string }) {
     const controller = new AbortController();
     const { signal } = controller;
     const query = { state, source_id: source || undefined, cursor: cursor || undefined };
-    async function load() {
+    let loading = false;
+    let shown = "";
+    let readAt = 0;
+    /** Returns false when the inventory on screen is out of date. */
+    async function refreshHealth(loadId: number) {
+      const health = await client.get<Health>(base + "/sources", { accessToken: token, signal });
+      if (signal.aborted) return true;
+      if (!healthOnly && version(health) !== shown) return false;
+      updateSync(health, loadId);
+      setPage((old) => old && { ...old, ...health });
+      setNotice(healthOnly ? t("agents.discovery.changed") : "");
+      return true;
+    }
+    async function load(poll = false) {
+      if (loading || signal.aborted) return;
+      loading = true;
       try {
+        const loadId = ++lastLoad.current;
+        const healthFirst = healthOnly || (poll && shown && Date.now() - readAt < 60000);
+        if (healthFirst && (await refreshHealth(loadId))) return;
         const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
         if (!signal.aborted) {
+          shown = version(data);
+          readAt = Date.now();
           setPage({ ...data, source, state });
           setConflict(undefined);
           setUnknownSource(undefined);
           setNotice("");
+          updateSync(data, loadId);
         }
       } catch (error) {
         if (signal.aborted) return;
@@ -104,12 +136,30 @@ export function DiscoveredAgents({ token }: { token: string }) {
         }
         setNotice(t("agents.discovery.unavailable"));
       } finally {
+        loading = false;
         if (!signal.aborted) setAdvancing(false);
       }
     }
+    function updateSync(health: Health, loadId: number) {
+      const queued = new Set(health.sources.filter((s) => !health.stopped && s.sync_requested).map((s) => s.source_id));
+      setSyncResults((old) =>
+        Object.fromEntries(
+          Object.entries(old).filter(([id, result]) => loadId <= result.after || (result.queued && queued.has(id))),
+        ),
+      );
+    }
     void load();
-    return () => controller.abort();
-  }, [token, source, state, cursor, selectionKey, t, revoked]);
+    function refreshVisible() {
+      if (!document.hidden) void load(true);
+    }
+    const timer = setInterval(refreshVisible, 10000);
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshVisible);
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [token, source, state, cursor, selectionKey, t, healthOnly, revoked]);
 
   function startOver(filter?: { agentSource: string } | { agentState: "missing" | "listed" }) {
     void setFilters({ ...(source === unknownSource ? { agentSource: null } : {}), ...filter, agentCursor: null });
@@ -127,8 +177,33 @@ export function DiscoveredAgents({ token }: { token: string }) {
     setSelection("");
   }
 
+  const syncPending = (id: string) => busy || syncResults[id]?.queued;
+
+  async function sync(id: string) {
+    setBusy(true);
+    function report(message: string, queued: boolean) {
+      const after = lastLoad.current;
+      setSyncResults((old) => ({ ...old, [id]: { message, after, queued } }));
+    }
+    try {
+      const data = await client.post<components["schemas"]["DiscoverySyncQueued"]>(base + "/sources/" + id + "/sync", {
+        accessToken: token,
+      });
+      report(t("agents.discovery.queued", { time: localTime(data.eligible) }), true);
+    } catch (error) {
+      if (discoveryUnavailable(error)) return revoke();
+      const refused = error instanceof ApiError && error.status === 409;
+      report(refused ? error.message : t("agents.discovery.unavailable"), false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function coverage() {
     if (!page || previous) return t("agents.discovery.loading");
+    if (!page.covered && page.configured) {
+      return t(page.rows.length ? "agents.discovery.staleInventory" : "agents.discovery.noFreshResults");
+    }
     return t(state === "listed" ? "agents.discovery.coverage" : "agents.discovery.missingCoverage", {
       count: page.count,
       covered: page.covered,
@@ -179,6 +254,33 @@ export function DiscoveredAgents({ token }: { token: string }) {
         </Button>
       </div>
       <p role="status">{notice || coverage()}</p>
+      {page?.sources
+        .filter((s) => !source || source === s.source_id)
+        .map((s) => (
+          <div key={s.source_id} className="flex flex-wrap items-center gap-3 break-all">
+            <strong>{s.name}</strong>
+            <span>{s.scope}</span>
+            {(s.unknown_wait || s.stale) && (
+              <span>{s.unknown_wait && !page.stopped ? t("agents.discovery.wait") : s.stale}</span>
+            )}
+            {s.scanning && <span>{t("agents.discovery.scanning")}</span>}
+            {s.successful_finish && (
+              <span>{t("agents.discovery.lastSuccess", { time: localTime(s.successful_finish) })}</span>
+            )}
+            {s.quota_deadline && <span>{t("agents.discovery.retry", { time: localTime(s.quota_deadline) })}</span>}
+            {syncResults[s.source_id] && <span role="status">{syncResults[s.source_id].message}</span>}
+            {canWrite && s.state === "active" && (
+              <Button
+                aria-label={`${t("agents.discovery.sync")} ${s.name}`}
+                disabled={syncPending(s.source_id) || page.stopped || s.unknown_wait}
+                focusableWhenDisabled={syncPending(s.source_id)}
+                onClick={() => sync(s.source_id)}
+              >
+                {t("agents.discovery.sync")}
+              </Button>
+            )}
+          </div>
+        ))}
       {previous && <PreviousResults page={previous} />}
       {page && (
         <Table className="table-fixed [overflow-wrap:anywhere]">
