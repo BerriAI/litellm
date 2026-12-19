@@ -1,7 +1,8 @@
 """`user_api_key_auth` for a deployment whose teams come from a JWT `roles` claim: users are created on first sight,
 model access is per team, pass-through endpoints require auth, and requests are let through a database outage. A
-second JWT configuration maps a client claim to a virtual key and names the end user by a claim. The auth core is
-the real one, so every case crosses from the Python host into the core and back."""
+second JWT configuration maps a client claim to a virtual key and names the end user by a claim. A JWT or a virtual
+key is refused for an AI tool its user or team blocks. The auth core is the real one, so every case crosses from the
+Python host into the core and back."""
 
 import hashlib
 import json
@@ -24,6 +25,7 @@ from litellm.proxy._types import (
     LiteLLM_EndUserTable,
     LiteLLM_JWTAuth,
     LiteLLM_TeamTable,
+    LiteLLM_UserTable,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -47,6 +49,8 @@ YEAR_2100: Final = 4102444800
 MAPPED_KEY: Final = "sk-team-a-key-0123456789abcdef"
 MAPPED_CLIENT: Final = "client-team-a"
 SOLVER: Final = "/v1/solver/solution"
+COPILOT: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "GitHubCopilotChat/0.30"})
+CURSOR: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "Cursor/1.0"})
 
 EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 JWT_AUTH: Final[Mapping[str, object]] = MappingProxyType(
@@ -71,7 +75,10 @@ TEAMS: Final = (
     LiteLLM_TeamTable(team_id="team-all", team_alias="Team All", models=[]),
     LiteLLM_TeamTable(team_id="team-pt", models=["model-a"], metadata={"allowed_passthrough_routes": [SOLVER]}),
     LiteLLM_TeamTable(team_id="team-blocked", models=["model-a"], blocked=True),
+    LiteLLM_TeamTable(team_id="team-no-copilot", models=["model-a"], metadata={"blocked_ai_tools": ["copilot"]}),
 )
+NO_COPILOT_KEY_OWNER: Final = LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["copilot"]})
+NO_COPILOT_MEMBER: Final = LiteLLM_UserTable(user_id="new-oid", metadata={"blocked_ai_tools": ["copilot"]})
 BUDGET: Final = LiteLLM_BudgetTable(max_budget=1.0)
 CUSTOMERS: Final = (
     LiteLLM_EndUserTable(user_id="customer-ok", blocked=False, spend=0.5, litellm_budget_table=BUDGET),
@@ -81,7 +88,7 @@ CUSTOMERS: Final = (
 
 @dataclass(frozen=True, slots=True)
 class Call:
-    """One request carrying a JWT signed over `claims`."""
+    """One request carrying the virtual key `api_key`, or else a JWT signed over `claims`."""
 
     claims: Mapping[str, JsonValue]
     path: str = "/v1/chat/completions"
@@ -91,6 +98,8 @@ class Call:
     jwt_auth: Mapping[str, object] = EMPTY
     settings: Mapping[str, object] = EMPTY
     database_up: bool = True
+    users: tuple[LiteLLM_UserTable, ...] = ()
+    api_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +232,9 @@ def _bearer(claims: Mapping[str, JsonValue]) -> str:
 
 async def _reply(call: Call, failure_hook: AsyncMock) -> Served | Refused:
     try:
-        auth: Final = await user_api_key_auth(request=_request(call), api_key=_bearer(call.claims))
+        auth: Final = await user_api_key_auth(
+            request=_request(call), api_key=f"Bearer {call.api_key}" if call.api_key else _bearer(call.claims)
+        )
     except ProxyException as error:
         return Refused(
             code=str(error.code),
@@ -259,8 +270,10 @@ def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tu
 
 
 async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
-    users: Final = UserTable() if call.database_up else _UnreachableUsers()
+    users: Final = UserTable(*call.users) if call.database_up else _UnreachableUsers()
     stores, failure_hook = _deploy(monkeypatch, call, users)
+    for user in call.users:
+        forget_missing_user(user.user_id)
     await pass_through.initialize_pass_through_endpoints(
         [{"path": SOLVER, "target": "https://host-005.invalid/solver/solution", "auth": True, "include_subpath": True}]
     )
@@ -269,7 +282,8 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
     finally:
         await pass_through.initialize_pass_through_endpoints([])
     added: Final = tuple((team_id, user_id) for user_id, team_id, _ in stores.team_membership.adds)
-    return Outcome(reply, created=tuple(row.user_id for row in users.rows), added=added)
+    seeded: Final = frozenset(user.user_id for user in call.users)
+    return Outcome(reply, created=tuple(row.user_id for row in users.rows if row.user_id not in seeded), added=added)
 
 
 def _joined(team_id: str) -> Outcome:
@@ -388,6 +402,48 @@ CASES: Final = (
             )
         ),
         id="a_team_read_during_an_outage_is_a_503_when_outages_are_not_let_through",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, headers=COPILOT, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user key-owner")),
+        id="a_tool_the_key_owner_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, headers=CURSOR, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Served("key-owner", "team-a")),
+        id="a_tool_the_key_owner_does_not_block_is_served",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Served("key-owner", "team-a")),
+        id="a_key_whose_owner_blocks_a_tool_is_served_without_a_user_agent",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-a"]}, headers=COPILOT, users=(NO_COPILOT_MEMBER,)),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user new-oid"),
+            added=(("team-a", "new-oid"),),
+        ),
+        id="a_tool_the_jwt_user_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}, headers=COPILOT),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for team team-no-copilot"),
+            created=("new-oid",),
+            added=(("team-no-copilot", "new-oid"),),
+        ),
+        id="a_tool_the_team_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}, headers=CURSOR),
+        _joined("team-no-copilot"),
+        id="a_tool_the_team_does_not_block_is_served",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}),
+        _joined("team-no-copilot"),
+        id="a_team_that_blocks_a_tool_is_served_without_a_user_agent",
     ),
 )
 

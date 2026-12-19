@@ -63,6 +63,12 @@ from litellm.proxy._types import (  # re-exported
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
+from litellm.proxy.common_utils.ai_tool_identity import (
+    BLOCKED_AI_TOOLS_METADATA_KEY,
+    KNOWN_AI_TOOL_IDS,
+    USER_AGENT_TOOL_PREFIX,
+    is_ai_tool_id,
+)
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -87,6 +93,8 @@ _is_user_team_admin: Final = is_team_admin
 ROLLOVER_BUDGET_FIELDS: Final = frozenset({"max_budget", "budget_duration", "rollover_max_budget"})
 _ROLLOVER_AMOUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+_AI_TOOL_IDS: Final = TypeAdapter(list[str])
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def semantic_cache_metadata_changed(requested: object, stored: object) -> bool:
@@ -122,6 +130,39 @@ def validate_semantic_cache_metadata(metadata: object, stored: object = None) ->
         raise HTTPException(
             status_code=400, detail={"error": "Qdrant semantic cache does not support metadata.cache_params.ttl."}
         )
+
+
+def _blocked_ai_tools_error(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        tools: Final = _AI_TOOL_IDS.validate_python(value)
+    except ValidationError:
+        return "blocked_ai_tools must be a list of AI tool ids"
+    unknown: Final = tuple(repr(tool) for tool in tools if not is_ai_tool_id(tool))
+    if not unknown:
+        return None
+    return (
+        f"blocked_ai_tools has unknown AI tool ids {', '.join(unknown)}. "
+        f"Use a known id ({', '.join(KNOWN_AI_TOOL_IDS)}) or {USER_AGENT_TOOL_PREFIX}<product> in lowercase"
+    )
+
+
+def validate_blocked_ai_tools(requested: Sequence[str] | None, metadata: object) -> None:
+    fields: Final = as_str_mapping(metadata)
+    errors: Final = (
+        _blocked_ai_tools_error(requested),
+        _blocked_ai_tools_error(fields.get(BLOCKED_AI_TOOLS_METADATA_KEY) if fields is not None else None),
+    )
+    error: Final = next((message for message in errors if message is not None), None)
+    if error is not None:
+        raise HTTPException(status_code=400, detail={"error": error})
+
+
+def with_blocked_ai_tools(metadata: object, tools: Sequence[str]) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(metadata) or _NO_FIELDS
+    kept: Final = {key: value for key, value in fields.items() if key != BLOCKED_AI_TOOLS_METADATA_KEY}
+    return {**kept, BLOCKED_AI_TOOLS_METADATA_KEY: list(tools)} if tools else kept
 
 
 def validate_rollover_budget_patch(

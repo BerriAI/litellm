@@ -134,6 +134,7 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
@@ -193,10 +194,12 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     update_metadata_fields,
     upsert_budget_and_membership,
     user_api_key_has_admin_view,
+    validate_blocked_ai_tools,
     validate_budget_duration,
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
     validate_team_model_max_budget,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
@@ -335,6 +338,7 @@ def _as_object(value: object) -> object:
 
 
 _TEAM_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_TEAM_UPDATE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 def _team_metadata_value(metadata: object, key: str) -> object:
@@ -1862,6 +1866,7 @@ async def new_team(
     - members: Optional[List] - Control team members via `/team/member/add` and `/team/member/delete`.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
     - model_aliases: Optional[dict] - Model aliases for the team. [Docs](https://docs.litellm.ai/docs/proxy/team_based_routing#create-team-with-model-alias)
     - model_max_budget: Optional[dict] - Per-model max budget every key on the team inherits unless the key sets its own for that model, keyed by model name, `*` pattern, or model access group. Example: {"gpt-4o": {"max_budget": 10, "budget_duration": "1d"}}
@@ -1942,6 +1947,7 @@ async def new_team(
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
         validate_semantic_cache_metadata(attribute_or_none(data, "metadata"))
+        validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
@@ -2245,6 +2251,13 @@ async def new_team(
                         field_name=field,
                         value=attribute_or_none(data, field),
                     )
+
+            if data.blocked_ai_tools:
+                set_object_metadata_field(
+                    object_data=complete_team_data,
+                    field_name=BLOCKED_AI_TOOLS_METADATA_KEY,
+                    value=data.blocked_ai_tools,
+                )
 
             # If budget_duration is set, set `budget_reset_at`
             if complete_team_data.budget_duration is not None:
@@ -2707,6 +2720,7 @@ async def update_team(
     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block.
     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -2876,6 +2890,7 @@ async def update_team(
             requested_metadata, _existing_team_metadata
         ):
             validate_semantic_cache_metadata(requested_metadata, _existing_team_metadata)
+        validate_blocked_ai_tools(data.blocked_ai_tools, requested_metadata)
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
@@ -3058,7 +3073,7 @@ async def update_team(
             existing_model_max_budget=existing_team_row.model_max_budget,
         )
 
-        updated_kv = data.json(exclude_unset=True)
+        updated_kv = data.json(exclude_unset=True, exclude={"blocked_ai_tools"})
         if updated_kv.get("require_trace_id") is None:
             updated_kv.pop("require_trace_id", None)
         if "model_max_budget" in updated_kv and updated_kv["model_max_budget"] is None:
@@ -3108,7 +3123,7 @@ async def update_team(
             if field in updated_kv
         }
 
-        _writes_metadata_backed_field: Final = any(
+        _writes_metadata_backed_field: Final = data.blocked_ai_tools is not None or any(
             field in updated_kv
             for field in (
                 *LiteLLM_ManagementEndpoint_MetadataFields,
@@ -3228,6 +3243,10 @@ async def update_team(
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
+        if data.blocked_ai_tools is not None:
+            updated_kv["metadata"] = with_blocked_ai_tools(
+                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"), data.blocked_ai_tools
+            )
 
         if updated_kv.get("metadata") is not None:
             updated_kv["metadata"] = encrypt_callback_vars(updated_kv["metadata"])

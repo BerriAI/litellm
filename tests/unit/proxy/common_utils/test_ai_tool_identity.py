@@ -2,7 +2,12 @@ from typing import Final
 
 import pytest
 
-from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import (
+    ai_tool_budget_tags,
+    ai_tool_id,
+    is_ai_tool_id,
+    is_system_tag,
+)
 
 
 @pytest.mark.parametrize(
@@ -29,6 +34,45 @@ from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_
 )
 def test_a_user_agent_names_its_ai_tool(user_agent: str | None, tool: str | None) -> None:
     assert ai_tool_id(user_agent) == tool
+
+
+@pytest.mark.parametrize(
+    "user_agent",
+    [
+        "claude-cli/2.1.0 (external, claude-desktop)",
+        "claude-cli/2.1.0",
+        "codex_cli_rs/1.0",
+        "Cursor/1.0",
+        "GitHubCopilotChat/0.30",
+        "opencode/0.3",
+        "google-antigravity/1",
+        "GeminiCLI/0.1",
+        "codexium/1.0",
+        "  MyAgent/2.0 (linux)",
+        "curl/8.7.1",
+    ],
+)
+def test_every_tool_a_user_agent_names_is_an_ai_tool_id(user_agent: str) -> None:
+    tool: Final = ai_tool_id(user_agent)
+    assert tool is not None
+    assert is_ai_tool_id(tool)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Copilot",
+        "github-copilot",
+        "user-agent:Curl",
+        "user-agent:curl/8.7.1",
+        "user-agent:cursor",
+        "user-agent:",
+        "curl",
+        "",
+    ],
+)
+def test_a_value_no_user_agent_can_name_is_not_an_ai_tool_id(value: str) -> None:
+    assert not is_ai_tool_id(value)
 
 
 @pytest.mark.parametrize(
