@@ -10894,16 +10894,28 @@ def test_anthropic_messages_pt_paused_turn_resent_without_search_results_runs_on
     assert [block["type"] for block in replayed if block["type"] == "thinking"] == []
 
 
-def test_anthropic_messages_pt_paused_turn_replays_the_same_with_or_without_a_block_order():
-    paused_turn: Final = _paused_web_search_turn(
-        [
-            {"type": "thinking", "thinking": "Search first", "signature": "sig_1"},
-            {"type": "thinking", "thinking": "Search again", "signature": "sig_2"},
-            {"type": "thinking", "thinking": "Search once more", "signature": "sig_3"},
-            {"type": "thinking", "thinking": "Wrap up later", "signature": "sig_4"},
-        ]
-    )
-    fields: Final = paused_turn["provider_specific_fields"]
+_PAUSED_TURN_THINKING: Final = [
+    {"type": "thinking", "thinking": "Search first", "signature": "sig_1"},
+    {"type": "thinking", "thinking": "Search again", "signature": "sig_2"},
+    {"type": "thinking", "thinking": "Search once more", "signature": "sig_3"},
+    {"type": "thinking", "thinking": "Wrap up later", "signature": "sig_4"},
+]
+
+
+def _search_use(tool_use_id: str, query: str) -> dict[str, object]:
+    return {"type": "server_tool_use", "id": tool_use_id, "name": "web_search", "input": {"query": query}}
+
+
+def _search_result(tool_use_id: str) -> dict[str, object]:
+    return {
+        "type": "web_search_tool_result",
+        "tool_use_id": tool_use_id,
+        "content": [{"type": "web_search_result", "url": "https://example.com", "title": "City", "snippet": "x"}],
+    }
+
+
+def _paused_turn_with_block_order() -> dict[str, object]:
+    paused_turn: Final = _paused_web_search_turn(_PAUSED_TURN_THINKING)
     order: Final = [
         {"type": "thinking"},
         {"type": "server_tool_use", "id": "srvtoolu_01Done"},
@@ -10916,17 +10928,94 @@ def test_anthropic_messages_pt_paused_turn_replays_the_same_with_or_without_a_bl
         {"type": "thinking"},
         {"type": "server_tool_use", "id": "srvtoolu_01Paused"},
     ]
-    with_order: Final = {**paused_turn, "provider_specific_fields": {**fields, "content_block_order": order}}
+    return {
+        **paused_turn,
+        "provider_specific_fields": {**paused_turn["provider_specific_fields"], "content_block_order": order},
+    }
 
-    assert anthropic_messages_pt(
-        [{"role": "user", "content": "Play the sister city chain game."}, with_order],
-        model="claude-sonnet-4-5",
-        llm_provider="anthropic",
-    ) == anthropic_messages_pt(
-        [{"role": "user", "content": "Play the sister city chain game."}, paused_turn],
+
+def _paused_turn_blocks_as_claude_wrote_them(text_block: dict[str, object]) -> list[dict[str, object]]:
+    first, second, third, fourth = _PAUSED_TURN_THINKING
+    return [
+        first,
+        _search_use("srvtoolu_01Done", "Tokyo sister cities"),
+        _search_result("srvtoolu_01Done"),
+        second,
+        _search_use("srvtoolu_02Done", "Adana sister cities"),
+        _search_result("srvtoolu_02Done"),
+        third,
+        text_block,
+        fourth,
+        _search_use("srvtoolu_01Paused", "Adelaide sister cities"),
+    ]
+
+
+def test_anthropic_messages_pt_paused_turn_with_a_block_order_is_resent_with_its_thinking_in_place():
+    result: Final = anthropic_messages_pt(
+        [{"role": "user", "content": "Play the sister city chain game."}, _paused_turn_with_block_order()],
         model="claude-sonnet-4-5",
         llm_provider="anthropic",
     )
+
+    assert result[-1]["content"] == _paused_turn_blocks_as_claude_wrote_them(
+        {"type": "text", "text": "Step 1 is Tokyo."}
+    )
+
+
+def test_anthropic_messages_pt_paused_turn_with_a_block_order_before_a_new_user_message_replays_as_without_one():
+    follow_up: Final = {"role": "user", "content": "Please continue."}
+
+    assert anthropic_messages_pt(
+        [{"role": "user", "content": "Play the sister city chain game."}, _paused_turn_with_block_order(), follow_up],
+        model="claude-sonnet-4-5",
+        llm_provider="anthropic",
+    ) == anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Play the sister city chain game."},
+            _paused_web_search_turn(_PAUSED_TURN_THINKING),
+            follow_up,
+        ],
+        model="claude-sonnet-4-5",
+        llm_provider="anthropic",
+    )
+
+
+def test_anthropic_messages_pt_continued_paused_turn_keeps_each_part_cache_breakpoint():
+    continuation_thinking: Final = {"type": "thinking", "thinking": "All found", "signature": "sig_5"}
+    continuation: Final = {
+        "role": "assistant",
+        "content": "Adelaide links to Himeji.",
+        "thinking_blocks": [continuation_thinking],
+        "provider_specific_fields": {
+            "web_search_results": [_search_result("srvtoolu_01Paused")],
+            "content_block_order": [
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01Paused"},
+                {"type": "thinking"},
+                {"type": "text", "length": len("Adelaide links to Himeji.")},
+            ],
+        },
+    }
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Play the sister city chain game."},
+            {**_paused_turn_with_block_order(), "cache_control": {"type": "ephemeral"}},
+            continuation,
+            {"role": "user", "content": "Summarize the chain."},
+        ],
+        model="claude-sonnet-4-5",
+        llm_provider="anthropic",
+    )
+
+    assert [message["role"] for message in result] == ["user", "assistant", "user"]
+    assert result[1]["content"] == [
+        *_paused_turn_blocks_as_claude_wrote_them(
+            {"type": "text", "text": "Step 1 is Tokyo.", "cache_control": {"type": "ephemeral"}}
+        ),
+        _search_result("srvtoolu_01Paused"),
+        continuation_thinking,
+        {"type": "text", "text": "Adelaide links to Himeji."},
+    ]
 
 
 def test_anthropic_messages_pt_list_content_with_thinking_preserves_order():

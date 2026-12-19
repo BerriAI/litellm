@@ -698,7 +698,9 @@ def recorded_content_block_order(
     entries: Sequence[AnthropicContentBlockOrderEntry],
 ) -> tuple[Mapping[str, object], ...] | None:
     kinds: Final = frozenset(entry.type for entry in entries)
-    if kinds.isdisjoint(("thinking", "redacted_thinking")) or "server_tool_use" not in kinds:
+    if kinds.isdisjoint(("thinking", "redacted_thinking")) or not any(
+        kind == "server_tool_use" or kind.endswith("_tool_result") for kind in kinds
+    ):
         return None
     return tuple(entry.model_dump(exclude_none=True) for entry in entries)
 

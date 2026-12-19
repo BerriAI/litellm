@@ -4355,6 +4355,60 @@ def test_only_thinking_turns_with_server_tools_carry_a_content_block_order(conte
     assert "content_block_order" not in (message.provider_specific_fields or {})
 
 
+_PAUSED_SEARCH: Final = {"type": "server_tool_use", "id": "srvtoolu_09", "name": "web_search", "input": {"query": "9"}}
+_PAUSED_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_09",
+    "content": [{"type": "web_search_result", "url": "https://example.com/9", "title": "Step 9"}],
+}
+_PAUSED_CONTENT: Final = [
+    _thought("sig_1"),
+    _said("Step 1 first."),
+    *_searches(1),
+    _thought("sig_2"),
+    _PAUSED_SEARCH,
+]
+_CONTINUATION_CASES: Final = pytest.mark.parametrize(
+    "continuation_content",
+    [
+        pytest.param(
+            [_PAUSED_SEARCH_RESULT, _thought("sig_3"), *_searches(2), _thought("sig_4"), _said("Done.")],
+            id="continuation_searches_again",
+        ),
+        pytest.param(
+            [_PAUSED_SEARCH_RESULT, _thought("sig_3"), _said("Done.")],
+            id="continuation_only_answers",
+        ),
+    ],
+)
+
+
+def test_paused_web_search_turn_is_continued_with_its_blocks_where_claude_wrote_them():
+    paused: Final = _parsed_assistant_message(_PAUSED_CONTENT, "pause_turn")
+
+    replayed: Final = _replayed({"role": "user", "content": "Chain the lookups."}, paused.model_dump())
+
+    assert replayed[-1]["content"] == _PAUSED_CONTENT
+
+
+@_CONTINUATION_CASES
+def test_follow_up_after_a_continued_paused_turn_replays_both_parts_as_claude_returned_them(
+    continuation_content: list[dict[str, object]],
+):
+    paused: Final = _parsed_assistant_message(_PAUSED_CONTENT, "pause_turn")
+    continuation: Final = _parsed_assistant_message(continuation_content, "end_turn")
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Chain the lookups."},
+        paused.model_dump(),
+        continuation.model_dump(),
+        {"role": "user", "content": "Summarize it in one sentence."},
+    )
+
+    assert [message["role"] for message in replayed] == ["user", "assistant", "user"]
+    assert replayed[1]["content"] == [*_PAUSED_CONTENT, *continuation_content]
+
+
 _SEARCH_THAT_FOUND_NOTHING: Final = _tool_search_turn(
     [], {"type": "text", "text": "I have no tool that books flights."}
 )
