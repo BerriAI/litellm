@@ -1,8 +1,9 @@
 import json
 import re
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
@@ -21,6 +22,7 @@ from typing import (
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
+from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData
 from starlette.requests import ClientDisconnect, HTTPConnection
@@ -47,6 +49,8 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
+_STARLETTE_FORM_MEDIA_TYPES: Final = frozenset(media_type.encode() for media_type in _FORM_CONTENT_TYPES)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 # Binary bodies (e.g. OTLP trace exports on POST /v1/traces) are not JSON: arbitrary bytes used to
 # hit the JSON surrogate-repair path and fail auth with a 400. JSON under these types still parses.
 _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobuf", "application/protobuf"})
@@ -57,6 +61,10 @@ _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequ
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
+    {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
+)
+_FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
 _URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
 
 
@@ -239,9 +247,69 @@ RequestBodyKind: TypeAlias = Literal["binary", "form", "json"]
 def request_body_kind(content_type: str) -> RequestBodyKind:
     """How the proxy parses a request body with this ``Content-Type``: binary bodies as bytes, forms with
     ``request.form()``, and anything else, a missing type included, as JSON."""
-    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES:
+    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES or _is_unparsed_form_label(content_type):
         return "binary"
     return "form" if is_form_content_type(content_type) else "json"
+
+
+def form_labelled_body_error(request: Request, error: Exception) -> Exception:
+    """The error for a JSON route whose own body read failed. Key auth parses a form-labelled body with
+    ``request.form()``, which drains the stream, so that failure is the caller's label and gets a 415."""
+    if not is_form_content_type(_request_content_type(request)):
+        return error
+    return _json_required_error()
+
+
+def json_route_form_error(request: Request) -> ProxyException | None:
+    if request_body_kind(_request_content_type(request)) != "form":
+        return None
+    return _json_required_error()
+
+
+def _json_required_error() -> ProxyException:
+    return ProxyException(
+        message="Send the request body as JSON with the header 'Content-Type: application/json'",
+        type="invalid_request_error",
+        param="content-type",
+        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+    )
+
+
+async def parse_json_route_body(request: Request) -> Any:  # noqa: ANN401  # any JSON value
+    """The parsed body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.json()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
+async def read_json_route_object(request: Request) -> Mapping[str, object]:
+    """Reject form labels and reuse the JSON object parsed during authorization."""
+    if (error := json_route_form_error(request)) is not None:
+        raise error
+    return _JSON_OBJECT.validate_python(await read_request_body(request))
+
+
+async def read_json_route_body(request: Request) -> bytes:
+    """The raw body of a route that only takes JSON, answering a form-labelled body auth already parsed with a 415."""
+    try:
+        return await request.body()
+    except RuntimeError as error:
+        raise form_labelled_body_error(request, error) from None
+
+
+def parses_request_body_like_route() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("parse_request_body_like_route", True) is not False
+
+
+def _is_unparsed_form_label(content_type: str) -> bool:
+    return (
+        is_form_content_type(content_type)
+        and parse_options_header(content_type)[0] not in _STARLETTE_FORM_MEDIA_TYPES
+        and parses_request_body_like_route()
+    )
 
 
 def is_json_content_type(content_type: str) -> bool:
@@ -352,12 +420,113 @@ def _decode_json_object(body: bytes) -> Mapping[str, object]:
         return decoded
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedJsonObject:
+    value: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _NotJsonObject:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _UnencodableJsonObject:
+    pass
+
+
+def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject:
+    """Read the bytes the way Starlette's ``request.json()`` does."""
+    try:
+        parsed: Final = _JSON_OBJECT.validate_python(json.loads(body))
+    except (ValueError, RecursionError):
+        return _NotJsonObject()
+    try:
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return _UnencodableJsonObject()
+    return _ParsedJsonObject(parsed)
+
+
+_WITHOUT_JSON_WHITESPACE: Final = str.maketrans("", "", " \t\r\n")
+
+
+def _json_wire_layout(body: bytes) -> tuple[int, str]:
+    if body.startswith(b"\x00\x00\xfe\xff"):
+        return 4, "utf-32-be"
+    if body.startswith(b"\xff\xfe\x00\x00"):
+        return 4, "utf-32-le"
+    if body.startswith(b"\xfe\xff"):
+        return 2, "utf-16-be"
+    if body.startswith(b"\xff\xfe"):
+        return 2, "utf-16-le"
+    if body.startswith(b"\xef\xbb\xbf"):
+        return 3, "utf-8"
+    return 0, json.detect_encoding(body[:4])
+
+
+def _non_whitespace_chars(body: bytes) -> Iterator[str]:
+    bom_len, encoding = _json_wire_layout(body)
+    chunk_size: Final = 4096
+    for offset in range(bom_len, len(body), chunk_size):
+        text = body[offset : offset + chunk_size].decode(encoding, errors="replace")
+        yield from text.translate(_WITHOUT_JSON_WHITESPACE)
+
+
+def _starts_like_json_object(body: bytes) -> bool:
+    """True iff ``json.loads`` could accept the body as an object: whitespace, ``{``, whitespace, then ``"`` or ``}``."""
+    return "".join(islice(_non_whitespace_chars(body), 2)) in ('{"', "{}")
+
+
+def _over_repair_limit(body: bytes) -> bool:
+    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
+    return repair_limit_bytes > 0 and len(body) > repair_limit_bytes
+
+
+def _invalid_json_payload(error: ValueError) -> ProxyException:
+    verbose_proxy_logger.error("Invalid JSON payload received: %s", error)
+    return ProxyException(
+        message=f"Invalid JSON payload: {error}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _parsed_or_refused(body: bytes, error: ValueError) -> Mapping[str, object]:
+    if _over_repair_limit(body):
+        if _starts_like_json_object(body):
+            raise _invalid_json_payload(error)
+        return {}
+    reading: Final = _read_json_bytes(body)
+    match reading:
+        case _ParsedJsonObject(value=value):
+            return value
+        case _NotJsonObject():
+            return {}
+        case _UnencodableJsonObject():
+            raise _invalid_json_payload(error)
+        case _:
+            assert_never(reading)
+
+
+def _is_utf8(body: bytes) -> bool:
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_decode_json_object(body))
-    except (meteorjson.JSONDecodeError, ValidationError):
+    except ValidationError:
         pass
+    except meteorjson.JSONDecodeError as e:
+        if parses_request_body_like_route():
+            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
     return {}
 
 
@@ -442,6 +611,30 @@ def parse_form_metadata(raw_metadata: str) -> object:
     return parsed
 
 
+def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
+    try:
+        return _FORM_FALLBACK_LIST.validate_json(raw_fallbacks)
+    except ValidationError:
+        return raw_fallbacks
+
+
+def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: parse_form_fallbacks(value) if field in _FORM_FALLBACK_FIELDS and isinstance(value, str) else value
+        for field, value in form.items()
+    }
+
+
+def _parse_form_field(field: str, value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if field == "metadata":
+        return parse_form_metadata(value)
+    if field in _FORM_FALLBACK_FIELDS:
+        return parse_form_fallbacks(value)
+    return value
+
+
 def _reraise_request_size_error(error: Exception) -> None:
     if isinstance(error, HTTPException) and error.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
         raise error
@@ -483,6 +676,21 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     return form_data
 
 
+def _check_json_repair_size(body: bytes, e: Exception) -> None:
+    # The surrogate-repair fallback below runs two full-body re.sub
+    # passes, which block the event loop on multi-MB malformed bodies.
+    # Above the configured size, skip the repair and raise the 400 now.
+    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
+    if repair_limit_bytes > 0 and len(body) > repair_limit_bytes:
+        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
+        raise ProxyException(
+            message=f"Invalid JSON payload: {e}",
+            type="invalid_request_error",
+            param="request_body",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
@@ -512,12 +720,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
             form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
-            raw_metadata: Final = form_body.get("metadata")
-            parsed_body = (
-                {**form_body, "metadata": parse_form_metadata(raw_metadata)}
-                if isinstance(raw_metadata, str)
-                else form_body
-            )
+            parsed_body = {field: _parse_form_field(field, value) for field, value in form_body.items()}
         else:
             # Read the request body
             body: Final = await _receive_body(request)
@@ -529,18 +732,11 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                 try:
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
-                    # The surrogate-repair fallback below runs two full-body re.sub
-                    # passes, which block the event loop on multi-MB malformed bodies.
-                    # Above the configured size, skip the repair and raise the 400 now.
-                    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
-                    if repair_limit_bytes > 0 and len(body) > repair_limit_bytes:
-                        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
-                        raise ProxyException(
-                            message=f"Invalid JSON payload: {e}",
-                            type="invalid_request_error",
-                            param="request_body",
-                            code=status.HTTP_400_BAD_REQUEST,
-                        )
+                    _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                    if not _is_utf8(body) and parses_request_body_like_route():
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                        safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
+                        return non_utf8_body
 
                     # First try the standard json module which is more forgiving
                     # First decode bytes to string if needed
@@ -636,7 +832,7 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
 async def read_raw_json_body(request: Request | None) -> bytes | None:
     if request is None or _safe_get_request_parsed_body(request=request) is None:
         return None
-    if is_form_content_type(_request_content_type(request)):
+    if request_body_kind(_request_content_type(request)) == "form":
         return None
     try:
         return await request.body()

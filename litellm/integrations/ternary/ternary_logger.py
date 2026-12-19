@@ -29,7 +29,7 @@ class _JobScheduler(Protocol):
         self,
         func: Callable[[], Awaitable[None]],
         /,
-        **trigger: str | int,  # kwargs-ok: APScheduler add_job trigger options
+        **trigger: str | int | None,  # kwargs-ok: APScheduler add_job trigger options
     ) -> object: ...
 
 
