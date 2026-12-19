@@ -209,6 +209,21 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
   });
 
+  it("proposes a new agent for the chosen team", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Propose a change" }));
+    fireEvent.change(await screen.findByLabelText("Agent name"), { target: { value: "Billing" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gpt-5" } });
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Team" }), "t");
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { agent_name: "Billing", litellm_params: { model: "gpt-5" } };
+    const sent = { resource_type: "agent", team_id: "t", change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
   it("sends only the member's change and guards the submission while the response is pending", async () => {
     const user = userEvent.setup();
     asMember();
