@@ -52,6 +52,37 @@ function getInitialAvatar(name: string) {
   return { initial, backgroundClass: INITIAL_COLORS[colorIndex] };
 }
 
+const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => {
+  const avatar = getInitialAvatar(server.title || server.name);
+  return (
+    <>
+      {server.icon_url ? (
+        <img
+          src={resolveLogoSrc(server.icon_url)}
+          alt={server.title}
+          className="mr-3 size-5 shrink-0 object-contain"
+          onError={(e) => {
+            const target = e.currentTarget;
+            target.style.display = "none";
+            const next = target.nextElementSibling as HTMLElement;
+            if (next) next.style.display = "flex";
+          }}
+        />
+      ) : null}
+      <div
+        className={cn(
+          "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
+          avatar.backgroundClass,
+          server.icon_url ? "hidden" : "flex",
+        )}
+      >
+        {avatar.initial}
+      </div>
+      <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+    </>
+  );
+};
+
 const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   isVisible,
   onClose,
@@ -204,7 +235,6 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 </div>
                 <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
-                    const avatar = getInitialAvatar(server.title || server.name);
                     return (
                       <button
                         type="button"
@@ -213,29 +243,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                         onClick={() => onSelectServer(server)}
                         className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
                       >
-                        {server.icon_url ? (
-                          <img
-                            src={resolveLogoSrc(server.icon_url)}
-                            alt={server.title}
-                            className="mr-3 size-5 shrink-0 object-contain"
-                            onError={(e) => {
-                              const target = e.currentTarget;
-                              target.style.display = "none";
-                              const next = target.nextElementSibling as HTMLElement;
-                              if (next) next.style.display = "flex";
-                            }}
-                          />
-                        ) : null}
-                        <div
-                          className={cn(
-                            "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
-                            avatar.backgroundClass,
-                            server.icon_url ? "hidden" : "flex",
-                          )}
-                        >
-                          {avatar.initial}
-                        </div>
-                        <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+                        <ServerLabel server={server} />
                         {server.self_hosted ? (
                           <span className="ml-2 shrink-0 text-xs text-muted-foreground">
                             {t("mcpServers.discovery.needsEndpoint")}
