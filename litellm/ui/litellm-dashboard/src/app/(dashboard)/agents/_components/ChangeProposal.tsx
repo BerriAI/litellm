@@ -127,6 +127,16 @@ function Reconcile({
   );
 }
 
+function nextStep(action: ReturnType<typeof useChangeAction>, onReload: () => void) {
+  if (action.error?.uncertain) return { label: "retry", run: action.clearError } as const;
+  if (!action.error?.outdated) return undefined;
+  const run = () => {
+    action.clearError();
+    onReload();
+  };
+  return { label: "reload", run } as const;
+}
+
 function Editor(props: EditorProps) {
   const { agent, earlier, team, listFailed, onBusy, onSuccess, onReload } = props;
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
@@ -186,14 +196,12 @@ function Editor(props: EditorProps) {
           </Button>
         </div>
       ) : (
+        agent &&
         moved && (
           <Reconcile
             agent={agent}
             accepted={accepted === agent.version}
-            onAccept={(checked) => {
-              action.acknowledgeConflict();
-              setAccepted(checked ? agent.version : undefined);
-            }}
+            onAccept={(checked) => setAccepted(checked ? agent.version : undefined)}
           />
         )
       )}
@@ -223,7 +231,7 @@ function Editor(props: EditorProps) {
           {result.invalid === "empty" ? t("emptyChange") : t("invalid", { field: t(`fields.${result.invalid}`) })}
         </p>
       )}
-      {action.error && <ChangeError error={action.error} onReload={action.error.conflict ? onReload : undefined} />}
+      {action.error && <ChangeError error={action.error} next={nextStep(action, onReload)} />}
       <Button type="submit" disabled={!canSend || action.blocked || !("body" in result)}>
         {t("submit")}
       </Button>

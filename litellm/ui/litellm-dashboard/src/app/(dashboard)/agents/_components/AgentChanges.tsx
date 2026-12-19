@@ -7,6 +7,7 @@ import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings"
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { displayTimestamp } from "@/i18n/displayDate";
 import { toast } from "@/lib/toast";
 import { isProxyAdminRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
@@ -21,13 +22,13 @@ const params = {
   changeStatus: parseAsStringLiteral(states),
 };
 
-type Props = { userId: string; admin: boolean; onDeployed: () => void };
+type Props = { userId: string; admin: boolean; onRefresh: () => void };
 
-export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) {
+export default function AgentChanges({ onRefresh }: Pick<Props, "onRefresh">) {
   const { userId, userRole, isViewOnly } = useAuthorized();
   const settings = useUISettings({ selectedDataplane: true, staleTime: 0 });
   if (!settings.data?.enable_change_requests || isViewOnly || !userId) return null;
-  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onDeployed={onDeployed} />;
+  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onRefresh={onRefresh} />;
 }
 
 function Changes(props: Props) {
@@ -48,6 +49,7 @@ function Changes(props: Props) {
   };
   const [heading, hint] = headings[changes ?? "queue"];
   const refresh = () => {
+    props.onRefresh();
     void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
   };
@@ -68,7 +70,6 @@ function Changes(props: Props) {
   }
   function complete(row: ChangeDetail) {
     toast.success(t(`state.${row.status}`));
-    if (row.version != null) props.onDeployed();
     refresh();
     setEarlier(undefined);
     void update({
@@ -93,7 +94,7 @@ function Changes(props: Props) {
           {t("history")}
         </Button>
       )}
-      <Dialog open={open} onOpenChange={close}>
+      <Dialog open={open} onOpenChange={close} disablePointerDismissal={changes === "propose"}>
         <DialogContent
           className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6"
           finalFocus={trigger}
@@ -133,7 +134,6 @@ function Changes(props: Props) {
                             <ChangeReview
                               key={changeId}
                               id={changeId}
-                              userId={props.userId}
                               admin={props.admin}
                               historyHead={history ? head : undefined}
                               historyAgent={history ? historyAgent : null}
@@ -200,14 +200,15 @@ function ChangeList({
           onClick={() => onSelect(row.id)}
         >
           <span className="font-medium">
-            {row.version == null ? t(`state.${row.status}`) : t("version", { version: row.version })} · {row.kind}
+            {row.version == null ? t(`state.${row.status}`) : t("version", { version: row.version })} ·{" "}
+            {t(`kind.${row.kind}`)}
           </span>
           <span>
             {row.resource_id}
             {row.team_id && ` · ${row.team_id}`}
           </span>
           <span className="text-xs text-muted-foreground">
-            {t("author", { author: row.created_by, time: new Date(row.created_at).toLocaleString() })}
+            {t("author", { author: row.created_by, time: displayTimestamp(new Date(row.created_at)) })}
           </span>
         </button>
       ))}

@@ -56,7 +56,7 @@ function parse<T>(input: string, schema: z.ZodType<T>) {
 
 function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested: unknown): Section {
   const card = record(suggested);
-  const skillsChanged = draft.skills !== original.skills || "skills" in card;
+  const skillsChanged = draft.skills.trim() !== "" && (draft.skills !== original.skills || "skills" in card);
   const skills = skillsChanged ? parse(draft.skills, z.array(object)) : undefined;
   if (skillsChanged && !skills) return { invalid: "skills" };
   const descriptionChanged = draft.description !== original.description || "description" in card;
@@ -65,7 +65,6 @@ function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested
   if (creating && !draft.url.trim()) return { invalid: "url" };
   const agent_card_params = {
     ...(creating && {
-      name: draft.name,
       version: "1.0.0",
       description: draft.description,
       capabilities: {},
@@ -73,6 +72,7 @@ function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested
       defaultOutputModes: ["text"],
       skills: [],
       ...card,
+      name: draft.name,
     }),
     ...(descriptionChanged && { description: draft.description }),
     ...(draft.url && { url: draft.url }),

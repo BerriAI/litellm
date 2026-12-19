@@ -16,29 +16,10 @@ type Props = {
 
 export function ChangeFilters({ history, historyAgent, admin, status, onChange, onRefresh }: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const agents = useManagedAgents();
-  function openHistory(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const value = new FormData(e.currentTarget).get("agent");
-    if (typeof value === "string" && value.trim()) onChange({ historyAgent: value.trim() });
-  }
   return (
     <div className="flex flex-wrap items-end justify-between gap-2">
       {history ? (
-        <form className="grid min-w-0 flex-1 gap-1" onSubmit={openHistory}>
-          <label htmlFor="history-agent">{t("agentId")}</label>
-          <div className="flex gap-2">
-            <Input name="agent" id="history-agent" required list="history-agents" defaultValue={historyAgent ?? ""} />
-            <datalist id="history-agents">
-              {agents.data?.map((a) => (
-                <option key={a.agent_id} value={a.agent_id}>
-                  {a.agent_name}
-                </option>
-              ))}
-            </datalist>
-            <Button type="submit">{t("view")}</Button>
-          </div>
-        </form>
+        <HistoryAgent selected={historyAgent} onSelect={(agent) => onChange({ historyAgent: agent })} />
       ) : (
         <label className="grid gap-1">
           {t("status")}
@@ -60,5 +41,31 @@ export function ChangeFilters({ history, historyAgent, admin, status, onChange, 
         {t("reload")}
       </Button>
     </div>
+  );
+}
+
+function HistoryAgent({ selected, onSelect }: { selected: string | null; onSelect: (agent: string) => void }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const agents = useManagedAgents();
+  function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const value = new FormData(e.currentTarget).get("agent");
+    if (typeof value === "string" && value.trim()) onSelect(value.trim());
+  }
+  return (
+    <form className="grid min-w-0 flex-1 gap-1" onSubmit={submit}>
+      <label htmlFor="history-agent">{t("agentId")}</label>
+      <div className="flex gap-2">
+        <Input name="agent" id="history-agent" required list="history-agents" defaultValue={selected ?? ""} />
+        <datalist id="history-agents">
+          {agents.data?.map((agent) => (
+            <option key={agent.agent_id} value={agent.agent_id}>
+              {agent.agent_name}
+            </option>
+          ))}
+        </datalist>
+        <Button type="submit">{t("view")}</Button>
+      </div>
+    </form>
   );
 }

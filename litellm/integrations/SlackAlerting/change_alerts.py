@@ -29,29 +29,10 @@ class ChangeAlerts:
             return
         if self._worker is None or self._worker.done():
             self._worker = Context().run(asyncio.create_task, self._drain())
-            self._worker.add_done_callback(self._stopped, context=Context())
-
-    def _stopped(self, worker: asyncio.Task[None]) -> None:
-        if self._worker is not worker:
-            return
-        self._worker = None
-        if worker.cancelled():
-            while not self._queue.empty():
-                self._queue.get_nowait()
-                self._queue.task_done()
-
-    async def join(self) -> None:
-        await self._queue.join()
 
     async def _drain(self) -> None:
         while not self._queue.empty():
-            event = self._queue.get_nowait()
-            try:
-                await asyncio.wait_for(self._deliver(event), timeout=5)
-            except Exception as exc:  # noqa: BLE001  # never block later alerts on a receiver
-                verbose_proxy_logger.warning("Agent change delivery failed: %s", type(exc).__name__)
-            finally:
-                self._queue.task_done()
+            await self._deliver(self._queue.get_nowait())
 
     async def _deliver(self, event: AgentChangeEvent) -> None:
         sender: Final = self._sender
@@ -62,10 +43,12 @@ class ChangeAlerts:
             alerting_metadata={},
             request_model=str(event.proposal_id),  # a digest merges alerts that share a model
         )
-        if "webhook" not in (sender.alerting or ()):
-            await chat
-            return
-        results: Final = await asyncio.gather(chat, sender.send_webhook_alert(event), return_exceptions=True)
-        for result in results:
+        # The receiver answers on this task, so a slow one must not hold up later alerts.
+        webhook: Final = (
+            (asyncio.wait_for(sender.send_webhook_alert(event), timeout=5),)
+            if "webhook" in (sender.alerting or ())
+            else ()
+        )
+        for result in await asyncio.gather(chat, *webhook, return_exceptions=True):
             if isinstance(result, BaseException):
                 verbose_proxy_logger.warning("Agent change delivery failed: %s", type(result).__name__)

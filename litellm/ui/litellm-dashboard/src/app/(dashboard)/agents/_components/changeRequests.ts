@@ -92,12 +92,15 @@ const detailFields = {
 const failure = z.object({ detail: z.object(detailFields) });
 
 export function changeFailure(error: unknown) {
-  const status = error instanceof ApiError ? error.status : undefined;
-  const parsed = failure.safeParse(error instanceof ApiError ? error.body : null);
+  const known = error instanceof ApiError ? error : undefined;
+  const detail = failure.safeParse(known?.body).data?.detail;
+  const unanswered = !known || known.status >= 500;
   return {
-    detail: parsed.data?.detail,
-    conflict: status === 409,
-    uncertain: !status || status >= 500,
+    detail,
+    // Nobody can tell whether the change was saved.
+    uncertain: unanswered && (!detail || detail.code === "store_unavailable"),
+    // What is on screen is no longer the latest.
+    outdated: detail?.code === "stale_version" || detail?.code === "already_decided",
   };
 }
 
@@ -113,8 +116,9 @@ export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
     };
   }, []);
 
+  const blocked = busy || Boolean(error?.outdated || error?.uncertain);
   const send = async (action: Action) => {
-    if (locked.current || error?.conflict || error?.uncertain) return;
+    if (locked.current || blocked) return;
     const sameSession = captureProxySession();
     locked.current = true;
     setBusy(true);
@@ -130,13 +134,5 @@ export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
       if (active.current) setBusy(false);
     }
   };
-  return {
-    send,
-    busy,
-    error,
-    blocked: busy || error?.conflict || error?.uncertain,
-    acknowledgeConflict: () => {
-      if (error?.conflict) setError(undefined);
-    },
-  };
+  return { send, busy, error, blocked, clearError: () => setError(undefined) };
 }

@@ -1,8 +1,19 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { displayTimestamp } from "@/i18n/displayDate";
 import { ChangeError, ChangeValue } from "./ChangeFeedback";
 import { type Action, type ChangeDetail, useChangeAction, useChangeDetail } from "./changeRequests";
 
@@ -68,7 +79,6 @@ function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
 
 type ReviewProps = {
   id: string;
-  userId: string;
   admin: boolean;
   historyHead?: number | null;
   historyAgent: string | null;
@@ -105,7 +115,7 @@ function ReviewSummary({ row }: { row: ChangeDetail }) {
       <h3 className="font-semibold">
         {String(row.config?.agent_name ?? row.resource_id)} · {t(`state.${row.status}`)}
       </h3>
-      <p>{t("author", { author: row.created_by, time: new Date(row.created_at).toLocaleString() })}</p>
+      <p>{t("author", { author: row.created_by, time: displayTimestamp(new Date(row.created_at)) })}</p>
       <p>
         {t("agent")}: {row.resource_id}
       </p>
@@ -154,37 +164,45 @@ function Decision({ row, blocked, send, canDeploy }: Controls & { canDeploy: boo
 
 function Restore({ row, blocked, send, expected }: Controls & { expected: number }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [confirm, setConfirm] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const source = row.version;
   if (source == null || source >= expected || !row.config) return null;
-  const request = { type: "restore", agentId: row.resource_id, source, expected } as const;
+  function restore(agentId: string, version: number) {
+    setConfirming(false);
+    const request = { type: "restore", agentId, source: version, expected } as const;
+    void send(request);
+  }
   return (
-    <div className="grid gap-2">
-      <p>{t("restoreHint", { source, expected })}</p>
-      <Button disabled={blocked} onClick={() => (confirm ? void send(request) : setConfirm(true))}>
-        {confirm ? t("confirmRestore") : t("restore")}
-      </Button>
-    </div>
+    <AlertDialog open={confirming} onOpenChange={setConfirming}>
+      <AlertDialogTrigger render={<Button disabled={blocked} />}>{t("restore")}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("restore")}</AlertDialogTitle>
+          <AlertDialogDescription>{t("restoreHint", { source, expected })}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+          <Button onClick={() => restore(row.resource_id, source)}>{t("confirmRestore")}</Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
-function reviewState(row: ChangeDetail, userId: string, admin: boolean) {
-  const owner = row.created_by === userId;
-  const pending = row.status === "proposed";
-  const stale = pending && row.made_from !== row.current_version;
-  const reviewer = admin && !owner && pending;
-  const canDecide = reviewer && row.actions.includes("reject");
-  const canDeploy = canDecide && !stale && row.actions.includes("deploy");
-  const canWithdraw = owner && pending && row.actions.includes("withdraw");
-  const revisable = row.status === "rejected" || stale;
-  const canRevise = owner && revisable && row.suggested_change;
-  const selfReview = admin && pending && owner;
-  return { stale, selfReview, canDecide, canDeploy, canWithdraw, canRevise };
+// The proxy decides what this person may do. Only a deleted agent leaves nothing to revise.
+function reviewState(row: ChangeDetail) {
+  const deleted = row.made_from !== null && row.current_version === null;
+  return {
+    stale: row.status === "proposed" && row.made_from !== row.current_version,
+    canDecide: row.actions.includes("reject"),
+    canDeploy: row.actions.includes("deploy"),
+    canWithdraw: row.actions.includes("withdraw"),
+    canRevise: row.suggested_change !== null && !deleted,
+  };
 }
 
 function ReviewBody({
   row,
-  userId,
   admin,
   historyHead,
   onSuccess,
@@ -195,7 +213,7 @@ function ReviewBody({
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
-  const { stale, selfReview, canDecide, canDeploy, canWithdraw, canRevise } = reviewState(row, userId, admin);
+  const { stale, canDecide, canDeploy, canWithdraw, canRevise } = reviewState(row);
   const send = async (request: Action) => {
     onBusy(true);
     try {
@@ -204,14 +222,14 @@ function ReviewBody({
       onBusy(false);
     }
   };
-  const controls = { row, blocked: Boolean(action.blocked), send };
+  const controls = { row, blocked: action.blocked, send };
   return (
     <div className="grid min-w-0 gap-4 break-words">
       <ReviewSummary row={row} />
       {stale && (
         <p role="alert">{row.current_version == null ? t("missing") : t("stale", { version: row.current_version })}</p>
       )}
-      {selfReview && <p>{t("selfReview")}</p>}
+      {admin && canWithdraw && <p>{t("selfReview")}</p>}
       {diff.success ? <ReviewDiff diff={diff.data} /> : canDecide && <p role="alert">{t("noDiff")}</p>}
       {row.config && (
         <details open={historyHead !== undefined || !diff.success}>
@@ -219,7 +237,7 @@ function ReviewBody({
           <ChangeValue value={row.config} />
         </details>
       )}
-      {action.error && <ChangeError error={action.error} onReload={action.blocked ? onRefresh : undefined} />}
+      {action.error && <ChangeError error={action.error} next={{ label: "reload", run: onRefresh }} />}
       {canDecide && <Decision {...controls} canDeploy={canDeploy && diff.success} />}
       {canWithdraw && (
         <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>

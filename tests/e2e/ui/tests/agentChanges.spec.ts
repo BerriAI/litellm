@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Browser, type Page, type TestInfo } from "@playwright/test";
 import { ADMIN_STORAGE_PATH, E2E_INTERNAL_USER_EMAIL, INTERNAL_USER_STORAGE_PATH } from "../constants";
 import { masterKey, rootPath, uniqueSuffix } from "../helpers/traffic";
 
@@ -18,40 +18,67 @@ async function assertFits(page: Page) {
   }))).toEqual({ overflow: 0, outside: 0 });
 }
 
-test("Agents hides the review workflow by default and enforces independent review when enabled", async ({
+// Both tests depend on one proxy-wide setting, so they cannot overlap.
+test.describe.configure({ mode: "serial" });
+
+const headers = { Authorization: `Bearer ${masterKey()}` };
+
+async function setReviews(request: APIRequestContext, enabled: boolean) {
+  const field = { field_name: "enable_change_requests", config_type: "general_settings" };
+  const saved = enabled
+    ? await request.post(`${rootPath()}/config/field/update`, { headers, data: { ...field, field_value: true } })
+    : await request.post(`${rootPath()}/config/field/delete`, { headers, data: field });
+  expect(saved.ok()).toBe(true);
+  // Each proxy process picks the setting up on its own, so wait until answers stop differing.
+  let agreed = 0;
+  await expect.poll(async () => {
+    const settings = await (await request.get(`${rootPath()}/get/ui_settings`, { headers })).json();
+    agreed = (settings.enable_change_requests === true) === enabled ? agreed + 1 : 0;
+    return agreed;
+  }, { intervals: [2000], timeout: 60000 }).toBeGreaterThanOrEqual(5);
+}
+
+function recordChangeCalls(page: Page) {
+  const calls: string[] = [];
+  page.on("request", (call) => {
+    const path = new URL(call.url()).pathname;
+    if (path.startsWith(proposals) || path.endsWith("/rollback")) calls.push(path);
+  });
+  return calls;
+}
+
+test("Agents shows no review workflow by default", async ({ page }, testInfo) => {
+  const changes = recordChangeCalls(page);
+  for (const [view, width, height] of [["queue", 1280, 720], ["propose", 390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.goto(`${screen}?changes=${view}`);
+    await expect(button(page, "Add New Agent")).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    for (const name of ["Propose a change", "My proposals", "Change requests", "Version history"]) {
+      await expect(button(page, name)).toHaveCount(0);
+    }
+    expect(changes).toEqual([]);
+    await page.screenshot({ path: testInfo.outputPath(`off-${view}.png`) });
+  }
+});
+
+test("Agents enforces independent review when change requests are enabled", async ({
   page,
   request,
   browser,
 }, testInfo) => {
-  const enabled = process.env.E2E_AGENT_CHANGES === "true";
-  const headers = { Authorization: `Bearer ${masterKey()}` };
-  const changes: string[] = [];
-  page.on("request", (call) => {
-    const path = new URL(call.url()).pathname;
-    if (path.startsWith(proposals) || path.endsWith("/rollback")) changes.push(path);
-  });
-  const settings = page.waitForResponse((response) => new URL(response.url()).pathname === `${rootPath()}/get/ui_settings`);
-  await page.goto(`${screen}?changes=queue`);
-  const response = await settings;
-  expect(response.status()).toBe(200);
-  expect((await response.json()).enable_change_requests === true).toEqual(enabled);
-  if (!enabled) {
-    await expect(button(page, "Add New Agent")).toBeVisible();
-    for (const name of ["Propose a change", "My proposals", "Change requests", "Version history"]) {
-      await expect(button(page, name)).toHaveCount(0);
-    }
-    expect(changes).toEqual([]);
-    await page.screenshot({ path: testInfo.outputPath("off.png") });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${screen}?changes=propose`);
-    await expect(button(page, "Add New Agent")).toBeVisible();
-    for (const name of ["Propose a change", "My proposals", "Change requests", "Version history"]) {
-      await expect(button(page, name)).toHaveCount(0);
-    }
-    expect(changes).toEqual([]);
-    await page.screenshot({ path: testInfo.outputPath("off-narrow.png") });
-    return;
+  test.slow();
+  await setReviews(request, true);
+  try {
+    await reviewAnAgent(page, request, browser, testInfo);
+  } finally {
+    await setReviews(request, false);
   }
+});
+
+async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Browser, testInfo: TestInfo) {
+  const changes = recordChangeCalls(page);
+  await page.goto(`${screen}?changes=queue`);
   await expect(page.getByRole("dialog", { name: "Change requests" })).toBeVisible();
   await expect.poll(() => changes.length).toBeGreaterThan(0);
   const users = await request.get(`${rootPath()}/user/list`, { headers, params: { user_email: E2E_INTERNAL_USER_EMAIL } });
@@ -241,4 +268,4 @@ test("Agents hides the review workflow by default and enforces independent revie
     if (id) await request.delete(`${agents}/${id}`, { headers });
     await request.post(`${rootPath()}/team/delete`, { headers, data: { team_ids: [team_id] } });
   }
-});
+}

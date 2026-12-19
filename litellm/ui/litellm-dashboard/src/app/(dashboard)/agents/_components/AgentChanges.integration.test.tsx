@@ -74,10 +74,10 @@ const row: ChangeDetail = {
 
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
-const onDeployed = vi.fn();
+const onRefresh = vi.fn();
 const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] };
 const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
-const ui = <AgentChanges onDeployed={onDeployed} />;
+const ui = <AgentChanges onRefresh={onRefresh} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
 
 function respond(value: Partial<ChangeDetail> = {}) {
@@ -117,7 +117,7 @@ afterEach(() => {
   registerBaseUrlGetter(() => "");
   vi.unstubAllGlobals();
   requested.mockReset();
-  onDeployed.mockReset();
+  onRefresh.mockReset();
   testQueryClient.clear();
 });
 
@@ -186,7 +186,7 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Deploy" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
-    expect(onDeployed).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
     respond({ current_version: 4, actions: ["reject"] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
@@ -272,6 +272,55 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
 
+  it.each([
+    [400, { code: "invalid_field", message: "Use an absolute HTTP URL.", field: "agent_card_params.url" }, "Use an"],
+    [403, { code: "agent_not_allowed", message: "Your team cannot use this agent." }, "Your team"],
+    [409, { code: "retry_transaction", message: "Try again." }, "Try again."],
+    [503, { code: "access_unavailable", message: "Could not check access." }, "Could not check access."],
+  ])("lets the member correct or resend a proposal refused with %i", async (status, refusal, shown) => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
+    requested.mockImplementationOnce(() => Response.json({ detail: refusal }, { status }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(shown);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my corrected draft" } });
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { agent_card_params: { description: "my corrected draft" } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 3, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
+  it("warns before resending a proposal nobody confirmed, and keeps the draft", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
+    requested.mockImplementationOnce(() => Response.json({}, { status: 502 }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Description")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeEnabled();
+  });
+
+  it("does not offer to revise a change to an agent that was deleted", async () => {
+    const suggested_change = { agent_card_params: { description: "after" } };
+    respond({ actions: ["withdraw"], current_version: null, suggested_change });
+    asMember();
+    renderWithProviders(ui, detail);
+    expect(await screen.findByRole("button", { name: "Withdraw proposal" })).toBeEnabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("The live agent is no longer available.");
+    expect(screen.queryByRole("button", { name: "Revise and propose again" })).not.toBeInTheDocument();
+  });
+
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
     const user = userEvent.setup();
     requested
@@ -313,15 +362,18 @@ describe("agent change requests", () => {
     }
   });
 
-  it("restores an older version only after confirmation using the actual history head", async () => {
+  it("restores only after confirmation, and a second restore builds on the first", async () => {
     const user = userEvent.setup();
     const old = { ...row, status: "deployed", version: 2, actions: [] };
-    const restored = { ...old, id: "restored", version: 4, restored_from: 2 };
+    const restored = { ...old, id: "restored", kind: "rollback", version: 4, restored_from: 2 };
+    const versions = [{ ...old, version: 3, id: "newer" }, old];
     requested.mockImplementation((method, path) => {
-      if (method === "POST") return Response.json(restored);
-      if (path.includes("?"))
-        return Response.json({ items: [{ ...old, version: 3, id: "newer" }, old], next_cursor: null });
-      return Response.json(old);
+      if (method === "POST") {
+        versions.unshift({ ...restored, version: versions[0].version + 1 });
+        return Response.json(versions[0]);
+      }
+      if (path.includes("?")) return Response.json({ items: versions, next_cursor: null });
+      return Response.json(path.endsWith("/p") ? old : restored);
     });
     renderWithProviders(ui, {
       searchParams: { changes: "history", historyAgent: "a", changeId: "p" },
@@ -329,7 +381,16 @@ describe("agent change requests", () => {
     await user.click(await screen.findByRole("button", { name: "Restore version" }));
     expect(requested.mock.calls.filter(([method]) => method === "POST")).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Confirm restore" }));
-    await waitFor(() => expect(onDeployed).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
     expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 3 });
+
+    await user.click(await screen.findByRole("button", { name: "Back to list" }));
+    expect(await screen.findByRole("button", { name: /Version 4 · Restored/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Version 2/ }));
+    await user.click(await screen.findByRole("button", { name: "Restore version" }));
+    await user.click(screen.getByRole("button", { name: "Confirm restore" }));
+    await waitFor(() =>
+      expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 4 }),
+    );
   });
 });

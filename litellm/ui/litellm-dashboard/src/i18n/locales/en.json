@@ -659,6 +659,16 @@
       "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits and runtime settings stay in place.",
       "restore": "Restore version",
       "confirmRestore": "Confirm restore",
+      "cancel": "Cancel",
+      "kind": {
+        "proposal_create": "New agent proposed",
+        "proposal_edit": "Change proposed",
+        "baseline": "Saved before history",
+        "admin_create": "Created by an admin",
+        "admin_edit": "Edited by an admin",
+        "delete": "Deleted",
+        "rollback": "Restored"
+      },
       "create": "Create a new agent",
       "fields": {
         "name": "Agent name",

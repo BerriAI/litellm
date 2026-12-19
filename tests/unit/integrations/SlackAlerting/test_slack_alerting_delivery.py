@@ -67,24 +67,24 @@ def _posted_texts(route: respx.Route) -> tuple[str, ...]:
 
 @pytest.mark.asyncio
 async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mock: respx.MockRouter) -> None:
+    first, second = UUID(int=1), UUID(int=2)
     delivered = asyncio.Event()
 
     def receive(request: httpx.Request) -> httpx.Response:
-        delivered.set()
+        if str(second) in _PAYLOAD.validate_json(request.content)["text"]:
+            delivered.set()
         return httpx.Response(200)
 
     route = respx_mock.post(_WEBHOOK).mock(side_effect=receive)
     sender = SlackAlerting(
         alerting=["slack"], alert_type_config={"agent_change_proposed": {"digest": True, "digest_interval": 0}}
     )
-    first, second = UUID(int=1), UUID(int=2)
     for proposal in (first, second, second):
         sender.change_alerts.enqueue(
             AgentChangeEvent(
                 event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
             )
         )
-    await asyncio.wait_for(sender.change_alerts.join(), 5)
     sender.flush_interval = 0
     worker = asyncio.create_task(sender.periodic_flush())
     try:
@@ -123,25 +123,23 @@ async def test_alert_burst_drops_overflow_and_keeps_working_after_failed_deliver
         )
     assert not received
     await asyncio.wait_for(drained.wait(), 10)
-    await sender.change_alerts.join()
     assert received == list(range(256))
 
 
 @pytest.mark.asyncio
-async def test_cancelled_agent_alert_drains_pending_work_and_a_new_delivery_can_start(
+async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
-    started = asyncio.Event()
-    blocked = asyncio.Event()
+    answered = asyncio.Event()
     received: list[int] = []
 
     async def receive(request: httpx.Request) -> httpx.Response:
         number = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
         received.append(number)
         if number == 1:
-            started.set()
-            await blocked.wait()
+            await asyncio.Event().wait()
+        answered.set()
         return httpx.Response(200)
 
     respx_mock.post(_WEBHOOK).mock(side_effect=receive)
@@ -156,19 +154,14 @@ async def test_cancelled_agent_alert_drains_pending_work_and_a_new_delivery_can_
 
     enqueue(1)
     enqueue(2)
-    await asyncio.wait_for(started.wait(), 5)
-    worker = sender.change_alerts._worker
-    assert worker is not None
-    worker.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await worker
-    await asyncio.wait_for(sender.change_alerts.join(), 5)
+    await asyncio.wait_for(answered.wait(), 15)
+    answered.clear()
     sender.alerting = []
     enqueue(3)
     sender.alerting = ["webhook"]
     enqueue(4)
-    await asyncio.wait_for(sender.change_alerts.join(), 5)
-    assert received == [1, 4]
+    await asyncio.wait_for(answered.wait(), 15)
+    assert received == [1, 2, 4]
 
 
 @pytest.mark.asyncio

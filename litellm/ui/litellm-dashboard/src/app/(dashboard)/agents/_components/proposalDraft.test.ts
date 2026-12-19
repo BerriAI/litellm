@@ -121,6 +121,20 @@ describe("proposal drafts", () => {
     });
   });
 
+  it("renames a revised new agent everywhere, and keeps its other suggested values", () => {
+    const card = { name: "old name", description: "find items", url: "https://catalog.example", version: "2.0.0" };
+    const suggested_change = { agent_name: "old name", agent_card_params: card };
+    const earlier = { made_from: null, suggested_change } as unknown as ChangeDetail;
+    const draft = { ...proposalDraft(undefined, earlier), name: "new name" };
+    expect(buildProposal(draft, "team", undefined, earlier)).toMatchObject({
+      body: { change: { agent_name: "new name", agent_card_params: { ...card, name: "new name" } } },
+    });
+  });
+
+  it("keeps the existing skills when the field is left blank", () => {
+    expect(buildProposal({ ...proposalDraft(agent), skills: " " }, "team", agent)).toEqual({ invalid: "empty" });
+  });
+
   it("keeps explicit clears when revising a rejected or stale edit", () => {
     const clears = { model: null, cost_per_query: null };
     const earlier = { made_from: 2, suggested_change: { litellm_params: clears } } as ChangeDetail;

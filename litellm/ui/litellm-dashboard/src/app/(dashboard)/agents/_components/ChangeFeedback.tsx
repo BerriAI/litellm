@@ -12,10 +12,10 @@ export function ChangeValue(props: { value: unknown } | { json: string }) {
 
 type ErrorProps = {
   error: ReturnType<typeof changeFailure>;
-  onReload?: () => void;
+  next?: { label: "reload" | "retry"; run: () => void };
 };
 
-export function ChangeError({ error, onReload }: ErrorProps) {
+export function ChangeError({ error, next }: ErrorProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   return (
     <>
@@ -24,9 +24,9 @@ export function ChangeError({ error, onReload }: ErrorProps) {
         {error.detail?.field && <p className="break-all">{error.detail.field}</p>}
         {error.detail?.current_version != null && <p>{t("current", { version: error.detail.current_version })}</p>}
       </div>
-      {onReload && (
-        <Button type="button" variant="outline" onClick={onReload}>
-          {t("reload")}
+      {next && (
+        <Button type="button" variant="outline" onClick={next.run}>
+          {t(next.label)}
         </Button>
       )}
     </>
