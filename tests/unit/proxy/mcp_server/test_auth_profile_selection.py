@@ -33,7 +33,7 @@ from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, StaticAuthProfile
-from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
+from litellm.types.mcp_server.auth_profile_grants import ConflictingProfileGrant, ProfileGrants, UnreadableGrants
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer
 
 _BUILD: Final = {"id": "Build", "auth_type": "basic", "auth_value": "build-credential"}
@@ -818,3 +818,14 @@ def test_selecting_a_profile_clears_default_headers_including_cookies_and_custom
     assert effective.static_headers is None
     assert effective.extra_headers is None
     assert effective.env_vars is None
+
+
+def test_conflicting_peer_team_grant_fails_closed_as_ambiguous_unless_overridden() -> None:
+    server: Final = _server()
+    conflict: Final = MappingProxyType({"tickets": ConflictingProfileGrant(("Build", "Ops"))})
+
+    assert select_auth_profile(server, (conflict,)) == AmbiguousProfile("tickets", "Build, Ops")
+    overridden: Final = select_auth_profile(server, (_grants({"tickets": "Build"}), conflict))
+    assert isinstance(overridden, StaticAuthProfile)
+    assert overridden.id == "Build"
+    assert select_auth_profile(server, (_grants({"tickets": "default"}), conflict)) is None
