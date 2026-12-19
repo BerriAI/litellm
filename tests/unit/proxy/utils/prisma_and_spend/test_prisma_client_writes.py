@@ -200,6 +200,9 @@ async def test_insert_data_team_serializes_members(prisma_client: PrismaClient) 
     [
         ({"target": ["user_id"]}, "User with id requested-user already exists"),
         ({"target": ["sso_user_id"]}, "User with this sso_user_id already exists"),
+        ({"target": ["user_email"]}, "User with this user_email already exists"),
+        ({"target": "litellm_usertable_user_email_lower_key"}, "User with this user_email already exists"),
+        ({"target": ["litellm_usertable_user_email_lower_key"]}, "User with this user_email already exists"),
         (None, "User conflicts with an existing unique value"),
         ({"target": ["unknown_field"]}, "User conflicts with an existing unique value"),
     ],
@@ -363,6 +366,27 @@ async def test_update_data_user_upsert_returns_user_envelope(
         table_name="user",
     )
     assert result == {"user_id": "u2", "data": row}
+
+
+@pytest.mark.asyncio
+async def test_update_data_user_email_unique_conflict_raises_409_without_retrying(
+    prisma_client: PrismaClient,
+) -> None:
+    """A user update that lands on an email another row already holds must fail with a
+    409 naming the email, once, the first time the database rejects it."""
+    conflict: Final = UniqueViolationError(
+        {"user_facing_error": {"meta": {"target": ["litellm_usertable_user_email_lower_key"]}}}
+    )
+    upsert: Final = AsyncMock(side_effect=conflict)
+    prisma_client.db.litellm_usertable.upsert = upsert
+    with pytest.raises(HTTPException) as error:
+        await prisma_client.update_data(
+            data={"user_id": "u2", "user_email": "taken@example.com"},
+            table_name="user",
+        )
+    assert error.value.status_code == 409
+    assert error.value.detail == {"error": "User with this user_email already exists"}
+    assert upsert.await_count == 1
 
 
 @pytest.mark.asyncio
