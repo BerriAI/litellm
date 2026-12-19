@@ -35,6 +35,7 @@ from litellm.constants import (
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, redirect_keeps_origin
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -82,6 +83,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_www_authenticate,
     get_route_relative_request_path,
     redact_mcp_resource_url,
+    should_follow_mcp_oauth_redirects,
     well_known_root_suffix,
 )
 from litellm.proxy.mcp_server.scope_challenge import (
@@ -1180,6 +1182,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
+    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1233,6 +1236,13 @@ if MCP_AVAILABLE:
         async with subscriptions.initializing(ctx) as start:
             if start:
                 async with _subscription_authorization(ctx) as authorization:
+                    # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
+                    if (
+                        artifact_database_connected()
+                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and not await subscriptions.has_targets(authorization)
+                    ):
+                        return
                     await subscriptions.legacy_session(ctx, authorization)
 
     async def subscribe_resource(ctx: ServerRequestContext, params: SubscribeRequestParams) -> EmptyResult:
@@ -2289,6 +2299,17 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
+    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+
+    async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
+        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
+            raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+
+    def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
+        if response.is_redirect:
+            return response.status_code, None
+        return response.status_code, response.headers.get("www-authenticate")
+
     async def _probe_upstream_auth(
         url: str,
         auth_header: str,
@@ -2305,9 +2326,14 @@ if MCP_AVAILABLE:
         ``httpx.HTTPStatusError`` separately so the 401/403 we want to surface
         is not swallowed by the broad fail-open ``except Exception`` below.
         """
+        # With URL checks on, redirects are followed only while they stay on the server's origin;
+        # a refused hop falls through to the fail-open path below.
+        origin_guard: Final = (
+            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+        )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
-            params={"timeout": timeout},
+            params={"timeout": timeout, **origin_guard},
         )
         probe_payload: Final = {
             "jsonrpc": "2.0",
@@ -2326,6 +2352,7 @@ if MCP_AVAILABLE:
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
         }
+        start_token: Final = _probe_start_url.set(url)
         try:
             resp: Final = await client.post(
                 url=url,
@@ -2333,15 +2360,17 @@ if MCP_AVAILABLE:
                 json=probe_payload,
                 timeout=timeout,
             )
-            return resp.status_code, resp.headers.get("www-authenticate")
+            return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
             # upstream lands here. Return its status so the caller can map it
             # to the appropriate response.
-            return exc.response.status_code, exc.response.headers.get("www-authenticate")
+            return _probe_result(exc.response)
         except Exception as exc:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
+        finally:
+            _probe_start_url.reset(start_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,
@@ -3561,3 +3590,17 @@ if MCP_AVAILABLE:
 
 else:
     app = FastAPI()
+
+
+def active_gateway_base_url() -> str:
+    """The gateway's public base URL as the MCP request being served reached it, for links handed back to clients."""
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
+    from litellm.proxy.middleware.per_request_root_path_middleware import get_request_root_path
+    from litellm.proxy.utils import get_proxy_base_url
+
+    request: Final[object] = getattr(get_active_mcp_request_ctx(), "request", None)
+    if isinstance(request, Request):
+        return get_request_base_url(request)
+    return get_proxy_base_url() or get_request_root_path()

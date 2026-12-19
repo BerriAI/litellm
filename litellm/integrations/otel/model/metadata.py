@@ -448,12 +448,9 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
         if (metadata := as_str_mapping(params.get(key))) is not None
     )
     from_body: Final = tuple(session for body in bodies if (session := as_str(body.get("session_id"))))
-    minted: Final = frozenset(
-        session
-        for body in bodies
-        if body.get(SESSION_ID_GENERATED_METADATA_KEY) and (session := as_str(body.get("session_id")))
-    )
-    if minted:
+    marked: Final = tuple(body for body in bodies if body.get(SESSION_ID_GENERATED_METADATA_KEY))
+    minted: Final = frozenset(session for body in marked if (session := as_str(body.get("session_id"))))
+    if marked:
         return next((session for session in (trace.session_id, *from_body) if session and session not in minted), None)
     explicit: Final = as_str(params.get("litellm_session_id"))
     echoes_trace_id: Final = explicit is not None and any(as_str(body.get("trace_id")) == explicit for body in bodies)

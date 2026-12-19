@@ -62,7 +62,6 @@ _ACCOUNTING_FIELDS: Final = frozenset(
         "app_group_id",
         "agent_id",
         "request_tags",
-        "ai_tool",
         "status",
         "request_duration_ms",
         "mcp_namespaced_tool_name",

@@ -41,6 +41,7 @@ from litellm.repositories.database import Database
 from litellm.router import Router
 from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.router import RouterModelGroupAliasItem
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
@@ -2090,6 +2091,49 @@ def test_health_readiness_allows_explicit_legacy_public_details(monkeypatch):
     assert "litellm_version" in response_data
     assert "success_callbacks" in response_data
     assert "cache" in response_data
+
+
+@pytest.mark.parametrize(
+    ("path", "env_secret", "expected_warning", "expected_reads"),
+    [
+        ("/health/readiness", "", True, []),
+        ("/health/readiness", "env-value", False, []),
+        ("/health/readiness/details", "", False, ["MICROSOFT_CLIENT_SECRET"]),
+    ],
+)
+def test_only_authenticated_readiness_checks_the_managed_microsoft_secret(
+    monkeypatch: pytest.MonkeyPatch, path: str, env_secret: str, expected_warning: bool, expected_reads: list[str]
+) -> None:
+    reads: Final[list[str]] = []  # mutable-ok: captures the fake manager's reads during the request
+
+    def read_vault_secret(secret_name: str) -> str:
+        reads.append(secret_name)
+        return "vault-value"
+
+    monkeypatch.setattr(litellm, "secret_manager_client", SimpleNamespace(sync_read_secret=read_vault_secret))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
+    monkeypatch.setattr(
+        litellm, "_key_management_settings", KeyManagementSettings(hosted_keys=["MICROSOFT_CLIENT_SECRET"])
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings",
+        {"allow_public_health_readiness_details": True, "disable_password_login_when_sso_enabled": True},
+    )
+    app: Final = FastAPI()
+    app.include_router(_health_endpoints_module.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    app.dependency_overrides[get_database] = lambda: None
+    env: Final = {
+        "MICROSOFT_CLIENT_ID": "client",
+        "MICROSOFT_TENANT": "tenant",
+        "MICROSOFT_CLIENT_SECRET": env_secret,
+    }
+    with patch.dict("os.environ", env, clear=True), TestClient(app) as client:
+        response: Final = client.get(path)
+
+    assert response.status_code == 200, response.text
+    assert reads == expected_reads
+    assert response.json()["show_env_credential_login_warning"] is expected_warning
 
 
 def test_get_callback_identifier_string_and_object_with_callback_name():

@@ -11,9 +11,6 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.bedrock.image_generation.amazon_nova_canvas_transformation import (
-    AmazonNovaCanvasConfig,
-)
 from litellm.llms.bedrock.image_generation.amazon_stability1_transformation import (
     AmazonStabilityConfig,
 )
@@ -54,10 +51,7 @@ class BedrockImagePreparedRequest(LiteLLMBaseModel):
 
 
 BedrockImageConfigClass = (
-    type[AmazonTitanImageGenerationConfig]
-    | type[AmazonNovaCanvasConfig]
-    | type[AmazonStability3Config]
-    | type[AmazonStabilityConfig]
+    type[AmazonTitanImageGenerationConfig] | type[AmazonStability3Config] | type[AmazonStabilityConfig]
 )
 
 
@@ -70,8 +64,6 @@ class BedrockImageGeneration(BaseAWSLLM):
     def get_config_class(cls, model: str | None) -> BedrockImageConfigClass:
         if AmazonTitanImageGenerationConfig.is_titan_model(model):
             return AmazonTitanImageGenerationConfig
-        elif AmazonNovaCanvasConfig.is_nova_model(model):
-            return AmazonNovaCanvasConfig
         elif AmazonStability3Config.is_stability_3_model(model):
             return AmazonStability3Config
         else:

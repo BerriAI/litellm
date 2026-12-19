@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -37,6 +37,7 @@ REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 CACHE_DIR_NAME: Final = "litellm-lint-cache"
 CACHE_KEEP_ENTRIES: Final = 8
 GH_TIMEOUT_SECONDS: Final = 10
+BASE_FALLBACK_DEPTH: Final = 10
 
 _ORIGIN_SLUG: Final = re.compile(r"(?:git@github\.com:|https://github\.com/)([^/]+/[^/]+?)(?:\.git)?/?")
 
@@ -281,17 +282,76 @@ def base_counts_cached(
     CI already published for the merge-base are fetched before the expensive
     local base scan; a fetch miss of any kind computes locally."""
     directory: Final = default_cache_dir() if cache_dir is None else cache_dir
-    cached: Final = load_cached_counts(directory / checker.cache_file_name(base_point))
-    if cached is not None:
-        return cached
-    fetched: Final = fetch(checker, base_point)
-    if fetched:
-        store_counts(directory, checker, base_point, fetched)
-        return fetched
+    known: Final = _known_counts(checker, base_point, directory, fetch)
+    if known is not None:
+        return known
     counts: Final = compute(base_point)
     if counts:
         store_counts(directory, checker, base_point, counts)
     return counts
+
+
+def _known_counts(checker: Checker, point: str, directory: Path, fetch: Fetch) -> Counts | None:
+    cached: Final = load_cached_counts(directory / checker.cache_file_name(point))
+    if cached is not None:
+        return cached
+    fetched: Final = fetch(checker, point)
+    if not fetched:
+        return None
+    store_counts(directory, checker, point, fetched)
+    return fetched
+
+
+class MeasuredBase(NamedTuple):
+    point: str
+    counts: Counts
+
+
+def first_parent_ancestors(point: str, limit: int = BASE_FALLBACK_DEPTH, git: Git = REPO_GIT) -> tuple[str, ...]:
+    """The `limit` newest first-parent ancestors of `point`, deepening a shallow clone
+    (CI checks out with fetch-depth 2) from origin far enough to reach them."""
+    if git(["rev-parse", "--is-shallow-repository"]).strip() == "true":
+        git(["fetch", "--quiet", "--no-tags", f"--depth={limit + 1}", "origin", point])
+    return tuple(git(["rev-list", "--first-parent", "--skip=1", f"--max-count={limit}", point]).split())
+
+
+def _candidate_points(base_point: str, ancestors: Callable[[str], Sequence[str]]) -> Iterator[str]:
+    yield base_point
+    yield from ancestors(base_point)
+
+
+def newest_measurable_base(
+    checker: Checker,
+    base_point: str,
+    compute: Callable[[str], Counts | None],
+    ancestors: Callable[[str], Sequence[str]] = first_parent_ancestors,
+    cache_dir: Path | None = None,
+    fetch: Fetch = fetch_ci_base_counts,
+) -> MeasuredBase | None:
+    """Counts at `base_point`, or at its newest ancestor the checker can measure when
+    `compute` returns None because the base tree itself is broken (say, it no longer
+    imports). A broken base must not fail every change, the fix for it included, so
+    the ceiling falls back to the last commit that was measurable. None means no
+    candidate was, and the caller must fail."""
+    directory: Final = default_cache_dir() if cache_dir is None else cache_dir
+
+    def measure(point: str) -> Counts | None:
+        known: Final = _known_counts(checker, point, directory, fetch)
+        if known is not None:
+            return known
+        computed: Final = compute(point)
+        if computed:
+            store_counts(directory, checker, point, computed)
+        return computed
+
+    return next(
+        (
+            MeasuredBase(point, counts)
+            for point in _candidate_points(base_point, ancestors)
+            if (counts := measure(point)) is not None
+        ),
+        None,
+    )
 
 
 def emit_counts(checker: Checker, counts: Counts, directory: Path, head_point: str) -> Path:

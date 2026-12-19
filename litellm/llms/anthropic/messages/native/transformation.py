@@ -135,6 +135,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     def _resolved_provider(self) -> str:
         return self.custom_llm_provider or "anthropic"
 
+    @property
+    def _beta_headers_provider(self) -> str:
+        return self._resolved_provider
+
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return frozenset()
+
     def _drop_thinking(
         self,
         optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
@@ -200,11 +208,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ]
 
     def should_filter_anthropic_beta_headers(self) -> bool:
-        return self._resolved_provider != "anthropic"
+        return self._beta_headers_provider != "anthropic"
 
     def supports_message_threads(self) -> bool:
         return is_beta_header_supported_by_bundled_config(
-            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._resolved_provider
+            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
     def supports_safeguards(self) -> bool:
@@ -215,7 +223,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return not self.should_filter_anthropic_beta_headers() or (
             ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-            not in get_unsupported_headers(self._resolved_provider)
+            not in get_unsupported_headers(self._beta_headers_provider)
         )
 
     def drops_safeguards(self, safeguards: object, drop_params: bool) -> bool:
@@ -772,7 +780,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """False on legs whose final ``anthropic_beta`` list is only known after this transform (Bedrock Invoke),
         which strip beta-gated fields themselves once that list exists, and on providers with no row in
         ``anthropic_beta_headers_config.json``, whose filter drops every beta and so cannot say which fields fail."""
-        return has_beta_headers_config(self._resolved_provider)
+        return has_beta_headers_config(self._beta_headers_provider)
 
     def transform_anthropic_messages_request(
         self,
@@ -830,6 +838,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
+            deployment_capabilities=self._deployment_thinking_capabilities,
         )
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
@@ -846,7 +855,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and disables_thinking(requested_thinking):
+        always_on_thinking_dropped: Final = (
+            "thinking_always_on" in self._deployment_thinking_capabilities
+            and "thinking" not in anthropic_messages_optional_request_params
+        )
+        if thinking_drop_params and disables_thinking(requested_thinking) and not always_on_thinking_dropped:
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,

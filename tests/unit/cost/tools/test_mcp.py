@@ -1,7 +1,7 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
+import meteorjson
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
