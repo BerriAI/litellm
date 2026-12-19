@@ -4124,12 +4124,12 @@ class TestPtuCostAttributionUISetting:
                 {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "default"},
             ),
             (
-                "LITELLM_ENABLE_SPEND_RECONCILIATION",
+                "LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION",
                 {"enable_spend_reconciliation": True, "enable_prompt_cache_alerts": False},
                 {"enable_spend_reconciliation": "config", "enable_prompt_cache_alerts": "default"},
             ),
             (
-                "LITELLM_ENABLE_PROMPT_CACHE_ALERTS",
+                "LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS",
                 {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": True},
                 {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "config"},
             ),
@@ -4143,8 +4143,8 @@ class TestPtuCostAttributionUISetting:
         values: dict[str, bool],
         sources: dict[str, str],
     ) -> None:
-        monkeypatch.delenv("LITELLM_ENABLE_SPEND_RECONCILIATION", raising=False)
-        monkeypatch.delenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", raising=False)
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", raising=False)
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
         if enabled_env_var is not None:
             monkeypatch.setenv(enabled_env_var, "true")
         self._mock_prisma(monkeypatch)
