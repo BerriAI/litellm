@@ -3927,15 +3927,20 @@ if MCP_AVAILABLE:
     async def add_mcp_toolset(
         payload: NewMCPToolsetRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(None),
     ):
         """Create a named toolset — a curated selection of {server_id, tool_name} pairs."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await require(
+            user_api_key_dict,
+            roles,
+            NeedsPermissions(frozenset({Permission.MCP_TOOLSET_WRITE})),
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can create MCP toolsets."},
-            )
+            ),
+        )
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
@@ -3966,9 +3971,12 @@ if MCP_AVAILABLE:
     @management_endpoint_wrapper
     async def fetch_mcp_toolsets(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """Return toolsets the calling key is allowed to access."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        if not _is_restricted_virtual_key_request(user_api_key_dict) and await roles.holds(Permission.MCP_TOOLSET_READ):
+            return await list_mcp_toolsets(prisma_client)
         if user_api_key_has_admin_view(user_api_key_dict):
             op: Final = user_api_key_dict.object_permission
             if op is None or not op.mcp_toolsets:
@@ -3987,15 +3995,19 @@ if MCP_AVAILABLE:
     async def fetch_mcp_toolset(
         toolset_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         if not user_api_key_has_admin_view(user_api_key_dict) and toolset_id not in await granted_toolset_ids(
             user_api_key_dict
         ):
-            raise HTTPException(
+            refusal: Final = HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "API key does not have access to this toolset."},
             )
+            if _is_restricted_virtual_key_request(user_api_key_dict):
+                raise refusal
+            await require(user_api_key_dict, roles, NeedsPermissions(frozenset({Permission.MCP_TOOLSET_READ})), refusal)
         toolset: Final = await get_mcp_toolset(prisma_client, toolset_id)
         if toolset is None:
             raise HTTPException(
@@ -4012,16 +4024,21 @@ if MCP_AVAILABLE:
     async def edit_mcp_toolset(
         payload: UpdateMCPToolsetRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(None),
     ):
         """Partial update: a field left out keeps its stored value, and a field sent as null is cleared, except
         ``toolset_name`` and ``tools``, which a toolset always has; empty the tool selection with an explicit []."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await require(
+            user_api_key_dict,
+            roles,
+            NeedsPermissions(frozenset({Permission.MCP_TOOLSET_WRITE})),
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can update MCP toolsets."},
-            )
+            ),
+        )
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
@@ -4068,14 +4085,19 @@ if MCP_AVAILABLE:
     async def remove_mcp_toolset(
         toolset_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(None),
     ):
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await require(
+            user_api_key_dict,
+            roles,
+            NeedsPermissions(frozenset({Permission.MCP_TOOLSET_WRITE})),
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can delete MCP toolsets."},
-            )
+            ),
+        )
         deleted: Final = await delete_mcp_toolset(prisma_client, toolset_id)
         if deleted is None:
             raise HTTPException(

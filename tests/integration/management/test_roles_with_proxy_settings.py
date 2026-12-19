@@ -59,6 +59,16 @@ def _token(user_id: str, **claims: str) -> str:
 
 
 @pytest.mark.timeout(300)
+def test_a_route_reserved_for_admins_stays_reserved(configured: tuple[Gateway, str]) -> None:
+    with configured[0].scenario() as scenario:
+        refusals: Final = [
+            scenario.gateway.request("GET", "/v1/mcp/toolset", key=who.key)
+            for who in (person(scenario), holder(scenario, "mcp.toolset.read"))
+        ]
+        assert [(each.status_code, "is an admin only route" in each.text) for each in refusals] == [(403, True)] * 2
+
+
+@pytest.mark.timeout(300)
 def test_a_proxy_told_to_serve_without_its_database_still_refuses_unread_roles(
     configured: tuple[Gateway, str],
 ) -> None:

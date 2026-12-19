@@ -12,12 +12,14 @@ class Permission(str, Enum):
 
     MCP_SERVER_READ = "mcp.server.read"
     MCP_SERVER_CONFIG_READ = "mcp.server.config.read"
+    MCP_TOOLSET_READ = "mcp.toolset.read"
     MCP_SERVER_HEALTH_RUN = "mcp.server.health.run"
     MCP_SERVER_LIMITS_UPDATE = "mcp.server.limits.update"
     MCP_SERVER_METADATA_UPDATE = "mcp.server.metadata.update"
     MCP_SERVER_CONNECTION_UPDATE = "mcp.server.connection.update"
     MCP_SERVER_CREATE = "mcp.server.create"
     MCP_SERVER_DELETE = "mcp.server.delete"
+    MCP_TOOLSET_WRITE = "mcp.toolset.write"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
 
@@ -40,6 +42,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
     {
         Permission.MCP_SERVER_READ: PermissionInfo("See every MCP server and its tools, without connection settings"),
         Permission.MCP_SERVER_CONFIG_READ: PermissionInfo("See a server's host, header names and sign-in settings"),
+        Permission.MCP_TOOLSET_READ: PermissionInfo("See every toolset"),
         Permission.MCP_SERVER_HEALTH_RUN: PermissionInfo("Run a health check on any server"),
         Permission.MCP_SERVER_LIMITS_UPDATE: PermissionInfo("Change a server's rate and concurrency limits"),
         Permission.MCP_SERVER_METADATA_UPDATE: PermissionInfo("Change a server's description, logo and tool labels"),
@@ -50,6 +53,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
             "Add and import remote servers, and test any address the gateway can reach", trusted=True
         ),
         Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
+        Permission.MCP_TOOLSET_WRITE: PermissionInfo("Create, change and delete toolsets", trusted=True),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }
@@ -58,6 +62,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
 _VIEWER: Final = frozenset({Permission.MCP_SERVER_READ})
 _INSPECTOR: Final = _VIEWER | {
     Permission.MCP_SERVER_CONFIG_READ,
+    Permission.MCP_TOOLSET_READ,
     Permission.MCP_SERVER_HEALTH_RUN,
 }
 
@@ -112,6 +117,11 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("POST", "/mcp-rest/test/connection"): _TEST_SERVER,
         ("POST", "/mcp-rest/test/tools/list"): _TEST_SERVER,
         ("DELETE", "/v1/mcp/server/{server_id}"): frozenset({Permission.MCP_SERVER_DELETE}),
+        ("GET", "/v1/mcp/toolset"): frozenset({Permission.MCP_TOOLSET_READ}),
+        ("GET", "/v1/mcp/toolset/{toolset_id}"): frozenset({Permission.MCP_TOOLSET_READ}),
+        ("POST", "/v1/mcp/toolset"): frozenset({Permission.MCP_TOOLSET_WRITE}),
+        ("PUT", "/v1/mcp/toolset"): frozenset({Permission.MCP_TOOLSET_WRITE}),
+        ("DELETE", "/v1/mcp/toolset/{toolset_id}"): frozenset({Permission.MCP_TOOLSET_WRITE}),
         ("GET", "/v1/mcp/logs"): frozenset({Permission.MCP_LOGS_READ}),
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),

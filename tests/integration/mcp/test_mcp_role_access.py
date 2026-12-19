@@ -334,6 +334,26 @@ def test_a_key_limited_to_mcp_routes_lists_no_tools_of_a_server_it_cannot_call(s
     assert reached.status_code not in (401, 403), reached.text
 
 
+def test_toolsets_open_by_permission(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    viewer: Final = holder(scenario, "mcp.toolset.read")
+    writer: Final = holder(scenario, "mcp.toolset.write", "mcp.toolset.read")
+    body: Final = {"toolset_name": unique("set"), "tools": [{"server_id": server_id, "tool_name": "add"}]}
+    path: Final = "/v1/mcp/toolset"
+    assert scenario.gateway.request("POST", path, body, key=viewer.key).status_code == 403
+    created: Final = scenario.gateway.request("POST", path, body, key=writer.key)
+    assert created.status_code == 201, created.text
+    toolset_id: Final = created.json()["toolset_id"]
+    assert toolset_id in scenario.gateway.request("GET", path, key=viewer.key).text
+    assert toolset_id not in scenario.gateway.request("GET", path, key=person(scenario).key).text
+    renamed: Final = scenario.gateway.request(
+        "PUT", path, {"toolset_id": toolset_id, "description": "d"}, key=writer.key
+    )
+    assert renamed.status_code in (200, 202), renamed.text
+    assert scenario.gateway.request("DELETE", f"{path}/{toolset_id}", key=viewer.key).status_code == 403
+    assert scenario.gateway.request("DELETE", f"{path}/{toolset_id}", key=writer.key).status_code in (200, 202, 204)
+
+
 def test_an_auditor_finds_who_changed_a_server_and_no_other_tables(scenario: Scenario) -> None:
     secret: Final = uuid.uuid4().hex
     server_id: Final = _server(scenario, url=f"https://mcp.example.invalid/{secret}", static_headers={"x-team": secret})
