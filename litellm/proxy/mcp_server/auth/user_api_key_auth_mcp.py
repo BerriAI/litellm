@@ -2,7 +2,7 @@ import asyncio
 import functools
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Generator, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -69,7 +69,12 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.mcp_server.auth.access_rule import (
     NO_SERVERS,
+    KeyToolSources,
     ServerGrants,
+    Tools,
+    ToolSources,
+    key_tools,
+    level_tools,
     reachable_servers,
     settled,
 )
@@ -140,10 +145,14 @@ def _admission_request(scope: Scope) -> Request:
     return request
 
 
-def _as_list(values: Sequence[str] | None) -> list[str] | None:  # mutable-ok: resolver returns a list
+def _as_list(values: Collection[str] | None) -> list[str] | None:  # mutable-ok: resolver returns a list
     """Widen a read-only allowlist back to the mutable list the resolver's own contract returns,
     preserving the ``None`` that means "no restriction"."""
     return None if values is None else list(values)
+
+
+def _as_tools(values: Collection[str] | None) -> Tools:
+    return None if values is None else frozenset(values)
 
 
 class UnloadableEntitlementError(Exception):
@@ -414,7 +423,7 @@ def _has_client_supplied_mcp_auth(
     return bool(mcp_auth_header) or bool(mcp_server_auth_headers)
 
 
-def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | None) -> Sequence[str] | None:
+def _intersect_tool_ceiling(own: Collection[str] | None, ceiling: Collection[str] | None) -> Collection[str] | None:
     """The agent's own tool grants capped by its access-group ceiling, ``None`` only when neither bounds."""
     if ceiling is None:
         return own
@@ -3186,19 +3195,33 @@ class MCPRequestHandler:
 
     @staticmethod
     def _union_tool_grants(
-        direct: Sequence[str] | None,
-        via_toolsets: Sequence[str] | None,
-        via_access_groups: Sequence[str] | None = None,
-    ) -> Sequence[str] | None:
-        """Union of one level's direct tool grants, its toolset-granted tools and its unified
-        access-group tools on one server, ``None`` when no source restricts (allow-all from this
-        level). A direct grant containing ``MCP_ALL_TOOLS_WILDCARD`` makes the level unrestricted,
-        so it returns ``None`` whatever the toolsets or groups name."""
-        if direct is not None and MCP_ALL_TOOLS_WILDCARD in direct:
-            return None
-        if direct is None and via_toolsets is None and via_access_groups is None:
-            return None
-        return tuple({*(direct or ()), *(via_toolsets or ()), *(via_access_groups or ())})
+        direct: Collection[str] | None,
+        via_toolsets: Collection[str] | None,
+        via_access_groups: Collection[str] | None = None,
+    ) -> Tools:
+        return level_tools(ToolSources(_as_tools(direct), _as_tools(via_toolsets), _as_tools(via_access_groups)))
+
+    @staticmethod
+    async def _permission_row_tools(
+        permission: LiteLLM_ObjectPermissionTable | None,
+        server_id: str,
+        *,
+        requires_fresh_policy: bool,
+        group_tools: Collection[str] | None = None,
+    ) -> Tools:
+        """Tools one level allows on ``server_id``, from its permission row and its groups. Row entries may
+        name a server by id, name or alias, so they are normalized to ids before the lookup."""
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        direct: Final = (
+            global_mcp_server_manager.expand_tool_permissions(permission.mcp_tool_permissions).get(server_id)
+            if permission
+            else None
+        )
+        via_toolsets: Final = await MCPRequestHandler._toolset_tools_for_server(
+            permission, server_id, requires_fresh_policy=requires_fresh_policy
+        )
+        return MCPRequestHandler._union_tool_grants(direct, via_toolsets, group_tools)
 
     @staticmethod
     def access_group_tools_for_server(
@@ -3234,20 +3257,6 @@ class MCPRequestHandler:
         )
 
         return server_id in global_mcp_server_manager.expand_permission_list(list(group.access_mcp_server_ids))
-
-    @staticmethod
-    def _key_tool_scope(
-        direct: Sequence[str] | None,
-        via_toolsets: Sequence[str] | None,
-        groups: KeyGroupTools,
-        grants_server: bool,
-    ) -> Sequence[str] | None:
-        """The key's own tool scope on a server when it holds any grant there (a direct server grant with
-        or without a tool entry, a toolset or an owned group), so an unrestricted grant stays unrestricted.
-        Only a key with no grant of its own takes the bound its attached groups place."""
-        if grants_server or direct is not None or via_toolsets is not None or groups.owns_server:
-            return MCPRequestHandler._union_tool_grants(direct, via_toolsets, groups.owned)
-        return groups.attached
 
     @staticmethod
     def _group_authorizes_key(group: LiteLLM_AccessGroupTable, team_id: str | None, token: str | None) -> bool:
@@ -3524,34 +3533,28 @@ class MCPRequestHandler:
         key_direct_servers: Final = await MCPRequestHandler._key_direct_servers(
             key_obj_perm, requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy)
         )
-        key_tools: Final = _as_list(
-            MCPRequestHandler._key_tool_scope(
-                key_direct_tools, key_toolset_tools, key_group_tools, server_id in key_direct_servers
+        key_limit: Final = key_tools(
+            KeyToolSources(
+                direct=_as_tools(key_direct_tools),
+                toolsets=_as_tools(key_toolset_tools),
+                owned_groups=_as_tools(key_group_tools.owned),
+                attached_groups=_as_tools(key_group_tools.attached),
+                holds_server=server_id in key_direct_servers or key_group_tools.owns_server,
             )
         )
-        team_direct_tools: Final = (
-            global_mcp_server_manager.expand_tool_permissions(team_obj_perm.mcp_tool_permissions).get(server_id)
-            if team_obj_perm
-            else None
-        )
-
-        # Tools granted through the team's toolsets restrict this server exactly
-        # as the team's direct tool permissions do, mirroring the key path above
-        team_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
-            team_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
-        )
-        team_tools: Final = MCPRequestHandler._union_tool_grants(
-            team_direct_tools, team_toolset_tools, team_group_tools
+        team_limit: Final = await MCPRequestHandler._permission_row_tools(
+            team_obj_perm,
+            server_id,
+            requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
+            group_tools=team_group_tools,
         )
 
         # Apply same inheritance logic as get_allowed_mcp_servers. ``is not None`` so an explicit
         # empty allowlist stays a deny instead of reading as "no restriction".
         initial_allowed_tools: Final = (
-            list(set(team_tools) & set(key_tools))
-            if team_tools is not None and key_tools is not None
-            else team_tools
-            if team_tools is not None
-            else key_tools
+            list(team_limit & key_limit)
+            if team_limit is not None and key_limit is not None
+            else _as_list(team_limit if team_limit is not None else key_limit)
         )
         end_user_allowed_tools: Final = _as_list(
             await MCPRequestHandler._apply_end_user_tool_ceiling(initial_allowed_tools, server_id, user_api_key_auth)
@@ -3582,10 +3585,6 @@ class MCPRequestHandler:
         fail-open (skip the org step, keep the key/team/agent restrictions; letting the raise escape
         would collapse them to allow-all, WIDER than before the fault), while a keyless source re-raises
         so the outer handler denies that one source (its only org bound is this ceiling)."""
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
         if user_api_key_auth.agent_id:
             # Pre-fetch agent object_permission once to avoid a duplicate DB query.
             agent_obj_perm: Final = await MCPRequestHandler._get_agent_object_permission(user_api_key_auth)
@@ -3615,15 +3614,9 @@ class MCPRequestHandler:
                     e,
                 )
                 return allowed_tools
-            org_direct_tools: Final = (
-                global_mcp_server_manager.expand_tool_permissions(org_obj_perm.mcp_tool_permissions).get(server_id)
-                if org_obj_perm and org_obj_perm.mcp_tool_permissions
-                else None
-            )
-            org_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
+            org_tools: Final = await MCPRequestHandler._permission_row_tools(
                 org_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
             )
-            org_tools: Final = MCPRequestHandler._union_tool_grants(org_direct_tools, org_toolset_tools)
             if org_tools is not None:
                 allowed_tools = (
                     list(set(allowed_tools) & set(org_tools)) if allowed_tools is not None else list(org_tools)
@@ -4506,36 +4499,30 @@ class MCPRequestHandler:
         restriction. Returns ``[]`` (deny every tool on this server) when the entitlement cannot be
         resolved, because the caller's own except-handler treats a raise as allow-all for key auth.
         """
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
         if keyless_source:
             return allowed_tools
 
-        try:
-            object_permissions: Final = await MCPRequestHandler._get_user_object_permission(user_api_key_auth)
-        except Exception as e:  # noqa: BLE001  # an unresolved human entitlement must deny, not widen
-            verbose_logger.warning("MCP user tool ceiling unresolvable, denying tools on %r: %s", server_id, e)
-            return []
-
-        if object_permissions is None:
-            return allowed_tools
-
-        user_direct_tools: Final = global_mcp_server_manager.expand_tool_permissions(
-            object_permissions.mcp_tool_permissions
-        ).get(server_id)
-        user_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
-            object_permissions,
-            server_id,
-            requires_fresh_policy=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-        )
-        user_tools: Final = MCPRequestHandler._union_tool_grants(user_direct_tools, user_toolset_tools)
+        user_tools: Final = await MCPRequestHandler._user_tool_limit(server_id, user_api_key_auth)
         if user_tools is None:
             return allowed_tools
         if allowed_tools is None:
             return list(user_tools)
         return list(set(allowed_tools) & set(user_tools))
+
+    @staticmethod
+    async def _user_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth | None) -> Tools:
+        """Tools the internal user is entitled to on ``server_id``, an empty set when the entitlement cannot
+        be resolved."""
+        try:
+            object_permissions: Final = await MCPRequestHandler._get_user_object_permission(user_api_key_auth)
+        except Exception as e:  # noqa: BLE001  # an unresolved human entitlement must deny, not widen
+            verbose_logger.warning("MCP user tool ceiling unresolvable, denying tools on %r: %s", server_id, e)
+            return frozenset()
+        return await MCPRequestHandler._permission_row_tools(
+            object_permissions,
+            server_id,
+            requires_fresh_policy=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
+        )
 
     @staticmethod
     async def apply_agent_caller_tool_ceiling(
@@ -4593,34 +4580,27 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> Sequence[str] | None:
         """Narrow a key/team tool allowlist by the end user's (customer's) tool entitlement."""
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-        from litellm.proxy.proxy_server import prisma_client
-
-        if user_api_key_auth is None or not user_api_key_auth.end_user_id or prisma_client is None:
+        if user_api_key_auth is None:
             return allowed_tools
-
-        object_permissions: Final = await MCPRequestHandler._get_end_user_object_permission(
-            user_api_key_auth, prisma_client
-        )
-        if object_permissions is None:
-            return allowed_tools
-
-        end_user_direct_tools: Final = global_mcp_server_manager.expand_tool_permissions(
-            object_permissions.mcp_tool_permissions
-        ).get(server_id)
-        end_user_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
-            object_permissions,
-            server_id,
-            requires_fresh_policy=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-        )
-        end_user_tools: Final = MCPRequestHandler._union_tool_grants(end_user_direct_tools, end_user_toolset_tools)
+        end_user_tools: Final = await MCPRequestHandler._end_user_tool_limit(server_id, user_api_key_auth)
         if end_user_tools is None:
             return allowed_tools
         if allowed_tools is None:
             return list(end_user_tools)
         return list(set(allowed_tools) & set(end_user_tools))
+
+    @staticmethod
+    async def _end_user_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth) -> Tools:
+        from litellm.proxy.proxy_server import prisma_client
+
+        if not user_api_key_auth.end_user_id or prisma_client is None:
+            return None
+        object_permissions: Final = await MCPRequestHandler._get_end_user_object_permission(
+            user_api_key_auth, prisma_client
+        )
+        return await MCPRequestHandler._permission_row_tools(
+            object_permissions, server_id, requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy)
+        )
 
     # Sentinel stored in cache when an agent has no object_permission, so we
     # don't re-query the DB on every MCP request for that agent.
@@ -4813,7 +4793,7 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth,
         server_id: str,
         resolve_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
-    ) -> Sequence[str] | None:
+    ) -> Collection[str] | None:
         """Ceiling the agent's attached unified access groups place on ``server_id`` tools, the tools axis
         twin of ``_get_agent_access_group_server_ceiling``. None when the agent has no groups attached or
         no attached group bounds tools on the server. The agent's own grants are intersected with it."""
