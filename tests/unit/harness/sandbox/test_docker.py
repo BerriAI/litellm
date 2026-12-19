@@ -45,6 +45,23 @@ class FakeHandle:
         return None
 
 
+class HangingHandle(FakeHandle):
+    """A docker child that never finishes on its own, so the caller can be cancelled mid-command."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.returncode = None
+        self.killed = False
+
+    async def wait(self) -> int:
+        await asyncio.Event().wait()
+        return 0
+
+    async def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
 class Recorder:
     """Stands in for DockerSandbox._spawn; scripted responses by docker subcommand."""
 
@@ -190,6 +207,21 @@ async def test_missing_docker_binary(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
     with pytest.raises(SandboxError, match="docker"):
         await sandbox.docker("img").start()
+
+
+async def test_cancelling_a_docker_command_kills_the_spawned_process(fake):
+    hanging = HangingHandle()
+    fake.responses["run"] = hanging
+    box = sandbox.docker("img")
+
+    task = asyncio.create_task(box.start())
+    while not fake.handles:
+        await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hanging.killed
 
 
 def test_parse_sha256sum_ignores_junk():

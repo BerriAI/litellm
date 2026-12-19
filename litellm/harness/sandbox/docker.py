@@ -113,6 +113,9 @@ class DockerSandbox:
         except asyncio.TimeoutError:
             await handle.kill()
             raise SandboxError(f"docker {args[0]} timed out after {timeout}s")
+        except asyncio.CancelledError:
+            await handle.kill()
+            raise
 
     def run_args(
         self,
