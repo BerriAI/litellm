@@ -391,7 +391,9 @@ async def test_with_drop_params_an_invalid_systemone_image_leaves_its_name_unuse
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "dropped_image_url", ("data:image/gif;base64,R0lGODlh", "not-an-image-url"), ids=("gif", "malformed")
+    "dropped_image_url",
+    ("data:image/gif;base64,R0lGODlh", "not-an-image-url", ""),
+    ids=("gif", "malformed", "empty"),
 )
 async def test_with_drop_params_a_dropped_message_image_leaves_its_name_unused(
     dropped_image_url: str, respx_mock: respx.MockRouter
@@ -438,6 +440,28 @@ async def test_unpadded_and_url_safe_image_base64_reach_eevo_as_padded_standard_
         "litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBORw=="},
         "litellm_image_2": {"type": "image", "format": "jpg", "data_base64": "/9j+AA=="},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image", "data_base64"),
+    (
+        ("data:image/png;base64,iVBO==", "iVBO"),
+        ({"content_type": "image/png", "base64": "AAAAA="}, "AAAAA"),
+    ),
+    ids=("over-padded", "not-decodable"),
+)
+async def test_image_base64_with_wrong_padding_reaches_eevo_for_eevo_to_judge(
+    image: object, data_base64: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1", state=_STATE, questions=_QUESTIONS, images=(image,), api_key="caller-key"
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {"litellm_image_1": {"type": "image", "format": "png", "data_base64": data_base64}}
 
 
 @pytest.mark.asyncio

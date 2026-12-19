@@ -34,7 +34,7 @@ def fits_an_asset(image: DecisionsImage) -> bool:
 
 
 def _padded_standard_base64(data: str) -> str:
-    standard: Final = data.translate(_URL_SAFE_TO_STANDARD_BASE64)
+    standard: Final = data.rstrip("=").translate(_URL_SAFE_TO_STANDARD_BASE64)
     missing_padding: Final = -len(standard) % 4
     return standard if missing_padding == _PADDING_NO_BASE64_NEEDS else standard + "=" * missing_padding
 

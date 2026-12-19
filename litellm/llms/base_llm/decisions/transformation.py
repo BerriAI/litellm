@@ -190,7 +190,7 @@ def with_images_where(
             assert_never(decision_input)
 
 
-def _kept_image_positions(request: DecisionsIRRequest) -> tuple[int, ...]:
+def kept_image_positions(request: DecisionsIRRequest) -> tuple[int, ...]:
     total: Final = len(input_images(request.input)) + len(request.dropped_image_positions)
     return tuple(position for position in range(1, total + 1) if position not in request.dropped_image_positions)
 
@@ -200,7 +200,7 @@ def with_request_images_where(
 ) -> DecisionsIRRequest:
     dropped: Final = frozenset(
         position
-        for image, position in zip(input_images(request.input), _kept_image_positions(request))
+        for image, position in zip(input_images(request.input), kept_image_positions(request))
         if not keep(image)
     )
     return replace(
@@ -387,7 +387,7 @@ def image_media_type(image: DecisionsImage) -> str | None:
     return _media_type(image[len(_DATA_URL_PREFIX) :])
 
 
-def _systemone_image(image: DecisionsImage) -> str | Mapping[str, object]:
+def systemone_image(image: DecisionsImage) -> str | Mapping[str, object]:
     if isinstance(image, DecisionsBase64Image):
         return {"content_type": image_media_type(image), "base64": image.base64}
     media_type: Final = image_media_type(image)
@@ -451,7 +451,7 @@ def ir_to_systemone_request(model: str, request: DecisionsIRRequest) -> Mapping[
             else {}
         ),
         "questions": {key: _systemone_question(question) for key, question in keyed_questions},
-        **({"images": [_systemone_image(image) for image in images]} if images else {}),
+        **({"images": [systemone_image(image) for image in images]} if images else {}),
         **(
             {"assets": {key: asset.model_dump(exclude_none=True) for key, asset in request.assets.items()}}
             if request.assets

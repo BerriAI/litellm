@@ -789,6 +789,64 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
 
 
 @pytest.mark.asyncio
+async def test_litellm_proxy_systemone_leaves_a_null_where_drop_params_dropped_an_image(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.asystemone(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        state="review",
+        questions=_QUESTIONS,
+        images=[None, _PNG_DATA_URL, "not-an-image-url", _GIF_DATA_URL, {}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["images"] == [None, _PNG_DATA_URL, None, _GIF_DATA_URL, None]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+async def test_litellm_proxy_decisions_leave_an_empty_image_where_drop_params_dropped_one(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "not-an-image-url"},
+                    {"type": "input_text", "text": "compare"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            },
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [message["content"] for message in sent["input"]] == [
+        [
+            {"type": "input_text", "text": "compare"},
+            {"type": "input_image", "image_url": ""},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_image", "image_url": ""},
+        ]
+    ]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_confidence(
     respx_mock: respx.MockRouter,
 ) -> None:
