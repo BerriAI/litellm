@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
+from litellm.cost.shared.batch_rates import derived_batch_rates
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -171,35 +172,6 @@ def _video_input_image_rate(model: str | None, provider: str | None) -> Mapping[
     return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
 
 
-_BATCH_SUFFIX: Final = "_batches"
-_HALVED_WITH_INPUT: Final = ("input_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost")
-_HALVED_WITH_OUTPUT: Final = ("output_cost_per_token",)
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return float(value) if isinstance(value, str) else None
-    except ValueError:
-        return None
-
-
-def _half_rate_batch_fields(entry: Mapping[str, object]) -> Mapping[str, tuple[float, str]]:
-    """The batch rates a row without its own bills at, half the standard rate, each with the field it halves"""
-    halved: Final = (
-        *(_HALVED_WITH_INPUT if entry.get(f"input_cost_per_token{_BATCH_SUFFIX}") is None else ()),
-        *(_HALVED_WITH_OUTPUT if entry.get(f"output_cost_per_token{_BATCH_SUFFIX}") is None else ()),
-    )
-    return {
-        f"{field}{_BATCH_SUFFIX}": (rate / 2, field)
-        for field in halved
-        if entry.get(f"{field}{_BATCH_SUFFIX}") is None and (rate := _number(entry.get(field))) is not None
-    }
-
-
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -266,14 +238,16 @@ def runtime_pricing(
     )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
-    half_rates: Final = _half_rate_batch_fields(entry)
+    batch_rates: Final = derived_batch_rates(entry)
     prices: Final = tuple(
         RuntimePrice(
             field=field,
             value=value,
-            source=_price_source(half_rates[field][1] if field in half_rates else field, own_params, own_model_info),
+            source=_price_source(
+                batch_rates[field].discounted_field if field in batch_rates else field, own_params, own_model_info
+            ),
         )
-        for field, value in sorted({**entry, **{field: half[0] for field, half in half_rates.items()}}.items())
+        for field, value in sorted({**entry, **{field: derived.rate for field, derived in batch_rates.items()}}.items())
         if value is not None and is_price_field(field)
     )
     return RuntimePricing(

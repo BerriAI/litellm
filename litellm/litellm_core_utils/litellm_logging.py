@@ -642,7 +642,7 @@ def registered_model_info(model_id: str) -> ModelInfo:
     read as another provider's model name, and the lookup would otherwise infer that provider and miss the row."""
     registered: Final = as_str_mapping(model_cost_table.published().get(model_id))
     provider: Final = registered.get("litellm_provider") if registered is not None else None
-    return litellm.get_model_info(model=model_id, custom_llm_provider=provider if isinstance(provider, str) else None)
+    return litellm.utils.get_model_info_for_call(model_id, provider if isinstance(provider, str) else None, None, None)
 
 
 def deployment_pricing_model_info(model_id: str | None, deployment_model: str | None) -> ModelInfo | None:
@@ -725,9 +725,8 @@ def batch_pricing_model_info(
             if deployment_model
             else custom_llm_provider
         )
-        return litellm.get_model_info(
-            model=priced_base_model,
-            custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
+        return litellm.utils.get_model_info_for_call(
+            priced_base_model, base_model_pricing_provider(priced_base_model, provider) or provider, None, None
         )
     except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
         return _published_pricing(priced_base_model)
@@ -738,7 +737,7 @@ def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
     if deployment_model is None:
         return None
     try:
-        return litellm.get_model_info(model=deployment_model)
+        return litellm.utils.get_model_info_for_call(deployment_model, None, None, None)
     except Exception:  # noqa: BLE001  # no published entry to layer the declared rates over
         return None
 
