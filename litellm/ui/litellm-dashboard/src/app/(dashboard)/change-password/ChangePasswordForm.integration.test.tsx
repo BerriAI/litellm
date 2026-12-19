@@ -1,20 +1,28 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readWorkerSessions, SELECTED_WORKER_KEY, WORKER_URL_KEY, writeWorkerSessions } from "@/utils/workerSessions";
 import ChangePasswordForm from "./ChangePasswordForm";
 
 const mockChangePasswordCall = vi.fn();
 const mockToastSuccess = vi.fn();
 const mockClearTokenCookies = vi.fn();
+const mockSessionLogoutCall = vi.fn().mockResolvedValue({ message: "Session revoked." });
+const sessionAccessToken = ["sk", "session", "token"].join("-");
 let mockPasswordResetRequired = false;
 
 vi.mock("@/components/networking", () => ({
   changePasswordCall: (...args: unknown[]) => mockChangePasswordCall(...args),
   getProxyBaseUrl: () => "",
   getUiPageUrl: (url: string) => url,
+  sessionLogoutCall: (...args: unknown[]) => mockSessionLogoutCall(...args),
+  getWorkersForLogout: async () => [
+    { worker_id: "a", url: "https://a.example" },
+    { worker_id: "b", url: "https://b.example" },
+  ],
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => ({ accessToken: "sk-session-token", passwordResetRequired: mockPasswordResetRequired }),
+  default: () => ({ accessToken: sessionAccessToken, passwordResetRequired: mockPasswordResetRequired }),
 }));
 
 vi.mock("@/lib/toast", () => ({
@@ -24,9 +32,16 @@ vi.mock("@/lib/toast", () => ({
   },
 }));
 
-vi.mock("@/utils/cookieUtils", () => ({
-  clearTokenCookies: (...args: unknown[]) => mockClearTokenCookies(...args),
-}));
+vi.mock("@/utils/cookieUtils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/utils/cookieUtils")>();
+  return {
+    ...actual,
+    clearTokenCookies: (...args: Parameters<typeof actual.clearTokenCookies>) => {
+      mockClearTokenCookies(...args);
+      actual.clearTokenCookies(...args);
+    },
+  };
+});
 
 const fillForm = (values: { current: string; next: string; confirm: string }) => {
   fireEvent.change(screen.getByLabelText("Current Password"), { target: { value: values.current } });
@@ -46,6 +61,7 @@ const changePasswordUnderForcedReset = async (search: string) => {
     value: {
       replace: replaceMock,
       search,
+      pathname: "/ui/change-password/",
       hostname: "proxy.example.com",
       origin: "https://proxy.example.com",
       protocol: "https:",
@@ -121,6 +137,45 @@ describe("ChangePasswordForm", () => {
 
       expect(replaceMock).toHaveBeenCalledWith("/ui/login/");
       expect(mockClearTokenCookies).toHaveBeenCalled();
+    });
+
+    it("revokes the current session and keeps another worker signed in", async () => {
+      const createToken = (key: string) => `header.${btoa(JSON.stringify({ key }))}.signature`;
+      const workerA = { url: "https://a.example", token: createToken(sessionAccessToken) };
+      const workerB = { url: "https://b.example", token: createToken("other-session") };
+      sessionStorage.setItem(SELECTED_WORKER_KEY, "a");
+      sessionStorage.setItem(WORKER_URL_KEY, workerA.url);
+      writeWorkerSessions(
+        new Map([
+          ["a", workerA],
+          ["b", workerB],
+        ]),
+      );
+      const fetchWorker = vi.fn(async () => Response.json({}));
+      vi.stubGlobal("fetch", fetchWorker);
+
+      try {
+        await changePasswordUnderForcedReset("");
+
+        expect(readWorkerSessions()).toEqual(new Map([["b", workerB]]));
+        expect(fetchWorker).toHaveBeenCalledExactlyOnceWith(
+          `${workerA.url}/session/logout`,
+          expect.objectContaining({
+            method: "POST",
+            credentials: "omit",
+            redirect: "error",
+            headers: expect.objectContaining({ Authorization: `Bearer ${sessionAccessToken}` }),
+          }),
+        );
+        expect(mockSessionLogoutCall).not.toHaveBeenCalled();
+        expect(sessionStorage.getItem(SELECTED_WORKER_KEY)).toBeNull();
+        expect(sessionStorage.getItem(WORKER_URL_KEY)).toBeNull();
+      } finally {
+        vi.unstubAllGlobals();
+        writeWorkerSessions(new Map());
+        sessionStorage.removeItem(SELECTED_WORKER_KEY);
+        sessionStorage.removeItem(WORKER_URL_KEY);
+      }
     });
 
     it("carries the sign-in link it was sent from on to the login page", async () => {
