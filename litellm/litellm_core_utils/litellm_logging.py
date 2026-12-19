@@ -221,6 +221,7 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
     with_own_containers,
 )
+from litellm.litellm_core_utils.secret_redaction import UPLOAD_SESSION_ID_VALUE
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
@@ -850,12 +851,9 @@ def _prompt_management_hooks_run_without_prompt_id(
     )
 
 
-_UPLOAD_SESSION_ID_VALUE: Final = re.compile(r"(?<=[?&]upload_id=)[^&#]*")
-
-
 def mask_api_base_credentials(api_base: str) -> str:
     without_upload_session: Final = (
-        _UPLOAD_SESSION_ID_VALUE.sub("*" * 5, api_base) if "upload_id=" in api_base else api_base
+        UPLOAD_SESSION_ID_VALUE.sub("*" * 5, api_base) if "upload_id=" in api_base else api_base
     )
     if "key=" not in without_upload_session:
         return without_upload_session

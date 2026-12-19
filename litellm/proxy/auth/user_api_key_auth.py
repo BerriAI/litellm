@@ -35,6 +35,7 @@ from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CALLER_SESSION_ID_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
+    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
@@ -3562,6 +3563,12 @@ async def _apply_key_end_user_default_budget_to_token(
         valid_token.end_user_model_rpm_limit = default_budget.model_rpm_limit  # rebind-ok: in-place like siblings
 
 
+def _reservation_reads_raw_body(route: str) -> bool:
+    """A Gemini upload's body is a file, and the upload handler reads it itself so a caller hanging up mid-upload
+    gets its quiet 499."""
+    return route != _PERSISTENT_CHAT_TURN_ROUTE and not route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/")
+
+
 async def _reserve_budget_after_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request_data: Mapping[str, object],
@@ -3603,7 +3610,7 @@ async def _reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
             ),
-            raw_body=None if route == _PERSISTENT_CHAT_TURN_ROUTE else await read_raw_json_body(request=request),
+            raw_body=await read_raw_json_body(request=request) if _reservation_reads_raw_body(route) else None,
             path_params=reservation_path_params,
             request=request,
         )

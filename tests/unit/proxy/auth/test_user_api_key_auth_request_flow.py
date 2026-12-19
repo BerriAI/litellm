@@ -12622,6 +12622,65 @@ async def test_rate_limited_upload_chunk_reaches_failure_callbacks_without_the_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "query_string, headers",
+    [
+        (b"uploadType=media", ((b"content-type", b"application/jsonl"),)),
+        (b"", ((b"content-type", b"application/json"), (b"x-goog-upload-command", b"start"))),
+        (
+            b"upload_id=u1&upload_protocol=resumable",
+            ((b"content-type", b"application/octet-stream"), (b"x-goog-upload-command", b"upload, finalize")),
+        ),
+    ],
+    ids=["raw-upload", "resumable-start", "resumable-chunk"],
+)
+async def test_gemini_upload_caller_hanging_up_during_auth_is_admitted_without_a_failure_log(
+    query_string: bytes, headers: tuple[tuple[bytes, bytes], ...]
+) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "-".join(("sk", "upload", "hangup"))
+    user_api_key_cache: Final = UserApiKeyCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key)),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = None
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.disconnect"}
+
+    upload: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/upload/v1beta/files",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": query_string,
+            "headers": [(b"authorization", f"Bearer {api_key}".encode()), *headers],
+        },
+        receive=receive,
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+    ):
+        admitted: Final = await user_api_key_auth(request=upload, api_key=f"Bearer {api_key}")
+
+    assert admitted.token == hash_token(api_key)
+    proxy_logging_obj.post_call_failure_hook.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "team_id, key_rpm_limit, key_team_rpm_limit, team_rpm_limit, cache_order, limited_by",
     [
         pytest.param("team-a", None, 1, 1000, ("key", "team"), None, id="team-limit-raised-after-key-cached"),

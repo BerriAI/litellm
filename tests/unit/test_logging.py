@@ -1678,6 +1678,18 @@ def test_access_log_filter_keeps_the_query_delimiter(full_path, want):
     assert record.args[2] == want
 
 
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_access_log_filter_hides_a_gemini_upload_session_id(monkeypatch, native):
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    session: Final = "-".join(("ABg5-Upload", "Session", "7d1f"))
+    record = _access_record(f"/gemini/upload/v1beta/files?upload_id={session}&upload_protocol=resumable")
+
+    AccessLogRedactionFilter().filter(record)
+
+    assert record.args[2] == "/gemini/upload/v1beta/files?upload_id=REDACTED&upload_protocol=resumable"
+
+
 @pytest.mark.parametrize(
     "full_path, want",
     [
