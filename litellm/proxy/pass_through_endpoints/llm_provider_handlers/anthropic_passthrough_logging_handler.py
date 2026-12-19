@@ -449,7 +449,10 @@ class AnthropicPassthroughLoggingHandler:
             },
             litellm_model_response,
         )
-        if claude_subscription_covers_cost(subscription_usage):
+        custom_pricing: Final = use_custom_pricing_for_model(
+            litellm_params=getattr(logging_obj, "litellm_params", None)
+        )
+        if claude_subscription_covers_cost(subscription_usage) and not custom_pricing:
             return 0.0
         route_cost: Final = logging_obj.route_priced_cost
         if isinstance(route_cost, float):
@@ -459,9 +462,6 @@ class AnthropicPassthroughLoggingHandler:
             f"{custom_llm_provider}/{model}"
             if custom_llm_provider and not model.startswith(f"{custom_llm_provider}/")
             else model
-        )
-        custom_pricing: Final = use_custom_pricing_for_model(
-            litellm_params=getattr(logging_obj, "litellm_params", None)
         )
         reported_cost: Final = (
             response_cost_in_hidden_params(litellm_model_response)
