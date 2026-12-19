@@ -60,6 +60,7 @@ class TranscriptionSessionUpdate:
     turn_detection: Mapping[str, JsonValue] | None
     turn_detection_disabled: bool
     unsupported_session_keys: tuple[str, ...] = ()
+    transcription_settings: Mapping[str, JsonValue] = EMPTY_JSON_OBJECT
 
     @property
     def turn_detection_type(self) -> JsonValue | None:
@@ -165,6 +166,7 @@ def parse_transcription_session_update(
         turn_detection=None if turn_detection is None else json_mapping(turn_detection, "turn_detection", error),
         turn_detection_disabled=turn_detection_present and turn_detection is None,
         unsupported_session_keys=_unsupported_session_keys(session, audio_input),
+        transcription_settings=transcription,
     )
 
 
