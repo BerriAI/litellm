@@ -22,6 +22,7 @@ from typing import (
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
+from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData, Headers
@@ -706,6 +707,8 @@ async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[
         form: Final = await MultiPartParser(Headers({"content-type": content_type}), _single_chunk(body)).parse()
     except MultiPartException as e:
         raise _invalid_form_payload(e.message) from e
+    except MultipartParseError as e:
+        raise _invalid_form_payload(str(e)) from e
     try:
         return MappingProxyType(
             {field: _parse_form_field(field, value) for field, value in form.items() if isinstance(value, str)}

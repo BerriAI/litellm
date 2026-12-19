@@ -1007,7 +1007,18 @@ async def test_gemini_upload_refuses_proxy_only_fields_google_would_apply(
 
 
 @pytest.mark.asyncio
-async def test_gemini_form_upload_without_a_boundary_is_refused_before_it_reaches_google(
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        (b"multipart/form-data", _form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE})),
+        (b"multipart/form-data; boundary=part", _form_upload_body({}).replace(b"--part", b"--other")),
+        (b"multipart/form-data; boundary=part", b"not a form at all"),
+    ],
+    ids=["no-boundary", "mismatched-boundary", "no-parts"],
+)
+async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
+    content_type: bytes,
+    body: bytes,
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -1024,10 +1035,7 @@ async def test_gemini_form_upload_without_a_boundary_is_refused_before_it_reache
 
     with pytest.raises(ProxyException) as refused:
         await _call_gemini_pass_through(
-            "POST",
-            "upload/v1beta/files",
-            body=_form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE}),
-            headers=((b"content-type", b"multipart/form-data"),),
+            "POST", "upload/v1beta/files", body=body, headers=((b"content-type", content_type),)
         )
 
     assert refused.value.code == "400"
