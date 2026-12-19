@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import httpx
@@ -13,8 +13,19 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-from litellm.proxy.agent_discovery.cloud import Reader, Retryable, Throttled, response_payload
+from litellm.proxy.agent_discovery.cloud import Reader, Retryable, Throttled, list_runtimes, response_payload
 from litellm.proxy.agent_discovery.contracts import Agent, Page, ScopeMismatch, DiscoverySource
+
+AWS: Final = DiscoverySource(
+    provider="aws_agentcore", account="123456789012", region="us-east-1", name="Finance", identity_ref="qa"
+)
+RUNTIME: Final = "Billing-abcdefghij"
+ROW: Final = {
+    "agentRuntimeId": RUNTIME,
+    "agentRuntimeName": "Billing",
+    "agentRuntimeVersion": "2",
+    "agentRuntimeArn": AWS.runtime_prefix + RUNTIME,
+}
 
 
 @pytest.fixture
@@ -176,6 +187,129 @@ def test_vertex_checks_project_before_listing_even_on_empty_page(
             assert stream.call_args.kwargs["params"]["pageToken"] == "next"
 
 
+AWS_OK: Final = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+
+class RuntimeClient:
+    def __init__(self) -> None:
+        self.list_agent_runtimes = Mock()
+        self.get_agent_runtime = Mock()
+        self.close = Mock()
+
+
+@pytest.mark.parametrize("protocol", [None, "HTTP", "A2A", "AGUI", "MCP"])
+def test_agentcore_checks_the_listed_version_and_retains_the_full_arn(protocol: str | None):
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [ROW], "nextToken": "more"}
+    config: Final = {"protocolConfiguration": {"serverProtocol": protocol}} if protocol else {}
+    client.get_agent_runtime.return_value = {**AWS_OK, **ROW, **config}
+    page, _ = list_runtimes(client, "prior", AWS)
+    expected: Final = Agent(external_id=AWS.runtime_prefix + RUNTIME, name="Billing", version="2")
+    assert page == Page(agents=() if protocol == "MCP" else (expected,), cursor="more")
+    client.list_agent_runtimes.assert_called_once_with(maxResults=4, nextToken="prior")
+    client.get_agent_runtime.assert_called_once_with(agentRuntimeId=RUNTIME, agentRuntimeVersion="2")
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"agentRuntimeArn": "wrong"},
+        {"agentRuntimeVersion": "3"},
+        {"agentRuntimeId": "other"},
+        {"agentRuntimeName": "Payroll"},
+        {"error": "partial"},
+        {"protocolConfiguration": {}},
+        {"protocolConfiguration": {"serverProtocol": "unknown"}},
+    ],
+)
+def test_detail_mismatch_invalidates_the_page(patch: Mapping[str, object]):
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [ROW]}
+    client.get_agent_runtime.return_value = {**AWS_OK, **ROW, **patch}
+    with pytest.raises(ValueError, match=r"runtime changed|unknown agent runtime protocol"):
+        list_runtimes(client, None, AWS)
+
+
+@pytest.mark.parametrize("allowed", [0, 1, 2])
+def test_stop_prevents_the_next_aws_request(allowed: int) -> None:
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [ROW]}
+    client.get_agent_runtime.return_value = {**AWS_OK, **ROW}
+    identity: Final = Mock(return_value={**AWS_OK, "Account": AWS.account})
+    sts: Final = Mock(close=Mock(), get_caller_identity=identity)
+    authorize: Final = Mock(side_effect=[None] * allowed + [PermissionError()])
+    with patch("boto3.client", side_effect=[sts, client]), pytest.raises(PermissionError):
+        Reader(AWS, authorize).read_page(None)
+    assert identity.call_count == int(allowed >= 1)
+    assert client.list_agent_runtimes.call_count == int(allowed >= 2)
+    client.get_agent_runtime.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["sts", "list", "detail"])
+@pytest.mark.parametrize("status", [202, 206])
+def test_partial_aws_success_cannot_publish_inventory(operation: str, status: int):
+    def metadata(call: str) -> Mapping[str, object]:
+        return {"ResponseMetadata": {"HTTPStatusCode": status if call == operation else 200}}
+
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {"agentRuntimes": [ROW], **metadata("list")}
+    client.get_agent_runtime.return_value = {**ROW, **metadata("detail")}
+    sts: Final = Mock(close=Mock(), get_caller_identity=Mock(return_value={"Account": AWS.account, **metadata("sts")}))
+    with patch("boto3.client", side_effect=[sts, client]), pytest.raises(ValueError, match="unexpected AWS status"):
+        Reader(AWS).read_page(None)
+    if operation == "sts":
+        client.list_agent_runtimes.assert_not_called()
+    if operation != "detail":
+        client.get_agent_runtime.assert_not_called()
+
+
+def test_repeated_runtime_invalidates_scan_even_if_first_page_excluded_it_as_mcp():
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [ROW], "nextToken": "more"}
+    client.get_agent_runtime.return_value = {**AWS_OK, **ROW, "protocolConfiguration": {"serverProtocol": "MCP"}}
+    sts: Final = Mock(close=Mock(), get_caller_identity=Mock(return_value={**AWS_OK, "Account": AWS.account}))
+    reader: Final = Reader(AWS)
+    with patch("boto3.client", side_effect=[sts, client, sts, client]):
+        first: Final = reader.read_page(None)
+        assert first == Page(agents=(), cursor="more")
+        client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [ROW]}
+        client.get_agent_runtime.return_value = {**AWS_OK, **ROW}
+        with pytest.raises(ValueError, match="duplicate runtime"):
+            reader.read_page(first.cursor)
+
+
+def test_failed_aws_connection_is_a_retryable_transport_error():
+    from botocore.exceptions import EndpointConnectionError
+
+    with patch("boto3.client", side_effect=EndpointConnectionError(endpoint_url="https://test.invalid")):
+        with pytest.raises(Retryable):
+            Reader(AWS).read_page(None)
+
+
+@pytest.mark.parametrize("code", ["Throttling", "ThrottlingException", "RequestLimitExceeded"])
+def test_sts_throttle_preserves_shared_wait_even_on_http_400(code: str):
+    from botocore.exceptions import ClientError
+
+    denied: Final = ClientError(
+        {
+            "Error": {"Code": code},
+            "ResponseMetadata": {
+                "HTTPStatusCode": 400,
+                "HTTPHeaders": {"retry-after": "90"},
+                "RequestId": "test",
+                "HostId": "test",
+                "RetryAttempts": 0,
+            },
+        },
+        "GetCallerIdentity",
+    )
+    sts: Final = Mock(close=Mock(), get_caller_identity=Mock(side_effect=denied))
+    with patch("boto3.client", return_value=sts):
+        with pytest.raises(Throttled) as error:
+            Reader(AWS).read_page(None)
+    assert error.value.retry_after == 90
+
+
 @pytest.mark.parametrize(
     ("delay", "expected"),
     [("Fri, 31 Dec 9999 23:59:59 GMT", 253402300799), ("3000000000", 3000000000), ("9" * 5000, 999_999_999_999)],
@@ -224,3 +358,58 @@ def test_only_complete_responses_within_the_byte_limit_are_accepted():
         response_payload(httpx.Response(200, content=payload + b"b"))
     with pytest.raises(ValueError, match="unexpected"):
         response_payload(httpx.Response(206, content=payload))
+
+
+def test_invalid_runtime_name_rejected_before_detail_lookup():
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [{**ROW, "agentRuntimeName": "   "}]}
+    with pytest.raises(ValueError, match="invalid runtime row"):
+        list_runtimes(client, None, AWS)
+    client.get_agent_runtime.assert_not_called()
+
+
+def test_aws_rejects_wrong_account_before_listing():
+    sts: Final = Mock(close=Mock(), get_caller_identity=Mock(return_value={**AWS_OK, "Account": "wrong"}))
+    with patch("boto3.client", return_value=sts) as factory:
+        with pytest.raises(ScopeMismatch):
+            Reader(AWS).read_page(None)
+    assert factory.call_count == 1
+
+
+def test_wrong_region_skips_detail_lookup():
+    client: Final = RuntimeClient()
+    client.list_agent_runtimes.return_value = {**AWS_OK, "agentRuntimes": [{**ROW, "agentRuntimeArn": "wrong"}]}
+    with pytest.raises(ScopeMismatch):
+        list_runtimes(client, None, AWS)
+    client.get_agent_runtime.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status,headers,expected",
+    [
+        (503, {"x-amz-retry-after": "4001"}, 5),
+        (429, {"x-amz-retry-after": "90001"}, 91),
+        (429, {"x-amz-retry-after": "8000", "retry-after": "10"}, 10),
+        (429, {"x-amz-retry-after": "4001", "retry-after": "120 "}, 120),
+    ],
+)
+def test_aws_wait_rounds_milliseconds_up_to_whole_seconds(status: int, headers: Mapping[str, str], expected: int):
+    from botocore.exceptions import ClientError
+
+    denied: Final = ClientError(
+        {
+            "Error": {},
+            "ResponseMetadata": {
+                "HTTPStatusCode": status,
+                "HTTPHeaders": dict(headers),
+                "RequestId": "test",
+                "HostId": "test",
+                "RetryAttempts": 0,
+            },
+        },
+        "GetCallerIdentity",
+    )
+    with patch("boto3.client", side_effect=denied):
+        with pytest.raises(Throttled if status == 429 else Retryable) as error:
+            Reader(AWS).read_page(None)
+    assert error.value.retry_after == expected
