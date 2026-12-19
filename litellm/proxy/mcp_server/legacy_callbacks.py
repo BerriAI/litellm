@@ -4,6 +4,7 @@ from typing import Final, Protocol
 import httpx2
 from mcp.client.session import ClientRequestContext
 from mcp.types import (
+    ClientCapabilities,
     CreateMessageRequestParams,
     CreateMessageResult,
     CreateMessageResultWithTools,
@@ -12,8 +13,13 @@ from mcp.types import (
     ErrorData,
     RequestParamsMeta,
 )
-
 from litellm.constants import MCP_CLIENT_TIMEOUT
+from litellm.mcp_client.client import (
+    MCP_APPS_UI_EXTENSION,
+    MCPClientExtensions,
+    canonical_mcp_client_extensions_key,
+    normalize_mcp_client_extensions,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.client_meta import client_meta_for_upstream
 from litellm.proxy.mcp_server.contracts import OperationContext
@@ -119,6 +125,47 @@ def get_scope_response() -> OAuthScopeResponse | None:
 
 def get_client_meta_for_upstream(server: MCPServer) -> RequestParamsMeta | None:
     return client_meta_for_upstream(server, get_active_mcp_request_ctx())
+
+
+def _extract_ui_extension_from_capabilities(capabilities: object) -> MCPClientExtensions | None:
+    if capabilities is None:
+        return None
+    raw_extensions: Final[object] = (
+        capabilities.get("extensions")
+        if isinstance(capabilities, Mapping)
+        else getattr(capabilities, "extensions", None)
+    )
+    if not isinstance(raw_extensions, Mapping) or MCP_APPS_UI_EXTENSION not in raw_extensions:
+        return None
+    return normalize_mcp_client_extensions({MCP_APPS_UI_EXTENSION: raw_extensions[MCP_APPS_UI_EXTENSION]})
+
+
+def client_extensions_from_session(session: object) -> MCPClientExtensions | None:
+    if session is None:
+        return None
+    raw_capabilities: Final[object] = getattr(session, "client_capabilities", None)
+    if isinstance(raw_capabilities, (ClientCapabilities, Mapping)):
+        return _extract_ui_extension_from_capabilities(raw_capabilities)
+    direct: Final = _extract_ui_extension_from_capabilities(raw_capabilities)
+    if direct is not None:
+        return direct
+    client_params: Final[object] = getattr(session, "client_params", None)
+    params_capabilities: Final[object] = (
+        client_params.get("capabilities")
+        if isinstance(client_params, Mapping)
+        else getattr(client_params, "capabilities", None)
+    )
+    return _extract_ui_extension_from_capabilities(params_capabilities)
+
+
+def get_client_extensions_for_upstream() -> MCPClientExtensions | None:
+    from litellm.proxy.mcp_server.server import get_active_mcp_session
+
+    return client_extensions_from_session(get_active_mcp_session())
+
+
+def get_client_extensions_key_for_upstream() -> str | None:
+    return canonical_mcp_client_extensions_key(get_client_extensions_for_upstream())
 
 
 def get_listing_scope_response() -> OAuthScopeResponse | None:

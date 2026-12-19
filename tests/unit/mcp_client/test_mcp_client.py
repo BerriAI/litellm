@@ -6,11 +6,11 @@ import logging
 import os
 import queue
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from types import ModuleType
-from typing import Final
+from types import MappingProxyType, ModuleType
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import anyio
@@ -4102,3 +4102,267 @@ async def test_stdio_session_that_cancels_itself_keeps_its_cancellation_message(
         await _await_stdio_session(session_whose_cleanup_times_out())
 
     assert cancellation.value.args == (SESSION_CLEANUP_TIMEOUT_MESSAGE,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["auto", "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_mcp_client_propagates_ui_extension_for_auto_and_explicit_versions(
+    protocol_version: Literal["auto", "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"],
+) -> None:
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+
+    ui_extensions: Final = MappingProxyType(
+        {MCP_APPS_UI_EXTENSION: MappingProxyType({"mimeTypes": ["text/html;profile=mcp-app"]})}
+    )
+
+    async def run_initialize(client_extensions: Mapping[str, Mapping[str, object]] | None) -> dict[str, object]:
+        captured: Final[list[dict[str, object]]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "DELETE":
+                return httpx2.Response(200)
+            payload: Final = json.loads(request.content)
+            if "id" not in payload:
+                return httpx2.Response(202)
+            if payload["method"] == "initialize":
+                captured.append(payload["params"]["capabilities"])
+                return httpx2.Response(
+                    200,
+                    headers={"mcp-session-id": "up-sess"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "protocolVersion": payload["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "uiprobe", "version": "1.0"},
+                        },
+                    },
+                )
+            if payload["method"] == "tools/list":
+                return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}})
+            raise AssertionError(f"Unexpected method: {payload['method']}")
+
+        client: Final = MCPClient(
+            server_url="https://uiprobe.example.com/mcp",
+            transport_type=MCPTransport.http,
+            protocol_version=protocol_version,
+            upstream_transport=httpx2.MockTransport(handler),
+            client_extensions=client_extensions,
+        )
+        await client.list_tools()
+        assert len(captured) == 1
+        return captured[0]
+
+    apps_caps: Final = await run_initialize(ui_extensions)
+    assert apps_caps.get("extensions") == {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+
+    plain_caps: Final = await run_initialize(None)
+    assert "extensions" not in plain_caps
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_propagates_ui_extension_on_modern_2026_07_28_discover_and_requests() -> None:
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+
+    async def run_modern(
+        client_extensions: dict[str, dict[str, list[str]]] | None,
+    ) -> list[tuple[str, dict[str, object]]]:
+        captured: Final[list[tuple[str, dict[str, object]]]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            payload: Final = json.loads(request.content)
+            meta: Final = (payload.get("params") or {}).get("_meta") or {}
+            caps: Final = meta.get("io.modelcontextprotocol/clientCapabilities") or {}
+            captured.append((payload["method"], caps))
+            if payload["method"] == "server/discover":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "modern", "version": "1.0"},
+                        },
+                    },
+                )
+            if payload["method"] == "tools/list":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "resultType": "tools/list",
+                            "cacheScope": "private",
+                            "ttlMs": 0,
+                            "tools": [],
+                        },
+                    },
+                )
+            raise AssertionError(f"Unexpected method: {payload['method']}")
+
+        client: Final = MCPClient(
+            server_url="https://modern.example.com/mcp",
+            transport_type=MCPTransport.http,
+            protocol_version="2026-07-28",
+            upstream_transport=httpx2.MockTransport(handler),
+            client_extensions=client_extensions,
+        )
+        await client.list_tools()
+        return captured
+
+    expected_ext: Final = {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    apps_reqs: Final = await run_modern(expected_ext)
+    assert [method for method, _ in apps_reqs] == ["server/discover", "tools/list"]
+    assert all(caps.get("extensions") == expected_ext for _, caps in apps_reqs)
+
+    plain_reqs: Final = await run_modern(None)
+    assert [method for method, _ in plain_reqs] == ["server/discover", "tools/list"]
+    assert all("extensions" not in caps for _, caps in plain_reqs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["auto", "2025-11-25"])
+async def test_mcp_client_propagates_ui_extension_over_sse_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol_version: Literal["auto", "2025-11-25"],
+) -> None:
+    from litellm.mcp_client import client as mcp_client_mod
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION
+
+    captured_caps: Final[list[dict[str, object]]] = []
+
+    @asynccontextmanager
+    async def fake_sse_client(*_args: object, **_kwargs: object):
+        c2s_send, c2s_recv = anyio.create_memory_object_stream[SessionMessage](8)
+        s2c_send, s2c_recv = anyio.create_memory_object_stream[SessionMessage | Exception](8)
+
+        async def server_loop() -> None:
+            async with c2s_recv, s2c_send:
+                async for incoming in c2s_recv:
+                    raw: Final = incoming.message.model_dump(by_alias=True, mode="json", exclude_none=True)
+                    method: Final = raw.get("method")
+                    if "id" not in raw:
+                        continue
+                    if method == "initialize":
+                        captured_caps.append(raw["params"]["capabilities"])
+                        reply = JSONRPCResponse(
+                            jsonrpc="2.0",
+                            id=raw["id"],
+                            result={
+                                "protocolVersion": raw["params"]["protocolVersion"],
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "sse-up", "version": "1.0"},
+                            },
+                        )
+                        await s2c_send.send(SessionMessage(JSONRPCMessage(reply)))
+                    elif method == "tools/list":
+                        reply = JSONRPCResponse(jsonrpc="2.0", id=raw["id"], result={"tools": []})
+                        await s2c_send.send(SessionMessage(JSONRPCMessage(reply)))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(server_loop)
+            try:
+                yield s2c_recv, c2s_send
+            finally:
+                await c2s_send.aclose()
+                tg.cancel_scope.cancel()
+
+    monkeypatch.setattr(mcp_client_mod, "sse_client", fake_sse_client)
+    ui_ext: Final = {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+
+    apps_client: Final = MCPClient(
+        server_url="https://sse.example.com/sse",
+        transport_type=MCPTransport.sse,
+        protocol_version=protocol_version,
+        client_extensions=ui_ext,
+    )
+    await apps_client.list_tools()
+
+    plain_client: Final = MCPClient(
+        server_url="https://sse.example.com/sse",
+        transport_type=MCPTransport.sse,
+        protocol_version=protocol_version,
+    )
+    await plain_client.list_tools()
+
+    assert len(captured_caps) == 2
+    assert captured_caps[0].get("extensions") == ui_ext
+    assert "extensions" not in captured_caps[1]
+
+
+def test_mcp_client_extensions_canonicalization_session_settings_and_adversarial_inputs() -> None:
+    from litellm.mcp_client.client import (
+        MCP_APPS_UI_EXTENSION,
+        canonical_mcp_client_extensions_key,
+        normalize_mcp_client_extensions,
+    )
+
+    reordered_a: Final = {
+        MCP_APPS_UI_EXTENSION: {
+            "mimeTypes": ["text/html;profile=mcp-app"],
+            "nested": {"b": 2, "a": 1},
+        }
+    }
+    reordered_b: Final = MappingProxyType(
+        {
+            MCP_APPS_UI_EXTENSION: MappingProxyType(
+                {
+                    "nested": MappingProxyType({"a": 1, "b": 2}),
+                    "mimeTypes": ("text/html;profile=mcp-app",),
+                }
+            )
+        }
+    )
+    assert canonical_mcp_client_extensions_key(reordered_a) == canonical_mcp_client_extensions_key(reordered_b)
+
+    distinct_keys: Final = (
+        canonical_mcp_client_extensions_key(None),
+        canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {}}),
+        canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}),
+        canonical_mcp_client_extensions_key(
+            {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app", "text/markdown"]}}
+        ),
+        canonical_mcp_client_extensions_key(
+            {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/markdown", "text/html;profile=mcp-app"]}}
+        ),
+        canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {"flag": 1}}),
+        canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {"flag": 1.0}}),
+        canonical_mcp_client_extensions_key({MCP_APPS_UI_EXTENSION: {"flag": True}}),
+    )
+    assert len(set(distinct_keys)) == len(distinct_keys)
+    assert distinct_keys[0] is None
+
+    cyclic: Final[dict[str, object]] = {}
+    cyclic["self"] = cyclic
+    for bad_input in (
+        {},
+        "not-a-mapping",
+        123,
+        {MCP_APPS_UI_EXTENSION: None},
+        {MCP_APPS_UI_EXTENSION: "not-a-dict"},
+        {MCP_APPS_UI_EXTENSION: ["list"]},
+        {MCP_APPS_UI_EXTENSION: {"bad": float("nan")}},
+        {MCP_APPS_UI_EXTENSION: {"bad": float("inf")}},
+        {MCP_APPS_UI_EXTENSION: {1: "non-string-key"}},
+        {MCP_APPS_UI_EXTENSION: cyclic},
+    ):
+        assert normalize_mcp_client_extensions(bad_input) is None
+        assert canonical_mcp_client_extensions_key(bad_input) is None
+
+    plain_client: Final = MCPClient("https://example.com/mcp")
+    apps_client_a: Final = MCPClient("https://example.com/mcp", client_extensions=reordered_a)
+    apps_client_b: Final = MCPClient("https://example.com/mcp", client_extensions=reordered_b)
+    empty_ui_client: Final = MCPClient("https://example.com/mcp", client_extensions={MCP_APPS_UI_EXTENSION: {}})
+
+    assert plain_client.session_settings() != apps_client_a.session_settings()
+    assert apps_client_a.session_settings() == apps_client_b.session_settings()
+    assert empty_ui_client.session_settings() != plain_client.session_settings()
+    assert empty_ui_client.session_settings() != apps_client_a.session_settings()
+    assert (
+        len({plain_client.session_settings(), apps_client_a.session_settings(), empty_ui_client.session_settings()})
+        == 3
+    )

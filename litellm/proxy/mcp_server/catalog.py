@@ -1023,9 +1023,15 @@ async def get_filtered_server_tools(
             user_api_key_auth=user_api_key_auth,
         )
 
+        from litellm.proxy.mcp_server.legacy_callbacks import get_client_extensions_key_for_upstream
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix
 
+        client_extensions_key: Final = (
+            context.client_extensions_key
+            if context.client_extensions_key is not None
+            else get_client_extensions_key_for_upstream()
+        )
         record: Final = partial(
             global_mcp_server_manager.record_listed_tools,
             server,
@@ -1035,6 +1041,7 @@ async def get_filtered_server_tools(
                 mcp_auth_header=catalog_auth_header,
                 raw_headers=raw_headers,
                 oauth2_headers=oauth2_headers,
+                client_extensions_key=client_extensions_key,
             ),
             listed_generation,
             record_listing=record_listing,
@@ -1071,6 +1078,7 @@ async def get_filtered_server_tools(
 
 
 def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> str:
+    from litellm.proxy.mcp_server.legacy_callbacks import get_client_extensions_key_for_upstream
     from litellm.proxy.mcp_server.utils import upstream_credential_headers
 
     caller: Final = context.user_api_key_auth
@@ -1082,6 +1090,11 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
     )
     profile_ids: Final = tuple(
         sorted((server.server_id, server.auth_profile_id) for server in servers if server.auth_profile_id is not None)
+    )
+    extensions_key: Final = (
+        context.client_extensions_key
+        if context.client_extensions_key is not None
+        else get_client_extensions_key_for_upstream()
     )
     material: Final = (
         caller.model_dump(include={"api_key", "user_id", "team_id", "org_id", "end_user_id", "user_role"}, mode="json")
@@ -1095,6 +1108,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         context.protocol_version,
         context.mcp_proxy_mode,
         *((profile_ids,) if profile_ids else ()),
+        *(() if extensions_key is None else (("client_extensions", extensions_key),)),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -1222,6 +1236,7 @@ async def list_gateway_tools(
         log_list_tools_to_spendlogs=log_list_tools_to_spendlogs,
         record_listing=True,
         list_tools_log_source="mcp_protocol",
+        client_extensions_key=context.client_extensions_key,
     )
     wire_outcomes: Final = (
         {key: outcome_wire_value(outcome) for key, outcome in listing.outcomes.items()} if listing.outcomes else None

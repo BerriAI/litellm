@@ -80,6 +80,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.mcp_client.client import (
     SESSION_CLEANUP_TIMEOUT_MESSAGE,
     MCPClient,
+    MCPClientExtensions,
     PersistentMCPSession,
     UpstreamSessionClosedError,
     strip_auth_scheme,
@@ -136,6 +137,8 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import (
+    get_client_extensions_for_upstream,
+    get_client_extensions_key_for_upstream,
     get_client_meta_for_upstream,
     get_scope_response,
     has_active_mcp_request_context,
@@ -340,6 +343,7 @@ class ListedToolsCaller:
     mcp_auth_header: str | dict[str, str] | None = None
     raw_headers: Mapping[str, str] | None = None
     oauth2_headers: Mapping[str, str] | None = None
+    client_extensions_key: str | None = None
 
 
 # Auth types whose upstream OAuth endpoints (protected-resource + authorization-server metadata) the
@@ -403,7 +407,7 @@ _UpstreamSessionKey: TypeAlias = tuple[
     str,
     str,
     str,
-    tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool],
+    tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool, str | None],
 ]
 
 
@@ -1568,6 +1572,7 @@ def listed_tools_caller_for(
         mcp_auth_header=_server_auth_header_for(server, mcp_server_auth_headers, mcp_auth_header),
         raw_headers=raw_headers,
         oauth2_headers=oauth2_headers,
+        client_extensions_key=get_client_extensions_key_for_upstream(),
     )
 
 
@@ -4970,10 +4975,14 @@ class MCPServerManager:
         client_ip: str | None = None,
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
+        client_extensions: MCPClientExtensions | None | EllipsisType = ...,
     ) -> MCPClient:
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
         resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
+        resolved_client_extensions: Final = (
+            get_client_extensions_for_upstream() if client_extensions is ... else client_extensions
+        )
         return await prepare_upstream_client(
             resolved_server,
             provider=cred_provider or self._cred_provider,
@@ -5004,6 +5013,7 @@ class MCPServerManager:
             ),
             upstream_transport=self._upstream_transport,
             for_tool_listing=for_tool_listing,
+            client_extensions=resolved_client_extensions,
         )
 
     _create_mcp_client = create_mcp_client
@@ -5090,11 +5100,13 @@ class MCPServerManager:
         verbose_logger.info("_get_tools_from_server for %s...", server.name)
 
         client = None
+        client_extensions_key: Final = get_client_extensions_key_for_upstream()
         listed_caller: Final = ListedToolsCaller(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=_catalog_auth_header(mcp_auth_header, catalog_auth_header),
             raw_headers=raw_headers,
             oauth2_headers=oauth2_headers,
+            client_extensions_key=client_extensions_key,
         )
         listed_generation: Final = self._listed_tools_generations.get(server.server_id, 0)
 
@@ -5215,6 +5227,7 @@ class MCPServerManager:
                         subject_token,
                         raw_headers=raw_headers,
                         page_cursor=_tool_page_cursor(params),
+                        client_extensions_key=client_extensions_key,
                     ),
                     use_cache=use_tool_list_cache and extra_headers is headers_before_signing,
                 )
@@ -5421,12 +5434,21 @@ class MCPServerManager:
         )
         identity: Final = None if auth is None else _admission_identity(auth, caller.raw_headers)
         if not (
-            identity or caller.mcp_auth_header or forwarded or stdio_env or caller_bearer or server.auth_profile_id
+            identity
+            or caller.mcp_auth_header
+            or forwarded
+            or stdio_env
+            or caller_bearer
+            or server.auth_profile_id
+            or caller.client_extensions_key
         ):
             return None
         profile: Final = () if server.auth_profile_id is None else (server.auth_profile_id,)
+        extensions: Final = (
+            () if caller.client_extensions_key is None else (("client_extensions", caller.client_extensions_key),)
+        )
         material: Final = json.dumps(
-            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer, *profile),
+            (identity, caller.mcp_auth_header, forwarded, stdio_env, caller_bearer, *profile, *extensions),
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -5487,7 +5509,11 @@ class MCPServerManager:
         credential_fingerprint: str | None = None,
         raw_headers: Mapping[str, str] | None = None,
         page_cursor: tuple[str | None] | None = None,
+        client_extensions_key: str | None | EllipsisType = ...,
     ) -> _DiscoveryKey:
+        resolved_extensions_key: Final = (
+            get_client_extensions_key_for_upstream() if client_extensions_key is ... else client_extensions_key
+        )
         identity: Final = (
             user_api_key_auth.model_dump(
                 include={
@@ -5515,6 +5541,7 @@ class MCPServerManager:
                 credential_fingerprint,
                 page_cursor,
                 *(() if server.auth_profile_id is None else (server.auth_profile_id,)),
+                *(() if resolved_extensions_key is None else (("client_extensions", resolved_extensions_key),)),
             ),
             sort_keys=True,
             separators=(",", ":"),
@@ -5623,6 +5650,7 @@ class MCPServerManager:
             )
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
             subject_token: Final = self._obo_subject_token(server, raw_headers, user_api_key_auth)
+            client_extensions_key: Final = get_client_extensions_key_for_upstream()
             client: Final = await self.create_mcp_client(
                 server=server,
                 mcp_auth_header=mcp_auth_header,
@@ -5643,6 +5671,7 @@ class MCPServerManager:
                 subject_token,
                 credential_fingerprint,
                 raw_headers=raw_headers,
+                client_extensions_key=client_extensions_key,
             )
 
             async def fetch() -> ListPromptsResult:
@@ -5706,6 +5735,7 @@ class MCPServerManager:
             )
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
             subject_token: Final = self._obo_subject_token(server, raw_headers, user_api_key_auth)
+            client_extensions_key: Final = get_client_extensions_key_for_upstream()
             client: Final = await self.create_mcp_client(
                 server=server,
                 mcp_auth_header=auth_header,
@@ -5726,6 +5756,7 @@ class MCPServerManager:
                 subject_token,
                 credential_fingerprint,
                 raw_headers=raw_headers,
+                client_extensions_key=client_extensions_key,
             )
 
             async def fetch() -> ListResourcesResult:
@@ -5764,6 +5795,7 @@ class MCPServerManager:
             )
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
             subject_token: Final = self._obo_subject_token(server, raw_headers, user_api_key_auth)
+            client_extensions_key: Final = get_client_extensions_key_for_upstream()
             client: Final = await self.create_mcp_client(
                 server=server,
                 mcp_auth_header=mcp_auth_header,
@@ -5784,6 +5816,7 @@ class MCPServerManager:
                 subject_token,
                 credential_fingerprint,
                 raw_headers=raw_headers,
+                client_extensions_key=client_extensions_key,
             )
 
             async def fetch() -> ListResourceTemplatesResult:

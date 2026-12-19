@@ -1898,3 +1898,69 @@ async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp
     with pytest.raises(HTTPException) as exc:
         await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_prepare_upstream_client_forwards_client_extensions_across_transports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.mcp_client.client import MCP_APPS_UI_EXTENSION, canonical_mcp_client_extensions_key
+    from litellm.proxy.mcp_server.outbound_credentials import UpstreamCredentialProvider
+    from litellm.proxy.mcp_server.upstream import prepare_upstream_client
+
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    ui_extensions: Final = {MCP_APPS_UI_EXTENSION: {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    expected_key: Final = canonical_mcp_client_extensions_key(ui_extensions)
+    provider: Final = UpstreamCredentialProvider()
+
+    servers: Final = (
+        MCPServer(
+            server_id="http-v1",
+            name="http-v1",
+            url="https://http-v1.example/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.none,
+        ),
+        MCPServer(
+            server_id="http-v2",
+            name="http-v2",
+            url="https://http-v2.example/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.bearer_token,
+            authentication_token="static-token",
+        ),
+        MCPServer(
+            server_id="sse-v1",
+            name="sse-v1",
+            url="https://sse-v1.example/sse",
+            transport=MCPTransport.sse,
+            auth_type=MCPAuth.none,
+        ),
+        MCPServer(
+            server_id="stdio-v1",
+            name="stdio-v1",
+            transport=MCPTransport.stdio,
+            command="npx",
+            args=["-y", "@modelcontextprotocol/server-memory"],
+        ),
+    )
+
+    for server in servers:
+        with_ui: Final = await prepare_upstream_client(
+            server,
+            provider=provider,
+            root_path="",
+            protocol_version="auto",
+            client_extensions=ui_extensions,
+        )
+        assert with_ui.client_extensions_key == expected_key
+        assert with_ui.session_settings()[-1] == expected_key
+
+        plain: Final = await prepare_upstream_client(
+            server,
+            provider=provider,
+            root_path="",
+            protocol_version="auto",
+        )
+        assert plain.client_extensions_key is None
+        assert plain.session_settings()[-1] is None
