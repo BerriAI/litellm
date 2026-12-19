@@ -176,6 +176,17 @@ def test_get_cache_key_responses_api():
         ), f"Responses-API param `{param}` is not part of the cache key"
 
 
+def test_get_cache_key_keeps_field_boundaries_when_a_value_contains_the_next_field() -> None:
+    cache: Final = Cache()
+    with_temperature: Final = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
+    )
+    prompt_ending_in_the_temperature_field: Final = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policytemperature: 0.7"
+    )
+    assert with_temperature != prompt_ending_in_the_temperature_field
+
+
 def test_get_hashed_cache_key():
     cache = Cache()
     cache_key = "model:gpt-3.5-turbo,messages:Hello world"
