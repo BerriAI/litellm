@@ -1680,3 +1680,276 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "top_logprobs": 0,
     },
 )
+
+
+GPT_6_3_ASTRA_CONTENT_FILTERS: Final = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "jailbreak": {"detected": False, "filtered": False},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 575, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_code": {"detected": False, "filtered": False},
+            "protected_material_text": {"detected": False, "filtered": False},
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 293, "check_offset": 0},
+    },
+]
+
+GPT_6_3_ASTRA_ENCRYPTED_REASONING: Final = "gAAAAABrI_iLEQIJED6EzPXTVmlewnYGt1P7knRI0J0MgbvpmdfUhc_uZSMUvz2ZSJ_jhlUE9cmN0B49veYHHstrRjVmE4RfnS2exyULQOwcvUQ0v7FG0mqIlMnR7QDx_wlJxMFg9hPsmZrThe2-Vdy-pgb8h-QBgbCixz31Oq1YaRoihd08WDv4d4QJTqNJFOKfkLuph3Sff8Ug1WMoHTtpp-8saDGT0YUPrOCXLkOXfIpU5A70l9B6udp7SQC006S_BPJfSnqtpFdjyr6RLuM1rZcnQqXcsPBumELJMS1MkSNi5VT1gfIdTU9CENSjYh7r5aPGArwrTVnExYFrsFnn8qk_JKrIESkiPyCFXjaWURPqgKAaN-oX0gRlhxdudWwWwtEBl2RKpy8GviLH3lMG2m_sZlIcJH27pWUN0iWlUPI8sjr1nRgDemzI9OMU42NI4VH-OJHJExb9nO0Kkb72XcTKOa1WsasTeV-4LiKu2c_2Wv4zVfCUuVNFAFbZXAxd1p9RMexB2OOlYrkIobAZn5udgApqbZ2yCLVSHkHnQ_ojK7k33slNf7DnlP7rScwVCuTyAc_v3H6YbEuy0e2vTjYzhSjcCbORHMStvnf9W3YexizauymBJxewHlZnLNZpx695k0URPaJLjAN-w1cD-YSnaKsXyaKzzE5szwgnxxnlzZQ6JIQ4mGwCmFmN67vtEP0me508mCTYsQNSmqwZwCW8IlJYfcboycI-0wNJO-ymSsiI_SoY3A0UlaJrx_gH0ijNbQDSRtCXe02hP9F4m7BshJZlYPi8VU9dsOOBOv9aJYlyktrHH7gGpbHL7mUFqoaRIDYTOupkUQoiH9YQBDTa88gVi4k-a_9FDUpqi29us4QIhpZjThHDUTOFu3Q5QBO2512phG2g97cSHiIKwNedsOLIWqQE5XT7y_Ggz4Hx6uy7vijt2xCRf_5iyaIB3NtEvZoPTF3CWxU27RPKbSq0miirIjFQFzv_zS3TFtLhcw1_qYjd8P-6OanniR53wBSpLkDxhLyox3X6ZHNLWkVfSi8xBuA6cNDAUyRijiSqOUHYvHZc694JMXPABoIDMmW4EijjHaaJxZjXDz_R4ajen1u6TjExJgK64HTJJ9pcmNwKJNapCdzL7h7eHKyEPeTouDsVT1friTPNMhcdbfpo_Umj98Ixi938j4CF5Ot0hdl-1eUMKJusI6D4q-9J-YeF6ZzeqXk2IZ6CvAIEjg8Vdz4Ib3IE75QJdOxXo13KvW2UfURZVxNvDMiLjqrIjXH2qWSMPvmDH9eGU6kX8nPIxiecKgL8MByXEaPE88mYOXxTOct2DfVyhm8EEMLFW6ue1Q61dsFb2rKqwlTjDGSRP_J-bj6NYUp6r778d0n5QDlZrdisdChB90YjH_4rKAp_elqI0s0sGR03g318jndRd2ImKGBmEjmKog9TveTGPvpiLq4CezBPfaHBiqMEnmLps_sHnHcqDbJ1Mviof9OmwfZXoJmwEiKVRYfGxG43CcvQlNQQVhC7MO_lYniZFTv5YVuohlLMIrLZk_4loq5DEUkR5kIvjeREgUBRfXaAI-5MOvfodrSHCjIparQ32a1VkhecNfRn6ko8ZQ2NVjL4oql5cXNaqec1yBDoJDzpwnGWzyKinoZ-krWuGN7gPUB0jlAGwtVAyJFjHEiTeX6T-zbczQpBlyDTGTcXS_UO36QetPYrGQqMmA05xI5C9teGoyIfHBQUCnTLLU5MTn9Clu0qHxRVHHcCpslaHMDah9IjcxwYdYNuxOcoBzcO5cOPQ-sbvBfCZ83IC0QD3FWalYWRYyoevsv8uTPscyOSsNupz4dulioPc4fWHwJBCWP1mHvDBM59dOVxAFE_0AI810LCaYrHQGnNeeCvcjf7Jg9JzWPWkBULBWSBwf2RVdclsfXqib6mIe8EMiDLRDIjbkvQFsT2UU2dILhqSHE-u5j3Zd4Cl72DvpHMGU4sFEu3tYKbEKMg28LgY50pEjyVbOLGIsNb8de7mvg_1xT26ujgdrfgjaAs4FmzAFrKC-CyH-f3alKsrQCbHmlxE31nvZJ87M1EXL9nuyPW0zXL2Uh27VRiXFFRstwne2SbliTEejWOGsXVDTL58OgG4TrWCuRFJDsf9lNhQaAYnVd5Q26QTaqVVq6L7MHb_-oSdpjijmzunrGjFgNYWrukvLjWgdZ8dJLBaPk0F1vUxs7SZs2xIqUVzovcP9FNrc-Fh_wONzyTaV8e_aI9-wLFCljPR9EOblSreLQGjtge-cecg1IAU7YIlAvFIKiWWxh0t5h0tMVoiyzE6Pk65m5y7Fgf0FI9h1CxbCYxArpxoVq33OyFtUSMST9f78xQ48PeaxTJ0OKgpV8VtE2_Dtudh6txJLnGe33rTmr6TW8QGFJnQmrC7huTdI18sy6EhtUGq-mtmEHhjEVIdb_KegQxsz-Eey7GvfL-KN89H6i93_iKQTFQcf7HMEK3MDzErkPl9Md-yFcNrV2zo054GrvmP_3A-N44rcwIqCWKygO74RCrAji7behgjDGI7-OZ1C9Z36x4_xlaKbPI6G3zMfZNELFEVKdET4JVlreevZnPj6xWsi55rdV0-W1dd3XknQRjZeJgloA5DNq3g4OoNLLl-DrkHF4PuMkM5qSO2Ig5EsNnC-LRzOFOEgb7Knb-j1E24XcrEusQlyvsO7lXc9p3DtF4In4yrjxbLn9niH0WQj1MTfRd_upb-HX6QiDk47LxqgwO7SkEMULZxPeFBdZeH9GLY3_K-TCe72TVtoMzX4lgFu-47HqPYqwLSmxoEI2qpt_LXsRMEd1LR49xZXWVnLo6Ao6Wh6c4H9dGO0oRPm_i6qleaaenjAWzGMGilRPgOb38K7jkkgTgx0IdB5R8KtgfrLoCRYaM2STDx9M-PxwjRx94yvdyGff6ThTvO6NFGb32uutAmgvXEjiWuQnvyV3__WpgkQLeTAj7NyAdSYVz3emPBditLOgXmI3iTgD51zE4LDXsa3RqhWh1STQkusteokoEnv_GhlDPVzQnoyhgzTMh2tR4Kw-EPVKXT6MIUKrkdfSxMQ54W0GjiifOFNbZ-qIHHQ=="
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "azure/gpt-6.3-astra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={**AZURE_RESPONSES_REQUEST, "model": "gpt-6.3-astra"},
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_0ab79a04f1376859006b23f887d12487d18cfb0fcac6812700",
+        "created_at": 1797519495,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797519499,
+        "content_filters": GPT_6_3_ASTRA_CONTENT_FILTERS,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "instructions": RESPONSES_REQUEST["instructions"],
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "id": "rs_0ab79a04f1376859006b23f889894487d1a9ffa0eec5cbeb65",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_3_ASTRA_ENCRYPTED_REASONING,
+                "summary": [],
+            },
+            {
+                "id": "msg_0ab79a04f1376859006b23f88a405887d1a14d2af194630711",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how `validate_quantity` handles zero, negative values, and non-integers.",
+                    }
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_0ab79a04f1376859006b23f88acc6c87d18ffb64b4179d7b30",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":120}',
+                "call_id": "call_mIFzhlFlUgeZTyFMkt6PX1ci",
+                "name": "read_file",
+            },
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "description": "Search source and test files for a literal term.",
+                "name": "search_files",
+                "output_schema": None,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["query", "paths"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+            {
+                "type": "function",
+                "description": "Read a range of lines from a project file.",
+                "name": "read_file",
+                "output_schema": None,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer", "minimum": 1},
+                        "end_line": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["path", "start_line", "end_line"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 95,
+            "output_tokens_details": {"reasoning_tokens": 26},
+            "total_tokens": 404,
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_NATIVE_RESPONSE,
+        "instructions": RESPONSES_REQUEST["instructions"],
+        "model": "azure/gpt-6.3-astra",
+        "output": [
+            {
+                "id": "rs_0ab79a04f1376859006b23f889894487d1a9ffa0eec5cbeb65",
+                "summary": [],
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_3_ASTRA_ENCRYPTED_REASONING,
+            },
+            {
+                "id": "msg_0ab79a04f1376859006b23f88a405887d1a14d2af194630711",
+                "content": [
+                    {
+                        "annotations": [],
+                        "text": "I’ll read `shop/validation.py` first to see how `validate_quantity` handles zero, negative values, and non-integers.",
+                        "type": "output_text",
+                        "logprobs": [],
+                    }
+                ],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+                "phase": "commentary",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":120}',
+                "call_id": "call_mIFzhlFlUgeZTyFMkt6PX1ci",
+                "name": "read_file",
+                "type": "function_call",
+                "id": "fc_0ab79a04f1376859006b23f88acc6c87d18ffb64b4179d7b30",
+                "namespace": None,
+                "status": "completed",
+            },
+        ],
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tools": [
+            {
+                "name": "search_files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["query", "paths"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Search source and test files for a literal term.",
+                "output_schema": None,
+            },
+            {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer", "minimum": 1},
+                        "end_line": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["path", "start_line", "end_line"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Read a range of lines from a project file.",
+                "output_schema": None,
+            },
+        ],
+        "top_p": 1.0,
+        "reasoning": {"context": "all_turns", "effort": "high", "mode": "standard", "summary": None},
+        "text": {"format": {"type": "text"}, "verbosity": "medium"},
+        "truncation": "disabled",
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "audio_tokens": None,
+                "cached_tokens": 0,
+                "cached_tokens_details": None,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0},
+                "image_tokens": None,
+                "text_tokens": None,
+                "video_tokens": None,
+            },
+            "output_tokens": 95,
+            "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 26, "text_tokens": None},
+            "total_tokens": 404,
+            "cost": 0.006272,
+        },
+        "store": True,
+        "access_programs": {"cyber": "standard"},
+        "background": False,
+        "completed_at": 1797519499,
+        "content_filters": GPT_6_3_ASTRA_CONTENT_FILTERS,
+        "frequency_penalty": 0.0,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "max_tool_calls": None,
+        "moderation": None,
+        "presence_penalty": 0.0,
+        "prompt_cache_key": None,
+        "prompt_cache_retention": "24h",
+        "safety_identifier": None,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "total_tokens": 0,
+            },
+            "web_search": {"num_requests": 0},
+        },
+        "top_logprobs": 0,
+    },
+)

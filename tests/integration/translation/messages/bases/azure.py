@@ -835,3 +835,145 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         ],
     },
 )
+
+
+GPT_6_3_ASTRA_CONTENT_FILTERS: Final = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "jailbreak": {"detected": False, "filtered": False},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 575, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_text": {"detected": False, "filtered": False},
+            "protected_material_code": {"detected": False, "filtered": False},
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 202, "check_offset": 0},
+    },
+]
+
+GPT_6_3_ASTRA_ENCRYPTED_CONTENT: Final = "gAAAAABrI_iDC5wIXpmuS1-Y4oY3aZaWyBlANcHirfe_iBB_8CgTqbnPur9SRam0AnO55CmGkuUCpzdSHvo1VJAoQzPUxvDqHor7TaxUbhHsdaJCkQlC3SYYZrFRVLyOKMNkzqK3zEoIR7PJm3qCVx1MSascQD9-wSuKPndaPkjKNsuRRhhsBlXIdPgwrW71bHVvoLZMDL9RsmPk_yi7TM5A5PFNKhm9iPnm3cQC_WmFdW19Ac7to45N_7118dHPUYHRIhag4v4rEYuih_eiIg4HDBteQAjTKcUsFY5EQDhJarVl5YxdKe8fo6wgNxfRFljz1MMUPueXdQmy1jCHEPTIW23hAJjGosYLOFNMpZRrKFTMzYClvkU7Igx9nK5cNbOzfnE-vUKq1Pk6Asi6-VC_VbzOQbMH7_eCx555prdvxV6RmjMHTQa2HnE_r8O21n5tPrP6BcRf6m02NuYSTA5de33m4_EmQKhzZF0LEGtwXQXZqlY4pQctnVBgmFVp60u8TeiITFgsnIUVtrAGeOzQ1UoDbQFzsBq7W7AbS62hxDdeep8H0VAe3rbN_g4QEUFlJYCvT4T8Qv6Wt5WZKtyuGO0RXm88DicuJRoVI7e2D88oFmz8q5FJzxcnlijQQ4SX1ushMrFMxCfaGlduya60fXY89zn_x50a7LRXOf2tJDzAD6q2I4eKITYrjHmbtqcg4inYmL4vVkxrPwK7hro4THw1cWAuiG_auKF9R6Vu7chN3A_Sy0o2wZsspEaLBg083dJJLy3FunRGjqXeJBKo3L0BR1MSqZf2a53P4J1Te9y7zb-oQfORz7YtCCyqsfDfJ3prE9dE_fwOiCmajVqcNYATz68H7ykgvD0DM-frXHh_fJJqdbLUANK2UD1GOOG-mcYTmxsOopuD7kkr8ararBSfdXB5FNG-pUYD_5aS8w3hQRRnUAcUZtrzylN0lTJ3-WnFMJ310yXBWrHjAVTrfufZUCaCE-i9VySgqDdAwGFKZwJJAkViNut1TNlmTDsaNiRrAeEuv94NY54m1o5PKmlOXdtqeUe4bH-fQJAb7ml5sM0HrI-JtuI-Mt7Ob89QLKZ6B3M21H9G4Eq5XRcI3pAE2T6N3aysOVivXzFxUGxpeabTRE-O25zjDeGpsm6jfLye7_2vKwEiBBG9cZhd-Ufw7qtz6z-RF3ylGQ5oss61hekmqMg9ObBiP75FV5G2idG3btNhNKqM4hnnuutOepJfhgz76vr1tHC9ani1V-Nesudjd8_rqvM_5-JY2-pZrcyqfuyxBEJyGNi7bLfke15nrbJROe9SXX7vE9xrZU-LQrBUtNIbLBdpll9g8L31BKTKLq-byONIVjYIRlm4CmgOONgeH7MQj3yjZMCz51zFYEIiV8CRWegvUIz2BAM7JXl9KYiqEq35rs5EciHdazhiBdP0hZ768Q8vvTPFmRxfQ7oVO8LH9SV96_coH4P6jyz57zLD9YvksBaBEreNK2ujrkYtyeX7acSklvPS7dyS4tbTcJSL6WtmbFrrmmCexyPKDKvf8a3_AJFFGf8GYgCeoz0J5-T8nS4--QFFoHGQK3gpjFodLOOKukIwEvrntktPkRTh_LK1kExAHDFUDzmBdV5sLvONaiyxAOffF3oDGtbFhufQp8vhrREAWK5d6MCbDlHzJQdpUunUuiXro81xp8VxXlVfdwTmdOFPAsXhI51JlNITjXlRyKBeYRgwtlT1asBS_R4Xzwuoy_608Q-U9boyjEW7AZsD6_3ibUjxLrrj856ow_cjqo9kt1kimyD0UYWvBA2nu01mkrEs-3Zx2-ZQxclj85AI5cu6q4XTCDycmWuUJ7EQggcxa_rl3Yixt8iw4oC_ELLRmKRZtPZcQVvfdjq88rSGjpCxynepmm6oyX7V6OZiMzHjSGO0_nv1RT8DOqJztKr3CjpjStCfVCLjJLyuXtnA2NsloxnWEsDkpJU8uC3clIX92YHWbM7D4WbqQXT51t8BGCX2vA6iENJdtvwkX2SE4vJDd1Vx3KAH3jicfiuamNyoiw8VRJL6XfD_7aGkhLWfDekJG_6XPv3Z2KaSOIK38glu2mXNMT_Qi1HUuMmca9jSw5tk2lsZlE1dKt2hUHXm7uc4CL7Fu7oJTbqf9M3p0RF88QZwmyEhJnMn9x0GWz4AAeegDSUvDOitQf-fZfww0oR3U8nzq6pNuCavJaQybVmrVrimeong25tQ49gH___XReFjsBa_O94G1jzgYGWNrmDdykO3yigSDQ-LQJ3ugmlEnuRmJxdKLmaoYxwvBgg24RNtTCm8YDpNlDfCzgY8J5qX3egYksx_wvXUVhDrRf-TubOmczp6Zj_fhhDoChtS5qkS2MtRS9lxdqhSAlH3UuhLCul67rAclwjAhGjRmKtjm4sGkpU8aE9nyCgwHlCggXte_UZypKlczivVGm937jxa7oyDAJPsAkwMIxapbWrvYdmZuJyRH5p18foBGIyomtNmG1J0YTOYLGeNqLwx_zSaUQX2BmmEYiOKEzZUFWmIhLjGqpd0m21y53tvJ3sHoNwvqyVKKLQsn6jbCe-RqQlRGBdok1hmdSGeKXTH-DJyzYh4uDFfEeM24UMThr1CsPWIwo9mKe-Hk-imB13MafrhpI3jYcPaggqTRJq8OmQLKkTJ6uqeHtho3iW4gqvf01jny_egIPYkQmJTRcaJ6tJNmY5g6KF-oYKBwPLe3BF2CaJGnUr87O5rYkNjE5uWYWNpQ54KEWXrUHqmt3RPbPtm07pVyt5-voFEtkP2bkXw-W69deURQdhmGFDCARpBedCCq1o-TCGFBWcZmJ2leMoKhqS37FUeR_VgBvLLhFtawhtXTwy3sT1j0vVXP6S1wjonJ3xvPmhvpWU9r80UnLeYyfzg_zswUg=="
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "azure/gpt-6.3-astra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request=with_leading_system_message(
+        {
+            **AZURE_RESPONSES_BRIDGE_REQUEST_CAPTURED,
+            "model": "gpt-6.3-astra",
+            "instructions": MESSAGES_REQUEST["system"],
+        }
+    ),
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_0a21c41bb8e20080006b23f87f936887d18dddfaed61d30544",
+        "created_at": 1797519487,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797519491,
+        "content_filters": GPT_6_3_ASTRA_CONTENT_FILTERS,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "instructions": MESSAGES_REQUEST["system"],
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "id": "rs_0a21c41bb8e20080006b23f8822d4887d1831d0c27ccb59228",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_3_ASTRA_ENCRYPTED_CONTENT,
+                "summary": [],
+            },
+            {
+                "id": "msg_0a21c41bb8e20080006b23f88255e087d1918772578ec723ae",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative quantities, and non-integer values.",
+                    }
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_0a21c41bb8e20080006b23f882c4e887d194b6aad59f647e7e",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                "call_id": "call_dLLofgY3wmDtlxGxr3jtofk6",
+                "name": "read_file",
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 77,
+            "output_tokens_details": {"reasoning_tokens": 11},
+            "total_tokens": 386,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_BRIDGE_RESPONSE,
+        "id": "resp_0a21c41bb8e20080006b23f87f936887d18dddfaed61d30544",
+        "model": "azure/gpt-6.3-astra",
+        "usage": {"input_tokens": 309, "output_tokens": 77},
+        "content": [
+            {
+                "type": "redacted_thinking",
+                "data": "litellm_encrypted_reasoning:gAAAAABrI_iDC5wIXpmuS1-Y4oY3aZaWyBlANcHirfe_iBB_8CgTqbnPur9SRam0AnO55CmGkuUCpzdSHvo1VJAoQzPUxvDqHor7TaxUbhHsdaJCkQlC3SYYZrFRVLyOKMNkzqK3zEoIR7PJm3qCVx1MSascQD9-wSuKPndaPkjKNsuRRhhsBlXIdPgwrW71bHVvoLZMDL9RsmPk_yi7TM5A5PFNKhm9iPnm3cQC_WmFdW19Ac7to45N_7118dHPUYHRIhag4v4rEYuih_eiIg4HDBteQAjTKcUsFY5EQDhJarVl5YxdKe8fo6wgNxfRFljz1MMUPueXdQmy1jCHEPTIW23hAJjGosYLOFNMpZRrKFTMzYClvkU7Igx9nK5cNbOzfnE-vUKq1Pk6Asi6-VC_VbzOQbMH7_eCx555prdvxV6RmjMHTQa2HnE_r8O21n5tPrP6BcRf6m02NuYSTA5de33m4_EmQKhzZF0LEGtwXQXZqlY4pQctnVBgmFVp60u8TeiITFgsnIUVtrAGeOzQ1UoDbQFzsBq7W7AbS62hxDdeep8H0VAe3rbN_g4QEUFlJYCvT4T8Qv6Wt5WZKtyuGO0RXm88DicuJRoVI7e2D88oFmz8q5FJzxcnlijQQ4SX1ushMrFMxCfaGlduya60fXY89zn_x50a7LRXOf2tJDzAD6q2I4eKITYrjHmbtqcg4inYmL4vVkxrPwK7hro4THw1cWAuiG_auKF9R6Vu7chN3A_Sy0o2wZsspEaLBg083dJJLy3FunRGjqXeJBKo3L0BR1MSqZf2a53P4J1Te9y7zb-oQfORz7YtCCyqsfDfJ3prE9dE_fwOiCmajVqcNYATz68H7ykgvD0DM-frXHh_fJJqdbLUANK2UD1GOOG-mcYTmxsOopuD7kkr8ararBSfdXB5FNG-pUYD_5aS8w3hQRRnUAcUZtrzylN0lTJ3-WnFMJ310yXBWrHjAVTrfufZUCaCE-i9VySgqDdAwGFKZwJJAkViNut1TNlmTDsaNiRrAeEuv94NY54m1o5PKmlOXdtqeUe4bH-fQJAb7ml5sM0HrI-JtuI-Mt7Ob89QLKZ6B3M21H9G4Eq5XRcI3pAE2T6N3aysOVivXzFxUGxpeabTRE-O25zjDeGpsm6jfLye7_2vKwEiBBG9cZhd-Ufw7qtz6z-RF3ylGQ5oss61hekmqMg9ObBiP75FV5G2idG3btNhNKqM4hnnuutOepJfhgz76vr1tHC9ani1V-Nesudjd8_rqvM_5-JY2-pZrcyqfuyxBEJyGNi7bLfke15nrbJROe9SXX7vE9xrZU-LQrBUtNIbLBdpll9g8L31BKTKLq-byONIVjYIRlm4CmgOONgeH7MQj3yjZMCz51zFYEIiV8CRWegvUIz2BAM7JXl9KYiqEq35rs5EciHdazhiBdP0hZ768Q8vvTPFmRxfQ7oVO8LH9SV96_coH4P6jyz57zLD9YvksBaBEreNK2ujrkYtyeX7acSklvPS7dyS4tbTcJSL6WtmbFrrmmCexyPKDKvf8a3_AJFFGf8GYgCeoz0J5-T8nS4--QFFoHGQK3gpjFodLOOKukIwEvrntktPkRTh_LK1kExAHDFUDzmBdV5sLvONaiyxAOffF3oDGtbFhufQp8vhrREAWK5d6MCbDlHzJQdpUunUuiXro81xp8VxXlVfdwTmdOFPAsXhI51JlNITjXlRyKBeYRgwtlT1asBS_R4Xzwuoy_608Q-U9boyjEW7AZsD6_3ibUjxLrrj856ow_cjqo9kt1kimyD0UYWvBA2nu01mkrEs-3Zx2-ZQxclj85AI5cu6q4XTCDycmWuUJ7EQggcxa_rl3Yixt8iw4oC_ELLRmKRZtPZcQVvfdjq88rSGjpCxynepmm6oyX7V6OZiMzHjSGO0_nv1RT8DOqJztKr3CjpjStCfVCLjJLyuXtnA2NsloxnWEsDkpJU8uC3clIX92YHWbM7D4WbqQXT51t8BGCX2vA6iENJdtvwkX2SE4vJDd1Vx3KAH3jicfiuamNyoiw8VRJL6XfD_7aGkhLWfDekJG_6XPv3Z2KaSOIK38glu2mXNMT_Qi1HUuMmca9jSw5tk2lsZlE1dKt2hUHXm7uc4CL7Fu7oJTbqf9M3p0RF88QZwmyEhJnMn9x0GWz4AAeegDSUvDOitQf-fZfww0oR3U8nzq6pNuCavJaQybVmrVrimeong25tQ49gH___XReFjsBa_O94G1jzgYGWNrmDdykO3yigSDQ-LQJ3ugmlEnuRmJxdKLmaoYxwvBgg24RNtTCm8YDpNlDfCzgY8J5qX3egYksx_wvXUVhDrRf-TubOmczp6Zj_fhhDoChtS5qkS2MtRS9lxdqhSAlH3UuhLCul67rAclwjAhGjRmKtjm4sGkpU8aE9nyCgwHlCggXte_UZypKlczivVGm937jxa7oyDAJPsAkwMIxapbWrvYdmZuJyRH5p18foBGIyomtNmG1J0YTOYLGeNqLwx_zSaUQX2BmmEYiOKEzZUFWmIhLjGqpd0m21y53tvJ3sHoNwvqyVKKLQsn6jbCe-RqQlRGBdok1hmdSGeKXTH-DJyzYh4uDFfEeM24UMThr1CsPWIwo9mKe-Hk-imB13MafrhpI3jYcPaggqTRJq8OmQLKkTJ6uqeHtho3iW4gqvf01jny_egIPYkQmJTRcaJ6tJNmY5g6KF-oYKBwPLe3BF2CaJGnUr87O5rYkNjE5uWYWNpQ54KEWXrUHqmt3RPbPtm07pVyt5-voFEtkP2bkXw-W69deURQdhmGFDCARpBedCCq1o-TCGFBWcZmJ2leMoKhqS37FUeR_VgBvLLhFtawhtXTwy3sT1j0vVXP6S1wjonJ3xvPmhvpWU9r80UnLeYyfzg_zswUg==",
+            },
+            {
+                "type": "text",
+                "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative quantities, and non-integer values.",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_dLLofgY3wmDtlxGxr3jtofk6",
+                "name": "read_file",
+                "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 100},
+            },
+        ],
+    },
+)
