@@ -27,6 +27,7 @@ import { Card } from "@/components/ui/card";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { cn } from "@/lib/cva.config";
+import { orToolsFromRole } from "./toolsFromRole";
 import { useMcpToolUrlState } from "./useMcpServersUrlState";
 
 interface ToolOutcome {
@@ -46,6 +47,7 @@ const MCPToolsViewer = ({
   userID,
   serverAlias,
   extraHeaders,
+  managesServers = false,
 }: MCPToolsViewerProps) => {
   const { t } = useTranslation();
   const [{ tool: selectedToolName, tool_search: toolSearchTerm }, setToolUrlState] = useMcpToolUrlState();
@@ -165,7 +167,9 @@ const MCPToolsViewer = ({
     queryKey: ["mcpTools", serverId, passthroughHeaders, oauthToken],
     queryFn: async () => {
       if (!accessToken) throw new Error("Access Token required");
-      const result = await listMCPTools(accessToken, serverId, buildCustomHeaders());
+      const headers = buildCustomHeaders();
+      const granted = await listMCPTools(accessToken, serverId, headers);
+      const result = await orToolsFromRole(granted, { serverId, managesServers, headers });
       // listMCPTools never throws — surface error responses as thrown errors
       // here so useQuery's retry/onError can react (e.g. clear the cached
       // OAuth token on 401).

@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { EditableGroupsProvider } from "./LockableSection";
+import type { EditGroup } from "./mcpAccess";
 import MCPToolConfiguration from "./mcp_tool_configuration";
 
 const tools = [
@@ -8,23 +10,25 @@ const tools = [
   { name: "delete_user", description: "Delete user" },
 ];
 
+const toolConfiguration = (onAllowedToolsChange: (allowed: string[]) => void) => (
+  <MCPToolConfiguration
+    accessToken="token"
+    formValues={{ url: "https://example.com/mcp", transport: "http", auth_type: "none" }}
+    allowedTools={[]}
+    existingAllowedTools={null}
+    onAllowedToolsChange={onAllowedToolsChange}
+    toolNameToDisplayName={{}}
+    toolNameToDescription={{}}
+    onToolNameToDisplayNameChange={vi.fn()}
+    onToolNameToDescriptionChange={vi.fn()}
+    externalTools={tools}
+    externalCanFetch
+    isEditMode
+  />
+);
+
 const renderToolConfiguration = (onAllowedToolsChange = vi.fn()) => {
-  render(
-    <MCPToolConfiguration
-      accessToken="token"
-      formValues={{ url: "https://example.com/mcp", transport: "http", auth_type: "none" }}
-      allowedTools={[]}
-      existingAllowedTools={null}
-      onAllowedToolsChange={onAllowedToolsChange}
-      toolNameToDisplayName={{}}
-      toolNameToDescription={{}}
-      onToolNameToDisplayNameChange={vi.fn()}
-      onToolNameToDescriptionChange={vi.fn()}
-      externalTools={tools}
-      externalCanFetch
-      isEditMode
-    />,
-  );
+  render(toolConfiguration(onAllowedToolsChange));
 
   return onAllowedToolsChange;
 };
@@ -181,6 +185,38 @@ describe("MCPToolConfiguration", () => {
       expect(
         screen.queryByText("Only letters, digits, underscores, and hyphens are allowed (no spaces)."),
       ).not.toBeInTheDocument();
+    });
+  });
+
+  describe("for a role", () => {
+    const renderFor = (...groups: readonly EditGroup[]) => {
+      const editable: ReadonlySet<EditGroup> = new Set(groups);
+      render(<EditableGroupsProvider value={editable}>{toolConfiguration(vi.fn())}</EditableGroupsProvider>);
+    };
+
+    it("folds a group for someone who may only look, and changes nothing", () => {
+      renderFor("limits");
+      const box = () => screen.queryByRole("checkbox", { name: "delete_user" });
+      expect(box()).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(screen.getByRole("button", { name: /^Delete/ }));
+      expect(box()).not.toBeInTheDocument();
+      expect(screen.queryByRole("checkbox", { name: /Allow all/ })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["limits", { row: false, name: undefined, description: undefined }],
+      ["metadata", { row: false, name: false, description: true }],
+      ["connection", { row: true, name: true, description: false }],
+    ] as const)("opens only what %s allows in the flat list", (group, may) => {
+      renderFor(group);
+      fireEvent.click(screen.getByText("Flat List"));
+      expect(screen.getAllByRole("checkbox")[0].getAttribute("aria-disabled") !== "true").toBe(may.row);
+      const [edit] = screen.queryAllByTitle("Edit display name and description");
+      expect(edit !== undefined).toBe(may.name !== undefined);
+      if (edit === undefined) return;
+      fireEvent.click(edit);
+      expect(!screen.getByPlaceholderText("read_user").hasAttribute("disabled")).toBe(may.name);
+      expect(!screen.getByPlaceholderText("Read user").hasAttribute("disabled")).toBe(may.description);
     });
   });
 });

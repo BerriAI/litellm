@@ -56,6 +56,7 @@ import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap }
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
 import { changesToSend, withStoredFlags } from "./editServerChanges";
+import { orToolsFromRole } from "./toolsFromRole";
 import { EditableGroupsProvider, LockableSection } from "./LockableSection";
 import { EVERY_GROUP, canChooseAuthType, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
@@ -97,6 +98,7 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 interface MCPServerEditProps {
   mcpServer: MCPServer;
   editable?: ReadonlySet<EditGroup>;
+  managesServers?: boolean;
   accessToken: string | null;
   userID?: string | null;
   onCancel: () => void;
@@ -111,6 +113,7 @@ export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 const ServerEditForm: React.FC<MCPServerEditProps> = ({
   mcpServer: latest,
   editable = EVERY_GROUP,
+  managesServers = false,
   accessToken,
   userID,
   onCancel,
@@ -609,6 +612,12 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
     try {
       // include_disabled_tools: configuring the allowlist needs the full server
       // catalog, so tools toggled off still render (as unchecked) instead of vanishing.
+      const managed = {
+        serverId: mcpServer.server_id,
+        includeDisabled: true,
+        managesServers: managesServers && !editable.has("proxy_admin"),
+        headers: customHeaders,
+      };
       const toolsResponse =
         toolPreview.kind === "preview"
           ? await testMCPToolsListRequest(accessToken, {
@@ -616,7 +625,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
               server_id: mcpServer.server_id,
               server_name: mcpServer.server_name || mcpServer.alias,
             })
-          : await listMCPTools(accessToken, mcpServer.server_id, customHeaders, true);
+          : await orToolsFromRole(await listMCPTools(accessToken, mcpServer.server_id, customHeaders, true), managed);
       if (!isCurrent()) return;
 
       if (toolsResponse.tools && !toolsResponse.error) {

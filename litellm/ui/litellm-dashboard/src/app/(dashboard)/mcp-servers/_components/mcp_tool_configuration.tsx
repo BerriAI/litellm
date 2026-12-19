@@ -11,6 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { cn } from "@/lib/cva.config";
 import McpCrudPermissionPanel from "@/components/mcp_tools/McpCrudPermissionPanel";
+import { useCanEdit } from "./LockableSection";
 import { TOOL_DISPLAY_NAME_PATTERN } from "./utils";
 
 interface KeyTool {
@@ -71,6 +72,8 @@ const ToolRow: React.FC<ToolRowProps> = ({
   onDescriptionChange,
 }) => {
   const { t } = useTranslation();
+  const canToggleAndRename = useCanEdit("connection");
+  const canDescribe = useCanEdit("metadata");
   const displayNameValue = toolNameToDisplayName[tool.name] || "";
   const isDisplayNameInvalid = displayNameValue !== "" && !TOOL_DISPLAY_NAME_PATTERN.test(displayNameValue);
 
@@ -83,7 +86,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
     >
       <div className="cursor-pointer p-4" onClick={() => onToggle(tool.name)}>
         <div className="flex items-start gap-3">
-          <Checkbox checked={isEnabled} onCheckedChange={() => onToggle(tool.name)} />
+          <Checkbox checked={isEnabled} disabled={!canToggleAndRename} onCheckedChange={() => onToggle(tool.name)} />
           <div className="flex-1">
             <div className="flex items-center gap-2">
               <p className="text-sm font-medium">{toolNameToDisplayName[tool.name] || tool.name}</p>
@@ -107,14 +110,16 @@ const ToolRow: React.FC<ToolRowProps> = ({
                 : t("mcpServers.toolConfiguration.toolRow.notCallable")}
             </p>
           </div>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={(e) => onToggleExpand(tool.name, e)}
-            title={t("mcpServers.toolConfiguration.toolRow.editTitle")}
-          >
-            <Pencil />
-          </Button>
+          {(canToggleAndRename || canDescribe) && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={(e) => onToggleExpand(tool.name, e)}
+              title={t("mcpServers.toolConfiguration.toolRow.editTitle")}
+            >
+              <Pencil />
+            </Button>
+          )}
         </div>
       </div>
       {isEditExpanded && (
@@ -127,6 +132,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
               {t("mcpServers.toolConfiguration.toolRow.displayNameLabel")}
             </p>
             <Input
+              disabled={!canToggleAndRename}
               placeholder={tool.name}
               value={toolNameToDisplayName[tool.name] || ""}
               onChange={(e) => onDisplayNameChange(tool.name, e.target.value)}
@@ -148,6 +154,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
             </p>
             <Textarea
               className="field-sizing-fixed"
+              disabled={!canDescribe}
               placeholder={tool.description || t("mcpServers.toolConfiguration.toolRow.noDescription")}
               value={toolNameToDescription[tool.name] || ""}
               onChange={(e) => onDescriptionChange(tool.name, e.target.value)}
@@ -184,6 +191,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   isEditMode = false,
 }) => {
   const { t } = useTranslation();
+  const canChangeAllowlist = useCanEdit("connection");
   const previousToolsRef = useRef<ToolEntry[]>([]);
   const [toolSearchTerm, setToolSearchTerm] = useState("");
   const [viewMode, setViewMode] = useState<"crud" | "flat">("crud");
@@ -331,6 +339,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   const effectiveAllowedToolNames = useMemo(() => new Set(effectiveAllowedTools), [effectiveAllowedTools]);
 
   const handleAllowedToolsChange = (nextAllowedTools: string[]) => {
+    if (!canChangeAllowlist) return;
     onToolAllowlistInteraction?.();
     onAllowedToolsChange(nextAllowedTools);
   };
@@ -530,6 +539,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                 searchFilter={toolSearchTerm}
                 value={isLegacyUnrestrictedEdit ? undefined : allowedTools}
                 onChange={handleAllowedToolsChange}
+                readOnly={!canChangeAllowlist}
               />
             )}
 
@@ -552,10 +562,20 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                             {t("mcpServers.toolConfiguration.suggestedTools")}
                           </p>
                           <div className="flex gap-2">
-                            <Button variant="link" size="sm" onClick={handleEnableSuggested}>
+                            <Button
+                              variant="link"
+                              size="sm"
+                              disabled={!canChangeAllowlist}
+                              onClick={handleEnableSuggested}
+                            >
                               {t("mcpServers.toolConfiguration.enableAll")}
                             </Button>
-                            <Button variant="link" size="sm" onClick={handleDisableSuggested}>
+                            <Button
+                              variant="link"
+                              size="sm"
+                              disabled={!canChangeAllowlist}
+                              onClick={handleDisableSuggested}
+                            >
                               {t("mcpServers.toolConfiguration.disableAll")}
                             </Button>
                           </div>
@@ -585,10 +605,10 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                               : t("mcpServers.toolConfiguration.tools")}
                           </p>
                           <div className="flex gap-2">
-                            <Button variant="link" size="sm" onClick={handleEnableRest}>
+                            <Button variant="link" size="sm" disabled={!canChangeAllowlist} onClick={handleEnableRest}>
                               {t("mcpServers.toolConfiguration.enableAll")}
                             </Button>
-                            <Button variant="link" size="sm" onClick={handleDisableRest}>
+                            <Button variant="link" size="sm" disabled={!canChangeAllowlist} onClick={handleDisableRest}>
                               {t("mcpServers.toolConfiguration.disableAll")}
                             </Button>
                           </div>
