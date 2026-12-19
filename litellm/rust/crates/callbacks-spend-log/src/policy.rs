@@ -20,8 +20,13 @@ const UNATTRIBUTED_TRACKABLE_CALL_TYPES: [&str; 5] = [
     "aretrieve_batch",
 ];
 /// `_PAYLOADLESS_CALL_TYPES`: never billed, so a success carries no logging payload by design.
-const PAYLOADLESS_CALL_TYPES: [&str; 4] = [
+const PAYLOADLESS_CALL_TYPES: [&str; 9] = [
     "_arealtime",
+    "acreate_realtime_client_secret",
+    "acreate_realtime_transcription_session",
+    "arealtime_calls",
+    "acreate_realtime_translation_client_secret",
+    "arealtime_translation_calls",
     "aget_interaction",
     "adelete_interaction",
     "acancel_interaction",
@@ -212,6 +217,17 @@ mod tests {
 
     #[rstest]
     #[case::realtime_session("_arealtime", Disposition::Released)]
+    #[case::realtime_client_secret("acreate_realtime_client_secret", Disposition::Released)]
+    #[case::realtime_transcription_session(
+        "acreate_realtime_transcription_session",
+        Disposition::Released
+    )]
+    #[case::realtime_calls("arealtime_calls", Disposition::Released)]
+    #[case::realtime_translation_client_secret(
+        "acreate_realtime_translation_client_secret",
+        Disposition::Released
+    )]
+    #[case::realtime_translation_calls("arealtime_translation_calls", Disposition::Released)]
     #[case::interaction_read("aget_interaction", Disposition::Released)]
     #[case::interaction_delete("adelete_interaction", Disposition::Released)]
     #[case::interaction_cancel("acancel_interaction", Disposition::Released)]
