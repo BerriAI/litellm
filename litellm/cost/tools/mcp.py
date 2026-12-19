@@ -2,17 +2,11 @@
 Cost calculator for MCP tools.
 """
 
-from typing import TYPE_CHECKING, Any, Final, cast
+from collections.abc import Mapping
+from typing import Any, Final, cast
 
 from litellm.types.mcp import MCPServerCostInfo
 from litellm.types.utils import StandardLoggingMCPToolCall
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import (
-        Logging as LitellmLoggingObject,
-    )
-else:
-    LitellmLoggingObject = Any
 
 
 def mcp_tool_cost_per_query(cost_info: MCPServerCostInfo | None, tool_name: str) -> float:
@@ -37,21 +31,21 @@ def mcp_server_charges_for_tool_calls(cost_info: MCPServerCostInfo | None) -> bo
 class MCPCostCalculator:
     @staticmethod
     def calculate_mcp_tool_call_cost(
-        litellm_logging_obj: LitellmLoggingObject | None,
+        model_call_details: Mapping[str, Any] | None,
     ) -> float:
         """
         Calculate the cost of an MCP tool call.
 
         Default is 0.0, unless user specifies a custom cost per request for MCP tools.
         """
-        if litellm_logging_obj is None:
+        if model_call_details is None:
             return 0.0
 
         #########################################################
         # Get the response cost from logging object model_call_details
         # This is set when a user modifies the response in a post_mcp_tool_call_hook
         #########################################################
-        response_cost: Final = litellm_logging_obj.model_call_details.get("response_cost", None)
+        response_cost: Final = model_call_details.get("response_cost", None)
         if response_cost is not None:
             return response_cost
 
@@ -61,7 +55,7 @@ class MCPCostCalculator:
         mcp_tool_call_metadata: Final[StandardLoggingMCPToolCall] = (
             cast(
                 StandardLoggingMCPToolCall,
-                litellm_logging_obj.model_call_details.get("mcp_tool_call_metadata", {}),
+                model_call_details.get("mcp_tool_call_metadata", {}),
             )
             or {}
         )

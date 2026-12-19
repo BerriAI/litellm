@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from litellm import verbose_logger
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.constants import RERANK_CALL_TYPES
 from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
 from litellm.cost.shared.pricing_bridge import adjusted_cost
-from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj
+from litellm.cost.shared.receipt import Breakdown, BreakdownRecorder, record_breakdown
 from litellm.types.utils import CallTypesLiteral, Usage
 from litellm.utils import provider_matched_runtime_model_cost_registrations
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
 def _cost_map_priced_input_output(
@@ -75,7 +72,7 @@ def adjusted_provider_billed_cost(
     pricing_provider: str | None,
     model: str | None,
     region_name: str | None,
-    litellm_logging_obj: LitellmLoggingObject | None,
+    breakdown: BreakdownRecorder | None,
     usage: Usage | None,
     call_type: CallTypesLiteral | None,
     service_tier: str | None,
@@ -91,15 +88,17 @@ def adjusted_provider_billed_cost(
             service_tier=service_tier,
             data_residency=data_residency,
         )
-        store_cost_breakdown_in_logging_obj(
-            litellm_logging_obj=litellm_logging_obj,
-            prompt_tokens_cost_usd_dollar=reported_input_cost,
-            completion_tokens_cost_usd_dollar=reported_output_cost,
-            cost_for_built_in_tools_cost_usd_dollar=0.0,
-            total_cost_usd_dollar=reported_cost,
-            original_cost=reported_cost,
-            service_tier=service_tier,
-            data_residency=data_residency,
+        record_breakdown(
+            breakdown,
+            Breakdown(
+                prompt_tokens_cost_usd_dollar=reported_input_cost,
+                completion_tokens_cost_usd_dollar=reported_output_cost,
+                cost_for_built_in_tools_cost_usd_dollar=0.0,
+                total_cost_usd_dollar=reported_cost,
+                original_cost=reported_cost,
+                service_tier=service_tier,
+                data_residency=data_residency,
+            ),
         )
         return reported_cost
     adjusted: Final = adjusted_cost(reported_cost, custom_llm_provider, model, region_name)
@@ -112,20 +111,22 @@ def adjusted_provider_billed_cost(
         service_tier=service_tier,
         data_residency=data_residency,
     )
-    store_cost_breakdown_in_logging_obj(
-        litellm_logging_obj=litellm_logging_obj,
-        prompt_tokens_cost_usd_dollar=input_cost,
-        completion_tokens_cost_usd_dollar=output_cost,
-        cost_for_built_in_tools_cost_usd_dollar=0.0,
-        total_cost_usd_dollar=adjusted.cost,
-        original_cost=reported_cost,
-        discount_percent=adjusted.discount_percent,
-        discount_amount=adjusted.discount_amount,
-        margin_percent=adjusted.margin_percent,
-        margin_fixed_amount=adjusted.margin_fixed_amount,
-        margin_total_amount=adjusted.margin_total_amount,
-        service_tier=service_tier,
-        data_residency=data_residency,
+    record_breakdown(
+        breakdown,
+        Breakdown(
+            prompt_tokens_cost_usd_dollar=input_cost,
+            completion_tokens_cost_usd_dollar=output_cost,
+            cost_for_built_in_tools_cost_usd_dollar=0.0,
+            total_cost_usd_dollar=adjusted.cost,
+            original_cost=reported_cost,
+            discount_percent=adjusted.discount_percent,
+            discount_amount=adjusted.discount_amount,
+            margin_percent=adjusted.margin_percent,
+            margin_fixed_amount=adjusted.margin_fixed_amount,
+            margin_total_amount=adjusted.margin_total_amount,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        ),
     )
     return adjusted.cost
 

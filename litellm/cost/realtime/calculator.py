@@ -16,10 +16,11 @@ from litellm.constants import (
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
     ZOOM_AI_BYOL_LLM_KEY,
 )
+from litellm.cost.shared.logged_call import LoggedCall, logged_call, storing_breakdown
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
-from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
+from litellm.cost.shared.receipt import Breakdown, BreakdownRecorder, record_breakdown
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
 from litellm.cost.shared.token_cost import generic_cost_per_token
@@ -382,10 +383,10 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
 _SESSION_TIME_BILLED_PROVIDERS: Final = frozenset({LlmProviders.XAI.value, LlmProviders.ZOOM_AI.value})
 
 
-def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
-    if litellm_logging_obj is None:
+def _live_session_wall_clock_seconds(call: LoggedCall | None) -> float:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
+    if model_call_details is None:
         return 0.0
-    model_call_details: Final = litellm_logging_obj.model_call_details
     start_time: Final = model_call_details.get("start_time")
     end_time: Final = model_call_details.get("end_time")
     if isinstance(start_time, datetime) and isinstance(end_time, datetime):
@@ -423,30 +424,30 @@ def _first_live_model_rate(
     )
 
 
-def _transcription_addon_pricing_models(litellm_logging_obj: LitellmLoggingObject | None) -> tuple[str, ...]:
-    if litellm_logging_obj is None:
+def _transcription_addon_pricing_models(call: LoggedCall | None) -> tuple[str, ...]:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
+    if model_call_details is None:
         return ()
     try:
         return _ADDON_PRICING_MODELS.validate_python(
-            litellm_logging_obj.model_call_details.get(REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ())
+            model_call_details.get(REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ())
         )
     except ValidationError:
         return ()
 
 
-def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> RealtimeMeteredUsage | None:
-    if litellm_logging_obj is None:
+def _xai_metered_usage(call: LoggedCall | None) -> RealtimeMeteredUsage | None:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
+    if model_call_details is None:
         return None
-    usage: Final = litellm_logging_obj.model_call_details.get(REALTIME_METERED_USAGE_KEY)
+    usage: Final = model_call_details.get(REALTIME_METERED_USAGE_KEY)
     return usage if isinstance(usage, RealtimeMeteredUsage) else None
 
 
-def _zoom_ai_byol_llm(
-    custom_llm_provider: str, litellm_logging_obj: LitellmLoggingObject | None
-) -> tuple[str, str] | None:
-    if custom_llm_provider != LlmProviders.ZOOM_AI.value or litellm_logging_obj is None:
+def _zoom_ai_byol_llm(custom_llm_provider: str, call: LoggedCall | None) -> tuple[str, str] | None:
+    if custom_llm_provider != LlmProviders.ZOOM_AI.value or call is None:
         return None
-    byol_llm: Final = litellm_logging_obj.model_call_details.get(ZOOM_AI_BYOL_LLM_KEY)
+    byol_llm: Final = call.required_model_call_details().get(ZOOM_AI_BYOL_LLM_KEY)
     if not isinstance(byol_llm, str):
         return None
     provider, _, model = byol_llm.partition("/")
@@ -585,6 +586,37 @@ def handle_realtime_stream_cost_calculation(
         token_model_info: the deployment's own prices, used for the token costs in place of a
             lookup when the deployment names a provider other than the call's
     """
+    call: Final = logged_call(litellm_logging_obj)
+    with storing_breakdown(litellm_logging_obj) as breakdown:
+        return realtime_stream_cost(
+            results=results,
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            litellm_model_name=litellm_model_name,
+            data_residency=data_residency,
+            call=call,
+            breakdown=breakdown,
+            custom_pricing_model=custom_pricing_model,
+            base_pricing_model=base_pricing_model,
+            deployment_models=deployment_models,
+            token_model_info=token_model_info,
+        )
+
+
+def realtime_stream_cost(
+    *,
+    results: OpenAIRealtimeStreamList,
+    combined_usage_object: Usage,
+    custom_llm_provider: str,
+    litellm_model_name: str,
+    data_residency: str | None,
+    call: LoggedCall | None,
+    breakdown: BreakdownRecorder | None,
+    custom_pricing_model: str | None,
+    base_pricing_model: str | None,
+    deployment_models: Sequence[str | None],
+    token_model_info: ModelInfo | None,
+) -> float:
     received_model: Final = next(
         (
             model_name
@@ -600,7 +632,7 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
-    zoom_ai_byol_llm: Final = _zoom_ai_byol_llm(custom_llm_provider, litellm_logging_obj)
+    zoom_ai_byol_llm: Final = _zoom_ai_byol_llm(custom_llm_provider, call)
     input_cost_per_token, output_cost_per_token = (
         generic_cost_per_token(
             model=litellm_model_name,
@@ -634,7 +666,7 @@ def handle_realtime_stream_cost_calculation(
             custom_llm_provider=custom_llm_provider,
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
-            addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
+            addon_pricing_models=_transcription_addon_pricing_models(call),
             deployment_model_info=token_model_info,
         )
         if custom_llm_provider != LlmProviders.ZOOM_AI.value
@@ -660,7 +692,7 @@ def handle_realtime_stream_cost_calculation(
         if closed_seconds is not None
         else max(
             latest_reported_seconds,
-            _live_session_wall_clock_seconds(litellm_logging_obj),
+            _live_session_wall_clock_seconds(call),
         )
         if live_session_started and not live_session_closed
         else latest_reported_seconds
@@ -673,13 +705,11 @@ def handle_realtime_stream_cost_calculation(
         custom_llm_provider,
         "input_cost_per_second",
     )
-    xai_metered: Final = (
-        _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
-    )
+    xai_metered: Final = _xai_metered_usage(call) if custom_llm_provider == LlmProviders.XAI.value else None
     billed_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
-        else _live_session_wall_clock_seconds(litellm_logging_obj)
+        else _live_session_wall_clock_seconds(call)
         if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
@@ -724,14 +754,16 @@ def handle_realtime_stream_cost_calculation(
         if cost > 0
     )
 
-    _store_cost_breakdown_in_logging_obj(
-        litellm_logging_obj=litellm_logging_obj,
-        prompt_tokens_cost_usd_dollar=input_cost,
-        completion_tokens_cost_usd_dollar=output_cost,
-        cost_for_built_in_tools_cost_usd_dollar=0.0,
-        total_cost_usd_dollar=total_cost,
-        additional_costs=dict(additional_costs) if additional_costs else None,
-        data_residency=data_residency,
+    record_breakdown(
+        breakdown,
+        Breakdown(
+            prompt_tokens_cost_usd_dollar=input_cost,
+            completion_tokens_cost_usd_dollar=output_cost,
+            cost_for_built_in_tools_cost_usd_dollar=0.0,
+            total_cost_usd_dollar=total_cost,
+            additional_costs=dict(additional_costs) if additional_costs else None,
+            data_residency=data_residency,
+        ),
     )
 
     return total_cost

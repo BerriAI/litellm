@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.shared.logged_call import LoggedCall
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover, is_ptu_cost_attribution_enabled, ptu_terms
 
@@ -37,6 +38,21 @@ def call_is_covered_by_ptu(litellm_logging_obj: LitellmLoggingObject | None, com
     if ptu_terms(model_info) is None:
         return False
     response_headers: Final[object] = litellm_logging_obj.model_call_details.get("response_headers")
+    return is_covered_by_ptu(
+        model_info=model_info,
+        response_headers=response_headers if isinstance(response_headers, Mapping) else None,
+        additional_headers=additional_headers_of(completion_response),
+    )
+
+
+def logged_call_is_covered_by_ptu(call: LoggedCall | None, completion_response: object) -> bool:
+    """``call_is_covered_by_ptu`` for cost code, which reads the logging object through its ``LoggedCall``."""
+    if call is None:
+        return False
+    model_info: Final = deployment_model_info(call.litellm_params)
+    if ptu_terms(model_info) is None:
+        return False
+    response_headers: Final[object] = call.required_model_call_details().get("response_headers")
     return is_covered_by_ptu(
         model_info=model_info,
         response_headers=response_headers if isinstance(response_headers, Mapping) else None,
