@@ -92,6 +92,8 @@ from litellm.proxy.mcp_server.byok_credential_cache import (
     get_cached_byok_credential,
 )
 from litellm.proxy.mcp_server.capabilities import (
+    REVISION_SUPPORT,
+    SKILLS,
     build_discovery,
     configured_versions,
     disabled_capabilities,
@@ -4543,7 +4545,14 @@ class GatewayOperations:
 
                     async def discover_notifications() -> tuple[frozenset[str], ServerCapabilities]:
                         remaining: Final = deadline - time.monotonic()
-                        if context.protocol_version == "2026-07-28" and not context.mcp_proxy_mode and remaining > 0:
+                        revision_support: Final = REVISION_SUPPORT.get(context.protocol_version or "")
+                        if (
+                            revision_support is not None
+                            and revision_support.completed
+                            and ("subscriptions/listen" in revision_support.operations or revision_support.extensions)
+                            and not context.mcp_proxy_mode
+                            and remaining > 0
+                        ):
                             # Optional probes share the catalog budget, including target preparation.
                             with anyio.move_on_after(remaining):
                                 return await subscription_capabilities(context)
@@ -4563,7 +4572,10 @@ class GatewayOperations:
                     transport=MCPTransport.http,
                     authorized_operations=enabled_gateway_operations(disabled),
                     upstream_versions=upstream_versions,
+                    upstream_extensions=frozenset(notifications.extensions or ()),
+                    client_extensions=frozenset({SKILLS}) if "resources" not in disabled else frozenset(),
                     capabilities=ServerCapabilities(
+                        extensions=notifications.extensions,
                         tools=notifications.tools
                         or (
                             ToolsCapability()
