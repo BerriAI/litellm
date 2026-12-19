@@ -4,6 +4,8 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Generator, Mapping
+from functools import reduce
+from itertools import product
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +18,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.router import Router
+from litellm.router_rust.invoke.endpoints import _has_mcp_config
 
 
 class _RecordingLogger(CustomLogger):
@@ -1158,63 +1161,150 @@ async def test_generic_silent_model_mirrors_once_across_fallbacks(respx_mock: re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["request", "primary", "shadow", "router_defaults", "router_default_extra_body"])
+@pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize(
-    "mcp_config",
-    [
-        {"tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}]},
-        {"mcp_servers": [{"type": "url", "name": "sample", "url": "https://mcp.example.test"}]},
-    ],
-    ids=["tools", "servers"],
+    ("surface", "location", "mcp_config"),
+    (
+        *(
+            pytest.param("responses", location, config, id=f"{name}-{location}")
+            for location, (name, config) in product(
+                ("request", "primary", "shadow", "router_defaults", "router_default_extra_body"),
+                (
+                    (
+                        "tools",
+                        {
+                            "tools": [
+                                {"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}
+                            ]
+                        },
+                    ),
+                    (
+                        "servers",
+                        {"mcp_servers": [{"type": "url", "name": "sample", "url": "https://mcp.example.test"}]},
+                    ),
+                ),
+            )
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "outer",
+                        "tools": [
+                            {
+                                "type": "mcp",
+                                "server_label": "sample",
+                                "server_url": "https://mcp.example.test",
+                                "headers": {"X-Example-Header": "<API_KEY>"},
+                            }
+                        ],
+                    }
+                ]
+            },
+            id="namespace",
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {"tools": [{"type": "namespace", "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}]},
+            id="nested-namespace",
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {"input": [{"type": "additional_tools", "tools": [{"type": "mcp"}]}]},
+            id="additional-tools",
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {"input": [{"type": "additional_tools", "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}]},
+            id="additional-tools-namespace",
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {"input": [{"type": "tool_search_output", "tools": [{"type": "mcp"}]}]},
+            id="tool-search-output",
+        ),
+        pytest.param(
+            "responses",
+            "request",
+            {"input": [{"type": "tool_search_output", "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}]},
+            id="tool-search-output-namespace",
+        ),
+        pytest.param(
+            "messages",
+            "request",
+            {"tools": [{"type": "mcp_toolset", "mcp_server_name": "sample"}]},
+            id="anthropic-toolset",
+        ),
+    ),
 )
 async def test_generic_silent_model_does_not_run_mcp(
     respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
     location: str,
     mcp_config: dict[str, object],
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
-        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
-    )
-    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
-        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
-    )
-    shadow_fallback: Final = respx_mock.post("https://shadow-fallback.example.test/v1/responses").mock(
-        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow-fallback"))
-    )
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    suffix: Final = "/v1" if surface == "responses" else ""
+    model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+        )
+        for name in ("primary", "shadow", "shadow-fallback")
+    }
     router_defaults: Final = {"router_defaults": mcp_config, "router_default_extra_body": {"extra_body": mcp_config}}
     router: Final = Router(
         model_list=[
             {
                 "model_name": name,
                 "litellm_params": {
-                    "model": "openai/gpt-4o-mini",
-                    "api_base": f"https://{name}.example.test/v1",
-                    "api_key": "fake-key",
+                    "model": model,
+                    "api_base": f"https://{name}.example.test{suffix}",
+                    "api_key": "<API_KEY>",
                     **({"silent_model": "shadow"} if name == "primary" else {}),
                     **(mcp_config if location == name else {}),
                 },
             }
-            for name in ("primary", "shadow", "shadow-fallback")
+            for name in routes
         ],
         num_retries=2,
         fallbacks=[{"shadow": ["shadow-fallback"]}],
         default_litellm_params=router_defaults.get(location, {}),
     )
-    response: Final = await router.aresponses(
-        model="primary", input="hello", **(mcp_config if location == "request" else {})
-    )
+    request: Final = mcp_config if location == "request" else {}
+    if surface == "responses":
+        response: Final = await router.aresponses(model="primary", **({"input": "hello"} | request))
+    else:
+        response: Final = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **request
+        )
     pending: Final = tuple(
         task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
     )
     await asyncio.gather(*pending)
 
     assert "primary" in str(response)
-    assert primary.call_count == 1
-    assert shadow.call_count == 0
-    assert shadow_fallback.call_count == 0
+    assert {name: route.call_count for name, route in routes.items()} == {
+        "primary": 1,
+        "shadow": 0,
+        "shadow-fallback": 0,
+    }
     assert dict(router.fail_calls) == {}
+
+
+def test_generic_mirroring_skips_namespaces_beyond_the_inspection_limit() -> None:
+    tools: Final = reduce(
+        lambda children, _: [{"type": "namespace", "tools": children}], range(33), [{"type": "function"}]
+    )
+
+    assert _has_mcp_config({"tools": tools})
 
 
 @pytest.mark.asyncio
@@ -1556,7 +1646,7 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stateful", "shadow_params", "shadow_calls"),
+    ("request_params", "shadow_params", "shadow_calls"),
     [
         ({"background": True}, {}, 0),
         ({"background": False}, {}, 1),
@@ -1564,6 +1654,11 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
         ({}, {"extra_body": {"background": True}}, 0),
         ({}, {"extra_body": {"conversation": "conv_1"}}, 0),
         ({}, {"conversation": "conv_1"}, 0),
+        (
+            {"tools": [{"type": "namespace", "name": "local", "tools": [{"type": "function", "name": "lookup"}]}]},
+            {},
+            1,
+        ),
     ],
     ids=[
         "background",
@@ -1572,12 +1667,13 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
         "shadow-body-background",
         "shadow-body-conversation",
         "shadow-conversation",
+        "function-namespace",
     ],
 )
-async def test_generic_silent_model_does_not_mirror_stateful_responses(
+async def test_generic_silent_model_mirrors_stateless_responses_only(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    stateful: dict[str, object],
+    request_params: dict[str, object],
     shadow_params: dict[str, object],
     shadow_calls: int,
 ) -> None:
@@ -1603,7 +1699,7 @@ async def test_generic_silent_model_does_not_mirror_stateful_responses(
         ],
         num_retries=0,
     )
-    _ = await router.aresponses(model="primary", input="hello", **stateful)
+    _ = await router.aresponses(model="primary", input="hello", **request_params)
     pending: Final = tuple(
         task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
     )
