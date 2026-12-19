@@ -1659,6 +1659,10 @@ def run_server(
         except LocalModeError as err:
             raise click.ClickException(str(err)) from None
 
+        port = ProxyInitializationHelpers.serving_port(port)  # rebind-ok: resolve serving port before writing rendezvous
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(f"Port {port} is already in use.")
+
         os.environ[LOCAL_MODE_ENV_VAR] = "true"
         has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
         local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
