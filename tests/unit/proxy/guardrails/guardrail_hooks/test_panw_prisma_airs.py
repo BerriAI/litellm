@@ -15,6 +15,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -124,6 +125,11 @@ def _simple_data(**extra):
     return d
 
 
+ENV_KEY_AND_PROFILE: Final = MappingProxyType(
+    {"PANW_PRISMA_AIRS_API_KEY": "env-key", "PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"}
+)
+
+
 def make_handler(**overrides) -> PanwPrismaAirsHandler:
     """Factory for test handlers with standard defaults."""
     defaults = dict(
@@ -203,6 +209,7 @@ class TestPanwAirsInitialization:
                 default_on=True,
             )
 
+    @patch.dict("os.environ", {}, clear=True)
     def test_api_key_with_linked_profile(self):
         """Test initialization with API key that has a linked profile (no explicit profile_name needed)."""
         # profile_name is optional when API key has linked profile
@@ -214,6 +221,114 @@ class TestPanwAirsInitialization:
         )
         assert handler.api_key == "test_api_key_with_linked_profile"
         assert handler.profile_name is None  # Should be None, PANW API will use linked profile
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("environ", "config_api_key", "config_profile_name", "request_metadata", "expected_ai_profile"),
+        [
+            pytest.param(ENV_KEY_AND_PROFILE, None, None, {}, {"profile_name": "env-profile"}, id="env_used_without_config"),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                "env-key",
+                None,
+                {},
+                {"profile_name": "env-profile"},
+                id="env_used_when_config_key_is_the_env_key",
+            ),
+            pytest.param(ENV_KEY_AND_PROFILE, "other-tenant-key", None, {}, None, id="env_ignored_for_another_key"),
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                "other-tenant-key",
+                None,
+                {},
+                None,
+                id="env_ignored_for_a_config_key_without_env_key",
+            ),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                None,
+                "config-profile",
+                {},
+                {"profile_name": "config-profile"},
+                id="config_wins_over_env",
+            ),
+            pytest.param({}, "test_api_key", None, {}, None, id="no_profile_without_env_or_config"),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                None,
+                None,
+                {"profile_id": "request-id"},
+                {"profile_id": "request-id"},
+                id="request_profile_id_drops_env_name",
+            ),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                None,
+                None,
+                {"profile_name": "request-profile"},
+                {"profile_name": "request-profile"},
+                id="request_profile_name_wins_over_env",
+            ),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                None,
+                "config-profile",
+                {"profile_id": "request-id"},
+                {"profile_id": "request-id", "profile_name": "config-profile"},
+                id="request_profile_id_keeps_config_name",
+            ),
+        ],
+    )
+    async def test_profile_name_env_var_reaches_scan_request(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        environ: Mapping[str, str],
+        config_api_key: str | None,
+        config_profile_name: str | None,
+        request_metadata: Mapping[str, str],
+        expected_ai_profile: Mapping[str, str] | None,
+    ) -> None:
+        transport: Final = MagicMock(
+            side_effect=lambda request: httpx.Response(200, json={"action": "allow", "category": "benign"})
+        )
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
+        with patch.dict("os.environ", environ, clear=True):
+            handler: Final = make_handler(
+                api_key=config_api_key, profile_name=config_profile_name, http_client=http_client
+            )
+
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=None,
+            data=_simple_data(litellm_call_id="call-profile-env", metadata=dict(request_metadata)),
+            call_type="completion",
+        )
+
+        scan_request: Final = json.loads(transport.call_args.args[0].content)
+        assert scan_request.get("ai_profile") == expected_ai_profile, scan_request
+
+    @pytest.mark.parametrize(
+        ("environ", "config_api_key", "config_profile_name", "expect_warning"),
+        [
+            pytest.param(ENV_KEY_AND_PROFILE, None, None, False, id="env_profile_applies"),
+            pytest.param(ENV_KEY_AND_PROFILE, "other-tenant-key", None, True, id="env_profile_skipped_for_another_key"),
+            pytest.param(ENV_KEY_AND_PROFILE, None, "config-profile", False, id="config_profile"),
+            pytest.param({}, "test_api_key", None, True, id="no_profile"),
+        ],
+    )
+    def test_missing_profile_warning_at_startup(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        environ: Mapping[str, str],
+        config_api_key: str | None,
+        config_profile_name: str | None,
+        expect_warning: bool,
+    ) -> None:
+        with patch.dict("os.environ", environ, clear=True), caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            make_handler(api_key=config_api_key, profile_name=config_profile_name)
+
+        warned: Final = any("No profile_name configured" in record.getMessage() for record in caplog.records)
+        assert warned is expect_warning, caplog.text
 
 
 class TestPanwAirsPromptScanning:
