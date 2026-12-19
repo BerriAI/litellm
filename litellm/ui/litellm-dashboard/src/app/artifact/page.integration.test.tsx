@@ -340,7 +340,7 @@ describe("Artifact viewer page", () => {
     answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
     renderWithProviders(<ArtifactPage />);
     await user.click(await screen.findByRole("button", { name: "Add a comment" }));
-    await user.type(await screen.findByRole("textbox"), "Check the numbers");
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "Check the numbers" } });
     await user.click(screen.getByRole("button", { name: "Close comments" }));
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Comments" }));
@@ -376,7 +376,7 @@ describe("Artifact viewer page", () => {
     );
     answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
     const { rerender } = renderWithProviders(panel("0-5"));
-    await user.type(await screen.findByRole("textbox"), "First question");
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "First question" } });
     const pending = Promise.withResolvers<Response>();
     vi.mocked(fetch).mockReturnValueOnce(pending.promise);
     await user.click(screen.getByRole("button", { name: "Comment" }));
