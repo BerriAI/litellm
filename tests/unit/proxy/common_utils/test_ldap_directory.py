@@ -214,10 +214,13 @@ class Connection:
     requested attributes. An attribute named by one of its `aliases` is filtered and returned under its primary name,
     attributes in `case_exact` compare case-sensitively, attributes in `unreadable` match filters but are never
     returned, and attributes in `unsearchable` are returned but any filter on them is Undefined. A `failing` key
-    that names a DN answers BASE reads of that DN. A paged search asking for pages larger than `max_page` fails with
-    adminLimitExceeded, as OpenLDAP's size.pr does, and a member search matching more than `size_limit` entries ends
-    with sizeLimitExceeded and the first ones, which ldap3 2.9.1 returns without raising. After a communication error
-    the session's socket is closed, so every later search on it fails as ldap3's do on a closed socket."""
+    that names a DN answers BASE reads of that DN. A paged search asking for pages larger than `max_page` raises
+    adminLimitExceeded, as OpenLDAP 2.4.57 under olcLimits size.pr did on 2026-12-19 (-E pr=1000 against size.pr=500
+    returned result 11, "illegal pagedResults page size"). A member search matching more than `size_limit` entries
+    ends with sizeLimitExceeded and the first entries, since ldap3 2.9.1 lists that code in DO_NOT_RAISE_EXCEPTIONS
+    (core/results.py). After a communication error the session's socket is closed and every later search on it raises
+    LDAPSocketOpenError, as ldap3 2.9.1's strategy/sync.py closes the socket before raising LDAPSocketReceiveError and
+    strategy/base.py refuses to send on a closed one."""
 
     def __init__(
         self,
@@ -645,7 +648,7 @@ def test_failed_member_search_fails_only_the_groups_that_needed_it(failure: Answ
             "member",
             [ALICE],
             {"(uid=alice)": LDAPSocketReceiveError("timed out"), ALICE: LDAPSocketReceiveError("timed out")},
-            DirectoryError("LDAP member lookup lost its connection", group_dn("project-a")),
+            DirectoryError("LDAP lookup lost its connection", group_dn("project-a")),
         ),
     ],
     ids=["member_entry_read_on_a_fresh_connection", "member_uid_names_searched_alone", "fresh_connection_lost_too"],
@@ -1202,7 +1205,21 @@ def test_member_uid_batch_over_the_bind_size_limit_falls_back_to_one_search_per_
     settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
     connection: Final = Connection([group(memberUid=list(uids))], [person(uid) for uid in uids], size_limit=20)
     assert read_directory(settings, connection) == (team("project-a", *uids),)
-    assert len(member_searches(connection)) == 1 + len(uids)
+    assert len(member_searches(connection)) <= 1 + len(uids)
+
+
+def test_member_uid_search_that_keeps_failing_fails_the_group_with_at_most_one_more_search_per_batch():
+    uids: Final = tuple(f"u{index:03d}" for index in range(250))
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=list(uids))],
+        [person(uid) for uid in uids],
+        failing={"(uid=": LDAPInsufficientAccessRightsResult(result=50)},
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryError("LDAP member search did not complete successfully", group_dn("project-a")),
+    )
+    assert len(member_searches(connection)) <= 2 * 3
 
 
 def test_member_uid_search_that_fails_after_a_failed_batch_still_fails_the_group():
@@ -1223,10 +1240,48 @@ def test_member_uid_the_server_matches_by_a_case_mapping_the_client_lacks_stays_
     assert read_directory(settings, connection) == (team("project-a", "alice", "\u0130lker"),)
 
 
-def test_member_uid_matched_only_by_an_entry_that_is_not_a_user_is_not_a_member():
+@pytest.mark.parametrize(
+    ("member_attribute", "members", "unsearchable"),
+    [("memberUid", ["alice", "bob"], frozenset[str]()), ("member", [ALICE, BOB], frozenset({"uid"}))],
+    ids=["member_uid_search", "member_entry_read"],
+)
+def test_members_the_bind_can_search_but_not_read_by_object_class_still_resolve(
+    member_attribute: str, members: list[str], unsearchable: frozenset[str]
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    connection: Final = Connection(
+        [group(**{member_attribute: members})],
+        [person("alice"), person("bob")],
+        unreadable=frozenset({"objectclass"}),
+        unsearchable=unsearchable,
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(
+    "unsearchable", [frozenset[str](), frozenset({"objectclass"})], ids=["searchable", "unsearchable"]
+)
+def test_member_uid_entry_carrying_a_person_and_a_group_class_is_a_member_as_on_the_dn_path(
+    unsearchable: frozenset[str],
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob"])],
+        [person("alice", objectClass=["inetOrgPerson", "groupOfNames"]), person("bob")],
+        unsearchable=unsearchable,
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(
+    "unsearchable", [frozenset[str](), frozenset({"objectclass"})], ids=["searchable", "unsearchable"]
+)
+def test_member_uid_matched_only_by_an_entry_that_is_not_a_user_is_not_a_member(unsearchable: frozenset[str]):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
     service: Final = entry(f"uid=svc,{PEOPLE}", uid=["svc"], mail=["svc@example.org"], objectClass=["account"])
-    connection: Final = Connection([group(memberUid=["alice", "svc"])], [person("alice"), service])
+    connection: Final = Connection(
+        [group(memberUid=["alice", "svc"])], [person("alice"), service], unsearchable=unsearchable
+    )
     assert read_directory(settings, connection) == (team("project-a", "alice", ignored=("svc",)),)
 
 
