@@ -76,6 +76,7 @@ from ..utils import (
     ThinkingOffSwitch,
     current_messages_key_hash_stamp,
     deployment_base_model,
+    is_ignored_tool_choice,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -677,7 +678,7 @@ def _build_responses_kwargs(
         request_data["temperature"] = temperature
     if thinking:
         request_data["thinking"] = thinking
-    if tool_choice and (request_tools or not tools):
+    if not is_ignored_tool_choice(tool_choice) and (request_tools or not tools):
         request_data["tool_choice"] = tool_choice
     if request_tools:
         request_data["tools"] = (

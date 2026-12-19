@@ -65,6 +65,7 @@ from litellm.llms.anthropic.messages.utils import (
     ProxySubCallLoggingKwargs,
     current_messages_key_hash_stamp,
     drops_off_switch,
+    is_ignored_tool_choice,
     is_reasoning_auto_summary_enabled,
     is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
@@ -943,7 +944,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data["temperature"] = temperature
         if thinking:
             request_data["thinking"] = thinking
-        if tool_choice and (request_tools or not tools):
+        if not is_ignored_tool_choice(tool_choice) and (request_tools or not tools):
             request_data["tool_choice"] = tool_choice
         if request_tools:
             request_data["tools"] = request_tools

@@ -3461,6 +3461,25 @@ async def test_under_drop_params_a_turn_refused_for_its_summary_then_its_web_sea
     ]
 
 
+@pytest.mark.parametrize("tool_choice", [{}, {"name": "get_weather"}, {"type": "web_search"}])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_rejects_invalid_tool_choice_before_provider_call(
+    tool_choice: dict[str, str], stream: bool
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await litellm.anthropic_messages(
+            model="openai/gpt-6.1-sol",
+            max_tokens=8,
+            messages=[{"role": "user", "content": "Hello"}],
+            tool_choice=tool_choice,
+            stream=stream,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "tool_choice" in exc_info.value.message
+
+
 def _make_messages_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 

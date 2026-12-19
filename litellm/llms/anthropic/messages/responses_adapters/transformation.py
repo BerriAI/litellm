@@ -49,11 +49,13 @@ from litellm.llms.anthropic.messages.utils import (
     content_blocks,
     fits_openai_strict_mode,
     is_between_tool_calls,
+    is_ignored_tool_choice,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
     requested_reasoning_summary,
+    validate_anthropic_tool_choice,
 )
 from litellm.llms.base_llm.base_utils import as_json_object
 from litellm.types.llms.anthropic import (
@@ -1041,6 +1043,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         tool_choice: AnthropicMessagesToolChoice,
     ) -> str | dict[str, object]:
         """Convert Anthropic tool_choice to Responses API tool_choice."""
+        validate_anthropic_tool_choice(tool_choice)
         tc_type: Final = tool_choice.get("type")
         if tc_type == "any":
             return "required"
@@ -1293,7 +1296,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             responses_kwargs["top_p"] = anthropic_request["top_p"]
 
         tool_choice: Final = anthropic_request.get("tool_choice")
-        if tool_choice:
+        if not is_ignored_tool_choice(cast(object, tool_choice)):
             responses_kwargs["tool_choice"] = self.translate_tool_choice_to_responses_api(
                 cast(AnthropicMessagesToolChoice, tool_choice)
             )
