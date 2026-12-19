@@ -148,6 +148,7 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
+
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False

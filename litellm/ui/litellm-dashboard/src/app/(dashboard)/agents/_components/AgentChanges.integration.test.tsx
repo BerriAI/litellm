@@ -77,12 +77,13 @@ const row: ChangeDetail = {
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
 const onDeployed = vi.fn();
-const server = {
+const initialServer = {
   enabled: true,
   agents: [agent] as ManagedAgent[] | null,
   teams: [team] as Team[] | null,
   ready: Promise.resolve(),
 };
+const server = { ...initialServer };
 const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
 const ui = <AgentChanges onDeployed={onDeployed} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
@@ -107,7 +108,7 @@ function surroundings(pathname: string) {
 
 beforeEach(() => {
   Object.assign(session, { userId: "admin", userRole: "Admin", isViewOnly: false });
-  Object.assign(server, { enabled: true, agents: [agent], teams: [team], ready: Promise.resolve() });
+  Object.assign(server, initialServer);
   registerAuthTokenGetter(() => "test-token");
   registerBaseUrlGetter(() => window.location.origin);
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {

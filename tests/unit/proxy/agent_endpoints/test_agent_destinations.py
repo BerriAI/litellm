@@ -80,6 +80,18 @@ def test_the_proxy_never_calls_an_internal_or_malformed_address(url: str) -> Non
     assert refused == Refused("invalid_field", "Destination not allowed.", "litellm_params.api_base")
 
 
+@pytest.mark.parametrize(("region", "allowed"), [("us-west-2", True), ("example.com/", False), ("", False)])
+def test_an_agentcore_model_cannot_name_a_host_outside_aws(region: str, allowed: bool) -> None:
+    def runtime(region: str) -> AgentSnapshot:
+        arn: Final = f"arn:aws:bedrock-agentcore:{region}:123456789012:runtime/r"
+        return agent(litellm_params={"custom_llm_provider": "bedrock", "model": f"bedrock/agentcore/{arn}"})
+
+    refused: Final = None if allowed else Refused("invalid_field", "Destination not allowed.", "litellm_params.model")
+    assert check_destinations(None, runtime(region)) == refused
+    assert check_destinations(runtime("eu-west-1"), runtime(region)) == refused
+    assert check_destinations(runtime(region), runtime(region)) is None
+
+
 def test_an_operator_can_allow_an_internal_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["localhost"], raising=False)
     assert check_destinations(None, agent(litellm_params={"api_base": "http://localhost:9000"})) is None

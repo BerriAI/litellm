@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Iterator, Mapping
 from ipaddress import ip_address
 from itertools import chain
@@ -25,6 +26,7 @@ from litellm.proxy.agent_endpoints.databricks_oauth import DATABRICKS_AGENT_PROV
 _RESOLVE_SECONDS: Final = 5
 _HOSTS: Final = TypeAdapter(list[str])
 _PROVIDERS_WITHOUT_KEYS: Final = frozenset(("pydantic_ai_agents",))
+_REGION: Final = re.compile(r"\A[a-z0-9-]+\Z")
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
 
@@ -33,6 +35,15 @@ def _embedded_url(model: FrozenJsonValue) -> str | None:
     if not isinstance(model, str) or "://" not in model:
         return None
     return model[model.partition("://")[0].rfind("/") + 1 :]
+
+
+def _leaves_aws(agent: AgentSnapshot | None) -> bool:
+    """AgentCore puts the region in a model's ARN into its host name, where other text could name another host."""
+    model: Final = ((agent.litellm_params if agent else None) or {}).get("model")
+    if not isinstance(model, str) or "agentcore/" not in model:
+        return False
+    region: Final = model.partition("agentcore/")[2].split(":")[3:4]
+    return bool(region) and _REGION.match(region[0]) is None
 
 
 def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
@@ -127,6 +138,8 @@ def _moved(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Mapping[str,
 
 def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Refuse a new address the proxy must not call, or one that would receive credentials meant for another."""
+    if _leaves_aws(candidate) and not _leaves_aws(live):
+        return Refused("invalid_field", "Destination not allowed.", "litellm_params.model")
     old, new = destinations(live), destinations(candidate)
     moved: Final = _moved(live, candidate)
     blocked: Final = next((field for field, url in moved.items() if not _is_allowed(url)), None)
