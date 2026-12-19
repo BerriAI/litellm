@@ -72,12 +72,12 @@ export const selectionFor = (
 export const isFederatedCredential = (credentialValues: Record<string, unknown> | null | undefined): boolean =>
   FEDERATION_VALUE_KEYS.some((key) => !isBlank(credentialValues?.[key]));
 
-export const inferAuthMethod = (credentialValues: Record<string, unknown> | null | undefined): AuthMethod =>
-  credentialValues?.anthropic_auth_type === "claude_subscription"
-    ? "claude_subscription"
-    : isBlank(credentialValues?.[API_KEY]) && isFederatedCredential(credentialValues)
-      ? "federation"
-      : "api_key";
+export const inferAuthMethod = (credentialValues: Record<string, unknown> | null | undefined): AuthMethod => {
+  if (credentialValues?.anthropic_auth_type === "claude_subscription") {
+    return "claude_subscription";
+  }
+  return isBlank(credentialValues?.[API_KEY]) && isFederatedCredential(credentialValues) ? "federation" : "api_key";
+};
 
 export const providerFieldValidators = (selection: CredentialSelection): ProviderFieldValidators =>
   selection.authMethod === "federation" && selection.provider === "openai"

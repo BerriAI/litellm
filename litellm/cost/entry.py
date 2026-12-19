@@ -79,7 +79,12 @@ from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
-from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    claude_subscription_covers_cost,
+    claude_subscription_usage,
+)
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -374,13 +379,12 @@ def completion_cost(
     """
     if cache_hit is True:
         return 0.0
-    details: Final = (
-        litellm_logging_obj.model_call_details
-        if litellm_logging_obj is not None
-        else {"custom_llm_provider": custom_llm_provider}
-    )
-    if claude_subscription_covers_cost(claude_subscription_usage(details, completion_response)):
-        return 0.0
+    if custom_llm_provider in (None, "anthropic"):
+        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
+        if claude_subscription_covers_cost(
+            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
+        ):
+            return 0.0
     if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
         return 0.0
 

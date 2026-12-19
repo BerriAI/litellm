@@ -129,7 +129,7 @@ function CredentialModalForm({
     ? inferIdentitySource(storedValues)
     : DEFAULT_IDENTITY_SOURCE;
   const storedSelection = selectionFor(federatedProviderOf(storedProvider), storedAuthMethod, storedIdentitySource);
-  const [authMethod, setAuthMethod] = useState<AuthMethod>(
+  const [authMethod, setAuthMethod] = useState<AuthMethod>(() =>
     existingCredential
       ? storedAuthMethod
       : initialAuthMethod ?? (initialAuthTypeId === "claude_subscription" ? "claude_subscription" : "api_key"),
