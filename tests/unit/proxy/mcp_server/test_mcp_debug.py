@@ -7,11 +7,13 @@ from typing import Final
 
 import httpx
 import pytest
+from starlette.responses import Response
 from starlette.types import Message
 
 from litellm.proxy.mcp_server.mcp_debug import (
     MCP_DEBUG_REQUEST_HEADER,
     MCPAuthDiagnostics,
+    MCPCallbackResponseHeaders,
     MCPDebug,
     describe_upstream_http_failure,
 )
@@ -447,6 +449,26 @@ async def test_early_stream_frame_reports_unresolved_without_waiting() -> None:
     await wrapped({"type": "http.response.body", "body": b"data: pong\n\n", "more_body": False})
     assert len(captured) == 3
     assert dict(captured[0]["headers"])[b"x-mcp-debug-auth-resolution"] == b"unresolved"
+
+
+class _SentMessages:
+    def __init__(self) -> None:
+        self.messages: tuple[Message, ...] = ()
+
+    async def __call__(self, message: Message) -> None:
+        self.messages = (*self.messages, message)
+
+
+@pytest.mark.asyncio
+async def test_held_callback_response_header_goes_out_as_the_bytes_an_llm_route_sends() -> None:
+    sent: Final = _SentMessages()
+    holder: Final = MCPCallbackResponseHeaders()
+    wrapped: Final = MCPDebug.wrap_send_with_debug_headers(sent, {}, holder.headers, request_method="POST")
+    await wrapped({"type": "http.response.start", "status": 200, "headers": []})
+    holder.record_headers({"x-callback-note": "café"})
+    await wrapped({"type": "http.response.body", "body": b"{}", "more_body": False})
+    llm_route: Final = Response(headers={"x-callback-note": "café"}).raw_headers
+    assert tuple(sent.messages[0]["headers"]) == tuple(pair for pair in llm_route if pair[0] == b"x-callback-note")
 
 
 def test_diagnostics_keep_requests_separate_and_do_not_collapse_multiple_servers() -> None:
