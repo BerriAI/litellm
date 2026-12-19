@@ -252,4 +252,11 @@ async def proposals(
         f"(SELECT {_SUMMARY_COLUMNS} FROM {_TABLE} WHERE kind = '{kind}'{where}{seek} {_QUEUE_ORDER})"
         for kind in PROPOSAL_KINDS
     )
-    return _summaries(await tx.query_raw(f"{arms} {_QUEUE_ORDER}", limit, *(value for _, value in filters), *position))
+    return _summaries(
+        await tx.query_raw(
+            f"SELECT {_SUMMARY_COLUMNS} FROM ({arms}) AS proposals {_QUEUE_ORDER}",
+            limit,
+            *(value for _, value in filters),
+            *position,
+        )
+    )

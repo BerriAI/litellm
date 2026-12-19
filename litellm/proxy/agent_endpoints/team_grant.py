@@ -50,9 +50,10 @@ _PERMISSION: Final = f"SELECT agents, agent_access_groups FROM {_PERMISSION_TABL
 _AGENT_IN_GROUPS: Final = (
     'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 AND agent_access_groups && $2::text[]'
 )
-_OWNERS: Final = " UNION ALL ".join(
+_OWNER_ROWS: Final = " UNION ALL ".join(
     f'(SELECT 1 AS owner FROM "{table}" WHERE object_permission_id = $1 LIMIT 2)' for table in _PERMISSION_OWNERS
 )
+_OWNERS: Final = f"SELECT owner FROM ({_OWNER_ROWS}) AS owners"
 _APPEND: Final = f"UPDATE {_PERMISSION_TABLE} SET agents = array_append(agents, $1) WHERE object_permission_id = $2"
 _INSERT: Final = f"INSERT INTO {_PERMISSION_TABLE} (object_permission_id, agents) VALUES ($1, ARRAY[$2]::text[])"
 _LINK: Final = (
