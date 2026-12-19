@@ -645,7 +645,9 @@ class MCPClient:
             "response_hooks": _mcp_response_hooks(),
         }
 
-    def session_settings(self) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool]:
+    def session_settings(
+        self,
+    ) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool, bool, VerifyTypes | None]:
         callbacks: Final = self.session_callbacks()
         return (
             self.transport_type,
@@ -655,6 +657,7 @@ class MCPClient:
             callbacks["elicitation_callback"] is not None,
             callbacks["logging_callback"] is not None,
             self.skip_tool_output_validation,
+            self.ssl_verify,
         )
 
     def route_session_callbacks(self, callbacks: _SessionCallbackMap) -> None:

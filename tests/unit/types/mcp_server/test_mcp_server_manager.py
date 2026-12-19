@@ -116,3 +116,13 @@ def test_rejecting_profiles_beside_the_unreadable_marker_never_echoes_a_secret()
 def test_a_server_uses_a_profile_once_its_auth_profile_id_is_set(profile_id: str | None, uses_profile: bool) -> None:
     assert _server(auth_profile_id=profile_id).uses_auth_profile is uses_profile
     assert _with_profiles().uses_auth_profile is False
+
+
+@pytest.mark.parametrize(
+    ("mcp_info", "expected"),
+    (({"ssl_verify": True}, True), ({"ssl_verify": False}, False), ({"protocol_version": "auto"}, None), (None, None)),
+)
+def test_a_server_reads_its_ssl_verify_flag_and_leaves_an_unset_flag_to_the_proxy_wide_setting(
+    mcp_info: dict[str, object] | None, expected: bool | None
+) -> None:
+    assert _server(mcp_info=mcp_info).ssl_verify is expected
