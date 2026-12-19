@@ -1898,3 +1898,227 @@ async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp
     with pytest.raises(HTTPException) as exc:
         await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("method", "params", "protocol_version", "route"),
+    [
+        pytest.param("prompts/get", {"name": "billing-summary"}, "2025-11-25", "/mcp/billing", id="prompts-get"),
+        pytest.param(
+            "resources/read", {"uri": "billing://invoice/1"}, "2025-11-25", "/mcp/billing", id="resources-read"
+        ),
+        pytest.param(
+            "resources/read",
+            {"uri": "billing://invoice/1"},
+            "2025-11-25",
+            "/mcp",
+            id="resources-read-multi-server",
+        ),
+        pytest.param(
+            "subscriptions/listen",
+            {
+                "notifications": {"toolsListChanged": True},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+            "2026-07-28",
+            "/mcp/billing",
+            id="subscriptions-listen",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("credential_kind", "expected_status", "expected_error"),
+    [
+        pytest.param("bad_audience", 401, 'error="invalid_token"', id="401-invalid-token"),
+        pytest.param("missing_scope", 403, 'error="insufficient_scope"', id="403-insufficient-scope"),
+    ],
+)
+async def test_refused_token_returns_http_challenge_on_prompt_resource_and_listen(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    params: dict[str, object],
+    protocol_version: str,
+    route: str,
+    credential_kind: str,
+    expected_status: int,
+    expected_error: str,
+) -> None:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server import server as mcp_server_mod
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_advertised_versions", ["2025-11-25", "2026-07-28"])
+
+    def _wiki_empty(request: httpx2.Request) -> httpx2.Response:
+        rpc: Final = TypeAdapter(dict[str, object]).validate_json(request.content)
+        if "id" not in rpc:
+            return httpx2.Response(202)
+        result: Final[dict[str, object]] = (
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"resources": {}},
+                "serverInfo": {"name": "wiki", "version": "1"},
+            }
+            if rpc["method"] == "initialize"
+            else {"resources": []}
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+    def _allow_all_ips(ids: list[str], _ip: str | None) -> tuple[list[str], int]:
+        return ids, 0
+
+    billing: Final = MCPServer.model_validate(_LISTENED_BILLING)
+    wiki: Final = MCPServer.model_validate(_LISTENED_WIKI)
+    servers: Final = (billing, wiki) if route == "/mcp" else (billing,)
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(_wiki_empty))
+    for srv in servers:
+        monkeypatch.setitem(manager.registry, srv.server_id, srv)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_server_mod, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[s.server_id for s in servers]))
+    monkeypatch.setattr(manager, "filter_server_ids_by_ip_with_info", _allow_all_ips)
+
+    credential: Final = _WRONG_AUDIENCE if credential_kind == "bad_audience" else _bearer(_token({"scp": "Wiki.Read"}))
+    caller: Final = UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN)
+    scoped_names: Final = ["billing"] if route == "/mcp/billing" else None
+    monkeypatch.setattr(
+        mcp_server_mod,
+        "extract_mcp_auth_context",
+        AsyncMock(
+            return_value=(
+                caller,
+                None,
+                scoped_names,
+                None,
+                {"Authorization": credential},
+                {"authorization": credential, "x-litellm-api-key": _CALLER_KEY},
+            )
+        ),
+    )
+
+    stateless: Final = StreamableHTTPSessionManager(mcp_server_mod.server, stateless=True)
+    monkeypatch.setattr(mcp_server_mod, "session_manager_stateless", stateless)
+    monkeypatch.setattr(mcp_server_mod, "_SESSION_MANAGERS_INITIALIZED", True)
+
+    async with stateless.run():
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=mcp_server_mod.handle_streamable_http_mcp)
+        ) as client:
+            request_headers: Final = {
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": protocol_version,
+                "Authorization": credential,
+                **({"MCP-Method": method} if protocol_version == "2026-07-28" else {}),
+            }
+            response: Final = await client.post(
+                f"https://proxy.example{route}",
+                headers=request_headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+
+    from litellm.proxy.mcp_server.oauth_utils import encode_upstream_scope
+
+    expected_metadata: Final = (
+        "https://proxy.example/.well-known/oauth-protected-resource"
+        if route == "/mcp" and expected_status == 403
+        else "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing"
+    )
+    assert response.status_code == expected_status, response.text
+    assert expected_error in response.headers["www-authenticate"]
+    assert f'resource_metadata="{expected_metadata}"' in response.headers["www-authenticate"]
+    if expected_status == 403:
+        expected_scope: Final = encode_upstream_scope("billing", "Billing.Read") if route == "/mcp" else "Billing.Read"
+        assert f'scope="{expected_scope}"' in response.headers["www-authenticate"]
+
+
+@pytest.mark.asyncio
+async def test_listen_unblocks_scope_response_before_entering_subscription_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from mcp.types import ServerCapabilities, SubscriptionFilter, SubscriptionsListenRequestParams, ToolsCapability
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import operations, subscriptions
+    from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+
+    sent: Final[list[Mapping[str, object]]] = []
+
+    async def _capture(message: Mapping[str, object]) -> None:
+        sent.append(message)
+
+    gate: Final = OAuthScopeResponse(_capture, "https://proxy.example", "/mcp/billing")
+    headers_task: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+    await asyncio.sleep(0)
+    assert gate.pending is True
+
+    stream_entered: Final = asyncio.Event()
+
+    class _FakeSession:
+        protocol_version = "2026-07-28"
+        server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+
+    class _FakeClient:
+        async def run_with_session(self, fn: Callable[[object], Awaitable[object]], **_kwargs: object) -> object:
+            return await fn(_FakeSession())
+
+    @asynccontextmanager
+    async def _fake_listen(*_args: object, **_kwargs: object):
+        class _Stream:
+            honored = SubscriptionFilter(tools_list_changed=True)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await asyncio.sleep(10)
+                raise StopAsyncIteration
+
+        yield _Stream()
+
+    class _FakeDownstreamSession:
+        async def send_notification(self, _notification: object, related_request_id: object = None) -> None:
+            del related_request_id
+            stream_entered.set()
+            await asyncio.wait_for(headers_task, timeout=1.0)
+            raise asyncio.CancelledError
+
+    billing: Final = MCPServer.model_validate(_LISTENED_BILLING)
+    target: Final = subscriptions.SubscriptionTarget(
+        server=billing,
+        client=_FakeClient(),  # pyright: ignore[reportArgumentType]  # minimal client stub for listen stream test
+        credential="cred",
+    )
+    monkeypatch.setattr(subscriptions, "listen", _fake_listen)
+    monkeypatch.setattr(subscriptions, "_listing", AsyncMock(return_value="digest"))
+    monkeypatch.setattr(subscriptions, "_enforce_rate_limit", AsyncMock())
+
+    gateway: Final = subscriptions.GatewaySubscriptions(resolve_targets=AsyncMock(return_value=(target,)))
+    lifespan_context: Final[dict[str, object]] = {}
+    ctx: Final[ServerRequestContext[dict[str, object], Request]] = ServerRequestContext(
+        request_id=1,
+        session=_FakeDownstreamSession(),  # pyright: ignore[reportArgumentType]  # minimal session stub for listen stream test
+        lifespan_context=lifespan_context,
+        protocol_version="2026-07-28",
+        method="subscriptions/listen",
+        request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await gateway.listen(
+            ctx,
+            SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True)),
+            AsyncMock(return_value=operations.prepare_context()),
+            "owner",
+        )
+    assert stream_entered.is_set()
+    assert gate.pending is False
+    assert sent[0]["status"] == 200
