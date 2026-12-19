@@ -18370,6 +18370,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "guard_name": {
               "anyOf": [
                 {
@@ -20491,6 +20503,16 @@
               "description": "Client secret of the gateway's Entra app registration, used to perform the On-Behalf-Of exchange. Falls back to the AGENT365_CLIENT_SECRET environment variable.",
               "title": "Client Secret"
             },
+            "compression_mode": {
+              "default": "lossless",
+              "description": "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.",
+              "enum": [
+                "lossless",
+                "lossy_inline"
+              ],
+              "title": "Compression Mode",
+              "type": "string"
+            },
             "confidence_threshold": {
               "default": 0.5,
               "default_value": 0.5,
@@ -20820,6 +20842,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "gateway_name": {
               "anyOf": [
                 {
@@ -20831,6 +20865,12 @@
               ],
               "description": "noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans",
               "title": "Gateway Name"
+            },
+            "gateway_turn": {
+              "default": false,
+              "description": "Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.",
+              "title": "Gateway Turn",
+              "type": "boolean"
             },
             "grounding_check": {
               "anyOf": [
@@ -31590,6 +31630,39 @@
           "title": "ResponseToolSearchOutputItem",
           "type": "object"
         },
+        "ResponsesAPIAllowedToolsToolChoice": {
+          "additionalProperties": true,
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "required"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "tools": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "title": "Tools",
+              "type": "array"
+            },
+            "type": {
+              "const": "allowed_tools",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "tools"
+          ],
+          "title": "ResponsesAPIAllowedToolsToolChoice",
+          "type": "object"
+        },
         "ResponsesAPIResponse": {
           "additionalProperties": true,
           "properties": {
@@ -31891,6 +31964,9 @@
             },
             "tool_choice": {
               "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ResponsesAPIAllowedToolsToolChoice"
+                },
                 {
                   "enum": [
                     "none",

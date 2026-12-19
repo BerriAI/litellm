@@ -243,6 +243,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None
@@ -571,9 +572,11 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_image_input: ReadOnly[bool | None]
     supports_logit_bias: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
     supports_multimodal: ReadOnly[bool | None]
     supports_parallel_tool_use_config: ReadOnly[bool | None]
     supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
     supports_speed: ReadOnly[bool | None]
     supports_stop_sequences: ReadOnly[bool | None]
     supports_tool_schema_defs: ReadOnly[bool | None]

@@ -1989,6 +1989,14 @@ async def _responses_input_tokens(
             litellm_call_id,
             model_name,
         )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
+            ),
+            litellm_call_id,
+            model_name,
+        )
     except Exception as e:
         return rejected_token_count(
             _responses_invalid_request_response(

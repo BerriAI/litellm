@@ -14,6 +14,7 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles
 from litellm.proxy.artifacts import limits, service
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
@@ -22,7 +23,8 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 
 
 @pytest.fixture
-def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def prisma(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores) -> SimpleNamespace:
+    rust_auth_stores.team.rows["team-a"] = {"team_id": "team-a"}
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
