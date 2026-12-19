@@ -33,7 +33,7 @@ FACILITY_LOGGERS: Final[Mapping[LogFacility, tuple[str, ...]]] = MappingProxyTyp
         LogFacility.PROXY: (PROXY_LOGGER_NAME,),
         LogFacility.ROUTER: (ROUTER_LOGGER_NAME,),
         LogFacility.SDK: (SDK_LOGGER_NAME,),
-        LogFacility.SERVER: ("uvicorn", "uvicorn.error"),
+        LogFacility.SERVER: ("uvicorn", "uvicorn.error", "hypercorn.error", "_granian", "gunicorn.error"),
     }
 )
 
@@ -175,23 +175,30 @@ def apply_facility_levels(
 
 
 class _ShownAs(logging.Filter):
-    def __init__(self, logger_name: str) -> None:
+    def __init__(self, logger: logging.Logger, shown_as: logging.Logger) -> None:
         super().__init__()
-        self.logger_name: Final = logger_name
+        self.logger: Final = logger
+        self.shown_as: Final = shown_as
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.name = self.logger_name  # rebind-ok: the Filter interface mutates the record
-        return True
+    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        record.name = self.shown_as.name  # rebind-ok: the Filter interface mutates the record
+        if self.shown_as.disabled:
+            return False
+        shown_as_only: Final = logging.Filterer()
+        for record_filter in self.shown_as.filters:
+            if record_filter not in self.logger.filters:
+                shown_as_only.addFilter(record_filter)
+        return shown_as_only.filter(record)
 
 
 def show_database_records_as_proxy(database_logger: logging.Logger, *, shown: bool) -> None:
-    """Database records keep the proxy logger's name, as before the database facility existed, until
-    ``logging_settings`` gives that facility a level."""
+    """Database records keep the proxy logger's name, ``disabled`` flag, and filters, as before the database
+    facility existed, until ``logging_settings`` gives that facility a level."""
     installed: Final = next((f for f in database_logger.filters if isinstance(f, _ShownAs)), None)
     if installed is not None:
         database_logger.removeFilter(installed)
     if shown:
-        database_logger.addFilter(_ShownAs(PROXY_LOGGER_NAME))
+        database_logger.addFilter(_ShownAs(database_logger, database_logger.manager.getLogger(PROXY_LOGGER_NAME)))
 
 
 def database_facility_configured(get_logger: Callable[[str], logging.Logger] = logging.getLogger) -> bool:

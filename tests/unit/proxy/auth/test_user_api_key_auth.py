@@ -1090,6 +1090,57 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_limits", "body", "refusal"),
+    [
+        pytest.param({"max_budget": 1.0, "spend": 5.0}, None, "budget_exceeded", id="key over its budget"),
+        pytest.param({"models": ["gpt-allowed"]}, {"model": "gpt-other"}, "key_model_access_denied", id="model"),
+    ],
+)
+async def test_a_request_refused_after_authentication_still_names_its_caller_for_the_access_log(
+    monkeypatch, key_limits, body, refusal
+):
+    import time
+
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import hash_token, user_api_key_cache
+    from litellm.proxy.request_auth_context import REQUEST_AUTH, RequestAuthSlot, capture_request_auth
+
+    route: Final = "/queue/chat/completions"
+    key: Final = "sk-refused-caller"
+    user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(
+            token=hash_token(key),
+            key_alias="refused-key",
+            last_refreshed_at=time.time(),
+            allowed_routes=[route],
+            **key_limits,
+        ),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": []})
+    request._url = URL(url=route)
+    if body is not None:
+        request._body = json.dumps(body).encode()
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot):
+        with pytest.raises(ProxyException) as exc_info:
+            await user_api_key_auth(request=request, api_key="Bearer " + key)
+        assert REQUEST_AUTH.get() is None, "a refused request must not seed the pre-call request identity"
+
+    assert exc_info.value.type == ProxyErrorTypes(refusal)
+    assert slot.auth is not None and slot.auth.key_alias == "refused-key"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prohibited_param", ["api_base", "base_url"])
 async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     """

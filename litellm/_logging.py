@@ -893,12 +893,12 @@ class JsonFormatter(Formatter):
             parsed = _try_parse_embedded_python_dict(message_str)
         if parsed is not None:
             for key, value in parsed.items():
-                if key not in json_record and key not in _RESERVED_CORRELATION_FIELDS and key != FACILITY_FIELD:
+                if key not in json_record and key not in _RESERVED_CORRELATION_FIELDS:
                     json_record[key] = value
 
         # Include extra attributes passed via logger.debug("msg", extra={...})
         for key, value in _record_attributes(record).items():
-            if key not in _NON_EXTRA_RECORD_ATTRS and key not in json_record and key != FACILITY_FIELD:
+            if key not in _NON_EXTRA_RECORD_ATTRS and key not in json_record:
                 json_record[key] = value
 
         # trace_id/session_id are reserved: CorrelationContextFilter is the only

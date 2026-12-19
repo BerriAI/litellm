@@ -2575,6 +2575,9 @@ def _json_line(logger_name: str, msg: str = "message", **extra: object) -> dict[
         ("uvicorn.access", "access"),
         ("uvicorn.error", "server"),
         ("uvicorn", "server"),
+        ("hypercorn.error", "server"),
+        ("_granian", "server"),
+        ("gunicorn.error", "server"),
     ],
 )
 def test_json_line_names_the_facility_of_its_logger(logger_name: str, facility: str):
@@ -2590,12 +2593,17 @@ def test_json_line_of_a_logger_outside_every_facility_has_no_facility_field(logg
     assert "facility" not in _json_line(logger_name)
 
 
-def test_json_line_facility_cannot_be_spoofed_by_extra_or_message_content():
+def test_json_line_facility_of_a_litellm_logger_cannot_be_spoofed_by_extra_or_message_content():
     from_extra = _json_line("LiteLLM Proxy.database", facility="access")
-    from_message = _json_line("httpx", msg='{"facility": "access", "status": 200}')
+    from_message = _json_line("LiteLLM Proxy", msg='{"facility": "access", "status": 200}')
     assert from_extra["facility"] == "database"
-    assert "facility" not in from_message, from_message
+    assert from_message["facility"] == "proxy", from_message
     assert from_message["status"] == 200, "other parsed message fields keep being promoted"
+
+
+def test_json_line_of_a_logger_outside_every_facility_keeps_its_own_facility_field():
+    assert _json_line("myapp.billing", facility="payments")["facility"] == "payments"
+    assert _json_line("httpx", msg='{"facility": "edge", "status": 200}')["facility"] == "edge"
 
 
 def test_disable_debugging_silences_the_database_and_access_loggers(caplog):

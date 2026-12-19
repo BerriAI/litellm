@@ -1,5 +1,6 @@
 """One structured access log record per HTTP request or WebSocket connection, written on the access logging facility."""
 
+import asyncio
 import logging
 import re
 import time
@@ -25,6 +26,7 @@ _LOGGED_SCOPE_TYPES: Final = frozenset({"http", "websocket"})
 _WEBSOCKET_HANDSHAKE_METHOD: Final = "GET"
 _RESPONSE_START_TYPES: Final = frozenset({"http.response.start", "websocket.http.response.start"})
 _WEBSOCKET_HANDSHAKE_STATUS: Final = MappingProxyType({"websocket.accept": 101, "websocket.close": 403})
+_CLIENT_CLOSED_REQUEST: Final = 499
 
 Headers: TypeAlias = Sequence[tuple[bytes, bytes]]
 
@@ -101,6 +103,8 @@ def _route_template(route: object) -> str | None:
 def _status_of(response: "_ObservedResponse", failure: BaseException | None) -> int:
     if response.status is not None:
         return response.status
+    if isinstance(failure, asyncio.CancelledError):
+        return _CLIENT_CLOSED_REQUEST
     return 500 if failure is not None else 0
 
 

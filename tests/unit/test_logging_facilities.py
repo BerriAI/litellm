@@ -10,6 +10,7 @@ from litellm._logging_facilities import (
     apply_facility_levels,
     configure_logging_facilities,
     resolve_facility_levels,
+    show_database_records_as_proxy,
 )
 
 
@@ -204,3 +205,47 @@ def test_a_database_level_gives_database_records_their_own_name_until_a_reload_d
     manager.getLogger("LiteLLM Proxy.database").warning("after the reload")
 
     assert handler.messages == ["LiteLLM Proxy.database:WARNING:configured", "LiteLLM Proxy:WARNING:after the reload"]
+
+
+class _DropsARecordSeenTwice(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        seen_before = getattr(record, "seen_by_filter", False)
+        record.seen_by_filter = True
+        return not seen_before
+
+
+def test_database_records_follow_the_proxy_loggers_filters_and_disabled_flag_until_the_database_has_a_level():
+    manager, handler = _isolated_loggers()
+    proxy = manager.getLogger("LiteLLM Proxy")
+    database = manager.getLogger("LiteLLM Proxy.database")
+    shared_filter = _DropsARecordSeenTwice()
+    proxy.addFilter(shared_filter)
+    database.addFilter(shared_filter)
+    proxy.addFilter(lambda record: "pool" not in record.getMessage())
+    show_database_records_as_proxy(database, shown=True)
+
+    database.warning("pool exhausted")
+    database.warning("connection refused")
+    proxy.disabled = True
+    database.warning("while the proxy logger is disabled")
+    proxy.disabled = False
+    show_database_records_as_proxy(database, shown=False)
+    database.warning("pool exhausted once the database has a level")
+
+    assert handler.messages == [
+        "LiteLLM Proxy:WARNING:connection refused",
+        "LiteLLM Proxy.database:WARNING:pool exhausted once the database has a level",
+    ]
+
+
+@pytest.mark.parametrize("server_logger", ["uvicorn.error", "hypercorn.error", "_granian", "gunicorn.error"])
+def test_a_server_level_reaches_the_error_logger_of_every_supported_server(server_logger: str):
+    manager, _ = _isolated_loggers()
+    lines = _Collect(logging.NOTSET)
+    manager.getLogger(server_logger).addHandler(lines)
+
+    configure_logging_facilities({"facilities": {"server": "ERROR"}}, get_logger=manager.getLogger)
+    manager.getLogger(server_logger).warning("worker restarted")
+    manager.getLogger(server_logger).error("worker crashed")
+
+    assert lines.messages == [f"{server_logger}:ERROR:worker crashed"]

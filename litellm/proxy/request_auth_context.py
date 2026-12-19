@@ -33,11 +33,16 @@ def capture_request_auth(slot: RequestAuthSlot) -> Generator[RequestAuthSlot]:
         REQUEST_AUTH.reset(auth_token)
 
 
-def set_request_auth(auth: "UserAPIKeyAuth") -> None:
-    REQUEST_AUTH.set(auth)
+def record_request_caller(auth: "UserAPIKeyAuth | None") -> None:
+    """Name the caller in ``slot`` once authenticated, so a request refused by a later check still has one."""
     slot: Final = _REQUEST_AUTH_SLOT.get()
-    if slot is not None:
+    if slot is not None and auth is not None:
         slot.auth = auth
 
 
-__all__ = ["REQUEST_AUTH", "RequestAuthSlot", "capture_request_auth", "set_request_auth"]
+def set_request_auth(auth: "UserAPIKeyAuth") -> None:
+    REQUEST_AUTH.set(auth)
+    record_request_caller(auth)
+
+
+__all__ = ["REQUEST_AUTH", "RequestAuthSlot", "capture_request_auth", "record_request_caller", "set_request_auth"]

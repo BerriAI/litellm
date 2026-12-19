@@ -25,6 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -250,6 +251,7 @@ def _empty_as_none(value: object) -> object:
 
 class _ConfigStartupOutputSettings(TypedDict, total=False):
     litellm_settings: ReadOnly[Annotated[StartupOutputSettings | None, BeforeValidator(_empty_as_none)]]
+    logging_settings: ReadOnly[object]
 
 
 _CONFIG_STARTUP_OUTPUT_SETTINGS: Final = TypeAdapter(_ConfigStartupOutputSettings)
@@ -1771,11 +1773,11 @@ def run_server(
         ):
             import asyncio
 
-            _apply_config_suppress_startup_output(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
-                    asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
-                ).get("litellm_settings")
+            env_config: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
+                asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
             )
+            _apply_config_suppress_startup_output(env_config.get("litellm_settings"))
+            configure_logging_facilities(env_config.get("logging_settings"))
         if config is not None:
             """
             Allow user to pass in db url via config
@@ -1793,9 +1795,9 @@ def run_server(
 
             ### LITELLM SETTINGS ###
             litellm_settings = _config.get("litellm_settings", None)
-            _apply_config_logging_settings(
-                _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config).get("litellm_settings")
-            )
+            startup_settings: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config)
+            _apply_config_logging_settings(startup_settings.get("litellm_settings"))
+            configure_logging_facilities(startup_settings.get("logging_settings"))
             if held_prisma_notice is not None:
                 held_prisma_notice()
             ### GENERAL SETTINGS ###

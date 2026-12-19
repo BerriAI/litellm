@@ -213,7 +213,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     request_served_model,
 )
-from litellm.proxy.request_auth_context import set_request_auth
+from litellm.proxy.request_auth_context import record_request_caller, set_request_auth
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -2622,6 +2622,7 @@ async def user_api_key_auth_builder(
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
+            record_request_caller(denied_key)
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
         _set_iap_authenticated(
@@ -4131,6 +4132,7 @@ async def user_api_key_auth(
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
         _seed_request_user_id(request_auth, request_data, request)
+        record_request_caller(request_auth)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it

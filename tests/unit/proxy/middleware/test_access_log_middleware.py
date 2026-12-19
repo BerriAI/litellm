@@ -107,6 +107,10 @@ def _app(
     async def boom() -> JSONResponse:
         raise RuntimeError("handler failed")
 
+    @app.get("/cancelled")
+    async def cancelled() -> JSONResponse:
+        raise asyncio.CancelledError
+
     app.router.routes.sort(key=lambda route: getattr(route, "path", "") == "/{rest:path}")
     if decompress_requests:
         app.add_middleware(RequestBodyDecompressionMiddleware)
@@ -232,6 +236,16 @@ async def test_an_escaping_exception_is_logged_as_500_with_its_class_and_still_p
 
     assert response.status_code == 500
     assert [(line["status"], line["error_type"]) for line in lines.lines] == [(500, "RuntimeError")]
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_before_any_response_is_logged_as_499_and_the_cancellation_propagates():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.get("/cancelled")
+
+    assert [(line["status"], line["error_type"]) for line in lines.lines] == [(499, "CancelledError")]
 
 
 @pytest.mark.asyncio

@@ -4623,6 +4623,34 @@ def _boot_from_config_file(config_path: Path, *flags: str) -> str | None:
         return os.environ.get("JSON_LOGS")
 
 
+@pytest.mark.parametrize("via_config_file_path_env", [False, True])
+def test_the_cli_process_applies_logging_settings_to_its_own_lines_before_starting_workers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, via_config_file_path_env: bool
+) -> None:
+    from litellm._logging import verbose_db_logger
+    from litellm._logging_facilities import configure_logging_facilities
+
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump({"model_list": [], "logging_settings": {"facilities": {"database": "ERROR"}}}))
+    unrelated: Final = ("DATABASE_URL", "DIRECT_URL", "JSON_LOGS", "CONFIG_FILE_PATH")
+    env: Final = {k: v for k, v in os.environ.items() if k not in unrelated}
+    config_env: Final = {"CONFIG_FILE_PATH": str(config_path)} if via_config_file_path_env else {}
+    config_args: Final = [] if via_config_file_path_env else ["--config", str(config_path)]
+    caplog.set_level(logging.WARNING)
+    try:
+        with patch.dict(os.environ, {**env, **config_env}, clear=True):
+            run_server.main([*config_args, "--skip_server_startup"], standalone_mode=False)
+        verbose_db_logger.warning("reaped an orphaned query engine")
+        verbose_db_logger.error("could not reap a query engine")
+    finally:
+        verbose_db_logger.setLevel(logging.NOTSET)
+        configure_logging_facilities(None)
+
+    assert [r.getMessage() for r in caplog.records if "query engine" in r.getMessage()] == [
+        "could not reap a query engine"
+    ]
+
+
 COUNTING_SECRET_MANAGER_MODULE: Final = """
 import os
 
