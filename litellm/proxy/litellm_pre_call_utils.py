@@ -214,7 +214,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
-    {"cookie", "proxy-authorization", "x-amz-security-token"}
+    {"cookie", "end-user-token", "proxy-authorization", "x-amz-security-token", "x-end-user-jwt"}
 )
 _TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({"provider_specific_header", "headers", "api_key"})
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
@@ -2360,6 +2360,17 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+def _a2a_signer_credential_headers() -> frozenset[str]:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import get_active_mcp_jwt_signers
+
+    return frozenset(
+        itertools.chain.from_iterable(
+            (signer.end_user_token_header.lower(), signer.a2a_target_header.lower())
+            for signer in get_active_mcp_jwt_signers()
+        )
+    )
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -2374,10 +2385,13 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     the stored copy and the logging callbacks JSON-serialize it.
     """
     custom: Final = configured_proxy_key_header()
+    signer_headers: Final = _a2a_signer_credential_headers()
     return {
         header: (
             REDACTED_HEADER_VALUE
-            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            if _is_credential_header(header)
+            or matches_proxy_key_header(header, custom)
+            or header.lower() in signer_headers
             else value
         )
         for header, value in headers.items()

@@ -1421,3 +1421,66 @@ async def test_route_a2a_bridge_agent_call_whose_oauth_token_request_fails_is_at
             await route_a2a_agent_request(data=data, route_type="acompletion")
 
     assert logging_obj.model_call_details["agent_id"] == "dbx-app-id"
+
+
+@respx.mock
+async def test_route_a2a_chat_completion_rejects_agent_with_active_end_user_jwt_signing(
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as signer_mod
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import MCPJWTSigner
+
+    monkeypatch.setattr(signer_mod, "_mcp_jwt_signer_instance", None)
+    signer_mod._active_mcp_jwt_signers.clear()
+    signer: Final = MCPJWTSigner(
+        guardrail_name="a2a-chat-guard",
+        event_hook="pre_a2a_call",
+        default_on=True,
+        issuer="https://gateway.example.com",
+    )
+    monkeypatch.setattr(litellm, "callbacks", [signer])
+    upstream: Final = respx.post(AGENT_URL).mock(return_value=httpx.Response(200, json=A2A_REPLY))
+
+    protected_agent: Final = AgentResponse(
+        agent_id="loans-id",
+        agent_name="loans_agent",
+        agent_card_params={"url": AGENT_URL, "name": "loans_agent"},
+        litellm_params={},
+    )
+    opted_out_agent: Final = AgentResponse(
+        agent_id="public-id",
+        agent_name="public_agent",
+        agent_card_params={"url": AGENT_URL, "name": "public_agent"},
+        litellm_params={"end_user_jwt": {"enabled": False}},
+    )
+    registry: Final = AgentRegistry()
+    registry.register_agent(protected_agent)
+    registry.register_agent(opted_out_agent)
+    monkeypatch.setattr(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry",
+        registry,
+    )
+
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await route_a2a_agent_request(
+                data={"model": "a2a/loans_agent", "messages": [{"role": "user", "content": "ping"}]},
+                route_type="acompletion",
+            )
+        assert exc_info.value.status_code == 400
+        assert "/a2a/loans_agent" in str(exc_info.value.detail)
+        assert not upstream.called
+
+        opted_out_call: Final = await route_a2a_agent_request(
+            data={"model": "a2a/public_agent", "messages": [{"role": "user", "content": "ping"}]},
+            route_type="acompletion",
+        )
+        assert opted_out_call is not None
+        reply: Final = await opted_out_call
+        assert upstream.call_count == 1
+        assert isinstance(reply, ModelResponse)
+        assert reply.choices[0].message.content == "pong"
+    finally:
+        signer_mod._active_mcp_jwt_signers.clear()
+        monkeypatch.setattr(signer_mod, "_mcp_jwt_signer_instance", None)

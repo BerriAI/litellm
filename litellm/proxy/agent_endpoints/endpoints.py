@@ -36,6 +36,10 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
+from litellm.proxy.agent_endpoints.a2a_jwt_signer import (
+    A2A_END_USER_JWT_PARAM,
+    validate_agent_registration_end_user_jwt,
+)
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
     AgentRegistry,
@@ -246,6 +250,10 @@ def _redact_sensitive_agent_fields(
                 )
         if copy.litellm_params:
             copy.litellm_params = _redact_agent_litellm_params_dict(copy.litellm_params)
+            if not is_admin and A2A_END_USER_JWT_PARAM in copy.litellm_params:
+                copy.litellm_params = {
+                    key: value for key, value in copy.litellm_params.items() if key != A2A_END_USER_JWT_PARAM
+                }
         copy.kill_switch = redact_kill_switch(copy.kill_switch)
         redacted.append(copy)
     return redacted
@@ -581,6 +589,28 @@ def _okta_agent_issuers() -> tuple[str, ...]:
     return tuple(sorted(issuer for issuer in okta_issuers(litellm_jwtauth) if issuer in trusted))
 
 
+def _validate_agent_end_user_jwt_request(
+    request: AgentConfig | PatchAgentRequest,
+    existing: AgentResponse | None = None,
+) -> None:
+    existing_params: Final = existing.litellm_params if existing is not None else None
+    incoming_params: Final = request.get("litellm_params") if "litellm_params" in request else existing_params
+    effective_params: Final[Mapping[str, object] | None] = (
+        {**(existing_params or {}), **incoming_params}
+        if existing is not None and isinstance(request.get("litellm_params"), Mapping) and incoming_params is not None
+        else as_str_mapping(incoming_params)
+    )
+    effective_static_headers: Final = (
+        request.get("static_headers")
+        if "static_headers" in request
+        else (existing.static_headers if existing is not None else None)
+    )
+    validate_agent_registration_end_user_jwt(
+        litellm_params=effective_params,
+        static_headers=effective_static_headers,
+    )
+
+
 def _validate_managed_identity_request(
     request: AgentConfig | PatchAgentRequest, existing: AgentResponse | None = None
 ) -> None:
@@ -708,6 +738,7 @@ async def create_agent(
 
         _validate_managed_identity_request(request)
         reject_legacy_identity(request.get("litellm_params"))
+        _validate_agent_end_user_jwt_request(request)
 
         # check for naming conflicts
         existing_agent: Final = AGENT_REGISTRY.get_agent_by_name(agent_name=request.get("agent_name"))
@@ -939,8 +970,13 @@ async def update_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
 
-        _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
+        existing_response: Final = AgentResponse.model_validate(existing_agent)
+        _validate_managed_identity_request(request, existing_response)
         reject_legacy_identity(request.get("litellm_params"))
+        validate_agent_registration_end_user_jwt(
+            litellm_params=as_str_mapping(request.get("litellm_params")),
+            static_headers=request.get("static_headers"),
+        )
 
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
@@ -1050,8 +1086,10 @@ async def patch_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
 
-        _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
+        existing_patch_response: Final = AgentResponse.model_validate(existing_agent)
+        _validate_managed_identity_request(request, existing_patch_response)
         reject_legacy_identity(request.get("litellm_params"))
+        _validate_agent_end_user_jwt_request(request, existing_patch_response)
 
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"

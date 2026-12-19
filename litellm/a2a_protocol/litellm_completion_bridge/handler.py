@@ -39,6 +39,7 @@ _AGENT_ONLY_PARAMS: Final = frozenset(
         "agent_name",
         "agent_id",
         "agent_card_params",
+        "end_user_jwt",
         AGENT_CARD_PATH_PARAM,
         A2A_PROTOCOL_VERSION_PARAM,
         A2A_USER_API_KEY_HASH_PARAM,
