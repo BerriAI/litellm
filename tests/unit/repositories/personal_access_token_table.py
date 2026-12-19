@@ -13,14 +13,21 @@ class TokenTable:
     def __init__(self) -> None:
         self.records = ()
         self.finds = 0
+        self.set_reads = 0
         self.failure = None
         self.answer_read: Final = asyncio.Event()
         self.answers_released: Final = asyncio.Event()
         self.answers_released.set()
 
+    @staticmethod
+    def _holds(stored: object, wanted: object) -> bool:
+        return stored in wanted["in"] if isinstance(wanted, Mapping) else stored == wanted
+
     def _matching(self, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
         return tuple(
-            record for record in self.records if all(getattr(record, name) == value for name, value in where.items())
+            record
+            for record in self.records
+            if all(self._holds(getattr(record, name), value) for name, value in where.items())
         )
 
     async def find_unique(self, where: Mapping[str, object]) -> SimpleNamespace | None:
@@ -37,7 +44,12 @@ class TokenTable:
         self.answer_read.clear()
         self.answers_released.clear()
 
-    async def find_many(self, where: Mapping[str, object], order: Mapping[str, str]) -> Sequence[SimpleNamespace]:
+    async def find_many(
+        self, where: Mapping[str, object], order: Mapping[str, str] | None = None
+    ) -> Sequence[SimpleNamespace]:
+        self.set_reads += 1
+        if order is None:
+            return self._matching(where)
         assert order == {"created_at": "desc"}
         return sorted(self._matching(where), key=lambda record: record.created_at, reverse=True)
 

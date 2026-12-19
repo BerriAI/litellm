@@ -32,6 +32,7 @@ from litellm.proxy.auth.v2.token import key_alias
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_headers
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, get_management_object_ttl
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.repositories.personal_access_token_repository import (
     PersonalAccessTokenRepository,
     PersonalAccessTokenRow,
@@ -79,7 +80,9 @@ async def evict(token_hash: str) -> None:
     await publish_cache_invalidation(cache_key=cache_key(token_hash))
 
 
-async def _token(host: "PythonAuthHost", token_hash: str) -> PersonalAccessTokenRow | None:
+async def _token(
+    host: "PythonAuthHost", deadline_seconds: float | None, token_hash: str
+) -> PersonalAccessTokenRow | None:
     key: Final = cache_key(token_hash)
     cached: Final = _CACHED.validate_python(
         TOKEN_CACHE.get_cache(key)  # pyright: ignore[reportUnknownMemberType]  # InMemoryCache.get_cache is untyped
@@ -87,7 +90,11 @@ async def _token(host: "PythonAuthHost", token_hash: str) -> PersonalAccessToken
     if cached is not None:
         return cached if isinstance(cached, PersonalAccessTokenRow) else None
     fill: Final = _FILLS.setdefault(key, _Fill())
-    row: Final = await PersonalAccessTokenRepository(host.prisma_client, use_writer=True).find_by_hash(token_hash)
+    row: Final = await bounded_db_lookup(
+        PersonalAccessTokenRepository(host.prisma_client, use_writer=True).find_by_hash(token_hash),
+        name="personal_access_token",
+        deadline_seconds=deadline_seconds,
+    )
     if _FILLS.get(key) is fill:
         TOKEN_CACHE.set_cache(  # pyright: ignore[reportUnknownMemberType]  # InMemoryCache.set_cache is untyped
             key, _ABSENT if row is None else row, ttl=get_management_object_ttl(host.user_api_key_cache)
@@ -212,9 +219,10 @@ async def _project(
     return key.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER, "via_virtual_key": True})
 
 
-async def _authentication(secret: str, host: "PythonAuthHost") -> Authentication:
+async def _authentication(secret: str, host: "PythonAuthHost", deadline_seconds: float | None) -> Authentication:
     now: Final = datetime.now(timezone.utc)
-    cached: Final = await authenticate(secret, tokens=partial(_token, host), owners=partial(_owner, host), now=now)
+    tokens: Final = partial(_token, host, deadline_seconds)
+    cached: Final = await authenticate(secret, tokens=tokens, owners=partial(_owner, host), now=now)
     if not isinstance(cached, OwnerGone):
         return cached
     stored: Final = partial(
@@ -223,14 +231,17 @@ async def _authentication(secret: str, host: "PythonAuthHost") -> Authentication
         user_api_key_cache=host.user_api_key_cache,
         proxy_logging_obj=host.proxy_logging_obj,
     )
-    return await authenticate(secret, tokens=partial(_token, host), owners=stored, now=now)
+    return await authenticate(secret, tokens=tokens, owners=stored, now=now)
 
 
-async def authenticate_request(secret: str, request: Request, host: "PythonAuthHost") -> UserAPIKeyAuth | None:
+async def authenticate_request(
+    secret: str, request: Request, host: "PythonAuthHost", *, lookup_deadline_seconds: float | None = None
+) -> UserAPIKeyAuth | None:
+    """`lookup_deadline_seconds` bounds the token read and defaults to the deadline every auth read shares."""
     if host.prisma_client is None:
         return None
     try:
-        outcome: Final = await _authentication(secret, host)
+        outcome: Final = await _authentication(secret, host, lookup_deadline_seconds)
     except Exception as error:  # noqa: BLE001  # a store that cannot answer is not an authentication result
         verbose_proxy_logger.warning(
             "Personal access token lookup failed, continuing on the virtual key path: %s", type(error).__name__

@@ -10989,8 +10989,13 @@ export interface paths {
          *
          *     A personal access token is a credential for a coding tool. It acts as you and can only do what its `scopes`
          *     name, which is to call the models you can call, list them, and read your own usage. It can never manage keys,
-         *     users, or teams, and it never carries an admin role. Anyone who may create a personal virtual key may create
-         *     one, and `upperbound_key_generate_params.duration` caps how long it lasts.
+         *     users, or teams, and it never carries an admin role.
+         *
+         *     A token is created only where you could create a personal virtual key, under the same key policy, and
+         *     `upperbound_key_generate_params.duration` caps how long it lasts. It is also refused, with the 400 problem
+         *     `key-limits-not-supported`, when that key would carry a limit a token cannot carry. Such a limit comes from
+         *     the proxy's key defaults or caps, like a budget or a rate limit, or from your own key when it hands one to the
+         *     keys it creates, like an IP allowlist.
          *
          *     The response carries the token in `token`. It is shown this once and cannot be read back.
          */

@@ -1,8 +1,10 @@
+from collections.abc import Iterable
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
@@ -31,6 +33,12 @@ class PersonalAccessTokenRepository(PrismaTableRepository["prisma_models.LiteLLM
 
     async def find_by_hash(self, token_hash: str) -> PersonalAccessTokenRow | None:
         return _row(await self.table.find_unique(where={"token_hash": token_hash}))
+
+    async def find_by_hashes(self, token_hashes: Iterable[str]) -> tuple[PersonalAccessTokenRow, ...]:
+        return tuple(
+            PersonalAccessTokenRow.model_validate(record)
+            for record in await find_many_in(self.table, "token_hash", token_hashes)
+        )
 
     async def find_by_id(self, token_id: str) -> PersonalAccessTokenRow | None:
         return _row(await self.table.find_unique(where={"token_id": token_id}))

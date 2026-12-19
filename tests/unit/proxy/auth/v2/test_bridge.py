@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -33,6 +33,7 @@ from litellm.proxy.auth.v2.bridge import (
 )
 from litellm.proxy.auth.v2.token import mint
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
 from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
@@ -504,3 +505,29 @@ async def test_a_token_carries_the_limits_and_region_of_the_end_user_its_request
     )
     assert isinstance(plain, UserAPIKeyAuth)
     assert (plain.end_user_id, plain.end_user_rpm_limit, plain.allowed_model_region) == (None, None, None)
+
+
+@pytest.fixture
+def _clear_db_lookup_stall() -> Iterator[None]:
+    db_lookup_stall_tracker.clear()
+    yield
+    db_lookup_stall_tracker.clear()
+
+
+async def test_a_token_store_that_never_answers_leaves_the_request_to_the_key_path_at_the_deadline_and_caches_nothing(
+    auth_host: HostFactory, _clear_db_lookup_stall: None
+) -> None:
+    owner: Final = LiteLLM_UserTable(user_id=_owner_id())
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read")
+    request: Final = _request("GET", "/v1/models")
+    host: Final = _host(auth_host, database, request, owner)
+    database.table.hold_answers()
+    stalled: Final = await asyncio.wait_for(
+        authenticate_request(secret, request, host, lookup_deadline_seconds=0.05), timeout=10
+    )
+    assert stalled is None
+    assert db_lookup_stall_tracker.stalled_within(60)
+    database.table.answers_released.set()
+    assert isinstance(await authenticate_request(secret, request, host), UserAPIKeyAuth)
+    assert database.table.finds == 2

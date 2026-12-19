@@ -57,3 +57,16 @@ async def test_a_deleted_token_is_gone_and_its_neighbours_stay() -> None:
     await repository.delete(deleted.token_id)
     assert await repository.find_by_hash("hash-a") is None
     assert await repository.list_for_user("owner") == (kept,)
+
+
+async def test_tokens_are_found_by_a_set_of_hashes_in_one_read_and_unknown_hashes_find_nothing() -> None:
+    database: Final = TokenDatabase()
+    repository: Final = PersonalAccessTokenRepository(database, use_writer=True)
+    first: Final = await _stored(repository, "hash-a", "owner")
+    await _stored(repository, "hash-b", "owner")
+    third: Final = await _stored(repository, "hash-c", "stranger")
+    found: Final = await repository.find_by_hashes(("hash-a", "hash-c", "hash-nobody-holds"))
+    assert sorted(found, key=lambda row: row.token_hash) == [first, third]
+    assert database.table.set_reads == 1
+    assert await repository.find_by_hashes(()) == ()
+    assert database.table.set_reads == 1

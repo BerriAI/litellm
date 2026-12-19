@@ -14,7 +14,16 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from tests.integration._support.client import Gateway, Scenario, eventually, object_value, string_value
-from tests.integration._support.daily_activity import DAY, daily_rows, key_no_key_table_holds, user_row
+from tests.integration._support.daily_activity import (
+    DAY,
+    activity_of_key,
+    assert_key_reported,
+    daily_rows,
+    key_metadata,
+    key_no_key_table_holds,
+    seeded_metrics,
+    user_row,
+)
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.process import owned_proxy
 
@@ -399,6 +408,55 @@ def test_a_token_granted_only_model_listing_cannot_call_a_model_or_read_usage(ga
             ),
             f"This personal access token is not granted {USAGE}",
         )
+
+
+def test_usage_names_a_live_tokens_spend_by_its_alias_and_owner_from_the_tokens_own_row(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        owner: Final = scenario.user(user_role="internal_user", user_email=email)
+        token: Final = _mint(gateway, scenario, scenario.key(user_id=owner))
+        billed_as: Final = _digest(token.secret)
+        named: Final = key_metadata(alias=f"pat-{token.token_id}", user=owner, email=email)
+        with daily_rows((user_row(owner, billed_as, DAY),)):
+            for reader in (None, token.secret):
+                assert_key_reported(
+                    activity_of_key(gateway, "/user/daily/activity", billed_as, reader=reader),
+                    billed_as,
+                    DAY,
+                    named,
+                    seeded_metrics(1),
+                )
+
+
+def test_a_token_is_held_to_its_owners_rate_limit_exactly_as_the_owners_key_is(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user", rpm_limit=1)
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+        assert _chat(gateway, model, token.secret, "within the owner's rate limit").status_code == 200
+        over_by_the_token: Final = _chat(gateway, model, token.secret, "over the owner's rate limit")
+        over_by_the_key: Final = _chat(gateway, model, key, "over the owner's rate limit")
+        assert over_by_the_key.status_code != 200, over_by_the_key.text
+        assert over_by_the_token.status_code == over_by_the_key.status_code, over_by_the_token.text
+        assert _error(over_by_the_token).type == _error(over_by_the_key).type, over_by_the_token.text
+
+
+def test_a_token_is_held_to_its_owners_budget_exactly_as_the_owners_key_is(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        owner: Final = scenario.user(user_role="internal_user", max_budget=0.000001)
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+        assert _chat(gateway, model, token.secret, "the token spends the owner's budget").status_code == 200
+        refused_key: Final = eventually(
+            lambda: _chat(gateway, model, key, "the key meets the spent budget"),
+            lambda response: response.status_code != 200,
+            seconds=90,
+        )
+        refused_token: Final = _chat(gateway, model, token.secret, "the token meets the spent budget")
+        assert refused_token.status_code == refused_key.status_code, refused_token.text
+        assert _error(refused_token).type == _error(refused_key).type, refused_token.text
 
 
 def test_an_admins_token_reads_and_calls_only_what_an_internal_user_would(gateway: Gateway) -> None:
