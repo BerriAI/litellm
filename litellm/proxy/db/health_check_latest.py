@@ -31,7 +31,7 @@ SELECT DISTINCT ON ("model_id", "model_name")
        "response_time_ms", "details", "checked_by",
        "checked_at", "created_at", "updated_at"
 FROM "LiteLLM_HealthCheckTable"
-ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC
+ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC, "created_at" DESC, "health_check_id" DESC
 """
 
 LATEST_HEALTH_CHECKS_FOR_MODELS_SQL: Final = """
@@ -42,7 +42,7 @@ SELECT DISTINCT ON ("model_id", "model_name")
        "checked_at", "created_at", "updated_at"
 FROM "LiteLLM_HealthCheckTable"
 WHERE "model_name" = ANY($1)
-ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC
+ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC, "created_at" DESC, "health_check_id" DESC
 """
 
 
@@ -107,6 +107,16 @@ async def fetch_latest_health_checks_for_models(
     except Exception as query_err:  # noqa: BLE001  # a paged model list must not fail on its health decoration
         verbose_proxy_logger.error("Error getting latest health checks for models: %s", query_err)
         return ()
+
+
+def latest_by_deployment(rows: Iterable[LatestHealthCheckRow]) -> Mapping[tuple[bool, str], LatestHealthCheckRow]:
+    """Pick the newest check per ID, with a separate name fallback for legacy rows."""
+    return MappingProxyType(
+        {
+            (bool(row.model_id), row.model_id or row.model_name): row
+            for row in sorted(rows, key=lambda row: (row.checked_at, row.created_at, row.health_check_id))
+        }
+    )
 
 
 def latest_by_model_name(rows: Iterable[LatestHealthCheckRow]) -> Mapping[str, LatestHealthCheckRow]:
