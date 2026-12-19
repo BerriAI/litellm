@@ -7,7 +7,7 @@ the two agree on what "never compress this" means.
 """
 
 import json
-from typing import Final
+from typing import Final, cast
 
 import httpx
 import pytest
@@ -15,6 +15,8 @@ import respx
 
 from litellm.compression.compress import compress, get_protected_indices
 from litellm.types.utils import CallTypes
+
+_TRUNCATION_MARKER: Final = "\n...[truncated for context window]...\n"
 
 
 def test_protects_system_last_user_and_last_assistant():
@@ -269,8 +271,9 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
             "Fix auth",
         ],
     }
-    assert result["messages"] == [
-        {"role": "user", "content": auth_context},
+    kept_head, kept_tail = cast(str, result["messages"][0]["content"]).split(_TRUNCATION_MARKER)
+    assert auth_context.startswith(kept_head) and auth_context.endswith(kept_tail)
+    assert result["messages"][1:] == [
         {
             "role": "user",
             "content": (
@@ -280,3 +283,76 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         {"role": "user", "content": "Fix auth"},
     ]
     assert result["cache"] == {"message_1": recipe_context}
+
+
+_TRUNCATION_TRIGGER: Final = 5_000
+_TRUNCATION_TARGET: Final = 2_000
+
+
+def _compress_single_relevant_message(history: str) -> str:
+    result: Final = compress(
+        [
+            {"role": "user", "content": history},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=_TRUNCATION_TRIGGER,
+        compression_target=_TRUNCATION_TARGET,
+    )
+    assert result["cache"] == {}, "the relevant message must be truncated, not stubbed"
+    assert result["compressed_tokens"] <= _TRUNCATION_TARGET, (
+        f"compressed to {result['compressed_tokens']} tokens, over the {_TRUNCATION_TARGET} target"
+    )
+    return cast(str, result["messages"][0]["content"])
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param("".join(f"record {i} shipped; " for i in range(6_000)), id="single_line"),
+        pytest.param(
+            "\n".join(f"record {i} shipped" for i in range(20))
+            + "\n"
+            + "".join(f"record {i} shipped; " for i in range(6_000)),
+            id="one_giant_line_after_short_lines",
+        ),
+    ],
+)
+def test_relevant_message_with_overlong_lines_is_truncated_to_budget(history: str) -> None:
+    truncated: Final = _compress_single_relevant_message(history)
+
+    head, tail = truncated.split(_TRUNCATION_MARKER)
+    assert history.startswith(head) and history.endswith(tail), "truncation must keep a verbatim head and tail"
+    assert len(head) > len(tail) > 0, f"expected a larger head than tail, got {len(head)} and {len(tail)} chars"
+
+
+def test_less_relevant_message_is_stubbed_once_truncation_fills_the_budget() -> None:
+    relevant: Final = "".join(f"record {i} shipped; " for i in range(6_000))
+    unrelated: Final = "".join(f"weather note {i} sunny; " for i in range(6_000))
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": relevant},
+            {"role": "user", "content": unrelated},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=_TRUNCATION_TRIGGER,
+        compression_target=_TRUNCATION_TARGET,
+    )
+
+    assert result["cache"] == {"message_1": unrelated}, "leftover estimate slack must not keep the unrelated message"
+    assert _TRUNCATION_MARKER in cast(str, result["messages"][0]["content"])
+
+
+def test_relevant_multiline_message_is_truncated_on_line_boundaries() -> None:
+    history: Final = "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000))
+
+    truncated: Final = _compress_single_relevant_message(history)
+
+    head, tail = truncated.split(_TRUNCATION_MARKER)
+    assert history.startswith(head + "\n") and history.endswith("\n" + tail), "lines must not be cut mid-line"
