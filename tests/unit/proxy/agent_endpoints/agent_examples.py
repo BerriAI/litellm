@@ -70,7 +70,8 @@ _by_kind: Final[Mapping[ParamKind, st.SearchStrategy[object]]] = {
     "flag": st.booleans(),
     "names": st.lists(_words, max_size=2),
     "headers": st.dictionaries(_words, _secrets, max_size=2),
-    "values": st.dictionaries(_words, _secrets | st.lists(_secrets, max_size=2), max_size=2),
+    "values": st.lists(_secrets, max_size=2)
+    | st.dictionaries(_words, _secrets | st.dictionaries(_words, _secrets, max_size=2), max_size=2),
     "oauth": st.fixed_dictionaries(
         {}, optional={"client_id": _words, "client_secret": _secrets, "workspace_url": _urls, "scope": _words}
     ),

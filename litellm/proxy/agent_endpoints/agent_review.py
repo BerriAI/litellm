@@ -1,6 +1,7 @@
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
-from itertools import chain
+from itertools import chain, groupby
+from operator import itemgetter
 from types import MappingProxyType
 from typing import Final
 
@@ -30,16 +31,18 @@ _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
 )
 _PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "static_headers", "extra_headers"))
+_NOT_PROPOSABLE: Final = MappingProxyType({"litellm_params": ADMIN_PARAMS, "agent_card_params": PROXY_CARD_FIELDS})
 
 
 def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
     """Rebuild an object from its settings. A setting inside a section wins over a value for the whole section."""
 
-    def section(head: str) -> FrozenJsonValue:
-        inside: Final = {path[1:]: value for path, value in values.items() if path[0] == head and len(path) > 1}
-        return _nested(inside) if inside else values[(head,)]
+    def section(paths: tuple[Path, ...]) -> FrozenJsonValue:
+        inside: Final = {path[1:]: values[path] for path in paths if len(path) > 1}
+        return _nested(inside) if inside else values[paths[0]]
 
-    return MappingProxyType({head: section(head) for head in dict.fromkeys(path[0] for path in values)})
+    first: Final = itemgetter(0)
+    return MappingProxyType({head: section(tuple(paths)) for head, paths in groupby(sorted(values, key=first), first)})
 
 
 def displayed(snapshot: AgentSnapshot) -> FrozenJsonObject:
@@ -73,14 +76,16 @@ def _changes(base: AgentSnapshot | None, proposed: AgentSnapshot) -> tuple[tuple
     old: Final[Mapping[Path, Leaf]] = {} if base is None else leaves(base)
     new: Final = leaves(proposed)
     paths: Final = old.keys() | new.keys()
-    # A section that was empty on one side is described by the settings it holds on the other.
-    settings: Final = paths - frozenset(chain.from_iterable(map(_sections, paths)))
-    pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(settings))
-    return tuple(
-        (path, before, after)
-        for path, before, after in pairs
-        if before is None or after is None or not _same(before.value, after.value)
-    )
+    sections: Final = frozenset(chain.from_iterable(map(_sections, paths)))
+
+    def differs(path: Path, before: Leaf | None, after: Leaf | None) -> bool:
+        if path in sections:
+            # A section that was empty on one side is described by the settings it holds on the other.
+            return any(leaf is not None and leaf.value is not None and leaf.value != {} for leaf in (before, after))
+        return before is None or after is None or not _same(before.value, after.value)
+
+    pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(paths))
+    return tuple((path, before, after) for path, before, after in pairs if differs(path, before, after))
 
 
 def _header_names(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
@@ -152,7 +157,7 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False
-        if path[1:2] and path[1] in (ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
+        if len(path) > 1 and path[1] in _NOT_PROPOSABLE.get(path[0], ()):
             return False
         if leaf is None:
             # Removing a secret shows nothing of it.

@@ -42,7 +42,10 @@ def test_every_change_reaches_the_reviewer(base: AgentSnapshot | None, proposed:
     changed: Final = {
         name_of(path)
         for path in paths
-        if not any(inside[: len(path)] == path for inside in paths - {path})
+        if not (
+            any(inside[: len(path)] == path for inside in paths - {path})
+            and all(side[path].value in (None, {}) for side in (old, new) if path in side)
+        )
         and (is_public(path) or any(side[path].hides_something for side in (old, new) if path in side))
         and (
             path not in old
@@ -94,6 +97,13 @@ def test_filling_an_empty_section_is_not_shown_as_removing_it() -> None:
         assert review_diff(base, proposed)["changed_public_fields"] == {
             "litellm_params.model": {"old_json": old, "proposed_json": new}
         }
+
+
+def test_a_list_that_replaces_a_section_is_shown() -> None:
+    base, proposed = (agent(litellm_params={"extra_body": value}) for value in ({"a": {}}, [1]))
+    assert json.loads(canonical_json_bytes(review_diff(base, proposed)))["protected_changes"] == [
+        {"path": "litellm_params.extra_body", "change": "added"}
+    ]
 
 
 @pytest.mark.parametrize(("old", "new"), [(False, 0), (1, True), (1, 1.0), (10**20, 10**20 + 1)])
@@ -174,14 +184,14 @@ def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
 def test_a_suggestion_still_removes_the_credential_its_author_removed() -> None:
     base: Final = agent(
         litellm_params={"model": "m", "api_key": "k", "extra_headers": {"X-Key": "v"}},
-        static_headers={"X-Static": "v", "X-Kept": "v"},
+        static_headers={"security": "v", "X-Kept": "v"},
     )
-    proposed: Final = edited(base, {"litellm_params": None, "static_headers": {"X-Static": None}})
+    proposed: Final = edited(base, {"litellm_params": None, "static_headers": {"security": None}})
     assert isinstance(proposed, AgentSnapshot)
     suggestion: Final = json.loads(canonical_json_bytes(suggested_change(base, proposed)))
     assert suggestion == {
         "litellm_params": {"model": None, "api_key": None, "extra_headers": {"X-Key": None}},
-        "static_headers": {"X-Static": None},
+        "static_headers": {"security": None},
     }
     again: Final = edited(base, suggestion)
     assert isinstance(again, AgentSnapshot) and again.static_headers == {"X-Kept": "v"}
