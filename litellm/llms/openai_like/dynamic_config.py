@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     handle_messages_with_text_only_content_lists_as_str,
@@ -24,8 +25,9 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
+from litellm.types.utils import ProviderSpecificModelInfo
 
-from .json_loader import AcceptedValue, SimpleProviderConfig
+from .json_loader import AcceptedValue, JSONProviderRegistry, SimpleProviderConfig
 
 if TYPE_CHECKING:
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
@@ -51,6 +53,33 @@ def web_search_requests_from_tool_usage(payload: object) -> int | None:
         return None
     calls: Final = sum(count for tool, count in tool_usage.items() if tool in _PAID_SEARCH_TOOLS and count > 0)
     return calls if calls > 0 else None
+
+
+_CHAT_MODES: Final = frozenset({None, "chat", "responses"})
+
+
+@VersionCached
+def _listed_or_not_chat(model: str, provider_slug: str) -> bool | FailedLookup[bool]:
+    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+
+    row: Final = lookup_catalog_model_info(model, provider_slug)
+    if isinstance(row, ModelInfoLookupMiss):
+        return FailedLookup(True) if row.tripped else False
+    return row["key"] in GetModelCostMap.loaded_model_cost_map() or row.get("mode") not in _CHAT_MODES
+
+
+def provider_info_for_model(model: str, provider: SimpleProviderConfig) -> ProviderSpecificModelInfo:
+    declared: Final = provider.provider_info.get("supports_function_calling")
+    if declared is not None or _listed_or_not_chat(model, provider.slug):
+        return provider.provider_info
+    return {**provider.provider_info, "supports_function_calling": True}
+
+
+def unlisted_chat_model_tool_info(model: str, provider: str | None) -> ProviderSpecificModelInfo | None:
+    json_provider: Final = JSONProviderRegistry.get(provider) if provider else None
+    if json_provider is None or _listed_or_not_chat(model, json_provider.slug):
+        return None
+    return {"supports_function_calling": json_provider.provider_info.get("supports_function_calling", True)}
 
 
 def _flattened_messages(
