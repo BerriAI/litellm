@@ -2807,6 +2807,17 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
         data.pop("thinking", None)
 
 
+def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = as_object_list(request.get("messages"))
+    keeps_thinking: Final = has_clear_thinking_edit(request)
+    return MappingProxyType(
+        {
+            **{key: value for key, value in request.items() if key != "thinking" or keeps_thinking},
+            **({} if messages is None else {"messages": strip_thinking_blocks_from_anthropic_messages(messages)}),
+        }
+    )
+
+
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
     drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)

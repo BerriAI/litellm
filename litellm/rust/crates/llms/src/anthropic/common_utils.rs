@@ -19,7 +19,7 @@ use litellm_llms_types::{
     },
     providers::anthropic::{
         API_BASE, API_KEY_HEADER, AnthropicBeta, BETA_HEADER, BetaSet,
-        DIRECT_BROWSER_ACCESS_HEADER, MESSAGES_PATH,
+        DIRECT_BROWSER_ACCESS_HEADER, MESSAGES_PATH, is_anthropic_thinking_binding_mismatch_error,
     },
     recognized::{Recognized, map_known_runs},
 };
@@ -1467,12 +1467,6 @@ pub fn messages_with_renamed_tool_use_ids(request_body: &Value) -> Option<Vec<Va
         .map(sanitize_raw_tool_use_ids)
         .collect::<Option<Vec<Value>>>()?;
     (renamed != *messages).then_some(renamed)
-}
-
-pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
-    error_text
-        .to_lowercase()
-        .contains("bound to a different conversation")
 }
 
 pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {

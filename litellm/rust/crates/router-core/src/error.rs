@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use litellm_llms_types::providers::anthropic::is_anthropic_thinking_binding_mismatch_error;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
@@ -475,8 +477,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, kept only for the cooldown record Python writes
-    /// (`exception_received`, masked past 50 characters).
+    /// The provider's error text, which the cooldown record Python writes keeps
+    /// (`exception_received`, masked past 50 characters) and `invalid_as_sent` reads.
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
@@ -578,11 +580,17 @@ impl AttemptError {
             || self.queue_rejected()
     }
 
-    /// The request itself is invalid as sent: a follow-up to a response no provider holds, or a
-    /// Responses message without a role, which OpenAI's API refuses too. A lenient deployment
-    /// would answer what the error refused, so neither a retry nor a fallback runs.
+    /// The request itself is invalid as sent: a follow-up to a response no provider holds, a
+    /// Responses message without a role, which OpenAI's API refuses too, or a thinking block the
+    /// provider bound to a different conversation. A lenient deployment would answer what the
+    /// error refused, so neither a retry nor a fallback runs.
     pub fn invalid_as_sent(&self) -> bool {
-        self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
+        self.is_a("UnknownPreviousResponseError")
+            || self.is_a("MissingResponsesMessageRoleError")
+            || self
+                .detail
+                .as_deref()
+                .is_some_and(is_anthropic_thinking_binding_mismatch_error)
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.

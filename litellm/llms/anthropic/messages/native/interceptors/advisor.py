@@ -18,11 +18,16 @@ import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
+from pydantic import TypeAdapter
+
 import litellm
 import litellm.constants as _c
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
-from litellm.llms.anthropic.common_utils import strip_advisor_blocks_from_messages
+from litellm.llms.anthropic.common_utils import (
+    strip_advisor_blocks_from_messages,
+    strip_thinking_blocks_from_anthropic_messages,
+)
 from litellm.router_api import mark_advisor_orchestration_failure
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -302,6 +307,7 @@ def _extract_response_text(response: object) -> str:
 
 
 _PROVIDER_SPECIFIC_KEYS: Final = frozenset({"provider_specific_fields"})
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _build_advisor_context(
@@ -322,6 +328,9 @@ def _build_advisor_context(
     excluded: they are executor-directed, and a trailing one becomes invalid
     once the question turn is appended after it (a system row must precede an
     assistant message or end the array).
+
+    Thinking blocks are excluded too: the provider binds them to the executor's
+    prefix, which the advisor call drops by sending no system, tools or thinking.
     """
     question: Final = (advisor_use_block.get("input") or {}).get("question") or (
         "Please provide guidance on the current task."
@@ -333,7 +342,9 @@ def _build_advisor_context(
         for block in raw_content
         if isinstance(block, dict) and block.get("type") == "text"
     ]
-    result: Final = [m for m in messages if m.get("role") != "system"]
+    result: Final = _MESSAGES.validate_python(
+        strip_thinking_blocks_from_anthropic_messages([m for m in messages if m.get("role") != "system"])
+    )
     if executor_text_blocks:
         result.append({"role": "assistant", "content": executor_text_blocks})
     result.append({"role": "user", "content": question})

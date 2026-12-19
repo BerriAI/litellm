@@ -8,7 +8,7 @@ use litellm_llms_types::{
     },
     providers::anthropic::{
         API_VERSION, AnthropicBeta, BETA_HEADER, BetaProvider, BetaSet, DEFAULT_HEADERS,
-        VERSION_HEADER,
+        VERSION_HEADER, is_anthropic_thinking_binding_mismatch_error,
     },
     recognized::{Recognized, is_one, python_str},
 };
@@ -291,7 +291,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
     request_body: &Value,
     context: &MessagesTransformContext,
 ) -> bool {
-    if status != 400 {
+    if status != 400 || is_anthropic_thinking_binding_mismatch_error(error_text) {
         return false;
     }
     if is_anthropic_tool_use_id_pattern_error(error_text)

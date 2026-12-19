@@ -6528,6 +6528,77 @@ async def test_anthropic_agentic_follow_up_keeps_the_first_rounds_spend_row_on_i
     assert first_round_id == "msg_first_round"
 
 
+_THINKING_BOUND_ELSEWHERE: Final = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": "messages.1.content.0: The thinking block is bound to a different conversation.",
+    },
+}
+
+
+def _first_round(messages: Sequence[Mapping[str, object]]) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-5-5",
+        messages=list(messages),
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="first-round",
+        function_id="first-round",
+    )
+    logging_obj.optional_params = {}
+    return logging_obj
+
+
+def _sent_block_types(body: Mapping[str, object]) -> list[str]:
+    messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(body["messages"])
+    contents: Final = [message["content"] for message in messages if isinstance(message["content"], list)]
+    return [block["type"] for block in TypeAdapter(list[dict[str, object]]).validate_python(list(chain(*contents)))]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_agentic_follow_up_bound_to_another_conversation_is_sent_again_without_thinking() -> None:
+    follow_up_messages: Final = [
+        {"role": "user", "content": "search"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "look it up", "signature": "sig-first-round"},
+                {"type": "tool_use", "id": "toolu_1", "name": "litellm_web_search", "input": {"query": "q"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result"}]},
+    ]
+    sent: Final[list[dict[str, object]]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return httpx.Response(400, json=_THINKING_BOUND_ELSEWHERE)
+        return httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30))
+
+    served: Final = await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=follow_up_messages)
+        ),
+        model="anthropic/claude-sonnet-5-5",
+        messages=follow_up_messages[:1],
+        anthropic_messages_optional_request_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        logging_obj=_first_round(follow_up_messages[:1]),
+        kwargs={"api_key": "test-key", "client": AsyncHTTPHandler(transport=httpx.MockTransport(upstream))},
+        depth=0,
+        max_loops=3,
+        fingerprints=[],
+        fingerprint="fp",
+    )
+
+    assert isinstance(served, dict)
+    assert served["id"] == "msg_follow_up"
+    assert [("thinking" in body, "thinking" in _sent_block_types(body)) for body in sent] == [(True, True), (False, False)]
+    assert _sent_block_types(sent[1]) == ["tool_use", "tool_result"]
+
+
 class _PlannedChatLoop(CustomLogger):
     def __init__(self, plan: AgenticLoopPlan, claimed_call_name: str = "litellm_web_search") -> None:
         super().__init__()

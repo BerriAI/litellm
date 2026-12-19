@@ -1413,6 +1413,57 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert "system" in executor_roles
 
 
+async def test_advisor_context_drops_the_executors_thinking_blocks():
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import (
+        AdvisorOrchestrationHandler,
+    )
+
+    draft = {"type": "text", "text": "Here is a first draft."}
+    history = [
+        *MESSAGES,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": "sig-executor"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                draft,
+            ],
+        },
+        {"role": "user", "content": "Make it faster."},
+    ]
+
+    sub_calls = []
+
+    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
+        sub_calls.append(messages)
+        if len(sub_calls) == 1:
+            return _make_advisor_tool_use_response()
+        if tools is None:
+            return _make_text_response("Advice.", model="claude-opus-4-6")
+        return _make_text_response("Final answer.")
+
+    with patch(
+        "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
+        side_effect=mock_call,
+    ):
+        await AdvisorOrchestrationHandler().handle(
+            model="anthropic/claude-sonnet-4-6",
+            messages=history,
+            tools=[ADVISOR_TOOL],
+            stream=False,
+            max_tokens=512,
+            custom_llm_provider="anthropic",
+        )
+
+    assert sub_calls[0] == history
+    assert sub_calls[1] == [
+        *MESSAGES,
+        {"role": "assistant", "content": [draft]},
+        {"role": "user", "content": "Make it faster."},
+        {"role": "user", "content": "How should I approach this?"},
+    ]
+
+
 def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:
     return httpx.Response(
         200,

@@ -554,6 +554,12 @@ fn a_responses_message_without_a_role() -> AttemptError {
     failed
 }
 
+const THINKING_BLOCK_BOUND_ELSEWHERE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: The thinking block is bound to a different conversation."}}"#;
+
+fn a_thinking_block_bound_to_another_conversation() -> AttemptError {
+    AttemptError::from_provider(400, THINKING_BLOCK_BOUND_ELSEWHERE, None)
+}
+
 fn create_may_exist() -> AttemptError {
     let mut failed = failure(FailureKind::Timeout, 408);
     failed.create_may_exist = true;
@@ -2794,6 +2800,28 @@ async fn a_responses_message_without_a_role_is_neither_retried_nor_falls_back(
     let refused = router.call(Op::from("aresponses"), request()).await;
     assert!(
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("MissingResponsesMessageRoleError"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
+#[tokio::test]
+async fn a_thinking_block_bound_to_another_conversation_is_neither_retried_nor_falls_back(
+    config: RouterConfig,
+    #[case] dynamic: Value,
+) {
+    let mut config = config;
+    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![a_thinking_block_bound_to_another_conversation()],
+    ));
+    let router = router(config, dynamic, host.clone());
+    let refused = router.call(Op::ANTHROPIC_MESSAGES, request()).await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.detail.as_deref() == Some(THINKING_BLOCK_BOUND_ELSEWHERE))
     );
     assert_eq!((host.retries(), host.selected().len()), (0, 1));
 }

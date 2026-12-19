@@ -602,6 +602,14 @@ def _shares_logging(request: Mapping[str, object]) -> bool:
     return isinstance(request.get("litellm_logging_obj"), Logging)
 
 
+def _invalid_as_sent(error: BaseException) -> bool:
+    from litellm.llms.anthropic.common_utils import is_anthropic_thinking_binding_mismatch_error
+
+    return isinstance(
+        error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)
+    ) or is_anthropic_thinking_binding_mismatch_error(str(error))
+
+
 class RustCoreUnsupported(AttributeError):
     """A member or request the Rust core does not serve. It is never forwarded to a Python core."""
 
@@ -5588,7 +5596,7 @@ class _Driver:
         if counts_failure:
             self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
         self._last_error = error
-        if isinstance(error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)):
+        if _invalid_as_sent(error):
             self._ending_error = error
         if _answered_without_an_image(error) and self._answer_without_an_image is None:
             self._answer_without_an_image = error

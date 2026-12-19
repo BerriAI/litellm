@@ -767,6 +767,33 @@ class _AgenticLoopParamsView(TypedDict):
     agentic_loop_params: ReadOnly[AgenticLoopParams]
 
 
+async def _acreate_anthropic_messages(
+    request: Mapping[str, object],
+) -> AnthropicMessagesResponse | AsyncIterator[object]:
+    from litellm.anthropic_interface import messages as anthropic_messages
+
+    return await anthropic_messages.acreate(**request)
+
+
+async def _acreate_anthropic_agentic_follow_up(
+    request: Mapping[str, object],
+) -> AnthropicMessagesResponse | AsyncIterator[object]:
+    """An agentic follow-up's prefix is LiteLLM's own edit, so a thinking block the provider binds to the
+    caller's prefix is stripped and the follow-up sent once more, where a caller's own request gets the 400."""
+    from litellm.llms.anthropic.common_utils import (
+        anthropic_messages_request_without_thinking,
+        is_anthropic_thinking_binding_mismatch_error,
+    )
+
+    try:
+        return await _acreate_anthropic_messages(request)
+    except litellm.BadRequestError as error:
+        unbound: Final = anthropic_messages_request_without_thinking(request)
+        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or unbound == request:
+            raise
+        return await _acreate_anthropic_messages(unbound)
+
+
 _GOAWAY_RETRY_MESSAGE: Final = "Vector store search connection was closed by an HTTP/2 GOAWAY, retrying once"
 
 
@@ -6803,8 +6830,6 @@ class BaseLLMHTTPHandler:
         stream: bool = False,
         callback: Optional["CustomLogger"] = None,
     ) -> object:
-        from litellm.anthropic_interface import messages as anthropic_messages
-
         patch: Final = plan.request_patch or AgenticLoopRequestPatch()
         if patch.messages is None:
             raise ValueError("Agentic loop plan missing patched messages")
@@ -6843,8 +6868,8 @@ class BaseLLMHTTPHandler:
         kwargs_for_followup["max_agentic_loops"] = max_loops
         kwargs_for_followup["_agentic_loop_fingerprints"] = [*fingerprints, fingerprint]
 
-        response: Final[AnthropicMessagesResponse | AsyncIterator[object]] = await anthropic_messages.acreate(
-            **{
+        response: Final = await _acreate_anthropic_agentic_follow_up(
+            {
                 "max_tokens": max_tokens,
                 "messages": patch.messages,
                 "model": patch.model or full_model_name,

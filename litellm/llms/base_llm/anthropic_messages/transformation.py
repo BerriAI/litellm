@@ -219,6 +219,7 @@ class BaseAnthropicMessagesConfig(ABC):
         """
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_binding_mismatch_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
@@ -229,9 +230,9 @@ class BaseAnthropicMessagesConfig(ABC):
             validated_object_mapping,
         )
 
-        if e.response.status_code != 400:
-            return False
         error_text: Final[str] = e.response.text
+        if e.response.status_code != 400 or is_anthropic_thinking_binding_mismatch_error(error_text):
+            return False
         body: Final = validated_object_mapping(request_body)
         if (
             is_anthropic_tool_use_id_pattern_error(error_text)
