@@ -517,10 +517,16 @@ def _shape_reply(identity: str, stream: bool) -> Reply:
                 ],
                 "text": {"format": {"type": "json_object"}},
             },
-            [{"role": "user", "content": "Reply in JSON"}],
+            [
+                {"role": "user", "content": [{"type": "text", "text": "Reply"}, {"type": "text", "text": " in JSON"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "Plan."}]}],
+                },
+            ],
             False,
             "/chat/completions",
-            id="A9b-responses-json-object-trailing-reasoning-dropped",
+            id="A9b-responses-json-object-trailing-reasoning-replayed",
         ),
     ],
 )
