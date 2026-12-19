@@ -2669,8 +2669,11 @@ def _complete_custom_openai(
     configured_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.headers or litellm.headers)
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
+    use_base_llm_http_handler: Final = custom_llm_provider == "acedatacloud" or get_secret_bool(
+        "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
+    )
+
     # Add GitHub Copilot headers (same as /responses endpoint does)
-    use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     if custom_llm_provider == "github_copilot":
         from litellm.llms.github_copilot.authenticator import Authenticator
         from litellm.llms.github_copilot.common_utils import (
