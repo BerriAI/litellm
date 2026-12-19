@@ -17,7 +17,7 @@ import {
   type EmissaryRouterModel,
 } from "./emissary_config";
 
-const EMISSARY_DOCS_URL = "https://docs.litellm.ai/docs/auto_router/emissary";
+const EMISSARY_DOCS_URL = "https://docs.litellm.ai/docs/auto_router/optimize_classifier#use-emissary";
 const NOT_ROUTED = "__not_routed__";
 
 interface Choice {

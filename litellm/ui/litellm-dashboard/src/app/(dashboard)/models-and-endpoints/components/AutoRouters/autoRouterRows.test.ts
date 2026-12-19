@@ -203,7 +203,8 @@ describe("autoRouterRows", () => {
       null,
     );
 
-    expect(row).toMatchObject({ kind: "emissary", typeLabel: "Emissary", defaultModel: null, canEdit: true });
+    const expected = { kind: "emissary", typeLabel: "Emissary", defaultModel: null, canEdit: true };
+    expect(row).toMatchObject(expected);
     expect(row.targets).toEqual(["claude-opus", "sonnet-prod"]);
   });
 
