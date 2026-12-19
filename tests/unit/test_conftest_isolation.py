@@ -207,13 +207,22 @@ def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     time.tzset()
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="switching the process timezone needs time.tzset()")
 def test_the_session_clock_reads_utc() -> None:
     assert (os.environ.get("TZ"), time.timezone, time.localtime(0).tm_gmtoff) == ("UTC", 0, 0)
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="switching the process timezone needs time.tzset()")
 def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc(los_angeles_host: None) -> None:
     unit_harness.run_in_utc()
     assert (time.timezone, time.localtime(0).tm_gmtoff) == (0, 0)
+
+
+def test_the_utc_pin_still_sets_tz_on_a_host_without_tzset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(time, "tzset", raising=False)
+    monkeypatch.delenv("TZ")
+    unit_harness.run_in_utc()
+    assert os.environ.get("TZ") == "UTC"
 
 
 def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
