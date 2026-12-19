@@ -5138,8 +5138,21 @@ class TestPIIMaskingScenario:
                 "！",
                 ("王小明",),
             ),
+            (
+                f"Dana said {'um ' * 20000}ok.",
+                ("Dana", "said", *("um" for _ in range(20000)), "ok."),
+                "[PERSON] said ok.",
+                "[PERSON]",
+                ("Dana",),
+            ),
         ],
-        ids=("star run glued to a letter", "spaced star groups", "mark run in a reply word", "symbol run in the transcript"),
+        ids=(
+            "star run glued to a letter",
+            "spaced star groups",
+            "mark run in a reply word",
+            "symbol run in the transcript",
+            "long stretch the reply drops",
+        ),
     )
     async def test_long_mask_and_symbol_runs_stay_in_the_words_without_stalling(
         self, text: str, spoken: tuple[str, ...], reply: str, symbol: str, names: tuple[str, ...]

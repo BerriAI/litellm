@@ -973,10 +973,9 @@ def _glue_around(
     )
 
 
-def _previous_change(originals: tuple[str, ...], changes: tuple[str, ...], index: int) -> tuple[str, str]:
-    return next(
-        ((originals[before], changes[before]) for before in range(index - 1, -1, -1) if changes[before]), ("", "")
-    )
+def _previous_changes(originals: tuple[str, ...], changes: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    kept: Final = accumulate(zip(originals, changes), lambda last, pair: pair if pair[1] else last, initial=("", ""))
+    return tuple(islice(kept, len(originals)))
 
 
 def _reglued(
@@ -1012,9 +1011,13 @@ def _reglued(
 
 
 def _carried_word(
-    copy: str, originals: tuple[str, ...], changes: tuple[str, ...], index: int, symbols: frozenset[str]
+    copy: str,
+    originals: tuple[str, ...],
+    changes: tuple[str, ...],
+    index: int,
+    symbols: frozenset[str],
+    previous: tuple[str, str],
 ) -> str:
-    previous: Final = _previous_change(originals, changes, index)
     return (
         _reglued(copy, originals[index], changes[index], _glue_around(originals, changes, index), previous, symbols)
         or ""
@@ -1157,6 +1160,7 @@ def _carried_opcode(
     changes: tuple[str, ...],
     masked: frozenset[str],
     symbols: frozenset[str],
+    previous_changes: tuple[tuple[str, str], ...],
     opcode: tuple[str, int, int, int, int],
 ) -> tuple[str, ...]:
     tag, i1, i2, j1, j2 = opcode
@@ -1165,7 +1169,8 @@ def _carried_opcode(
     if tag != "equal":
         return _carried_span(copies[i1:i2], originals[j1:j2], changes[j1:j2], masked)
     return tuple(
-        _carried_word(copy, originals, changes, index, symbols) for index, copy in enumerate(copies[i1:i2], j1)
+        _carried_word(copy, originals, changes, index, symbols, previous_changes[index])
+        for index, copy in enumerate(copies[i1:i2], j1)
     )
 
 
@@ -1218,8 +1223,9 @@ def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...
         for original, change in zip(originals, changes)
         if _changed(original, change) and not _letters_and_digits((original,))
     )
+    previous_changes: Final = _previous_changes(originals, changes)
     carried: Final = chain.from_iterable(
-        _carried_opcode(copies, originals, changes, masked, symbols, opcode)
+        _carried_opcode(copies, originals, changes, masked, symbols, previous_changes, opcode)
         for opcode in _copy_opcodes(copies, originals)
     )
     return _with_tokens(copy, iter(carried))
