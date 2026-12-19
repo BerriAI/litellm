@@ -133,6 +133,23 @@ describe("agent change requests", () => {
     expect(requested).not.toHaveBeenCalled();
   });
 
+  it("shows the reviewed JSON without rounding numbers or confusing null with absence", async () => {
+    respond({
+      diff: {
+        ...row.diff,
+        changed_public_fields: {
+          "litellm_params.custom_inputs.items": { old_json: "[1]", proposed_json: "[1.0]" },
+          "litellm_params.custom_inputs.value": { old_json: null, proposed_json: "null" },
+        },
+      },
+    });
+    renderWithProviders(ui, detail);
+    expect(await screen.findByText("[1.0]")).toBeInTheDocument();
+    expect(screen.getByText("[1]")).toBeInTheDocument();
+    expect(screen.getByText("Not set")).toBeInTheDocument();
+    expect(screen.getByText("null")).toBeInTheDocument();
+  });
+
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
     const user = userEvent.setup();
     requested

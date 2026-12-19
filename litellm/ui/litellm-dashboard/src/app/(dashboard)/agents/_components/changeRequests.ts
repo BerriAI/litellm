@@ -1,4 +1,4 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent } from "@/components/agents/types";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
@@ -25,6 +25,18 @@ export function useChanges(status?: ChangeSummary["status"]) {
         signal,
       });
       if (!data) throw new Error("Missing change request page");
+      return data;
+    },
+  });
+}
+
+export function useChangeDetail(id: string) {
+  const options = { ...readOptions, queryKey: ["agentChange", id] };
+  return useQuery({
+    ...options,
+    queryFn: async ({ signal }) => {
+      const { data } = await client.GET("/v1/change_requests/{id}", { params: { path: { id } }, signal });
+      if (data?.id !== id) throw new Error("Missing change request detail");
       return data;
     },
   });
