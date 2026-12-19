@@ -16196,14 +16196,21 @@ class TestConfigToolsets:
         )
 
     @pytest.mark.asyncio
-    async def test_a_database_fault_denies_a_row_mixing_config_and_database_toolsets_until_it_recovers(
+    async def test_a_database_fault_is_cached_for_a_database_only_row_and_never_opens_a_mixed_row(
         self, config_only_mcp_manager_factory
     ):
         manager: Final = await self._manager(
             config_only_mcp_manager_factory, {"triage": {"toolset_id": "cfg", "tools": {"docs_server": ["search"]}}}
         )
         live_row: Final = self._database_row("db-1", "tickets-1", "open")
-        find_many: Final = AsyncMock(side_effect=[RuntimeError("db down"), RuntimeError("db down"), [live_row]])
+        database_up: Final = asyncio.Event()
+
+        async def read(**_: object) -> tuple[SimpleNamespace, ...]:
+            if not database_up.is_set():
+                raise RuntimeError("db down")
+            return (live_row,)
+
+        find_many: Final = AsyncMock(side_effect=read)
         mixed: Final = LiteLLM_ObjectPermissionTable(object_permission_id="mixed", mcp_toolsets=["cfg", "db-1"])
         database_only: Final = LiteLLM_ObjectPermissionTable(object_permission_id="db", mcp_toolsets=["db-1"])
 
@@ -16212,12 +16219,14 @@ class TestConfigToolsets:
             patch("litellm.proxy.proxy_server.prisma_client", self._database(find_many)),
             patch("litellm.proxy.proxy_server.mcp_state_cache", DualCache()),
         ):
-            with pytest.raises(UnloadableEntitlementError):
-                await MCPRequestHandler._toolset_tool_permissions(mixed)
-            with pytest.raises(UnloadableEntitlementError):
-                await MCPRequestHandler._toolset_tool_permissions(database_only)
+            for row in (database_only, database_only, mixed, mixed):
+                with pytest.raises(UnloadableEntitlementError):
+                    await MCPRequestHandler._toolset_tool_permissions(row)
+            reads_during_the_fault: Final = find_many.await_count
+            database_up.set()
             recovered: Final = await MCPRequestHandler._toolset_tool_permissions(mixed)
 
+        assert reads_during_the_fault == 3, "a database-only row reads once per TTL, a mixed row on every call"
         assert recovered == {"tickets-1": ["open"], self._server_id(manager, "docs_server"): ["search"]}
 
     @pytest.mark.asyncio
