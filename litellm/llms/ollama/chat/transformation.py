@@ -35,6 +35,10 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     split_tool_use_ids_of_message,
     split_tool_use_ids_per_message,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    async_inline_remote_media,
+    inline_remote_image_urls,
+)
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
     parse_content_for_reasoning,
@@ -64,7 +68,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think, reject_input_audio
+from ..common_utils import OllamaError, ollama_think, prepare_ollama_images, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -351,6 +355,26 @@ class OllamaChatConfig(BaseConfig):
         """
         return ensure_api_route(api_base or "http://localhost:11434", "api/chat")
 
+    @property
+    def uses_async_transform_request(self) -> bool:
+        return True
+
+    async def async_transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: BaseConfig signature
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        headers: dict[str, object],  # mutable-ok: BaseConfig signature
+    ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
+        return self.transform_request(
+            model=model,
+            messages=await async_inline_remote_media(messages, should_inline=inline_remote_image_urls),
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
+
     def transform_request(
         self,
         model: str,
@@ -401,7 +425,7 @@ class OllamaChatConfig(BaseConfig):
             if content_str is not None:
                 ollama_message["content"] = content_str
             if images is not None:
-                ollama_message["images"] = images
+                ollama_message["images"] = prepare_ollama_images(images)
             if new_tools is not None:
                 ollama_message["tool_calls"] = new_tools
             tool_call_id = m.get("tool_call_id")
