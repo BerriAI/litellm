@@ -2844,6 +2844,11 @@ def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
+
+    if ctx.custom_llm_provider == "claude_subscription" and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+        return ctx.client.completion(ctx)
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -2860,17 +2865,25 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     optional_params: Final = ctx.optional_params
     timeout: Final = ctx.timeout
 
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (
+        ctx.api_key
+        if custom_llm_provider == "claude_subscription"
+        else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     # call /messages
     # default route for all anthropic models
     api_base = cast(
         str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/messages",
+        subscription_url(ctx.api_base, model)
+        if custom_llm_provider == "claude_subscription"
+        else (
+            api_base
+            or litellm.api_base
+            or get_secret("ANTHROPIC_API_BASE")
+            or get_secret("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/messages"
+        ),
     )
 
     # Check if we should disable automatic URL suffix appending
@@ -4525,6 +4538,7 @@ _OPENAI_CHAT_ROUTE_PROVIDERS: Final = frozenset(
 _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _exact_routes(
         {
+            "claude_subscription": _complete_anthropic,
             "azure": _complete_azure,
             "azure_text": _complete_azure_text,
             "deepseek": _complete_with_provider_config,
