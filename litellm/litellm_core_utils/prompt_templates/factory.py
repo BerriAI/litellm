@@ -5520,7 +5520,7 @@ def _deduplicate_bedrock_content_blocks(
 
 @dataclass(frozen=True, slots=True)
 class _AnsweredBedrockToolResult:
-    sent: BedrockToolResultBlock
+    sent: list[BedrockToolResultBlock]  # mutable-ok: search results cannot share a toolResult with other content
     outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
 
 
@@ -5556,25 +5556,29 @@ def _fold_repeated_bedrock_tool_results(
         if tool_result is None:
             kept.append(block)
             continue
-        first = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult(tool_result, []))
-        if first.sent is tool_result:
-            first.outputs.append(tool_result["content"])
+        answer = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult([], []))
+        if tool_result["content"] in answer.outputs:
+            continue
+        target = next(
+            (sent for sent in answer.sent if not _mixes_search_results([*sent["content"], *tool_result["content"]])),
+            None,
+        )
+        if target is None:
+            sent_ids = {id(sent) for sent in answer.sent}
+            if any(id(earlier.get("toolResult")) in sent_ids for earlier in kept):
+                continue
+            answer.sent.append(tool_result)
+            answer.outputs.append(tool_result["content"])
             kept.append(block)
-            continue
-        if tool_result["content"] in first.outputs:
-            continue
-        if _mixes_search_results([*first.sent["content"], *tool_result["content"]]):
-            if all(sent.get("toolResult") is not first.sent for sent in kept):
-                kept.append(block)
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
             tool_result["toolUseId"],
         )
-        first.outputs.append(tool_result["content"])
-        first.sent["content"] = [*first.sent["content"], *_on_a_new_line(first.sent["content"], tool_result["content"])]
+        answer.outputs.append(tool_result["content"])
+        target["content"] = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
         if "status" in tool_result:
-            first.sent["status"] = tool_result["status"]
+            target["status"] = tool_result["status"]
     return kept
 
 

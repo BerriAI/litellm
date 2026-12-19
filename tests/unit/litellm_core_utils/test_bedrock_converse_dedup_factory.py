@@ -365,6 +365,24 @@ async def test_bedrock_converse_starts_a_later_text_on_a_new_line_when_an_image_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_folds_later_search_results_of_one_tool_call_under_one_tool_result(use_async: bool):
+    searches = [
+        {"source": f"https://example.com/{title}", "title": title, "content": [{"text": title}]}
+        for title in ("foo", "bar")
+    ]
+    history = _one_call_two_outputs()
+    search_outputs = [{**history[3], "content": "", "search_results": [search]} for search in searches]
+
+    result = await _converse_messages([*history[:3], USER_CONTINUE, *search_outputs], use_async)
+
+    assert [block["toolResult"]["content"] for block in result[-1]["content"] if "toolResult" in block] == [
+        [{"text": "A"}],
+        [{"searchResult": search} for search in searches],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("between", [(), (USER_CONTINUE,)])
 async def test_bedrock_converse_sends_an_unchanged_resend_of_a_tool_output_once(use_async: bool, between: tuple):
     messages = _one_call_two_outputs(*between)
