@@ -287,7 +287,7 @@ def test_deduplicate_preserves_blocks_with_missing_id():
     assert len(result) == 3
 
 
-def _one_call_two_outputs(*between, second_output="B"):
+def _one_call_two_outputs(*between: dict, second_output: str | list[dict] = "B") -> list[dict]:
     return [
         {"role": "user", "content": "Run foo"},
         {
@@ -301,7 +301,7 @@ def _one_call_two_outputs(*between, second_output="B"):
     ]
 
 
-async def _converse_messages(messages, use_async):
+async def _converse_messages(messages: list[dict], use_async: bool) -> list[dict]:
     if use_async:
         return await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
     return _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
@@ -340,11 +340,12 @@ async def test_bedrock_converse_folds_repeated_tool_output_with_modify_params(us
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
-async def test_bedrock_converse_sends_identical_repeated_tool_output_once(use_async):
-    result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE, second_output="A"), use_async)
+async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_async: bool):
+    second_output = [{"type": "text", "text": text} for text in ("A", "B", "A")]
+    result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE, second_output=second_output), use_async)
 
     assert result[-1]["content"] == [
-        {"toolResult": {"toolUseId": "a", "content": [{"text": "A"}]}},
+        {"toolResult": {"toolUseId": "a", "content": [{"text": text} for text in ("A", "A", "B", "A")]}},
         {"text": "Continue"},
     ]
 
