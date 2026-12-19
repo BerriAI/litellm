@@ -135,7 +135,7 @@ def _normalize_content(raw: object) -> str | list[_ContentPart] | None:
 
 def _without_nul(value: JsonValue, depth: int = 0) -> JsonValue:
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return value.replace("\x00", " ")
     if depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return value
     if isinstance(value, list):

@@ -101,7 +101,7 @@ def _chat_text(marker: str) -> _Case:
     return _Case(
         "/v1/chat/completions",
         {"model": _MODEL, "messages": [{"role": "user", "content": f"abc\x00def marker-{marker}"}]},
-        f"abcdef marker-{marker}",
+        f"abc def marker-{marker}",
     )
 
 
@@ -113,7 +113,7 @@ def _messages_text_block(marker: str) -> _Case:
             "max_tokens": 64,
             "messages": [{"role": "user", "content": [{"type": "text", "text": f"abc\x00def marker-{marker}"}]}],
         },
-        f"abcdef marker-{marker}",
+        f"abc def marker-{marker}",
     )
 
 
@@ -144,7 +144,7 @@ def _claude_code_tool_result(marker: str) -> _Case:
                 },
             ],
         },
-        f"ELFbinary marker-{marker}",
+        f"ELF  binary marker-{marker}",
     )
 
 
@@ -153,7 +153,7 @@ def _claude_code_tool_result(marker: str) -> _Case:
     (_chat_text, _messages_text_block, _claude_code_tool_result),
     ids=("chat-completions-text", "messages-text-block", "messages-claude-code-tool-result"),
 )
-def test_aidr_scans_a_nul_free_copy_and_the_model_gets_the_original_request(
+def test_aidr_scans_nuls_as_spaces_and_the_model_gets_the_original_request(
     rig: _Rig, build: Callable[[str], _Case]
 ) -> None:
     marker: Final = new_marker()

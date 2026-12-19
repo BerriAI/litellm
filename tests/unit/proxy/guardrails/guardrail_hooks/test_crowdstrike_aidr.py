@@ -1900,11 +1900,11 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
 @pytest.mark.parametrize(
     ("input_type", "inputs", "scanned"),
     [
-        ("request", {"structured_messages": [{"role": "user", "content": "abc\x00def"}]}, "abcdef"),
+        ("request", {"structured_messages": [{"role": "user", "content": "abc\x00def"}]}, "abc def"),
         (
             "request",
             {"structured_messages": [{"role": "user", "content": [{"type": "text", "text": "abc\x00def"}]}]},
-            "abcdef",
+            "abc def",
         ),
         (
             "request",
@@ -1914,7 +1914,7 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
                     {"role": "tool", "tool_call_id": "t1", "content": "ELF\x00\x00binary"},
                 ]
             },
-            "ELFbinary",
+            "ELF  binary",
         ),
         (
             "request",
@@ -1922,14 +1922,14 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
                 "structured_messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"type": "function", "function": {"name": "f", "description": "abc\x00def"}}],
             },
-            "abcdef",
+            "abc def",
         ),
-        ("request", {"texts": ["clean", "abc\x00def"]}, "abcdef"),
-        ("response", {"texts": ["abc\x00def"]}, "abcdef"),
+        ("request", {"texts": ["clean", "abc\x00def"]}, "abc def"),
+        ("response", {"texts": ["abc\x00def"]}, "abc def"),
     ],
     ids=["string-content", "text-block", "later-tool-message", "tool-definition", "later-text", "response-text"],
 )
-async def test_apply_guardrail_sends_aidr_a_nul_free_copy_and_returns_the_original(
+async def test_apply_guardrail_sends_aidr_nuls_as_spaces_and_returns_the_original(
     input_type: str, inputs: GenericGuardrailAPIInputs, scanned: str
 ) -> None:
     sent: Final[list[bytes]] = []
