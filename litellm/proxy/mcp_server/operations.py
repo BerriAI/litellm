@@ -2425,9 +2425,6 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
     )
-    pending_scope_response: Final = get_scope_response()
-    if pending_scope_response is not None and first_call_target is not None and first_call_target.timeout is not None:
-        pending_scope_response.extend_deadline(first_call_target.timeout)
     first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,

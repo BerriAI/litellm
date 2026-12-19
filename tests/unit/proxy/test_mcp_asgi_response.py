@@ -73,9 +73,7 @@ async def test_stream_mcp_asgi_response_propagates_pre_header_http_exception():
         raise HTTPException(
             status_code=401,
             detail="Unauthorized",
-            headers={
-                "WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"
-            },
+            headers={"WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"},
         )
 
     async def receive():
@@ -92,9 +90,7 @@ async def test_stream_mcp_asgi_response_propagates_pre_header_http_exception():
         )
 
     assert exc_info.value.status_code == 401
-    assert exc_info.value.headers == {
-        "WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"
-    }
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"}
 
 
 class _InMemoryOAuthTokenStore:
@@ -142,7 +138,6 @@ async def _managed_oauth_tool_call_via_asgi_bridge(
         SCOPE_RESPONSE_KEY,
         OAuthScopeResponse,
         finish_scope_response,
-        header_deadline_from_scope,
     )
     from litellm.types.mcp import MCPAuth, MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -286,10 +281,9 @@ async def _managed_oauth_tool_call_via_asgi_bridge(
                 req_send,
                 "https://gateway.example",
                 "/mcp",
-                header_deadline=header_deadline_from_scope(req_scope),
             )
-            scoped: Final[Scope] = {**req_scope, SCOPE_RESPONSE_KEY: gate}
-            await session_manager.handle_request(scoped, req_receive, gate)
+            req_scope[SCOPE_RESPONSE_KEY] = gate
+            await session_manager.handle_request(req_scope, req_receive, gate)
 
         async def call_bridge() -> tuple[int, dict[str, str], bytes]:
             streaming_response: Final = await _stream_mcp_asgi_response(handle_fn, scope, receive)
@@ -466,9 +460,7 @@ async def test_stream_mcp_asgi_response_keeps_default_30s_fast_failure_without_s
 
 
 @pytest.mark.asyncio
-async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_http_handler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_named_server_timeout_does_not_extend_setup_before_listing(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import AsyncMock
 
     from starlette.requests import Request
@@ -494,7 +486,7 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
         alias="analytics",
         url="https://upstream.example/mcp",
         transport=MCPTransport.http,
-        timeout=150.0,
+        timeout=240.0,
     )
     manager.registry = {"analytics": scoped_server}
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
@@ -506,23 +498,13 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
     monkeypatch.setattr(server_module, "_SESSION_MANAGERS_INITIALIZED", True)
 
     handler_waiting: Final = asyncio.Event()
-    release_headers: Final = asyncio.Event()
 
-    async def fake_stateless_handle_request(_scope: Scope, _receive: Receive, local_send: Send) -> None:
-        header_task: Final = asyncio.create_task(
-            local_send({"type": "http.response.start", "status": 200, "headers": []})
-        )
-        await asyncio.sleep(0)
+    async def stalled_listing(_scope: Scope, _receive: Receive, _send: Send) -> None:
         handler_waiting.set()
-        await release_headers.wait()
-        if isinstance(local_send, server_module.OAuthScopeResponse):
-            local_send.allow()
-        await header_task
-        await local_send({"type": "http.response.body", "body": b"scoped-ok", "more_body": False})
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(server_module.session_manager_stateless, "handle_request", fake_stateless_handle_request)
-
-    body_bytes: Final = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_report","arguments":{}}}'
+    monkeypatch.setattr(server_module.session_manager_stateless, "handle_request", stalled_listing)
+    body_bytes: Final = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
     sent = False
 
     async def receive() -> Message:
@@ -547,12 +529,207 @@ async def test_mcp_forward_as_path_wires_scoped_server_timeout_into_streamable_h
 
     forward_task: Final = asyncio.create_task(_mcp_forward_as_path("analytics", request))
     await asyncio.wait_for(handler_waiting.wait(), timeout=2.0)
-    elapsed[0] = 60.0
+    elapsed[0] = 31.0
+    with pytest.raises(HTTPException) as exc_info:
+        await asyncio.wait_for(forward_task, timeout=2.0)
+    assert exc_info.value.status_code == 504
+
+
+@pytest.mark.asyncio
+async def test_header_wait_propagates_handler_timeout_without_retrying(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop: Final = asyncio.get_running_loop()
+    original_time: Final = loop.time
+    reads: Final = [0]
+
+    def clock() -> float:
+        reads[0] += 1
+        return original_time() + (60.0 if reads[0] > 100 else 0.0)
+
+    monkeypatch.setattr(loop, "time", clock)
+
+    async def fail(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        raise asyncio.TimeoutError("handler failed")
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _stream_mcp_asgi_response(fail, {"type": "http"}, receive)
+    assert exc_info.value.status_code == 504
+    assert reads[0] <= 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start", "timeout", "expected"),
+    [(2.0, 240.0, 242.0), (2.0, 10.0, 30.0), (25.0, 10.0, 35.0), (30.0, 240.0, 30.0)],
+)
+async def test_only_first_execution_before_header_timeout_sets_deadline(
+    monkeypatch: pytest.MonkeyPatch, start: float, timeout: float, expected: float
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline
+
+    loop: Final = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "time", lambda: 0.0)
+    deadline: Final = MCPHeaderDeadline()
+    monkeypatch.setattr(loop, "time", lambda: start)
+    deadline.extend(timeout)
+    monkeypatch.setattr(loop, "time", lambda: start + 1)
+    deadline.extend(600.0)
+    assert deadline.end == expected
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_extended_wait_reaches_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: Final = asyncio.Event()
+    cancelled: Final = asyncio.Event()
+    elapsed: Final = [0.0]
+    async with _managed_oauth_tool_call_via_asgi_bridge(
+        monkeypatch,
+        server_timeout=120.0,
+        upstream_started=started,
+        upstream_ready=asyncio.Event(),
+        upstream_cancelled=cancelled,
+        elapsed_ref=elapsed,
+    ) as task:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        elapsed[0] = 45.0
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_slow_tool_does_not_extend_another_requests_header_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline
+
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    tool: Final = MCPHeaderDeadline()
+    tool.extend(240.0)
+    now[0] = 3.0
+    ping: Final = MCPHeaderDeadline()
+    now[0] = 33.0
+    with pytest.raises(asyncio.TimeoutError):
+        await ping.wait(loop.create_future())
+    assert tool.end == 240.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [(120.0, 120.0), (None, 30.0), (10.0, 30.0)])
+async def test_paginated_listing_shares_explicit_server_timeout(
+    monkeypatch: pytest.MonkeyPatch, configured: float | None, expected: float
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mcp.server.context import ServerRequestContext
+    from mcp.types import ListToolsResult, PaginatedRequestParams
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.mcp_server.scope_challenge import HEADER_DEADLINE_KEY, MCPHeaderDeadline
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = MCPServerManager()
+    server: Final = MCPServer(
+        server_id="analytics-id",
+        name="analytics",
+        server_name="analytics",
+        alias="analytics",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        timeout=configured,
+    )
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 0.0)
+    deadline: Final = MCPHeaderDeadline()
+    context: Final = ServerRequestContext(
+        session=MagicMock(),
+        lifespan_context={},
+        protocol_version="2025-11-25",
+        method="tools/list",
+        request=Request({"type": "http", HEADER_DEADLINE_KEY: deadline}),
+    )
+    client: Final = AsyncMock()
+    client.list_tools_page.return_value = ListToolsResult(tools=[])
+    token: Final = active_mcp_request_ctx_var.set(context)
+    try:
+        await manager._list_upstream_tools(server, client, PaginatedRequestParams(), MagicMock(), use_cache=False)
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    client.list_tools_page.assert_awaited_once()
+    assert deadline.end == expected
+
+
+@pytest.mark.asyncio
+async def test_listing_wait_extends_only_for_fetch_and_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mcp.server.context import ServerRequestContext
+    from mcp.types import ListToolsResult, PaginatedRequestParams
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.mcp_server.scope_challenge import HEADER_DEADLINE_KEY, MCPHeaderDeadline
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = MCPServerManager()
+    monkeypatch.setattr(manager, "_list_caching_enabled", True)
+    monkeypatch.setattr(manager, "_tools_list_cache_ttl", 60)
+    monkeypatch.setattr(manager._tool_discovery_cache, "_ttl", 60)
+    server: Final = MCPServer(
+        server_id="analytics-id",
+        name="analytics",
+        server_name="analytics",
+        alias="analytics",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        timeout=120.0,
+    )
+    loop: Final = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "time", lambda: 0.0)
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def fetch(_params: PaginatedRequestParams) -> ListToolsResult:
+        started.set()
+        await release.wait()
+        return ListToolsResult(tools=[])
+
+    client: Final = AsyncMock()
+    client.list_tools_page.side_effect = fetch
+
+    async def run(deadline: MCPHeaderDeadline) -> None:
+        context: Final = ServerRequestContext(
+            session=MagicMock(),
+            lifespan_context={},
+            protocol_version="2025-11-25",
+            method="tools/list",
+            request=Request({"type": "http", HEADER_DEADLINE_KEY: deadline}),
+        )
+        token: Final = active_mcp_request_ctx_var.set(context)
+        try:
+            await manager._list_upstream_tools(
+                server, client, PaginatedRequestParams(), lambda _: (server.server_id, None), use_cache=True
+            )
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+
+    first, second, hit = MCPHeaderDeadline(), MCPHeaderDeadline(), MCPHeaderDeadline()
+    client.discovery_auth_fingerprint.return_value = "fingerprint"
+    leader: Final = asyncio.create_task(run(first))
+    await started.wait()
+    follower: Final = asyncio.create_task(run(second))
     await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert not forward_task.done()
-    release_headers.set()
-    response: Final = await asyncio.wait_for(forward_task, timeout=2.0)
-    chunks: Final = [chunk async for chunk in response.body_iterator]
-    assert response.status_code == 200
-    assert chunks == [b"scoped-ok"]
+    release.set()
+    await asyncio.gather(leader, follower)
+    await run(hit)
+    assert (first.end, second.end, hit.end) == (120.0, 120.0, 30.0)
+    client.list_tools_page.assert_awaited_once()

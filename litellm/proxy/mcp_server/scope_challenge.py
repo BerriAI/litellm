@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, TypeVar
 
@@ -16,11 +17,10 @@ from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 if TYPE_CHECKING:
     from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
-SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
-HEADER_DEADLINE_SCOPE_KEY: Final = "litellm.mcp.header_deadline"
-DEFAULT_MCP_HEADER_TIMEOUT_SECONDS: Final = 30.0
-_REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _T = TypeVar("_T")
+_HEADER_TIMEOUT: Final = 30.0
+SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
+_REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
 
 LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
@@ -42,51 +42,53 @@ def is_listing_request(body: bytes) -> bool:
     return isinstance(method, str) and method in LISTING_METHODS
 
 
+HEADER_DEADLINE_KEY: Final = "litellm.mcp.header_deadline"
+
+
 class MCPHeaderDeadline:
-    def __init__(self, timeout_seconds: float = DEFAULT_MCP_HEADER_TIMEOUT_SECONDS) -> None:
-        self._loop: Final = asyncio.get_running_loop()
-        self._deadline = self._loop.time() + timeout_seconds
+    """Keep the 30s header guard until a tool call or listing needs more time."""
 
-    def remaining(self) -> float:
-        return self._deadline - self._loop.time()
+    def __init__(self) -> None:
+        self._initial = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
+        self._upstream = 0.0
 
-    def extend(self, timeout_seconds: float) -> None:
-        self._deadline = max(self._deadline, self._loop.time() + timeout_seconds)
+    @property
+    def end(self) -> float:
+        return max(self._initial, self._upstream)
 
-    async def wait(self, future: asyncio.Future[_T]) -> _T:
-        while True:
-            remaining = self.remaining()
+    @property
+    def extended(self) -> bool:
+        return self._upstream > self._initial
+
+    def extend(self, timeout: float, *, listing: bool = False) -> None:
+        now: Final = asyncio.get_running_loop().time()
+        if now >= self.end or timeout <= 0 or not math.isfinite(now + timeout):
+            return
+        if self._upstream and not listing:
+            return
+        self._upstream = max(self._upstream, now + timeout)
+
+    async def wait(self, ready: asyncio.Future[_T]) -> _T:
+        loop: Final = asyncio.get_running_loop()
+        while not ready.done():
+            remaining = self.end - loop.time()
             if remaining <= 0:
-                if future.done():
-                    return future.result()
                 raise asyncio.TimeoutError
-            try:
-                return await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
-            except asyncio.TimeoutError:
-                if self.remaining() <= 0:
-                    raise
+            await asyncio.wait({ready}, timeout=remaining)
+        return ready.result()
 
 
-def header_deadline_from_scope(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
-    deadline: Final = scope.get(HEADER_DEADLINE_SCOPE_KEY)
-    return deadline if isinstance(deadline, MCPHeaderDeadline) else None
+def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
+    value: Final = scope.get(HEADER_DEADLINE_KEY)
+    return value if isinstance(value, MCPHeaderDeadline) else None
 
 
 class OAuthScopeResponse:
-    def __init__(
-        self,
-        send: Send,
-        base_url: str,
-        request_path: str | None,
-        reauthorize_as: str | None = None,
-        *,
-        header_deadline: MCPHeaderDeadline | None = None,
-    ) -> None:
+    def __init__(self, send: Send, base_url: str, request_path: str | None, reauthorize_as: str | None = None) -> None:
         self._send = send
         self._base_url = base_url
         self._request_path = request_path
         self._reauthorize_as = reauthorize_as
-        self._header_deadline = header_deadline
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
         self._challenge: MCPUpstreamAuthError | None = None
@@ -95,10 +97,6 @@ class OAuthScopeResponse:
     @property
     def pending(self) -> bool:
         return not self._ready.is_set()
-
-    def extend_deadline(self, timeout_seconds: float) -> None:
-        if self.pending and self._header_deadline is not None:
-            self._header_deadline.extend(timeout_seconds)
 
     def allow(self) -> None:
         self._ready.set()

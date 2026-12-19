@@ -35,6 +35,7 @@ from litellm.constants import (
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, redirect_keeps_origin
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -82,15 +83,14 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_www_authenticate,
     get_route_relative_request_path,
     redact_mcp_resource_url,
+    should_follow_mcp_oauth_redirects,
     well_known_root_suffix,
 )
 from litellm.proxy.mcp_server.scope_challenge import (
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
-    MCPHeaderDeadline,
     OAuthScopeResponse,
     finish_scope_response,
-    header_deadline_from_scope,
     is_listing_request,
     is_tool_call_request,
 )
@@ -2299,6 +2299,17 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
+    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+
+    async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
+        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
+            raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+
+    def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
+        if response.is_redirect:
+            return response.status_code, None
+        return response.status_code, response.headers.get("www-authenticate")
+
     async def _probe_upstream_auth(
         url: str,
         auth_header: str,
@@ -2315,9 +2326,14 @@ if MCP_AVAILABLE:
         ``httpx.HTTPStatusError`` separately so the 401/403 we want to surface
         is not swallowed by the broad fail-open ``except Exception`` below.
         """
+        # With URL checks on, redirects are followed only while they stay on the server's origin;
+        # a refused hop falls through to the fail-open path below.
+        origin_guard: Final = (
+            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+        )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
-            params={"timeout": timeout},
+            params={"timeout": timeout, **origin_guard},
         )
         probe_payload: Final = {
             "jsonrpc": "2.0",
@@ -2336,6 +2352,7 @@ if MCP_AVAILABLE:
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
         }
+        start_token: Final = _probe_start_url.set(url)
         try:
             resp: Final = await client.post(
                 url=url,
@@ -2343,15 +2360,17 @@ if MCP_AVAILABLE:
                 json=probe_payload,
                 timeout=timeout,
             )
-            return resp.status_code, resp.headers.get("www-authenticate")
+            return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
             # upstream lands here. Return its status so the caller can map it
             # to the appropriate response.
-            return exc.response.status_code, exc.response.headers.get("www-authenticate")
+            return _probe_result(exc.response)
         except Exception as exc:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
+        finally:
+            _probe_start_url.reset(start_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,
@@ -2641,22 +2660,6 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
-    def _resolve_header_deadline(
-        scope: Scope,
-        mcp_servers: Sequence[str] | None,
-        scoped_server_endpoint: bool,
-        client_ip: str | None,
-    ) -> MCPHeaderDeadline | None:
-        header_deadline: Final = header_deadline_from_scope(scope)
-        if header_deadline is None or not scoped_server_endpoint or not mcp_servers:
-            return header_deadline
-        scoped_server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
-            mcp_servers[0], client_ip=client_ip
-        )
-        if scoped_server is not None and scoped_server.timeout is not None:
-            header_deadline.extend(scoped_server.timeout)
-        return header_deadline
-
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2719,7 +2722,6 @@ if MCP_AVAILABLE:
 
             # Extract client IP for MCP access control
             _client_ip: Final = IPAddressUtils.get_mcp_client_ip(StarletteRequest(scope))
-            header_deadline: Final = _resolve_header_deadline(scope, mcp_servers, scoped_server_endpoint, _client_ip)
 
             verbose_logger.debug("MCP request mcp_servers (header/path): %s", mcp_servers)
             verbose_logger.debug(
@@ -2844,7 +2846,6 @@ if MCP_AVAILABLE:
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
-                    header_deadline=header_deadline,
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None
