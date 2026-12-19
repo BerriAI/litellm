@@ -39,6 +39,9 @@ class XAIRealtime(OpenAIRealtime):
         """xAI bills realtime audio per second and text per client message."""
         return XAIRealtimeUsageMeter()
 
+    def _forwards_prompt_variables(self) -> bool:
+        return False
+
     def _get_additional_headers(
         self,
         api_key: str,

@@ -498,6 +498,9 @@ class MetaRealtimeConfig(BaseRealtimeConfig):
         self._pacing_origin = effective_origin
         self._sent_duration += len(message) / self._require_config().bytes_per_second
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return self._transformer.take_unbilled_usage()
 

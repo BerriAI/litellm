@@ -65,21 +65,30 @@ from litellm.types.llms.openai import (
 from litellm.types.realtime import ALL_DELTA_TYPES, RealtimeResponseTypedDict
 
 from .litellm_logging import Logging as LiteLLMLogging
-from .realtime_errors import client_close_code, realtime_error_event, websocket_close_reason
+from .realtime_errors import (
+    client_close_code,
+    close_after_guardrail_outage,
+    realtime_error_event,
+    websocket_close_reason,
+)
 from .realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
     RealtimeGuardrailRewrite,
+    RealtimeGuardrailUnavailable,
     RealtimeGuardrailVerdict,
+    RealtimeInstructions,
     RealtimeMessageText,
     RealtimeToolOutput,
     guardrail_violation_error_event,
     guardrail_voice_prompt_events,
     realtime_guarded_item,
     realtime_guardrail_verdict,
+    realtime_instructions_verdict,
     realtime_runner_guardrail,
     realtime_screening_guardrails,
-    rewritten_item,
+    realtime_verdict_or_unavailable,
+    rewritten_event,
 )
 from .realtime_turn_limits import (
     RealtimeTurnLimiterSource,
@@ -132,6 +141,7 @@ class ClientLoopExit(Enum):
     CLIENT_DISCONNECTED = auto()
     BACKEND_CLOSED = auto()
     RELAY_FAILED = auto()
+    GUARDRAIL_UNAVAILABLE = auto()
 
 
 OVER_TOKEN_LIMIT_CLOSE: Final = BackendClose(
@@ -146,6 +156,10 @@ CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
     code=1011, reason="proxy failed while relaying a client message", upstream_closed=False
 )
 CLIENT_HUNG_UP_CLOSE: Final = BackendClose(code=1000, reason="client disconnected", upstream_closed=False)
+_CLIENT_LOOP_ENDED_SESSION: Final = frozenset(
+    {ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED, ClientLoopExit.GUARDRAIL_UNAVAILABLE}
+)
+_CLIENT_LOOP_FAILED: Final = frozenset({ClientLoopExit.RELAY_FAILED, ClientLoopExit.GUARDRAIL_UNAVAILABLE})
 
 
 def backend_close_from(error: "ConnectionClosed") -> BackendClose:
@@ -263,6 +277,11 @@ def _decode_json(payload: str) -> object:
 def _decode_json_object(payload: str) -> Mapping[str, object]:
     """Decode a realtime frame into its top-level field mapping."""
     return decoded_json_object(_decode_json(payload))
+
+
+def _session_update_fields(client_event: Mapping[str, object]) -> Mapping[str, object]:
+    session: Final = client_event.get("session")
+    return _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
 
 
 _GUARDRAIL_TURN_DETECTION_GATE: Final[Mapping[str, object]] = MappingProxyType(
@@ -546,6 +565,9 @@ class RealTimeStreaming:
         bridges_beta_client_to_ga: bool = False,
         drop_params: bool = False,
         listens_only: bool = False,
+        forwards_response_instructions: bool = True,
+        forwards_prompt_variables: bool = True,
+        refuses_session_update: Callable[[Mapping[str, object]], bool] | None = None,
         lazy_setup_deadline_seconds: float = REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
         lazy_setup_content_grace_seconds: float = REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
         open_response_usage_wait_seconds: float = REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS,
@@ -600,6 +622,18 @@ class RealTimeStreaming:
             _logged_real_time_event_types = DefaultLoggedRealTimeEventTypes
         self.logged_real_time_event_types = _logged_real_time_event_types
         self.provider_config = provider_config
+        self._forwards_response_instructions: Final = (
+            provider_config.forwards_response_instructions()
+            if provider_config is not None
+            else forwards_response_instructions
+        )
+        self._forwards_session_instructions: Final = (
+            provider_config.forwards_session_instructions() if provider_config is not None else True
+        )
+        self._forwards_prompt_variables: Final = (
+            provider_config.forwards_prompt_variables() if provider_config is not None else forwards_prompt_variables
+        )
+        self._refuses_session_update: Final = refuses_session_update
         self.model = model
         self.current_delta_chunks: list[OpenAIRealtimeResponseDelta] | None = None
         self.current_output_item_id: str | None = None
@@ -1238,20 +1272,96 @@ class RealTimeStreaming:
     def _holds_session_updates_until_first_content(self) -> bool:
         return self.session_configuration_request is None and self._builds_setup_lazily()
 
+    def _is_update_the_provider_never_applies(self, client_event: Mapping[str, object]) -> bool:
+        if client_event.get("type") != "session.update":
+            return False
+        if self._builds_setup_lazily():
+            return self.session_configuration_request is not None or self._provider_refuses_forwarded(client_event)
+        return self._refuses_session_update is not None and self._provider_refuses_forwarded(client_event)
+
+    def _provider_refuses_forwarded(self, client_event: Mapping[str, object]) -> bool:
+        """An update the relay cannot rewrite is refused only by the setup check the relay runs on it as sent"""
+        try:
+            forwarded: Final = _session_update_fields(self._forwarded_session_update(client_event)[0])
+            return (
+                self._refuses_session_update is not None and self._refuses_session_update(forwarded)
+            ) or self._setup_update_rejection(forwarded) is not None
+        except (AttributeError, TypeError):
+            return self._setup_update_rejection(_session_update_fields(client_event)) is not None
+
+    def _forwarded_session_update(self, client_event: Mapping[str, object]) -> tuple[Mapping[str, object], bool]:
+        """The session.update as the backend gets it, and whether it carries the first guardrail turn_detection gate.
+
+        The gate goes in before the GA remap so the injected ``create_response`` rides along with any client
+        turn_detection fields into the nested ``audio.input.turn_detection`` path. Any later client turn_detection
+        gets ``create_response`` forced off too, so a later update cannot re-enable VAD auto-response. A later update
+        with no turn_detection is forwarded as is: OpenAI keeps the earlier disable for an unset field, and xAI falls
+        back to its manual default, which never auto-responds.
+        """
+        gated_first: Final = (
+            _gate_session_update(
+                client_event.get("session", _EMPTY_SESSION), self._gate_turn_detection, inject_gate_when_absent=True
+            )
+            if self._injects_first_turn_detection_gate()
+            else None
+        )
+        gated: Final = (
+            gated_first
+            if gated_first is not None or not self._should_disable_vad_auto_response()
+            else _gate_session_update(
+                client_event.get("session"), self._gate_turn_detection, inject_gate_when_absent=False
+            )
+        )
+        gated_event: Final = client_event if gated is None else {**client_event, "session": gated}
+        return self._with_patched_session(self._with_ga_session(gated_event)), gated_first is not None
+
+    def _injects_first_turn_detection_gate(self) -> bool:
+        return (
+            self.session_configuration_request is None
+            and self._held_session_update is None
+            and not self._guardrail_turn_detection_update_sent
+            and self._should_disable_vad_auto_response()
+        )
+
+    def _with_ga_session(self, client_event: Mapping[str, object]) -> Mapping[str, object]:
+        if self._backend_uses_beta_protocol:
+            return client_event
+        session: Final = as_str_mapping(client_event.get("session", {}))
+        if not isinstance(session, dict):
+            return client_event
+        ga_session: Final = _SESSION_FIELDS.validate_python(
+            self._remap_beta_session_to_ga(
+                session, all_beta_fields=self._remaps_all_beta_fields_to_ga, drop_temperature=self._drop_params
+            )
+        )
+        return {**client_event, "session": without(ga_session, "type") if self._is_translation_session else ga_session}
+
+    def _with_patched_session(self, client_event: Mapping[str, object]) -> Mapping[str, object]:
+        normalizer: Final = self._event_normalizer
+        session: Final = as_str_mapping(client_event.get("session"))
+        if not normalizer or not isinstance(session, dict):
+            return client_event
+        return {**client_event, "session": normalizer.patch_outgoing_session(session)}
+
+    def _setup_update_rejection(self, update: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        provider_config: Final = self.provider_config
+        if provider_config is None or not provider_config.builds_setup_from_session_update():
+            return None
+        return provider_config.setup_session_update_rejection(
+            self.model, update, setup_sent=self.session_configuration_request is not None
+        )
+
     async def _rejected_setup_session_update(self, message: str) -> bool:
         provider_config: Final = self.provider_config
         if provider_config is None or not provider_config.builds_setup_from_session_update():
             return False
         client_event: Final = _decode_json_object(message)
-        session: Final = client_event.get("session")
-        update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
+        update: Final = _session_update_fields(client_event)
         if self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
-        rejection: Final = provider_config.setup_session_update_rejection(
-            self.model, update, setup_sent=self.session_configuration_request is not None
-        )
+        rejection: Final = self._setup_update_rejection(update)
         if rejection is None:
             return False
         await self.websocket.send_text(json.dumps(rejection.error_event(client_event.get("event_id"))))
@@ -1968,21 +2078,54 @@ class RealTimeStreaming:
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
 
-    async def _screen_client_item(self, guarded_item: RealtimeGuardedItem | None) -> RealtimeGuardrailVerdict:
+    async def _client_item_verdict(self, guarded_item: RealtimeGuardedItem) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks
 
+        pre_call: Final = (GuardrailEventHooks.pre_call,)
         match guarded_item:
-            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event):
-                return await self.apply_realtime_guardrails(
-                    texts,
-                    "tool",
-                    pre_block_backend_message=sanitized_event,
-                    event_hooks=[GuardrailEventHooks.pre_call],
+            case RealtimeToolOutput(texts=texts):
+                return await realtime_guardrail_verdict(
+                    texts, "tool", pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
                 )
             case RealtimeMessageText(role=role, texts=texts):
-                return await self.apply_realtime_guardrails(texts, role, event_hooks=[GuardrailEventHooks.pre_call])
-            case None:
-                return None
+                return await realtime_guardrail_verdict(
+                    texts, role, pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
+                )
+            case RealtimeInstructions(texts=texts):
+                return await realtime_instructions_verdict(
+                    texts, pre_call, self.request_data, self.user_api_key_dict, self._guardrail_callbacks()
+                )
+
+    async def _screen_client_item(
+        self, guarded_item: RealtimeGuardedItem | None, client_event: Mapping[str, object]
+    ) -> RealtimeGuardrailVerdict | RealtimeGuardrailUnavailable:
+        if guarded_item is None:
+            return None
+        verdict: Final = await realtime_verdict_or_unavailable(self._client_item_verdict(guarded_item))
+        if self._is_update_the_provider_never_applies(client_event):
+            return verdict if isinstance(verdict, RealtimeGuardrailRewrite) else None
+        if not isinstance(verdict, RealtimeGuardrailBlock):
+            return verdict
+        match guarded_item:
+            case RealtimeToolOutput(texts=texts, sanitized_event=sanitized_event):
+                await self._report_blocked_turn(verdict, texts, None, sanitized_event)
+            case RealtimeMessageText(texts=texts):
+                await self._report_blocked_turn(verdict, texts, None, None)
+            case RealtimeInstructions():
+                await self._report_blocked_instructions(verdict, client_event)
+        return verdict
+
+    async def _report_blocked_instructions(
+        self, block: RealtimeGuardrailBlock, client_event: Mapping[str, object]
+    ) -> None:
+        self._violation_count += 1
+        verbose_logger.warning("[realtime guardrail] BLOCKED instructions (violation %d)", self._violation_count)
+        await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        if self._client_event_starts_response(client_event) and not self._is_transcription_session:
+            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
+        if block.ends_session(self._violation_count):
+            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
+            await self.backend_ws.close()
 
     async def apply_realtime_guardrails(
         self,
@@ -2011,7 +2154,7 @@ class RealTimeStreaming:
         """
         from litellm.types.guardrails import GuardrailEventHooks
 
-        block: Final = await realtime_guardrail_verdict(
+        verdict: Final = await realtime_guardrail_verdict(
             texts,
             role,
             event_hooks if event_hooks is not None else (GuardrailEventHooks.realtime_input_transcription,),
@@ -2019,8 +2162,17 @@ class RealTimeStreaming:
             self.user_api_key_dict,
             self._guardrail_callbacks(),
         )
-        if not isinstance(block, RealtimeGuardrailBlock):
-            return block
+        if isinstance(verdict, RealtimeGuardrailBlock):
+            await self._report_blocked_turn(verdict, texts, item_id, pre_block_backend_message)
+        return verdict
+
+    async def _report_blocked_turn(
+        self,
+        block: RealtimeGuardrailBlock,
+        texts: tuple[str, ...],
+        item_id: str | None,
+        pre_block_backend_message: str | None,
+    ) -> None:
         self._violation_count += 1
         verbose_logger.warning(
             "[realtime guardrail] BLOCKED transcript (violation %d): %r",
@@ -2037,7 +2189,6 @@ class RealTimeStreaming:
         if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
             await self.backend_ws.close()
-        return block
 
     async def _handle_provider_config_message(self, raw_response: str) -> None:
         """Process a backend message when a provider_config is set (transformed path)."""
@@ -2405,7 +2556,7 @@ class RealTimeStreaming:
         except asyncio.CancelledError:
             await (
                 self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
-                if self._client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED)
+                if self._client_exit in _CLIENT_LOOP_ENDED_SESSION
                 else self._end_backend_session(self._refusal_before_relay_ended())
             )
             raise
@@ -2595,7 +2746,7 @@ class RealTimeStreaming:
         if audio:
             # Merge with any existing GA-style `audio` block the client already set,
             # letting the remapped values take precedence within each sub-key.
-            existing: Final = session.get("audio") or {}
+            existing: Final = {**(session.get("audio") or {})}
             for sub_key, sub_val in audio.items():
                 if sub_key in existing and isinstance(existing[sub_key], dict) and isinstance(sub_val, dict):
                     existing[sub_key] = {**existing[sub_key], **sub_val}
@@ -2726,7 +2877,7 @@ class RealTimeStreaming:
                 if message is None:
                     return ClientLoopExit.CLIENT_DISCONNECTED
 
-                ## GUARDRAIL: intercept conversation.item.create for text-based injection.
+                ## GUARDRAIL: intercept conversation.item.create and instructions for text-based injection.
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
@@ -2737,96 +2888,45 @@ class RealTimeStreaming:
                     if msg_type == "conversation.item.create":
                         self._pending_guardrail_message = None
 
-                    match await self._screen_client_item(guarded_item := realtime_guarded_item(client_event)):
-                        case RealtimeGuardrailBlock():
-                            if isinstance(guarded_item, RealtimeMessageText):
-                                self._pending_guardrail_message = " ".join(guarded_item.texts)
-                            continue
-                        case RealtimeGuardrailRewrite(texts=masked_texts):
-                            client_event = {**client_event, "item": rewritten_item(client_event, masked_texts)}
-                            message = json.dumps(client_event)
-                        case None:
-                            pass
-
                     if msg_type == "response.create" and self._pending_guardrail_message:
                         # The guardrail already sent the synthetic AI bubble — drop this
                         # response.create so OpenAI doesn't generate an additional response.
                         self._pending_guardrail_message = None
                         continue
 
-                    ## GUARDRAIL: Inject turn_detection into first session.update
-                    # if needed. Done BEFORE the GA remap so the injected
-                    # ``create_response`` rides along with any client-provided
-                    # turn_detection fields (e.g. silence_duration_ms) into the
-                    # nested ``audio.input.turn_detection`` path produced by the
-                    # remap. Doing this after the remap would create a separate
-                    # minimal root-level ``turn_detection`` and silently drop
-                    # the client's nested settings.
-                    if (
-                        msg_type == "session.update"
-                        and self.session_configuration_request is None
-                        and self._held_session_update is None
-                        and not self._guardrail_turn_detection_update_sent
-                        and self._should_disable_vad_auto_response()
-                        and (
-                            gated_first := _gate_session_update(
-                                client_event.get("session", _EMPTY_SESSION),
-                                self._gate_turn_detection,
-                                inject_gate_when_absent=True,
-                            )
-                        )
-                        is not None
+                    match await self._screen_client_item(
+                        guarded_item := realtime_guarded_item(
+                            client_event,
+                            self._forwards_response_instructions,
+                            forwards_session_instructions=self._forwards_session_instructions,
+                            forwards_prompt_variables=self._forwards_prompt_variables,
+                        ),
+                        client_event,
                     ):
-                        client_event = {**client_event, "session": gated_first}
-                        message = json.dumps(client_event)
-                        guardrail_turn_detection_injected = True
-                        verbose_logger.debug(
-                            "Injected turn_detection into first session.update for audio transcription guardrails"
-                        )
-
-                    ## GUARDRAIL: Force ``create_response`` to False in any
-                    # client-provided ``turn_detection`` so a later
-                    # ``session.update`` cannot re-enable VAD auto-response
-                    # and bypass the transcription guardrail after the
-                    # initial disable. Covers both the flat beta key and the
-                    # nested GA ``audio.input.turn_detection`` shape, since
-                    # the GA remap below also accepts either form. A later
-                    # update with no turn_detection is forwarded as is: OpenAI
-                    # keeps the earlier disable for an unset field, and xAI
-                    # falls back to its manual default, which never auto-responds.
-                    if (
-                        msg_type == "session.update"
-                        and not guardrail_turn_detection_injected
-                        and self._should_disable_vad_auto_response()
-                        and (
-                            gated_later := _gate_session_update(
-                                client_event.get("session"),
-                                self._gate_turn_detection,
-                                inject_gate_when_absent=False,
+                        case RealtimeGuardrailUnavailable():
+                            self._client_closed = True
+                            await close_after_guardrail_outage(self.websocket)
+                            return ClientLoopExit.GUARDRAIL_UNAVAILABLE
+                        case RealtimeGuardrailBlock():
+                            if isinstance(guarded_item, RealtimeMessageText):
+                                self._pending_guardrail_message = " ".join(guarded_item.texts)
+                            continue
+                        case RealtimeGuardrailRewrite(texts=masked_texts):
+                            client_event = rewritten_event(
+                                client_event, masked_texts, prompt_variables=self._forwards_prompt_variables
                             )
-                        )
-                        is not None
-                    ):
-                        client_event = {**client_event, "session": gated_later}
-                        message = json.dumps(client_event)
+                            message = json.dumps(client_event)
+                        case None:
+                            pass
 
-                    # GA compatibility: remap beta-style session fields only when
-                    # the upstream is in GA mode. Beta upstreams expect the flat
-                    # session shape unchanged.
-                    if msg_type == "session.update" and not self._backend_uses_beta_protocol:
-                        session = as_str_mapping(client_event.get("session", {}))
-                        if isinstance(session, dict):
-                            ga_session = _SESSION_FIELDS.validate_python(
-                                self._remap_beta_session_to_ga(
-                                    session,
-                                    all_beta_fields=self._remaps_all_beta_fields_to_ga,
-                                    drop_temperature=self._drop_params,
-                                )
+                    if msg_type == "session.update":
+                        forwarded, guardrail_turn_detection_injected = self._forwarded_session_update(client_event)
+                        if guardrail_turn_detection_injected:
+                            verbose_logger.debug(
+                                "Injected turn_detection into first session.update for audio transcription guardrails"
                             )
-                            client_event = {
-                                **client_event,
-                                "session": without(ga_session, "type") if self._is_translation_session else ga_session,
-                            }
+                        if forwarded is not client_event:
+                            client_event = forwarded
                             message = json.dumps(client_event)
 
                     if (
@@ -2849,15 +2949,6 @@ class RealTimeStreaming:
                     ):
                         client_event = {**client_event, "item": beta_item_to_ga(beta_item)}
                         message = json.dumps(client_event)
-
-                    if msg_type == "session.update" and self._event_normalizer:
-                        session = as_str_mapping(client_event.get("session"))
-                        if isinstance(session, dict):
-                            client_event = {
-                                **client_event,
-                                "session": self._event_normalizer.patch_outgoing_session(session),
-                            }
-                            message = json.dumps(client_event)
 
                 except (json.JSONDecodeError, AttributeError):
                     pass
@@ -2953,9 +3044,9 @@ class RealTimeStreaming:
                 return
             client_exit: Final = client_task.result() if client_task.done() else None
             self._client_exit = client_exit
-            if client_exit is ClientLoopExit.RELAY_FAILED and self.logging_obj:
+            if client_exit in _CLIENT_LOOP_FAILED and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-            if client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED):
+            if client_exit in _CLIENT_LOOP_ENDED_SESSION:
                 return
             close: Final = await forward_task
             if not close.ended_cleanly and self.logging_obj:
