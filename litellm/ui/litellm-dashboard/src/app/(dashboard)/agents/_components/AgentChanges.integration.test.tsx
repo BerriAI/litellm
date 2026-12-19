@@ -262,4 +262,36 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: /Version 1 · Created by an admin/ }));
     expect(await screen.findByRole("heading", { name: /Original · Deployed/ })).toBeInTheDocument();
   });
+
+  it("restores only after confirmation, and a second restore builds on the first", async () => {
+    const user = userEvent.setup();
+    const old = { ...row, status: "deployed", version: 2, actions: [] };
+    const restored = { ...old, id: "restored", kind: "rollback", version: 4, restored_from: 2 };
+    const versions = [{ ...old, version: 3, id: "newer" }, old];
+    requested.mockImplementation((method, path) => {
+      if (method === "POST") {
+        versions.unshift({ ...restored, version: versions[0].version + 1 });
+        return Response.json(versions[0]);
+      }
+      if (path.includes("?")) return Response.json({ items: versions, next_cursor: null });
+      return Response.json(path.endsWith("/p") ? old : restored);
+    });
+    renderWithProviders(ui, {
+      searchParams: { changes: "history", historyAgent: "a", changeId: "p" },
+    });
+    await user.click(await screen.findByRole("button", { name: "Restore version" }));
+    expect(requested.mock.calls.filter(([method]) => method === "POST")).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Confirm restore" }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
+    expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 3 });
+
+    await user.click(await screen.findByRole("button", { name: "Back to list" }));
+    expect(await screen.findByRole("button", { name: /Version 4 · Restored/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Version 2/ }));
+    await user.click(await screen.findByRole("button", { name: "Restore version" }));
+    await user.click(screen.getByRole("button", { name: "Confirm restore" }));
+    await waitFor(() =>
+      expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 4 }),
+    );
+  });
 });

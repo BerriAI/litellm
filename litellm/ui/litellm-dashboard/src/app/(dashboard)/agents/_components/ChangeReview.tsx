@@ -1,5 +1,15 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { displayTimestamp } from "@/i18n/displayDate";
@@ -91,6 +101,33 @@ function Decision({ row, blocked, send, canDeploy }: Controls & { canDeploy: boo
   );
 }
 
+function Restore({ row, blocked, send, expected }: Controls & { expected: number }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const [confirming, setConfirming] = useState(false);
+  const source = row.version;
+  if (source == null || source >= expected || !row.config) return null;
+  function restore(agentId: string, version: number) {
+    setConfirming(false);
+    const request = { type: "restore", agentId, source: version, expected } as const;
+    void send(request);
+  }
+  return (
+    <AlertDialog open={confirming} onOpenChange={setConfirming}>
+      <AlertDialogTrigger render={<Button disabled={blocked} />}>{t("restore")}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("restore")}</AlertDialogTitle>
+          <AlertDialogDescription>{t("restoreHint", { source, expected })}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+          <Button onClick={() => restore(row.resource_id, source)}>{t("confirmRestore")}</Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
 // The proxy decides what this person may do.
 function reviewState(row: ChangeDetail) {
   return {
@@ -136,6 +173,7 @@ function ReviewBody({ row, admin, historyHead, onSuccess, onRefresh, onBusy }: R
           {t("withdraw")}
         </Button>
       )}
+      {admin && historyHead != null && <Restore key={historyHead} {...controls} expected={historyHead} />}
     </div>
   );
 }
