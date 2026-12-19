@@ -25,6 +25,10 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
@@ -172,7 +176,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors);
+  const spendReconciliationEnabled = useSpendReconciliationEnabled();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
+  const disabledTabs = useMemo(
+    () => [
+      ...(spendReconciliationEnabled ? [] : (["reconciliation"] as const)),
+      ...(promptCacheAlertsEnabled ? [] : (["prompt-caching"] as const)),
+    ],
+    [spendReconciliationEnabled, promptCacheAlertsEnabled],
+  );
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors, disabledTabs);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
@@ -557,18 +570,20 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       <TabsTrigger value="models" className="flex-none px-3">
                         {t("usage.pageView.tabs.modelActivity")}
                       </TabsTrigger>
-                      <TabsTrigger value="prompt-caching" className="flex-none px-3">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span>{t("usage.pageView.tabs.promptCaching")}</span>
-                          {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
-                            <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
-                              {t("usage.pageView.promptCaching.lowBadge", {
-                                count: promptCachingAnalytics.flaggedRows.length,
-                              })}
-                            </Badge>
-                          )}
-                        </span>
-                      </TabsTrigger>
+                      {promptCacheAlertsEnabled && (
+                        <TabsTrigger value="prompt-caching" className="flex-none px-3">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>{t("usage.pageView.tabs.promptCaching")}</span>
+                            {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
+                              <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
+                                {t("usage.pageView.promptCaching.lowBadge", {
+                                  count: promptCachingAnalytics.flaggedRows.length,
+                                })}
+                              </Badge>
+                            )}
+                          </span>
+                        </TabsTrigger>
+                      )}
                       <TabsTrigger value="keys" className="flex-none px-3">
                         {t("usage.pageView.tabs.keyActivity")}
                       </TabsTrigger>
@@ -590,7 +605,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                           </TabsTrigger>
                         </ControlPlaneActionTooltip>
                       )}
-                      {isAdmin && (
+                      {isAdmin && spendReconciliationEnabled && (
                         <TabsTrigger value="reconciliation" className="flex-none px-3">
                           {t("usage.pageView.tabs.providerCostReconciliation")}
                         </TabsTrigger>
@@ -612,7 +627,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       requestCountsPending={requestCountsPending}
                       budget={currentUser?.max_budget ?? null}
                       promptCachingAlert={
-                        !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
+                        promptCacheAlertsEnabled && !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <Alert
                             variant="warning"
                             className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
@@ -825,7 +840,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       />
                     </TabsContent>
                   )}
-                  {isAdmin && (
+                  {isAdmin && spendReconciliationEnabled && (
                     <TabsContent value="reconciliation">
                       <ProviderCostReconciliation />
                     </TabsContent>
