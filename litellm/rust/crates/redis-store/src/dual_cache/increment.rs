@@ -131,7 +131,7 @@ impl<V: Counter, R> DualCache<V, R> {
             })
             .collect::<Vec<_>>();
         request.spawn(async move {
-            join_all(declared.into_iter().map(Declared::settled))
+            join_all(declared.into_iter().map(Declared::await_reply))
                 .await
                 .into_iter()
                 .filter_map(Result::err)

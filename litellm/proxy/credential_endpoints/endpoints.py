@@ -61,12 +61,14 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.types.router import server_owned_wif_fields_named, server_owned_wif_fields_written
 from litellm.types.utils import CreateCredentialItem, CredentialItem
 
+from .nim_model_discovery import router as nim_model_discovery_router
 from .user_provider_credentials import (
     GithubCopilotUserConnectionPayload,
     decode_user_provider_credential,
@@ -80,6 +82,7 @@ from .user_provider_credentials import (
 )
 
 router: Final = APIRouter()
+router.include_router(nim_model_discovery_router)
 _CREDENTIAL_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 _GITHUB_COPILOT_PROVIDER: Final = "github_copilot"
 _DISPLAY_NAME_MAX_LENGTH: Final = 255
@@ -175,6 +178,10 @@ def _reject_overlapping_credential_values(credential: UpdateCredentialItem) -> N
         )
 
 
+def _without_keys(credential_values: Mapping[str, object], keys: tuple[str, ...]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in credential_values.items() if key not in keys})
+
+
 def _without_null_values(credential_values: Mapping[str, object]) -> dict[str, object]:
     """A null carries no credential, and the federation resolver refuses a foreign variant's field by
     KEY, so a stored ``{"anthropic_issuer_url": null}`` wedges every deployment that names this
@@ -263,6 +270,18 @@ def _normalized_display_name(display_name: str | None) -> str | None:
     return trimmed
 
 
+def _normalized_credential_name(credential_name: str) -> str:
+    trimmed: Final = credential_name.strip()
+    if not trimmed:
+        raise ProxyException(
+            message="credential_name cannot be blank.",
+            type=ProxyErrorTypes.validation_error.value,
+            code=status.HTTP_400_BAD_REQUEST,
+            param="credential_name",
+        )
+    return trimmed
+
+
 def _reject_config_defined_name(credential_name: str) -> None:
     in_memory: Final = CredentialAccessor.find_credential(credential_name)
     if in_memory is None or in_memory.source != "config":
@@ -343,9 +362,11 @@ async def create_credential(
     Stores credential in DB.
     Reloads credentials in memory.
     """
+    from litellm.llms.github_copilot.app_auth import blank_app_fields
     from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client
 
     try:
+        credential_name: Final = _normalized_credential_name(credential.credential_name)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -364,18 +385,19 @@ async def create_credential(
         credential_info: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
             credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
         )
-        normalized_values: Final = _normalized_github_copilot_values(
+        copilot_values: Final = _normalized_github_copilot_values(
             _CREDENTIAL_DICT_ADAPTER.validate_python(credential_values),
             credential_info,
         )
-        _reject_non_admin_wif_fields(server_owned_wif_fields_written(normalized_values), user_api_key_dict)
+        _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
+        normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
-            await named_credential_wif_fields(credential.credential_name, prisma_client), user_api_key_dict
+            await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
         )
-        _reject_config_defined_name(credential.credential_name)
+        _reject_config_defined_name(credential_name)
         processed_credential: Final = CredentialItem(
-            credential_name=credential.credential_name,
+            credential_name=credential_name,
             display_name=_normalized_display_name(credential.display_name),
             credential_values=_without_null_values(normalized_values),
             credential_info=credential_info,
@@ -397,7 +419,7 @@ async def create_credential(
             except Exception as e:
                 if not is_unique_violation(e):
                     raise
-                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential.credential_name))
+                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name))
 
             ## ADD TO LITELLM ##
             CredentialAccessor.upsert_credentials([processed_credential])
@@ -607,6 +629,7 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 @router.get(
     "/credentials/user_connections",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserProviderConnectionsResponse,
@@ -666,6 +689,7 @@ def _decode_flow_handle(flow_handle: str) -> UserConnectionFlowHandle | None:
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/start",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionStartResponse,
@@ -714,6 +738,7 @@ async def start_user_connection(
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/poll",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionPollResponse,
@@ -800,6 +825,7 @@ async def poll_user_connection(
 
 @router.delete(
     "/credentials/{credential_name:path}/user_connection",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionDeleteResponse,
@@ -1007,6 +1033,7 @@ async def update_credential(
     """
     [BETA] endpoint. This might change unexpectedly.
     """
+    from litellm.llms.github_copilot.app_auth import blank_app_fields
     from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client
 
     try:
@@ -1040,7 +1067,9 @@ async def update_credential(
             decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
                 decrypted_stored_credential.credential_values
             )
-            incoming_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
+            unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
+            cleared_app_fields: Final = blank_app_fields(unmasked_values)
+            incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
             patch: Final = CredentialItem(
                 credential_name=credential_name,
                 display_name=(
@@ -1050,7 +1079,7 @@ async def update_credential(
                 ),
                 credential_info=_CREDENTIAL_DICT_ADAPTER.validate_python(credential.credential_info),
                 credential_values=_CREDENTIAL_DICT_ADAPTER.validate_python(incoming_values),
-                credential_values_to_delete=credential.credential_values_to_delete,
+                credential_values_to_delete=(*(credential.credential_values_to_delete or ()), *cleared_app_fields),
             )
             stored_info: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
                 db_credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field

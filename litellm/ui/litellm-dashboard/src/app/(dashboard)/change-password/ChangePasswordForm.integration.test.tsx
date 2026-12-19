@@ -36,6 +36,33 @@ const fillForm = (values: { current: string; next: string; confirm: string }) =>
 
 const submit = () => fireEvent.click(screen.getByRole("button", { name: "Change Password" }));
 
+const changePasswordUnderForcedReset = async (search: string) => {
+  mockPasswordResetRequired = true;
+  mockChangePasswordCall.mockResolvedValue({ user_id: "user-123", message: "Password updated successfully." });
+  const replaceMock = vi.fn();
+  const realLocation = window.location;
+  Object.defineProperty(window, "location", {
+    configurable: true,
+    value: {
+      replace: replaceMock,
+      search,
+      hostname: "proxy.example.com",
+      origin: "https://proxy.example.com",
+      protocol: "https:",
+    },
+  });
+
+  try {
+    render(<ChangePasswordForm />);
+    fillForm({ current: "OldP@ssw0rd-2026", next: "NewP@ssw0rd-2026", confirm: "NewP@ssw0rd-2026" });
+    submit();
+    await waitFor(() => expect(replaceMock).toHaveBeenCalled());
+    return replaceMock;
+  } finally {
+    Object.defineProperty(window, "location", { configurable: true, value: realLocation });
+  }
+};
+
 describe("ChangePasswordForm", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -90,22 +117,25 @@ describe("ChangePasswordForm", () => {
     });
 
     it("signs the user out to re-login after a successful forced change", async () => {
-      mockPasswordResetRequired = true;
-      mockChangePasswordCall.mockResolvedValue({ user_id: "user-123", message: "Password updated successfully." });
-      const replaceMock = vi.fn();
-      const realLocation = window.location;
-      Object.defineProperty(window, "location", { configurable: true, value: { replace: replaceMock } });
+      const replaceMock = await changePasswordUnderForcedReset("");
 
-      try {
-        render(<ChangePasswordForm />);
-        fillForm({ current: "OldP@ssw0rd-2026", next: "NewP@ssw0rd-2026", confirm: "NewP@ssw0rd-2026" });
-        submit();
+      expect(replaceMock).toHaveBeenCalledWith("/ui/login/");
+      expect(mockClearTokenCookies).toHaveBeenCalled();
+    });
 
-        await waitFor(() => expect(replaceMock).toHaveBeenCalledWith("/ui/login/"));
-        expect(mockClearTokenCookies).toHaveBeenCalled();
-      } finally {
-        Object.defineProperty(window, "location", { configurable: true, value: realLocation });
-      }
+    it("carries the sign-in link it was sent from on to the login page", async () => {
+      const cliSignIn = "/sso/key/generate?source=litellm-cli&key=cli-x";
+      const replaceMock = await changePasswordUnderForcedReset(`?redirect_to=${encodeURIComponent(cliSignIn)}`);
+
+      expect(replaceMock).toHaveBeenCalledWith(`/ui/login/?redirect_to=${encodeURIComponent(cliSignIn)}`);
+    });
+
+    it("drops a redirect_to that points off the proxy", async () => {
+      const replaceMock = await changePasswordUnderForcedReset(
+        `?redirect_to=${encodeURIComponent("https://attacker.example.net/collect")}`,
+      );
+
+      expect(replaceMock).toHaveBeenCalledWith("/ui/login/");
     });
   });
 });

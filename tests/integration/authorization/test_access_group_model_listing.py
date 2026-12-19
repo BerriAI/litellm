@@ -295,7 +295,6 @@ def test_deleting_an_access_group_revokes_a_still_assigned_team_and_key(gateway:
 def test_access_group_revocation_reaches_a_warmed_peer_before_the_cache_ttl(
     gateway: Gateway, peer: Gateway, route_prefix: str, revocation: str
 ) -> None:
-    pytest.skip("BUG: warmed peer returns 200 instead of 403 after access-group revocation")
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
@@ -382,6 +381,12 @@ def test_access_group_revocation_reaches_a_warmed_peer_before_the_cache_ttl(
                 model,
                 "key_model_access_denied",
             )
+        _reset_observations(upstream)
+        revoked_keys: Final = {"team": (team_key,), "key": (assigned_key,), "delete": (team_key, assigned_key)}
+        after_revocation: Final = [_chat(peer, model, key, "after revocation") for key in revoked_keys[revocation]]
+        assert [response.status_code for response in after_revocation] == [403] * len(after_revocation), [
+            response.text for response in after_revocation
+        ]
         assert _observed(upstream) == []
 
 

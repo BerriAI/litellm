@@ -35,6 +35,7 @@ from litellm.proxy.prompts.prompt_registry import (
     get_version_number,
     prompt_environment_or_default,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.table_repositories import PromptRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.prompts.init_prompts import (
@@ -275,7 +276,7 @@ async def list_prompts(
             all_prompts = get_latest_prompt_versions(prompts=allowed_prompts)
             if environment:
                 all_prompts = [p for p in all_prompts if p.environment == environment]
-            prompt_list: Final = []
+            prompt_list: Final[list[PromptSpec]] = []
             for original_prompt in all_prompts:
                 # Create a copy with base prompt_id (without version suffix)
                 prompt_copy = PromptSpec(
@@ -297,7 +298,7 @@ async def list_prompts(
             all_prompts = [p for p in all_prompts if p.environment == environment]
         latest_prompts: Final = get_latest_prompt_versions(prompts=all_prompts)
         # Create copies with base prompt_id (without version suffix) for display
-        prompts_for_display: Final = []
+        prompts_for_display: Final[list[PromptSpec]] = []
         for original_prompt in latest_prompts:
             prompt_copy = PromptSpec(
                 prompt_id=get_base_prompt_id(prompt_id=original_prompt.prompt_id),
@@ -368,7 +369,7 @@ async def get_prompt_versions(
     base_prompt_id: Final = get_base_prompt_id(prompt_id=prompt_id)
 
     # Query DB for versions
-    versioned_prompts: Final = []
+    versioned_prompts: Final[list[PromptSpec]] = []
     if prisma_client is not None:
         where_clause: Final[dict[str, str]] = {"prompt_id": base_prompt_id}
         if environment:
@@ -1010,6 +1011,7 @@ async def patch_prompt(
 
 @router.post(
     "/prompts/test",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Prompt Management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1070,7 +1072,8 @@ async def test_prompt(
         template: Final = PromptTemplate(content=template_content, metadata=frontmatter, template_id="test_prompt")
 
         # Extract model from template
-        if not template.model:
+        model_name: Final[object] = template.model
+        if not model_name:
             raise HTTPException(status_code=400, detail="Model is required in dotprompt metadata")
 
         # Always render the template to extract system messages and other metadata
@@ -1101,7 +1104,7 @@ async def test_prompt(
 
         # Build request data for chat completion
         data: Final = {
-            "model": template.model,
+            "model": model_name,
             "messages": messages,
         }
         data.update(optional_params)
@@ -1151,6 +1154,7 @@ async def test_prompt(
 
 @router.post(
     "/utils/dotprompt_json_converter",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["prompts", "utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
