@@ -274,6 +274,46 @@ def test_resolve_up_target_forwards_explicit_api_key_in_local_mode() -> None:
     mock_ensure.assert_called_once_with(port=4000, explicit_api_key="explicit-up-key")
 
 
+def test_explicit_cli_api_key_ignores_stored_remote_login_and_env() -> None:
+    import click
+
+    from litellm.proxy.client.cli.commands.local_proxy import explicit_cli_api_key
+
+    root_cmd = click.Command("lite", params=[click.Option(["--api-key"], envvar="LITELLM_PROXY_API_KEY")])
+
+    stored_ctx = click.Context(
+        root_cmd,
+        obj={
+            "base_url": "https://remote.example.test",
+            "api_key": "remote-stored-token",
+            "api_key_from_token_file": True,
+        },
+    )
+    assert explicit_cli_api_key(stored_ctx) is None
+
+    env_ctx = click.Context(
+        root_cmd,
+        obj={
+            "base_url": "https://remote.example.test",
+            "api_key": "remote-env-token",
+            "api_key_from_token_file": False,
+        },
+    )
+    env_ctx.set_parameter_source("api_key", click.core.ParameterSource.ENVIRONMENT)
+    assert explicit_cli_api_key(env_ctx) is None
+
+    cli_ctx = click.Context(
+        root_cmd,
+        obj={
+            "base_url": "http://127.0.0.1:4000",
+            "api_key": "explicit-flag-token",
+            "api_key_from_token_file": False,
+        },
+    )
+    cli_ctx.set_parameter_source("api_key", click.core.ParameterSource.COMMANDLINE)
+    assert explicit_cli_api_key(cli_ctx) == "explicit-flag-token"
+
+
 def test_run_agent_overlays_saved_remote_claude_proxy_for_local_launch(tmp_path: object) -> None:
     import json
     from pathlib import Path

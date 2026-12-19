@@ -167,9 +167,9 @@ def _resolve_up_target(
     local_port: int,
 ) -> tuple[str, str, subprocess.Popen[bytes] | None]:
     if local:
-        from .local_proxy import LocalProxyError, ensure_local_proxy
+        from .local_proxy import LocalProxyError, ensure_local_proxy, explicit_cli_api_key
 
-        explicit_key: Final = cli_context_obj(ctx).get("api_key")
+        explicit_key: Final = explicit_cli_api_key(ctx)
         try:
             resolved_url, resolved_key, local_proc = ensure_local_proxy(
                 port=local_port,

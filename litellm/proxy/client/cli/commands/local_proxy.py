@@ -125,6 +125,19 @@ def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = N
     return token if payload.port == port and token else None
 
 
+def explicit_cli_api_key(ctx: click.Context) -> str | None:
+    """Return an API key only when explicitly passed via `--api-key`, never from stored remote logins or remote env."""
+    from .auth import cli_context_obj
+
+    ctx_obj: Final = cli_context_obj(ctx)
+    if ctx_obj.get("api_key_from_token_file"):
+        return None
+    source: Final = ctx.find_root().get_parameter_source("api_key")
+    if source is not None and source is not click.core.ParameterSource.COMMANDLINE:
+        return None
+    return ctx_obj.get("api_key")
+
+
 def resolve_local_api_key(
     explicit_api_key: str | None = None,
     *,

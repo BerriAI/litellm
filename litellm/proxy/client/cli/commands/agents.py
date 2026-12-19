@@ -1477,13 +1477,14 @@ def _resolve_launch_target(
     from .local_proxy import (
         LocalProxyError,
         ensure_local_proxy,
+        explicit_cli_api_key,
         has_explicit_model_arg,
         local_model_launch_overrides,
         pick_local_model,
         run_managed_subprocess,
     )
 
-    explicit_key: Final = cli_context_obj(ctx).get("api_key")
+    explicit_key: Final = explicit_cli_api_key(ctx)
     try:
         local_base_url, local_api_key, local_proc = ensure_local_proxy(
             port=local_port,
