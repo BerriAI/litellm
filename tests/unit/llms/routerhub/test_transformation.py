@@ -234,3 +234,12 @@ def test_cost_map_registers_all_three_routerhub_protocols(routerhub_catalog: dic
     assert messages_row["litellm_provider"] == "routerhub"
     assert messages_row["mode"] == "chat"
     assert messages_row["supported_endpoints"] == ["/v1/messages"]
+
+
+def test_speech_rejects_routerhub_without_falling_back_to_openai_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ROUTERHUB_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unused-openai-credential")
+
+    assert "routerhub" not in litellm.openai_compatible_providers
+    with pytest.raises(Exception, match="custom llm provider=routerhub"):
+        litellm.speech(model="routerhub/gpt-6.2-sol", input="test", voice="alloy")

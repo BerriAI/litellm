@@ -1333,7 +1333,6 @@ openai_compatible_providers: Final[list[str]] = [
     "helicone",
     "morph",
     "opencode_go",
-    "routerhub",
     "lambda_ai",
     "inception",
     "hyperbolic",
