@@ -68,6 +68,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.mcp_server.auth.access_rule import (
+    NO_SERVERS,
     ServerGrants,
     reachable_servers,
     settled,
@@ -411,21 +412,6 @@ def _has_client_supplied_mcp_auth(
     mcp_server_auth_headers: dict[str, dict[str, str]] | None,
 ) -> bool:
     return bool(mcp_auth_header) or bool(mcp_server_auth_headers)
-
-
-def _agent_capped_servers(
-    allowed_mcp_servers: Sequence[str],
-    agent_servers: AbstractSet[str],
-    agent_access_group_servers: frozenset[str] | None,
-) -> tuple[str, ...] | None:
-    if not agent_servers and agent_access_group_servers is None:
-        return None
-    return tuple(
-        s
-        for s in allowed_mcp_servers
-        if (not agent_servers or s in agent_servers)
-        and (agent_access_group_servers is None or s in agent_access_group_servers)
-    )
 
 
 def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | None) -> Sequence[str] | None:
@@ -2360,48 +2346,33 @@ class MCPRequestHandler:
                 verbose_logger.debug("No MCP servers allowed, an end user needs a list of its own: %s", end_user_grants)
                 return MCPServerAccess(server_ids=(), scope="scoped")
 
-            servers, limited = reachable_servers(end_user_grants)
-            agent_capped: Final = _agent_capped_servers(
-                tuple(servers), *await MCPRequestHandler._agent_server_limits(user_api_key_auth)
+            agent_servers, agent_group_servers = await MCPRequestHandler._agent_server_limits(user_api_key_auth)
+            caller_team_servers, caller_user_servers = await MCPRequestHandler._agent_caller_server_limits(
+                user_api_key_auth
             )
-            granted_servers: Final = tuple(servers) if agent_capped is None else agent_capped
-            verbose_logger.debug("MCP servers the key, team, end user and agent allow: %s", granted_servers)
-
-            #########################################################
-            # Cap an agent key at what the user and team that invoked the agent may reach
-            #########################################################
-            caller_capped, caller_restricts = await MCPRequestHandler.apply_agent_caller_ceiling(
-                granted_servers, user_api_key_auth
+            user_servers: Final = (
+                NO_SERVERS if keyless_source else await MCPRequestHandler._user_server_limit(user_api_key_auth)
             )
-
-            #########################################################
-            # Apply the internal user's own ceiling (the entitlement attached to the human)
-            #########################################################
-            capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
-                caller_capped, user_api_key_auth, keyless_source=keyless_source
+            org_servers: Final = await MCPRequestHandler._org_server_limit(
+                user_api_key_auth, keyless_source=keyless_source
             )
-            has_lower_level_mcp_restrictions: Final = (
-                limited or agent_capped is not None or caller_restricts or user_restricts
+            grants: Final = replace(
+                end_user_grants,
+                agent=agent_servers,
+                agent_groups=agent_group_servers or frozenset(),
+                agent_groups_declared=agent_group_servers is not None,
+                caller_team=caller_team_servers,
+                caller_user=caller_user_servers,
+                user=user_servers,
+                org=org_servers or frozenset(),
+                org_unreadable=org_servers is None,
             )
-
-            #########################################################
-            # Apply org-level ceiling if org_id is set
-            #########################################################
-            allowed_mcp_servers, org_restricts = await MCPRequestHandler._apply_primary_org_ceiling(
-                list(capped),
-                user_api_key_auth,
-                has_lower_level_mcp_restrictions,
-                keyless_source=keyless_source,
-            )
-
+            servers, limited = reachable_servers(grants)
+            verbose_logger.debug("MCP servers allowed: %s, limited: %s, from %s", servers, limited, grants)
             declares_key_mcp_scope: Final = getattr(key_object_permission, "mcp_servers", None) is not None
             return MCPServerAccess(
-                server_ids=tuple(set(allowed_mcp_servers) - {SpecialMCPServerNames.no_mcp_servers.value}),
-                scope=(
-                    "scoped"
-                    if has_lower_level_mcp_restrictions or org_restricts or declares_key_mcp_scope
-                    else "unscoped"
-                ),
+                server_ids=tuple(servers - {SpecialMCPServerNames.no_mcp_servers.value}),
+                scope="scoped" if limited or declares_key_mcp_scope else "unscoped",
             )
         except Exception as e:
             return _mcp_server_access_after_error(
@@ -2409,42 +2380,6 @@ class MCPRequestHandler:
                 key_object_permission,
                 require_readable_team_policy=require_readable_team_policy,
             )
-
-    @staticmethod
-    async def _apply_primary_org_ceiling(
-        allowed_mcp_servers: list[str],
-        user_api_key_auth: UserAPIKeyAuth | None,
-        has_lower_level_mcp_restrictions: bool,
-        keyless_source: bool = False,
-    ) -> tuple[list[str], bool]:
-        """Cap the resolved server list by this caller's org ceiling: an explicit org list intersects
-        lower-level restrictions (else becomes the ceiling); no org or an empty list leaves it unchanged.
-
-        ``keyless_source`` governs both divergences for a keyless admitted source. An INDETERMINATE ceiling
-        (we cannot tell whether the org restricts at all) fails CLOSED for it (its only org bound is this
-        ceiling, so dropping it on a fault would escalate a cross-org user) while a key stays fail-open. And
-        an org list may only ever INTERSECT a source (the admitted model unions grants, so a ceiling must not
-        become one), whereas for a key it may substitute, that being the key ceiling model.
-
-        The fail-open arm is reached only for an INDETERMINATE fault: a ceiling the org NAMES but that
-        cannot be read raises out of ``_org_server_limit`` and never arrives here as
-        ``None``, so key auth cannot silently shed a ceiling an operator did configure."""
-        allowed_mcp_servers_for_org: Final = await MCPRequestHandler._org_server_limit(
-            user_api_key_auth, keyless_source=keyless_source
-        )
-        if allowed_mcp_servers_for_org is None:
-            return ([] if keyless_source else allowed_mcp_servers), False
-        if len(allowed_mcp_servers_for_org) == 0:
-            return allowed_mcp_servers, False
-        if has_lower_level_mcp_restrictions or keyless_source:
-            # Org can only cap lower-level restrictions. A keyless admitted source ALWAYS takes this
-            # arm: its model unions GRANTS, so an org list may only narrow a source, never become one.
-            capped = [s for s in allowed_mcp_servers if s in allowed_mcp_servers_for_org]
-        else:
-            # No lower-level restrictions → org list becomes the ceiling.
-            capped = list(allowed_mcp_servers_for_org)
-        verbose_logger.debug("Applied org ceiling filter. Final allowed servers: %s", capped)
-        return capped, True
 
     @staticmethod
     async def _agent_server_limits(
@@ -4473,32 +4408,6 @@ class MCPRequestHandler:
         except Exception as e:  # noqa: BLE001  # any resolution fault is an unresolved ceiling, never "no ceiling"
             verbose_logger.warning("Failed to get allowed MCP servers for user: %s", e)
             return None
-
-    @staticmethod
-    async def _apply_user_server_ceiling(
-        allowed_mcp_servers: Sequence[str],
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-        *,
-        keyless_source: bool = False,
-    ) -> tuple[tuple[str, ...], bool]:
-        """Narrow a resolved server list by the internal user's own entitlement.
-
-        Returns the capped list and whether this human restricted it at all; the caller needs the
-        second value because an org list may only CAP a lower-level restriction, never replace one, so
-        a user ceiling has to be visible to the org step.
-
-        RAISES when the entitlement is known but unreadable, which the resolver's own handler turns
-        into deny-all. That is the point of the level: dropping a ceiling we know exists is exactly the
-        silent widening it is there to prevent.
-        """
-        if keyless_source:
-            return tuple(allowed_mcp_servers), False
-        entitled: Final = await MCPRequestHandler._user_server_limit(user_api_key_auth)
-        if not entitled:
-            return tuple(allowed_mcp_servers), False
-        capped: Final = tuple(server for server in allowed_mcp_servers if server in entitled)
-        verbose_logger.debug("Applied user ceiling filter. Final allowed servers: %s", capped)
-        return capped, True
 
     @staticmethod
     async def _user_server_limit(user_api_key_auth: UserAPIKeyAuth | None) -> frozenset[str]:
