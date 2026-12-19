@@ -14476,7 +14476,9 @@
       },
       "loadError": "加载服务器失败：{{error}}",
       "noServers": "未找到服务器。",
-      "addCustomServer": "添加自定义服务器"
+      "addCustomServer": "添加自定义服务器",
+      "configure": "配置",
+      "configureServer": "配置 {{server}}"
     },
     "gatewaySessionsTab": {
       "unknown": "（未知）",
@@ -15220,6 +15222,14 @@
       "disconnectFailed": "无法断开账号连接",
       "clientKey": "在客户端环境中，将 <code>LITELLM_MCP_KEY</code> 设为可访问这些工具的 <keys>LiteLLM 虚拟密钥</keys>。",
       "copySnippet": "复制代码片段"
+    },
+    "catalogInstall": {
+      "add_one": "添加 {{count}} 个服务器",
+      "add_other": "添加 {{count}} 个服务器",
+      "adding": "正在添加...",
+      "added_one": "已添加 {{count}} 个 MCP 服务器",
+      "added_other": "已添加 {{count}} 个 MCP 服务器",
+      "requestFailed": "请求失败，部分服务器可能未添加。请重试，已添加的服务器会被跳过。"
     }
   },
   "mcpTools": {

@@ -14782,7 +14782,9 @@
       },
       "loadError": "Failed to load servers: {{error}}",
       "noServers": "No servers found.",
-      "addCustomServer": "Add a custom server"
+      "addCustomServer": "Add a custom server",
+      "configure": "Configure",
+      "configureServer": "Configure {{server}}"
     },
     "gatewaySessionsTab": {
       "unknown": "(unknown)",
@@ -15526,6 +15528,14 @@
       "disconnectFailed": "Could not disconnect the account",
       "clientKey": "Set <code>LITELLM_MCP_KEY</code> in your client’s environment to a <keys>LiteLLM virtual key</keys> with access to these tools.",
       "copySnippet": "Copy snippet"
+    },
+    "catalogInstall": {
+      "add_one": "Add {{count}} server",
+      "add_other": "Add {{count}} servers",
+      "adding": "Adding...",
+      "added_one": "Added {{count}} MCP server",
+      "added_other": "Added {{count}} MCP servers",
+      "requestFailed": "The request failed, so some servers may not have been added. Try again, servers already added are skipped."
     }
   },
   "mcpTools": {
