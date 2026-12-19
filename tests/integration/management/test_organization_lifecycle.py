@@ -1,11 +1,14 @@
+import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from typing import Final
 
 import httpx
+import psycopg
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from integration._support.scim import TAKE_USER_ROW_LOCK_SQL, waiters_on_rows_locked_by
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -328,3 +331,37 @@ def test_org_removal_clears_legacy_team_references(gateway: Gateway) -> None:
 
         assert removed.status_code == 200, removed.text
         assert _user_teams(member) == [outside]
+
+
+def test_member_delete_keeps_a_team_appended_outside_the_organization_while_it_waited_on_the_user_row(
+    gateway: Gateway,
+) -> None:
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        organization: Final = scenario.organization()
+        member: Final = scenario.org_member(organization, role="internal_user")
+        inside: Final = scenario.team(organization_id=organization)
+        pushed: Final = scenario.team()
+        added: Final = gateway.request(
+            "POST", "/team/member_add", {"team_id": inside, "member": {"role": "user", "user_id": member}}
+        )
+        assert added.status_code == 200, added.text
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            holder.execute(TAKE_USER_ROW_LOCK_SQL, (member,))
+            pending: Final = pool.submit(
+                gateway.request,
+                "DELETE",
+                "/organization/member_delete",
+                {"organization_id": organization, "user_id": member},
+            )
+            eventually(
+                lambda: waiters_on_rows_locked_by(holder.info.backend_pid), lambda waiting: waiting >= 1, seconds=30
+            )
+            holder.execute(
+                'UPDATE "LiteLLM_UserTable" SET teams = array_append(teams, %s) WHERE user_id = %s', (pushed, member)
+            )
+        removed: Final = pending.result()
+
+        assert removed.status_code == 200, removed.text
+        assert member not in _team_member_ids(inside)
+        assert _user_teams(member) == [pushed], "the organization removal overwrote the concurrently added team"
