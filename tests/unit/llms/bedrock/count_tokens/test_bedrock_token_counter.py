@@ -2143,3 +2143,69 @@ async def test_explicit_mantle_failure_does_not_probe_runtime() -> None:
     assert result.status_code == 404
     assert result.tokenizer_type == "bedrock_mantle_api"
     assert bedrock.posted_hosts() == (MANTLE_HOST,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_to_use", ("anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5"))
+@pytest.mark.parametrize(
+    ("deployment_params", "expected_host"),
+    (
+        ({"model": "bedrock_mantle/anthropic.claude-opus-5-5"}, MANTLE_HOST),
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1"},
+            PRIVATE_MANTLE_HOST,
+        ),
+        ({"model": "anthropic.claude-opus-5-5", "custom_llm_provider": "bedrock_mantle"}, MANTLE_HOST),
+    ),
+    ids=("bedrock-mantle-model", "private-api-base", "custom-llm-provider"),
+)
+async def test_bedrock_mantle_deployment_counts_claude_once_on_its_mantle_endpoint(
+    model_to_use: str, deployment_params: Mapping[str, str], expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], **deployment_params}},
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 271, "bedrock_mantle_api")
+    assert tuple((request.url.host, request.url.path) for request in bedrock.requests) == (
+        (expected_host, "/anthropic/v1/messages/count_tokens"),
+    )
+    assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_endpoint", "expected_host"),
+    ((None, RUNTIME_HOST), (f"https://{PRIVATE_RUNTIME_HOST}", PRIVATE_RUNTIME_HOST)),
+    ids=("default-runtime-host", "configured-runtime-endpoint"),
+)
+async def test_bedrock_mantle_deployments_runtime_count_model_never_counts_on_its_mantle_api_base(
+    runtime_endpoint: str | None, expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1",
+                **({} if runtime_endpoint is None else {"aws_bedrock_runtime_endpoint": runtime_endpoint}),
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (expected_host,)

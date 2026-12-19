@@ -29,6 +29,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.common_utils import AmazonBedrockGlobalConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import LlmProviders
 
 BEDROCK_MANTLE_DEFAULT_REGION: Final = "us-east-1"
 BEDROCK_REGIONS: Final = frozenset(AmazonBedrockGlobalConfig().get_all_regions())
@@ -143,6 +144,14 @@ class BedrockMantleAuthMixin(SignsRequestsWithAWS):
 
 def is_mantle_claude_model(model: str) -> bool:
     return "claude" in model.lower()
+
+
+def is_bedrock_mantle_deployment(litellm_params: Mapping[str, object]) -> bool:
+    model: Final = litellm_params.get("model")
+    return isinstance(model, str) and (
+        model.startswith(f"{LlmProviders.BEDROCK_MANTLE.value}/")
+        or litellm_params.get("custom_llm_provider") == LlmProviders.BEDROCK_MANTLE.value
+    )
 
 
 _GEMMA_4_REJECTED_SCHEMA_KEYWORDS: Final = frozenset(
