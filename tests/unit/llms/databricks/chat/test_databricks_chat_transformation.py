@@ -1048,11 +1048,11 @@ _NO_REPLAY_MODELS: Final = [
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_replays_reasoning_content_as_a_reasoning_block_for_hosted_models(model: str):
+def test_transform_request_replays_reasoning_content_as_a_reasoning_block_for_hosted_models(model: str) -> None:
     """Hosted FMAPI reasoning models must see prior assistant reasoning replayed as Databricks's public
     `reasoning` content block, or multi-turn conversations lose the earlier reasoning entirely."""
-    config = DatabricksConfig()
-    messages = [
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {"role": "user", "content": "hi"},
         {
             "role": "assistant",
@@ -1062,7 +1062,7 @@ def test_transform_request_replays_reasoning_content_as_a_reasoning_block_for_ho
         {"role": "user", "content": "thanks"},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1082,9 +1082,9 @@ def test_transform_request_replays_reasoning_content_as_a_reasoning_block_for_ho
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_prepends_the_reasoning_block_to_existing_content_blocks(model: str):
-    config = DatabricksConfig()
-    messages = [
+def test_transform_request_prepends_the_reasoning_block_to_existing_content_blocks(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {
             "role": "assistant",
             "content": [{"type": "text", "text": "answer"}],
@@ -1093,7 +1093,7 @@ def test_transform_request_prepends_the_reasoning_block_to_existing_content_bloc
         {"role": "user", "content": "ok"},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1108,10 +1108,10 @@ def test_transform_request_prepends_the_reasoning_block_to_existing_content_bloc
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_keeps_tool_calls_with_the_replayed_reasoning_block(model: str):
-    config = DatabricksConfig()
-    tool_call = {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-    messages = [
+def test_transform_request_keeps_tool_calls_with_the_replayed_reasoning_block(model: str) -> None:
+    config: Final = DatabricksConfig()
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    messages: Final = [
         {
             "role": "assistant",
             "content": None,
@@ -1121,7 +1121,7 @@ def test_transform_request_keeps_tool_calls_with_the_replayed_reasoning_block(mo
         {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1140,11 +1140,11 @@ def test_transform_request_keeps_tool_calls_with_the_replayed_reasoning_block(mo
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_preserves_a_thinking_only_assistant_turn_for_hosted_models(model: str):
+def test_transform_request_preserves_a_thinking_only_assistant_turn_for_hosted_models(model: str) -> None:
     """A replayed thinking-only assistant turn must survive as a reasoning block for hosted models, not be
     dropped the way it still is for Claude, whose upstream 400s on unsigned thinking."""
-    config = DatabricksConfig()
-    messages = [
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {"role": "user", "content": "hi"},
         {
             "role": "assistant",
@@ -1155,7 +1155,7 @@ def test_transform_request_preserves_a_thinking_only_assistant_turn_for_hosted_m
         {"role": "user", "content": "again"},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1171,9 +1171,9 @@ def test_transform_request_preserves_a_thinking_only_assistant_turn_for_hosted_m
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_replays_reasoning_from_provider_specific_fields(model: str):
-    config = DatabricksConfig()
-    messages = [
+def test_transform_request_replays_reasoning_from_provider_specific_fields(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {
             "role": "assistant",
             "content": "answer",
@@ -1181,7 +1181,7 @@ def test_transform_request_replays_reasoning_from_provider_specific_fields(model
         }
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1197,9 +1197,9 @@ def test_transform_request_replays_reasoning_from_provider_specific_fields(model
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_replays_reasoning_from_thinking_blocks(model: str):
-    config = DatabricksConfig()
-    messages = [
+def test_transform_request_replays_reasoning_from_thinking_blocks(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {
             "role": "assistant",
             "content": "answer",
@@ -1210,7 +1210,7 @@ def test_transform_request_replays_reasoning_from_thinking_blocks(model: str):
         }
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1226,10 +1226,10 @@ def test_transform_request_replays_reasoning_from_thinking_blocks(model: str):
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_does_not_duplicate_an_existing_reasoning_block(model: str):
-    config = DatabricksConfig()
-    existing_block = _reasoning_summary_block("already there")
-    messages = [
+def test_transform_request_does_not_duplicate_an_existing_reasoning_block(model: str) -> None:
+    config: Final = DatabricksConfig()
+    existing_block: Final = _reasoning_summary_block("already there")
+    messages: Final = [
         {
             "role": "assistant",
             "content": [existing_block, {"type": "text", "text": "answer"}],
@@ -1237,7 +1237,7 @@ def test_transform_request_does_not_duplicate_an_existing_reasoning_block(model:
         }
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1249,14 +1249,14 @@ def test_transform_request_does_not_duplicate_an_existing_reasoning_block(model:
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
-def test_transform_request_skips_an_empty_reasoning_content(model: str):
-    config = DatabricksConfig()
-    messages = [
+def test_transform_request_skips_an_empty_reasoning_content(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {"role": "assistant", "content": "answer", "reasoning_content": ""},
         {"role": "assistant", "content": None, "reasoning_content": "   "},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1269,11 +1269,11 @@ def test_transform_request_skips_an_empty_reasoning_content(model: str):
 
 
 @pytest.mark.parametrize("model", _NO_REPLAY_MODELS)
-def test_transform_request_still_strips_replayed_reasoning_for_partner_models(model: str):
+def test_transform_request_still_strips_replayed_reasoning_for_partner_models(model: str) -> None:
     """Claude and Gemini translators mint empty signatures for unsigned reasoning, and OpenAI partner
     models reject replayed reasoning outright, so these keep the LIT-6762 stripping behavior."""
-    config = DatabricksConfig()
-    messages = [
+    config: Final = DatabricksConfig()
+    messages: Final = [
         {"role": "user", "content": "hi"},
         {
             "role": "assistant",
@@ -1284,7 +1284,7 @@ def test_transform_request_still_strips_replayed_reasoning_for_partner_models(mo
         {"role": "user", "content": "thanks"},
     ]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1306,11 +1306,11 @@ def test_transform_request_still_strips_replayed_reasoning_for_partner_models(mo
 
 
 @pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS + _NO_REPLAY_MODELS)
-def test_transform_request_strips_reasoning_content_from_user_messages(model: str):
-    config = DatabricksConfig()
-    messages = [{"role": "user", "content": "hi", "reasoning_content": "not for user messages"}]
+def test_transform_request_strips_reasoning_content_from_user_messages(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [{"role": "user", "content": "hi", "reasoning_content": "not for user messages"}]
 
-    result = config.transform_request(
+    result: Final = config.transform_request(
         model=model,
         messages=messages,
         optional_params={},
@@ -1348,7 +1348,7 @@ def test_transform_request_strips_reasoning_content_from_user_messages(model: st
         ("chatgpt-4o-latest", False),
     ],
 )
-def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool):
+def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool) -> None:
     """Only hosted models known to reason replay it, and `gpt-oss` must not be mistaken for an OpenAI partner model."""
     assert _should_replay_reasoning_as_content_block(model) is expected
 
