@@ -144,6 +144,80 @@ async def test_close_after_configure_closes_the_upstream_connection():
     assert upstream.closed
 
 
+async def test_dialogue_prewarm_opens_the_socket_before_voice_registration():
+    upstream: Final = FakeUpstream()
+    connect: Final = RecordingConnect(upstream)
+    backend: Final = ElevenLabsRealtimeBackend(URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None)
+
+    backend.start_prewarm()
+    for _ in range(10):
+        if connect.calls:
+            break
+        await asyncio.sleep(0)
+    assert len(connect.calls) == 1
+    assert upstream.sent == []
+
+    await backend.send('{"voices":["speaker"]}')
+    await backend.send('{"inputs":[{"text":"Hello","voice_id":"speaker"}]}')
+    assert len(connect.calls) == 1
+    assert upstream.sent == ['{"voices":["speaker"]}', '{"inputs":[{"text":"Hello","voice_id":"speaker"}]}']
+    await backend.close()
+    assert upstream.closed
+
+
+async def test_close_during_dialogue_prewarm_cancels_the_handshake():
+    upstream: Final = FakeUpstream()
+    gate: Final = asyncio.Event()
+    connect: Final = RecordingConnect(upstream, gate)
+    backend: Final = ElevenLabsRealtimeBackend(URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None)
+
+    backend.start_prewarm()
+    await asyncio.sleep(0)
+    await backend.close()
+    gate.set()
+    await asyncio.sleep(0)
+
+    assert connect.calls == [(URL, HEADERS)]
+    assert upstream.sent == []
+
+
+async def test_dialogue_prewarm_reconnects_when_idle_socket_closed_before_registration():
+    class ClosedAfterIdle(FakeUpstream):
+        async def send(self, message: str | bytes) -> None:
+            if self.closed:
+                raise ConnectionClosedOK(rcvd=Close(1000, ""), sent=None)
+            await super().send(message)
+
+    first: Final = ClosedAfterIdle()
+    second: Final = FakeUpstream()
+    opened: Final = (first, second)
+
+    class ConnectSequence:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(self, url: str, headers: Mapping[str, str]) -> FakeUpstream:
+            upstream: Final = opened[self.calls]
+            self.calls += 1
+            return upstream
+
+    connect: Final = ConnectSequence()
+    backend: Final = ElevenLabsRealtimeBackend(URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None)
+    backend.start_prewarm()
+    for _ in range(10):
+        if connect.calls:
+            break
+        await asyncio.sleep(0)
+    await first.close()
+
+    await backend.send('{"voices":["speaker"]}')
+
+    assert connect.calls == 2
+    assert first.sent == []
+    assert second.sent == ['{"voices":["speaker"]}']
+    await backend.close()
+
+
 async def test_close_during_connect_closes_the_late_upstream_connection():
     upstream: Final = FakeUpstream()
     gate: Final = asyncio.Event()
@@ -192,7 +266,10 @@ async def test_cancelled_connect_allows_a_new_configure_attempt():
     new_gate: Final = asyncio.Event()
     connect.gate = new_gate
     retry: Final = asyncio.create_task(backend.send(CONFIGURE))
-    await asyncio.sleep(0)
+    for _ in range(10):
+        if len(connect.calls) == 2:
+            break
+        await asyncio.sleep(0)
     try:
         assert len(connect.calls) == 2
     finally:
@@ -311,3 +388,30 @@ async def test_the_keepalive_stops_quietly_once_elevenlabs_closed_the_connection
 
     assert upstream.sent == [KEEPALIVE]
     await backend.close()
+
+
+async def test_idle_dialogue_keeps_the_socket_open_without_sending_or_billing_audio() -> None:
+    sent: Final = asyncio.Event()
+    registration: Final = '{"voices":["speaker"]}'
+
+    class IdleConnection(FakeUpstream):
+        async def send(self, message: str | bytes) -> None:
+            await super().send(message)
+            if message != registration:
+                sent.set()
+                await asyncio.Event().wait()
+
+    upstream: Final = IdleConnection()
+    forwarded: Final = asyncio.Queue[str | Close]()
+    async with ElevenLabsRealtimeBackend(
+        "wss://example.test",
+        HEADERS,
+        connect=RecordingConnect(upstream),
+        on_dialogue_event=forwarded.put_nowait,
+        keepalive_seconds=0,
+    ) as backend:
+        await backend.send(registration)
+        await sent.wait()
+    assert upstream.sent == [registration, '{"keep_alive":true}']
+    assert forwarded.empty()
+    assert upstream.closed

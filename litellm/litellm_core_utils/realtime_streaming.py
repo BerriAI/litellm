@@ -32,7 +32,7 @@ from litellm.constants import (
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
-from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
+from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -573,6 +573,7 @@ class RealTimeStreaming:
         self.messages: list[object] = []
         self._backend_sent_frames: bool = False
         self._backend_sent_non_error_frames: bool = False
+        self._terminal_error_sent = False
         self._backend_error_before_session: object = None
         self.input_message: dict = {}
         self.input_messages: list[dict[str, str]] = []
@@ -743,6 +744,8 @@ class RealTimeStreaming:
         if message_fields is not None:
             self._collect_tool_calls_from_response_done(message_fields)
         if not self._should_store_message(message_obj):
+            if message_fields is not None and (characters := realtime_speech_characters(message_fields)):
+                self.messages.append({"type": "response.done", "response": {"usage": {"input_characters": characters}}})
             return
         try:
             fields: Final = decoded_json_object(message_obj)
@@ -2094,7 +2097,7 @@ class RealTimeStreaming:
         self.current_delta_type = returned_object["current_delta_type"]
         self.session_configuration_request = returned_object["session_configuration_request"]
         events: Final = transformed_response if isinstance(transformed_response, list) else [transformed_response]
-        logged_before_send: Final = self._log_transcriptions_before_sending(events)
+        logged_before_send: Final = self._log_audio_usage_before_sending(events)
         for index, event in enumerate(events):
             if await self._dropped_after_token_limit_end(
                 event, logged=index in logged_before_send
@@ -2149,26 +2152,32 @@ class RealTimeStreaming:
                     await self._send_proxy_response_create((json.dumps({"type": "response.create"}),))
                 continue
             ## LOGGING
-            self.store_message(event_str)
+            if index not in logged_before_send:
+                self.store_message(event_str)
             await self._charge_finished_turn(event)
-            await self._send_event_to_client(event, event_str)
+            if await self._send_event_to_client(event, event_str) and returned_object.get("terminal_error"):
+                self._terminal_error_sent = True
 
-    def _log_transcriptions_before_sending(self, events: Sequence[object]) -> frozenset[int]:
+    def _log_audio_usage_before_sending(self, events: Sequence[object]) -> frozenset[int]:
         if self._ended_over_token_limit:
             return frozenset()
         mappings: Final = tuple((index, as_str_mapping(event)) for index, event in enumerate(events))
-        transcriptions: Final = tuple(
+        billable: Final = tuple(
             (index, event)
             for index, event in mappings
             if event is not None
-            and event.get("type") == "conversation.item.input_audio_transcription.completed"
+            and (
+                event.get("type") == "conversation.item.input_audio_transcription.completed"
+                or realtime_speech_characters(event) > 0
+            )
             and not self._should_drop_event_from_client(event)
         )
-        for _, transcription in transcriptions:
-            self._collect_user_input_from_backend_event(transcription)
-            self.store_message(dict(transcription))
-            self._capture_transcription_usage(transcription)
-        return frozenset(index for index, _ in transcriptions)
+        for _, event in billable:
+            self.store_message(dict(event))
+            if event.get("type") == "conversation.item.input_audio_transcription.completed":
+                self._collect_user_input_from_backend_event(event)
+                self._capture_transcription_usage(event)
+        return frozenset(index for index, _ in billable)
 
     async def _complete_deferred_backend_setup(self) -> None:
         if not self._uses_deferred_backend_setup() or self._backend_setup_complete:
@@ -2395,7 +2404,9 @@ class RealTimeStreaming:
         try:
             await self._relay_backend_messages()
         except websockets.exceptions.ConnectionClosed as e:
-            if self._listens_only:
+            if isinstance(e, websockets.exceptions.ConnectionClosedOK):
+                verbose_logger.debug("Realtime backend closed normally - %s", e)
+            elif self._listens_only:
                 verbose_logger.warning("The provider closed the connection the proxy listens to a call on - %s", e)
             else:
                 verbose_logger.exception("Connection closed in backend to client send messages - %s", e)
@@ -2960,7 +2971,7 @@ class RealTimeStreaming:
             close: Final = await forward_task
             if not close.ended_cleanly and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-            await self._close_client(close)
+            await self._close_client(close, notify=not self._terminal_error_sent)
         finally:
             forward_task.cancel()
             client_task.cancel()

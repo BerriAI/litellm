@@ -14,7 +14,7 @@ import pytest
 from pydantic import TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from websockets.frames import Close
 
 import litellm
@@ -46,6 +46,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
@@ -210,6 +211,20 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
     assert client_ws.send_text.called
     sent = client_ws.send_text.call_args_list[0].args[0]
     assert isinstance(sent, str)
+
+
+@pytest.mark.asyncio
+async def test_normal_provider_websocket_close_is_not_logged_as_an_error(caplog: pytest.LogCaptureFixture):
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
+        await streaming.backend_to_client_send_messages()
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 @pytest.mark.asyncio
@@ -5310,7 +5325,7 @@ def _backend_ws_closing_with(*frames: bytes | Exception) -> MagicMock:
 
 
 def _relay_session(
-    client_ws: MagicMock, backend_ws: MagicMock, provider_config: BaseRealtimeConfig | None = None
+    client_ws: MagicMock, backend_ws: RealtimeBackend, provider_config: BaseRealtimeConfig | None = None
 ) -> _RelaySession:
     logging: Final = _RecordingLogging()
     worker: Final = _InlineLoggingWorker()
@@ -5573,6 +5588,40 @@ async def test_a_session_the_provider_refused_in_band_logs_a_failure_even_after_
 
     assert session.logging.logged_failures == (refusal,)
     assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.parametrize("in_band", (False, True))
+async def test_dialogue_rejection_after_registration_reports_one_error_and_no_spend(in_band: bool) -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class Refused(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1008, "private reason"), None)
+
+    upstream: Final = Refused()
+    if in_band:
+        upstream.incoming.put_nowait('{"error":"quota_exceeded","code":1008,"message":"private details"}')
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": "Rejected"}]}
+    request: Final = json.dumps({"type": "conversation.item.create", "item": item})
+    async with backend:
+        for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+            await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    assert session.logging.logged_sessions == ()
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert failure.status_code == (429 if in_band else 403)
+    (error,) = _error_events_sent_to(client)
+    assert "private" not in str(error)
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert "private" not in client.close.await_args.kwargs["reason"]
 
 
 @pytest.mark.asyncio
@@ -8274,6 +8323,27 @@ class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
             message, model, logging_obj, realtime_response_transform_input
         )
         return {**passthrough, "response": json.loads(message)}
+
+
+@pytest.mark.parametrize("disconnect", (False, True))
+@pytest.mark.parametrize("filtered", (False, True))
+async def test_speech_usage_is_logged_once_even_if_the_client_leaves_during_audio_done(
+    disconnect: bool, filtered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if filtered:
+        monkeypatch.setattr(litellm, "logged_real_time_event_types", [])
+    done: Final = {"type": "response.done", "response": {"id": "turn", "usage": {"input_characters": 19}}}
+    batch: Final = json.dumps([{"type": "response.output_audio.done", "response_id": "turn"}, done]).encode()
+    client: Final = _client_ws_that_never_sends()
+    if disconnect:
+        client.send_text = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+    backend: Final = _backend_ws_closing_with(batch, ConnectionClosed(Close(1000, ""), None))
+    session: Final = _relay_session(client, backend, _BatchRealtimeConfig())
+
+    await session.run()
+
+    expected: Final = {"type": "response.done", "response": {"usage": {"input_characters": 19}}} if filtered else done
+    assert session.logging.logged_sessions == ((expected,),)
 
 
 def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:

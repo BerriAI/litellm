@@ -31097,7 +31097,14 @@
         "mode": "audio_speech",
         "source": "https://elevenlabs.io/pricing/api",
         "supported_endpoints": [
-            "/v1/audio/speech"
+            "/v1/audio/speech",
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "audio"
         ]
     },
     "elevenlabs/eleven_v3_conversational": {
