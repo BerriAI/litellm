@@ -76,8 +76,8 @@ class _FakeDatabase:
                 if secret_column.table not in self.tables_missing_from_the_schema
             ]
         select = re.fullmatch(
-            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)(?: AND "\1" COLLATE "C" > (\$1))?'
-            r'( ORDER BY "\1" COLLATE "C")?(?: LIMIT (\d+))?',
+            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)(?: AND "\1" > (\$1))?'
+            r'( ORDER BY "\1"(?: COLLATE "C")?)?(?: LIMIT (\d+))?',
             query,
         )
         assert select is not None, query

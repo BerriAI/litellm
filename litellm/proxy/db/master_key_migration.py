@@ -219,7 +219,7 @@ async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -
         for row in await database.query_raw(select):
             yield row
         return
-    key: Final = f'"{secret_column.primary_key}" COLLATE "C"'
+    key: Final = f'"{secret_column.primary_key}"'
     last = ""  # rebind-ok: the position each page starts after
     while page := await database.query_raw(f"{select} AND {key} > $1 ORDER BY {key} LIMIT {_PAGE_ROWS}", last):
         for row in page:

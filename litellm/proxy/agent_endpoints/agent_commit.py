@@ -178,7 +178,7 @@ def _is_bad_value(error: Exception) -> bool:
         return state[:2] in _BAD_VALUE_STATES
     return PrismaDBExceptionHandler.is_prisma_data_error(
         error
-    ) and not PrismaDBExceptionHandler.is_database_transport_error(error)
+    ) and not PrismaDBExceptionHandler.is_database_service_unavailable_error(error)
 
 
 def is_outage(error: Exception) -> bool:

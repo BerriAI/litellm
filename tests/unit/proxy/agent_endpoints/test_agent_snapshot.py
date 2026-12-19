@@ -186,6 +186,16 @@ def test_anything_but_an_intact_envelope_under_the_right_key_is_unreadable() -> 
         unseal(envelope, signing_key=_key())
 
 
+def test_a_rotation_skips_what_the_old_key_cannot_open_but_stops_when_the_new_key_cannot_encrypt() -> None:
+    old: Final = _key()
+    new: Final = _key()
+    envelope: Final = seal(AgentSnapshot("a"), signing_key=old)
+    assert unseal(resealed(envelope, from_key=old, to_key=new) or "", signing_key=new) == AgentSnapshot("a")
+    assert resealed(envelope, from_key=_key(), to_key=new) is None
+    with pytest.raises(HistoryKeyUnavailable):
+        resealed(envelope, from_key=old, to_key=" ")
+
+
 def test_either_mode_reads_what_the_other_stored(monkeypatch: pytest.MonkeyPatch) -> None:
     key, snapshot = _key(), AgentSnapshot("a", litellm_params={"k": "v"})
     standard: Final = seal(snapshot, signing_key=key)

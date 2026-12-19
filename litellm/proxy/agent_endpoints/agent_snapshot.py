@@ -228,10 +228,14 @@ def opens(envelope: str, signing_key: str) -> bool:
 
 
 def resealed(envelope: str, *, from_key: str, to_key: str) -> str | None:
-    """The same configuration under ``to_key``. None when ``from_key`` cannot open it or it needs no change."""
+    """The same configuration under ``to_key``. None when ``from_key`` cannot open it or it needs no change.
+
+    Raises HistoryKeyUnavailable when ``to_key`` cannot encrypt, so that a rotation stops instead of skipping it.
+    """
     if from_key == to_key and envelope.startswith(_FIPS_PREFIX if fips_mode_active() else _PREFIX):
         return None
     try:
-        return seal(unseal(envelope, signing_key=from_key), signing_key=to_key)
+        snapshot: Final = unseal(envelope, signing_key=from_key)
     except (UnreadableRevision, HistoryKeyUnavailable):
         return None
+    return seal(snapshot, signing_key=to_key)

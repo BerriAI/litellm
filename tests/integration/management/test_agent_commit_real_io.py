@@ -11,7 +11,7 @@ from fastapi import HTTPException
 
 from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints import agent_commit, agent_history
-from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, transaction
+from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, is_outage, transaction
 from litellm.proxy.agent_endpoints.agent_history import Revision
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
@@ -370,6 +370,43 @@ async def test_an_agent_with_an_unreadable_configuration_can_still_be_deleted(
             await AgentRegistry().delete_agent_from_db("broken", client, "alice")
         assert db.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', ("broken",)).fetchall() == []
         assert db.execute(_HISTORY, ("broken",)).fetchall() == [(1, "delete")]
+
+
+@pytest.mark.asyncio
+async def test_a_successful_change_is_kept_and_returned(agent_database: str) -> None:
+    async def retire(tx: PrismaTransaction) -> int:
+        return await tx.execute_raw('INSERT INTO "LiteLLM_RetiredAgent" (original_agent_id) VALUES ($1)', "kept")
+
+    async with connected_proxy_prisma(agent_database) as client:
+        assert await transaction(client, retire) == 1
+    with psycopg.connect(agent_database) as db:
+        kept: Final = 'SELECT original_agent_id FROM "LiteLLM_RetiredAgent" WHERE original_agent_id=%s'
+        assert db.execute(kept, ("kept",)).fetchall() == [("kept",)]
+
+
+@pytest.mark.asyncio
+async def test_a_full_connection_pool_is_an_outage_and_not_a_bug(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one_connection: Final = f"{agent_database}{'&' if '?' in agent_database else '?'}connection_limit=1&pool_timeout=1"
+    monkeypatch.setenv("DATABASE_URL", one_connection)
+
+    async with connected_proxy_prisma(one_connection) as client:
+
+        async def nothing(tx: PrismaTransaction) -> None:
+            return None
+
+        async def while_the_only_connection_is_taken(tx: PrismaTransaction) -> tuple[object, ...]:
+            read: Final = client.writer_db.query_raw("SELECT 1")
+            return await transaction(client, nothing), *await asyncio.gather(read, return_exceptions=True)
+
+        answer: Final = await transaction(client, while_the_only_connection_is_taken)
+    assert isinstance(answer, tuple)
+    write, read_error = answer
+    assert write == Refused("store_unavailable", "The database is unavailable. Try again.")
+    assert isinstance(read_error, Exception)
+    assert "connection pool" in str(read_error)
+    assert is_outage(read_error)
 
 
 @pytest.mark.asyncio
