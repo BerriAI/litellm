@@ -12,7 +12,7 @@ import copy
 import functools
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
 from fastapi import HTTPException
@@ -86,6 +86,8 @@ async def _scan_request_attachments(
 
 
 class _EndpointTranslation(Protocol):
+    delivers_ended_stream_rewrites: ClassVar[bool]
+
     @property
     def process_input_messages(self) -> "Callable[..., Awaitable[dict[str, object]]]": ...
 
@@ -1251,6 +1253,52 @@ class UnifiedLLMGuardrails(CustomLogger):
         return self.optional_params.get(name, config_value)
 
     @staticmethod
+    async def _scan_held_stream(
+        *,
+        endpoint_translation: _EndpointTranslation,
+        ended_responses: list[object],  # mutable-ok: the translation writes the rewrite into these chunks
+        guardrail_to_apply: CustomGuardrail,
+        user_api_key_dict: UserAPIKeyAuth,
+        request_data: _RequestData,
+    ) -> str | None:
+        """Scan a stream withheld whole, writing the guardrail's rewrite into its chunks.
+
+        Returns why the rewrite can't reach the client, or None when the chunks are safe to release.
+        """
+        # Local import: the policy engine imports this module.
+        from litellm.proxy.policy_engine.pipeline_executor import (
+            StreamRewriteObserver,
+            UndeliverableStreamRewrite,
+            stream_rewrite_undeliverable_reason,
+        )
+
+        undeliverable_reason: Final = stream_rewrite_undeliverable_reason(
+            type(endpoint_translation).delivers_ended_stream_rewrites, stream_already_sent=False
+        )
+        scan: Final = (
+            functools.partial(
+                endpoint_translation.process_output_streaming_response, deliver_ended_stream_rewrites=True
+            )
+            if undeliverable_reason is None
+            else endpoint_translation.process_output_streaming_response
+        )
+        observer: Final = StreamRewriteObserver(guardrail_to_apply)
+        try:
+            await scan(
+                responses_so_far=ended_responses,
+                guardrail_to_apply=observer,
+                litellm_logging_obj=request_data.get("litellm_logging_obj"),
+                user_api_key_dict=user_api_key_dict,
+                request_data=request_data,
+            )
+        except UndeliverableStreamRewrite as undeliverable:
+            return str(undeliverable)
+        reason: Final = observer.discard_reason(undeliverable_reason)
+        return (
+            None if reason is None else str(UndeliverableStreamRewrite(guardrail_to_apply.guardrail_name or "", reason))
+        )
+
+    @staticmethod
     async def _scan_released_stream_after_disconnect(
         *,
         endpoint_translation: _EndpointTranslation,
@@ -1729,24 +1777,46 @@ class UnifiedLLMGuardrails(CustomLogger):
                         yield pending_item
                     return
 
+                # A stream withheld whole is released from the scanned chunks, which carry the guardrail's rewrite.
+                # A rewrite that can't be written ends the stream with an error instead of releasing the original.
+                held_guardrail: Final = (
+                    guardrail_to_apply
+                    if buffer_until_moderated and end_of_stream_only and isinstance(guardrail_to_apply, CustomGuardrail)
+                    else None
+                )
                 try:
                     with anyio.CancelScope(shield=chunks_yielded):
                         if pending_scan is not None:
                             pending_scan.result()  # a failed background scan raises into the handlers below
-                        await endpoint_translation.process_output_streaming_response(
-                            responses_so_far=ended_responses,
-                            guardrail_to_apply=guardrail_to_apply,
-                            litellm_logging_obj=request_data.get("litellm_logging_obj"),
-                            user_api_key_dict=user_api_key_dict,
-                            request_data=request_data,
-                        )
-                    # Moderation passed: release the withheld original chunks.
-                    if buffered_items is not None:
-                        for buffered_item in buffered_items:
+                        if held_guardrail is not None:
+                            undeliverable_rewrite: Final = await self._scan_held_stream(
+                                endpoint_translation=endpoint_translation,
+                                ended_responses=ended_responses,
+                                guardrail_to_apply=held_guardrail,
+                                user_api_key_dict=user_api_key_dict,
+                                request_data=typed_request_data,
+                            )
+                            if undeliverable_rewrite is not None:
+                                raise HTTPException(status_code=500, detail={"error": undeliverable_rewrite})
+                        else:
+                            await endpoint_translation.process_output_streaming_response(
+                                responses_so_far=ended_responses,
+                                guardrail_to_apply=guardrail_to_apply,
+                                litellm_logging_obj=request_data.get("litellm_logging_obj"),
+                                user_api_key_dict=user_api_key_dict,
+                                request_data=request_data,
+                            )
+                    if held_guardrail is not None:
+                        for released_item in ended_responses:
+                            responses_yielded.append(released_item)
+                            yield released_item
+                    else:
+                        # Moderation passed: release the withheld original chunks.
+                        for buffered_item in buffered_items or ():
                             yield buffered_item
-                    for pending_item in pending_end_of_stream_items:
-                        responses_yielded.append(pending_item)
-                        yield pending_item
+                        for pending_item in pending_end_of_stream_items:
+                            responses_yielded.append(pending_item)
+                            yield pending_item
                 except ModifyResponseException as e:
                     if e.original_response is None:
                         e.original_response = responses_so_far
