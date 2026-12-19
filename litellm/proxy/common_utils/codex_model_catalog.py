@@ -14,7 +14,9 @@ declares (see ``codex_model_translation``). ``model_info.service_tiers`` becomes
 upstream. A ``model_info.max_input_tokens`` the operator sets replaces a known model's
 ``context_window``, up to the most Codex lets its own ``model_context_window`` raise that model to.
 A translated entry offers the model group's ``supported_reasoning_efforts`` as its reasoning levels,
-trimmed to the ones the requesting Codex release can parse.
+trimmed to the ones the requesting Codex release can parse. ``model_info.codex_priority`` orders this
+catalog alone, lowest first, with rows that set none after the rows that do in listing order, so an
+operator can put one vendor's models first for Codex without moving them in the other listing shapes.
 
 The stock entries are Codex 0.166.0's bundled catalog, vendored unchanged from
 https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/models-manager/models.json (Apache-2.0)
@@ -155,7 +157,8 @@ class CodexCatalogRow:
     value per deployment behind the id, None where a deployment sets none, and
     `configured_max_input_tokens` one `model_info.max_input_tokens` per deployment the same way.
     `deployment_capabilities` holds what each deployment's model info, merged with the cost map,
-    declares. `supported_reasoning_efforts` is the model group's, None when unknown."""
+    declares. `supported_reasoning_efforts` is the model group's, None when unknown. `codex_priority`
+    is the smallest `model_info.codex_priority` its routable deployments set, None when none sets one."""
 
     id: str
     mode: str | None = None
@@ -170,6 +173,7 @@ class CodexCatalogRow:
     search_tool_support: tuple[bool | None, ...] = ()
     configured_max_input_tokens: tuple[int | None, ...] = ()
     deployment_capabilities: tuple[CodexDeploymentCapabilities, ...] = ()
+    codex_priority: int | None = None
 
 
 @cache
@@ -566,14 +570,36 @@ def _fits(serialized: Sequence[str], budget: int | None) -> tuple[bool, ...]:
     return tuple(after < before for before, after in pairwise(left))
 
 
+def _codex_ordered(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ...]:
+    """Rows in catalog order, a configured `codex_priority` lowest first and ties in listing order,
+    then the rows that set none in listing order, which is listing order itself when none sets one."""
+    return tuple(
+        sorted(
+            rows, key=lambda row: (row.codex_priority is None, 0 if row.codex_priority is None else row.codex_priority)
+        )
+    )
+
+
 def _kept_positions(
-    entries: Sequence[CodexCatalogEntry], serialized: Sequence[str], budget: int | None
+    rows: Sequence[CodexCatalogRow],
+    entries: Sequence[CodexCatalogEntry],
+    serialized: Sequence[str],
+    budget: int | None,
 ) -> frozenset[int]:
-    """The listing positions that survive the byte limit: an entry offering a service tier is taken
-    ahead of one offering none, each group in listing order, since a model without a tier is driven
-    by name just as well off Codex's bundled catalog; an entry too large for the bytes left never
-    costs the smaller ones after it their place."""
-    survival: Final = sorted(range(len(entries)), key=lambda position: (not entries[position].service_tiers, position))
+    """The catalog positions that survive the byte limit, rows already in catalog order: a row with a
+    configured `codex_priority` is taken in catalog order ahead of every row without one, so the cut
+    falls on the lowest Codex priority first, and among the rows without one an entry offering a
+    service tier is taken ahead of one offering none, each group in listing order, since a model
+    without a tier is driven by name just as well off Codex's bundled catalog; an entry too large for
+    the bytes left never costs the smaller ones after it their place."""
+    survival: Final = sorted(
+        range(len(entries)),
+        key=lambda position: (
+            rows[position].codex_priority is None,
+            not entries[position].service_tiers if rows[position].codex_priority is None else False,
+            position,
+        ),
+    )
     fits: Final = _fits(tuple(serialized[position] for position in survival), budget)
     return frozenset(position for position, fit in zip(survival, fits, strict=True) if fit)
 
@@ -623,13 +649,15 @@ def codex_models_response_json(
     alias_defaults: CodexAliasDefaults = "codex",
     client_version: str | None = None,
 ) -> CodexCatalogBody:
-    """Codex's `ModelsResponse` body for `rows`, in listing order, cut to Codex's byte limit.
+    """Codex's `ModelsResponse` body for `rows`, in catalog order, cut to Codex's byte limit.
 
     Only chat-capable rows are listed (Codex cannot drive an embedding or image model, and a
-    wildcard id is no model), their order is their `priority`. Codex drops a catalog over its
-    byte limit silently and keeps its bundled one, so the body holds only the entries that fit,
-    the ones offering a service tier taken first and the rest in listing order, an entry too large
-    for the bytes left passed over, every kept entry at its listing position; `byte_limit=None`
+    wildcard id is no model), in catalog order, a configured `codex_priority` lowest first and the
+    rows that set none after them in listing order, and their order is their `priority`. Codex drops
+    a catalog over its byte limit silently and keeps its bundled one, so the body holds only the
+    entries that fit, the ones with a configured `codex_priority` taken first in catalog order, then
+    the ones offering a service tier, and the rest in listing order, an entry too large for the bytes
+    left passed over, every kept entry at its catalog position; `byte_limit=None`
     keeps every entry. A row whose deployments set `model_info.max_input_tokens` gets the smallest
     window any of them takes as its known model's `context_window`, capped at that model's
     `max_context_window`. A row listed under another name than the Codex model its `upstream_model` names (an alias) takes that model's
@@ -640,11 +668,14 @@ def codex_models_response_json(
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
     as a version too old for custom levels.
     """
-    drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
+    drivable: Final = _codex_ordered(tuple(row for row in rows if _codex_can_drive(row.id, row.mode)))
     entries: Final = _entries(drivable, stock, instructions, 0, alias_defaults, client_version)
     serialized: Final = tuple(_serialized(entry) for entry in entries)
     kept: Final = _kept_positions(
-        entries, serialized, None if byte_limit is None else byte_limit - len(_BODY_PREFIX) - len(_BODY_SUFFIX) + 1
+        drivable,
+        entries,
+        serialized,
+        None if byte_limit is None else byte_limit - len(_BODY_PREFIX) - len(_BODY_SUFFIX) + 1,
     )
     return CodexCatalogBody(
         json=f"{_BODY_PREFIX}{','.join(serialized[position] for position in sorted(kept))}{_BODY_SUFFIX}",
@@ -681,13 +712,15 @@ def merged_codex_catalog(
     except ValidationError:
         return None
     slugs: Final = frozenset(model.get("slug") for model in upstream)
-    added: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode) and row.id not in slugs)
+    added: Final = _codex_ordered(
+        tuple(row for row in rows if _codex_can_drive(row.id, row.mode) and row.id not in slugs)
+    )
     first_priority: Final = max((_priority(model) for model in upstream), default=-1) + 1
     entries: Final = _entries(added, stock, instructions, first_priority, _NATIVE_ALIAS_DEFAULTS, client_version)
     added_models: Final = tuple(_entry_json(entry) for entry in entries)
     serialized: Final = tuple(_compact_json(model) for model in added_models)
     budget: Final = None if byte_limit is None else byte_limit - len(_compact_json({**top, "models": upstream}))
-    kept: Final = tuple(sorted(_kept_positions(entries, serialized, budget)))
+    kept: Final = tuple(sorted(_kept_positions(added, entries, serialized, budget)))
     if len(kept) < len(entries):
         verbose_proxy_logger.warning(
             "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit",
@@ -792,6 +825,18 @@ def _catalog_row(
             registry.group(lookup_id, field="max_input_tokens", team_id=team_id) if registry is not None else ()
         ),
         deployment_capabilities=_deployment_capabilities(lookup_id, registry, team_id),
+        codex_priority=(
+            min(
+                (
+                    priority
+                    for priority in registry.group(lookup_id, field="codex_priority", team_id=team_id)
+                    if priority is not None
+                ),
+                default=None,
+            )
+            if registry is not None
+            else None
+        ),
     )
 
 
@@ -842,8 +887,9 @@ def codex_model_list_body(
     )
     if body.left_out:
         verbose_proxy_logger.warning(
-            "Codex model catalog cut at %d bytes, left out: %s. Models offering a service tier are kept first, "
-            "then model_list order; list the models Codex users need first in model_list",
+            "Codex model catalog cut at %d bytes, left out: %s. Models with a model_info.codex_priority are kept "
+            "first in that order, then models offering a service tier, then model_list order; set "
+            "model_info.codex_priority on the models Codex users need first",
             byte_limit,
             ", ".join(body.left_out),
         )

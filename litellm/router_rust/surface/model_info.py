@@ -180,6 +180,11 @@ def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
     return coerce_token_limit(model_info.get("max_input_tokens"))
 
 
+def _operator_codex_priority(deployment: Mapping[str, object]) -> int | None:
+    priority: Final = _configured_model_info(deployment).get("codex_priority")
+    return priority if type(priority) is int else None
+
+
 # The ModelGroupInfo fields router-core's group merge compares against, as the model validated them.
 _GROUP_COMPARED_FIELDS: Final = frozenset(
     {
@@ -872,6 +877,21 @@ class HostModelInfo:
         """
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
+        )
+
+    def _core_get_configured_codex_priorities(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]:
+        """
+        Return the codex_priority each deployment a request from team_id to
+        model_name can route to (see _routable_deployments) sets in its own
+        model_info, in model_list order, None for a deployment that sets none
+        or a value that is not an integer.
+
+        Returns an empty tuple for wildcard-expanded or unknown names.
+        """
+        return tuple(
+            _operator_codex_priority(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
 
     def _group_usage_counters(self, model_group: str) -> tuple[tuple[UsageCounter, ...], ...] | None:

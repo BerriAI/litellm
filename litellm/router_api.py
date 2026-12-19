@@ -179,6 +179,7 @@ GroupField: TypeAlias = Literal[
     "service_tiers",
     "pinned_reasoning_efforts",
     "max_input_tokens",
+    "codex_priority",
     "deployment_model_info",
     "token_limits",
     "listing_info",
@@ -553,6 +554,10 @@ class _RegistryHost(Protocol):
     def _core_get_pinned_reasoning_efforts(self, model_name: str, team_id: str | None = None) -> tuple[object, ...]: ...
 
     def _core_get_configured_max_input_tokens(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]: ...
+
+    def _core_get_configured_codex_priorities(
         self, model_name: str, team_id: str | None = None
     ) -> tuple[int | None, ...]: ...
 
@@ -1210,7 +1215,7 @@ class RouterRegistry:
         self,
         name: str,
         *,
-        field: Literal["max_input_tokens"],
+        field: Literal["max_input_tokens", "codex_priority"],
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> tuple[int | None, ...]: ...
@@ -1264,6 +1269,7 @@ class RouterRegistry:
         - ``service_tiers``: (was ``get_configured_service_tiers``)
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
+        - ``codex_priority``: each routable deployment's own ``model_info.codex_priority``
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
         """
         r: Final = self._router
@@ -1281,6 +1287,8 @@ class RouterRegistry:
             return r._core_get_pinned_reasoning_efforts(name, team_id=team_id)
         if field == "max_input_tokens":
             return r._core_get_configured_max_input_tokens(name, team_id=team_id)
+        if field == "codex_priority":
+            return r._core_get_configured_codex_priorities(name, team_id=team_id)
         if field == "deployment_model_info":
             return r._core_get_routable_deployment_model_info(name, team_id=team_id)
         if field == "token_limits":

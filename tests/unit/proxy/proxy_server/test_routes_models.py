@@ -62,6 +62,7 @@ def patched_models(monkeypatch):
     router.get_configured_display_name = MagicMock(return_value=None)
     router.get_configured_service_tiers = MagicMock(return_value=())
     router.get_configured_max_input_tokens = MagicMock(return_value=())
+    router.get_configured_codex_priorities = MagicMock(return_value=())
     router.get_routable_deployment_model_info = MagicMock(return_value=())
     router.get_model_group_info = MagicMock(return_value=None)
     router.get_search_tool_support = MagicMock(return_value=())
@@ -561,6 +562,27 @@ def test_codex_format_wins_over_the_anthropic_header(client, auth_as, patched_mo
 
     assert response.status_code == 200
     assert list(response.json()) == ["models"]
+
+
+@pytest.mark.parametrize("path", ["/v1/models", "/models"])
+def test_codex_priority_reorders_only_the_codex_shape(client, auth_as, patched_models, path):
+    """``model_info.codex_priority`` puts a model first in the Codex catalog and leaves the OpenAI
+    and Anthropic shapes in listing order."""
+    patched_models.get_configured_codex_priorities = MagicMock(
+        side_effect=lambda model_name, team_id=None: (0,) if model_name == "claude-sonnet" else (None,)
+    )
+
+    with auth_as():
+        codex_response = client.get(path, params={"client_version": "0.159.3"})
+        openai_response = client.get(path)
+        anthropic_response = client.get(path, headers={"anthropic-version": "2023-06-01"})
+
+    assert [(m["slug"], m["priority"]) for m in codex_response.json()["models"]] == [
+        ("claude-sonnet", 0),
+        ("gpt-4", 1),
+    ]
+    assert [m["id"] for m in openai_response.json()["data"]] == ["gpt-4", "claude-sonnet"]
+    assert [m["id"] for m in anthropic_response.json()["data"]] == ["gpt-4", "claude-sonnet"]
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
