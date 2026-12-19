@@ -1265,7 +1265,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     def _check_category_keywords(
         self, text: str, exceptions: list[str]
-    ) -> tuple[str, str, str, ContentFilterAction] | None:
+    ) -> Iterator[tuple[str, str, str, ContentFilterAction]]:
         """
         Check text for category keywords.
 
@@ -1273,8 +1273,8 @@ class ContentFilterGuardrail(CustomGuardrail):
             text: Text to check
             exceptions: List of exception phrases to ignore
 
-        Returns:
-            Tuple of (keyword, category, severity, action) if match found, None otherwise
+        Yields:
+            Tuple of (keyword, category, severity, action) for every keyword found
         """
         text_lower: Final = text.lower()
 
@@ -1282,7 +1282,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         for exception in exceptions:
             if exception in text_lower:
                 verbose_proxy_logger.debug("Exception phrase '%s' found, skipping category keyword check", exception)
-                return None
+                return
 
         # Always-block keywords are checked after exceptions.
         for keyword, (
@@ -1298,7 +1298,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
             if keyword_found:
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
-                return (keyword, category, severity, action)
+                yield (keyword, category, severity, action)
 
         # Check category keywords
         for keyword, (category, severity, action) in self.category_keywords.items():
@@ -1338,8 +1338,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
                 )
-                return (keyword, category, severity, action)
-        return None
+                yield (keyword, category, severity, action)
 
     def _check_blocked_words(self, text: str) -> tuple[str, ContentFilterAction, str | None] | None:
         """
@@ -1624,9 +1623,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, all_exceptions)
-        if category_keyword_match:
-            keyword, category_name, severity, action = category_keyword_match
+        for keyword, category_name, severity, action in self._check_category_keywords(text, all_exceptions):
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
         no_spans: Final[tuple[_RedactionSpan, ...]] = ()
