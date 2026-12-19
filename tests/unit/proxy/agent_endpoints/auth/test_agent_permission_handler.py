@@ -4,6 +4,7 @@ Unit tests for AgentRequestHandler - Agent permission management for keys and te
 
 import hashlib
 import json
+from collections.abc import Sequence
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -1343,6 +1344,7 @@ _PERSONAL_KEY_TEAM_AGENTS: Final = {
     "team-x": ("agent-x",),
     "team-n": ("agent-n",),
     "team-open": (),
+    "team-open-b": (),
     "team-grouped": (),
     "team-unreadable": (),
     UI_TEAM_ID: (),
@@ -1407,6 +1409,45 @@ def personal_key_owner_teams(monkeypatch: pytest.MonkeyPatch, request: pytest.Fi
 async def test_personal_key_agents_are_the_union_of_its_owner_team_grants(
     personal_key_owner_teams: UserAPIKeyAuth, expected: AgentAccess
 ) -> None:
+    assert await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "personal_key_owner_teams, owner_lookup_error, budget_checks, expected",
+    [
+        pytest.param(("team-open", "team-open-b"), None, None, UnrestrictedAgentAccess(), id="every-read-succeeds"),
+        pytest.param(
+            ("team-open", "team-open-b"),
+            None,
+            [None, RuntimeError("budget db down")],
+            UnrestrictedAgentAccess(),
+            id="a-team-budget-check-raises-beside-an-unrestricted-team",
+        ),
+        pytest.param(
+            ("team-open", "team-open-b"),
+            RuntimeError("user db down"),
+            None,
+            RestrictedAgentAccess(frozenset()),
+            id="owner-lookup-raises",
+        ),
+    ],
+    indirect=["personal_key_owner_teams"],
+)
+async def test_personal_key_agent_access_does_not_change_when_an_owner_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+    owner_lookup_error: Exception | None,
+    budget_checks: Sequence[object] | None,
+    expected: AgentAccess,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    if owner_lookup_error is not None:
+        monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(side_effect=owner_lookup_error))
+
+    monkeypatch.setattr(auth_checks, "team_max_budget_check", AsyncMock(side_effect=budget_checks))
+
     assert await AgentRequestHandler.resolve_key_team_agent_access(personal_key_owner_teams) == expected
 
 
