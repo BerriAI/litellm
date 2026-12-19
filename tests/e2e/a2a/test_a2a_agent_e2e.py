@@ -163,7 +163,7 @@ class TestA2AAgentLifecycle:
         assert response.result is not None
         assert "PONG" in response.result.text.upper()
 
-        rows = client.proxy.poll_logs_for_request_id(request.id)
+        rows = client.proxy.poll_logs_for_key(scoped_key)
         assert rows, f"no spend log row landed for a2a request {request.id}"
         assert rows[0].call_type == "asend_message"
         assert rows[0].model == f"a2a_agent/{agent.agent_card_params.name}"

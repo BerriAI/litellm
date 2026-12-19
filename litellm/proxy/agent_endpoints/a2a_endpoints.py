@@ -12,6 +12,7 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 
 import hashlib
 import json
+import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from contextlib import aclosing
 from types import MappingProxyType
@@ -26,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import EMPTY_MAPPING
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
@@ -52,7 +54,11 @@ from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
-from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import (
+    LITELLM_CALL_ID_HEADER,
+    sendable_headers,
+    status_typed_proxy_exception,
+)
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
@@ -517,7 +523,9 @@ async def _refusals_as_jsonrpc_errors(
             yield _sse_event(a2a_jsonrpc_error_chunk(refusal, request_id))
 
 
-def _sse_streaming_response(generator: AsyncGenerator[str, None], request_id: str | int | None) -> StreamingResponse:
+def _sse_streaming_response(
+    generator: AsyncGenerator[str, None], request_id: str | int | None, headers: Mapping[str, str] = EMPTY_MAPPING
+) -> StreamingResponse:
     frames: Final = _refusals_as_jsonrpc_errors(generator, request_id)
     # The upstream agent is only contacted once this generator is first pulled, so
     # a slow first event leaves the response body idle for its whole
@@ -526,11 +534,11 @@ def _sse_streaming_response(generator: AsyncGenerator[str, None], request_id: st
     # buffering hint only goes out when there are keepalives to protect.
     keepalive_interval: Final = coerce_keepalive_interval(litellm.sse_keepalive_ping_interval_seconds)
     if keepalive_interval is None:
-        return StreamingResponse(frames, media_type="text/event-stream")
+        return StreamingResponse(frames, media_type="text/event-stream", headers=dict(headers))
     return StreamingResponse(
         wrap_sse_stream_with_keepalive_pings(frames, keepalive_interval, ping_chunk=SSE_COMMENT_PING),
         media_type="text/event-stream",
-        headers=_SSE_KEEPALIVE_HEADERS,
+        headers={**_SSE_KEEPALIVE_HEADERS, **headers},
     )
 
 
@@ -610,6 +618,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
+    litellm_trace_id: str | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -659,6 +668,9 @@ async def _handle_stream_message(
 
         return StreamingResponse(_invalid_params_stream(), media_type="text/event-stream")
 
+    # Not the request's call id: a hook failing mid-stream logs a row under that one before the stream bills.
+    stream_call_id: Final = str(uuid.uuid4())
+
     def _sse_chunk(chunk: object) -> str:
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
@@ -680,6 +692,8 @@ async def _handle_stream_message(
                 proxy_server_request=proxy_server_request,
                 agent_extra_headers=agent_extra_headers,
                 agent_name=agent_name,
+                litellm_call_id=stream_call_id,
+                litellm_trace_id=litellm_trace_id,
             )
 
             if (
@@ -748,7 +762,7 @@ async def _handle_stream_message(
                 }
             )
 
-    return _sse_streaming_response(stream_response(), request_id)
+    return _sse_streaming_response(stream_response(), request_id, {LITELLM_CALL_ID_HEADER: stream_call_id})
 
 
 @router.get(
@@ -1146,7 +1160,8 @@ async def invoke_agent_a2a(
                     response_dict,
                     served_version,
                     method="message/send",
-                )
+                ),
+                headers=sendable_headers({LITELLM_CALL_ID_HEADER: logging_obj.litellm_call_id}),
             )
 
         elif method == "message/stream":
@@ -1164,6 +1179,7 @@ async def invoke_agent_a2a(
                 request_data=data,
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
+                litellm_trace_id=logging_obj.litellm_trace_id,
             )
         elif method in {
             "tasks/get",
