@@ -219,9 +219,11 @@ class LensLogger(OpenTelemetry):
         self,
         kwargs: dict[str, object] | None,  # mutable-ok: the OTel base declares a dict
         context: Context | None,
+        *,
+        from_failure_hook: bool = False,
     ) -> None:
         if not self.sends_as_gateway:
-            super()._create_guardrail_span(kwargs, context)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
+            super()._create_guardrail_span(kwargs, context, from_failure_hook=from_failure_hook)  # pyright: ignore[reportUnknownMemberType]  # Legacy base is untyped.
 
     def _transform_messages_to_otel_semantic_conventions(
         self, messages: Iterable[object] | str

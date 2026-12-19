@@ -280,6 +280,40 @@ async def test_lens_callback_skips_proxy_failure_export_for_an_opted_out_team(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_requests_guardrail_run_reaches_lens_from_the_proxy_failure_hook(
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "test-tracing-key")
+    guardrail_run: Final = {
+        "guardrail_name": "block-code",
+        "guardrail_mode": "pre_call",
+        "guardrail_response": "allow",
+        "start_time": 1.0,
+        "end_time": 2.0,
+    }
+    with TracerProvider().get_tracer("proxy").start_as_current_span("proxy-request") as parent:
+        await callback.async_post_call_failure_hook(
+            {
+                "metadata": {
+                    "litellm_parent_otel_span": parent,
+                    "standard_logging_guardrail_information": [guardrail_run],
+                }
+            },
+            ValueError("provider failed"),
+            UserAPIKeyAuth(parent_otel_span=parent),
+        )
+
+    assert callback._tracer_provider.force_flush()
+    exported: Final = tuple(
+        span.name
+        for request in endpoint.request_history
+        for span in _spans_in_batch(ExportTraceServiceRequest.FromString(request.body))
+    )
+    assert exported.count("guardrail") == 1
+
+
+@pytest.mark.asyncio
 async def test_lens_callback_queues_async_exports_until_flushed(
     monkeypatch: pytest.MonkeyPatch,
     requests_mock: requests_mock.Mocker,
