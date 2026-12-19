@@ -138,6 +138,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legac
     client_forwarded_authorization_headers,
     global_mcp_server_manager,
     listed_tools_caller_for,
+    oauth_endpoints_unresolved,
     resolve_openapi_tool_auth,
     should_strip_caller_authorization,
 )
@@ -2292,6 +2293,16 @@ async def _list_tools_before_first_call(
     return listing.outcomes.get(_aggregate_server_key(server))
 
 
+def _is_credential_outage(server: MCPServer, outcome: ServerOutcome | None) -> bool:
+    if not isinstance(outcome, ServerListFault) or list_fault_http_status(outcome) != 503:
+        return False
+    # OAuth endpoint discovery answers 503 too, for a setup that retrying does not fix
+    registered: Final = global_mcp_server_manager.get_mcp_server_by_id(server.server_id) or server
+    return registered.is_client_forwarded_token or not oauth_endpoints_unresolved(
+        registered, include_client_metadata=False
+    )
+
+
 async def execute_mcp_tool(
     name: str,
     arguments: Mapping[str, object],
@@ -2485,9 +2496,8 @@ async def _execute_mcp_tool(
     unavailable_server: Final = (
         first_call_target
         if first_call_target is not None
-        and isinstance(first_call_outcome, ServerListFault)
-        and list_fault_http_status(first_call_outcome) == 503
         and (mcp_server or first_call_target).server_id == first_call_target.server_id
+        and _is_credential_outage(first_call_target, first_call_outcome)
         and global_mcp_tool_registry.get_tool(name) is None
         and global_mcp_tool_registry.get_tool(original_tool_name) is None
         else None

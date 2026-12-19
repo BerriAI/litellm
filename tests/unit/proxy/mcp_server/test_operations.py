@@ -3688,14 +3688,19 @@ async def test_cold_worker_first_call_returns_503_during_jwks_outage(
     assert exc.value.status_code == 503
 
 
-def _cold_rig(monkeypatch: pytest.MonkeyPatch, listing: AsyncMock) -> tuple[MCPServerManager, MCPServer]:
-    server: Final = MCPServer(
-        server_id="billing-id",
-        name="billing",
-        server_name="billing",
-        alias="payments",
-        url="https://billing.example.com/mcp",
-        transport=MCPTransport.http,
+def _cold_rig(
+    monkeypatch: pytest.MonkeyPatch, listing: AsyncMock, **server_fields: object
+) -> tuple[MCPServerManager, MCPServer]:
+    server: Final = MCPServer.model_validate(
+        {
+            "server_id": "billing-id",
+            "name": "billing",
+            "server_name": "billing",
+            "alias": "payments",
+            "url": "https://billing.example.com/mcp",
+            "transport": MCPTransport.http,
+            **server_fields,
+        }
     )
     manager: Final = MCPServerManager()
     manager.config_mcp_servers = {server.server_id: server}
@@ -3817,6 +3822,51 @@ async def test_first_call_reports_a_missing_tool_for_every_other_listing_fault(
         await _call_cold_tool(manager, server, "charge", "billing-id")
 
     assert (unscoped.value.status_code, unscoped.value.detail) == (404, "Tool 'charge' not found")
+
+
+_SIGN_IN_SERVER: Final = {"auth_type": "oauth2", "oauth2_flow": "authorization_code"}
+
+
+@pytest.mark.asyncio
+async def test_first_call_reports_a_missing_tool_when_oauth_endpoints_cannot_be_discovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, server = _cold_rig(monkeypatch, _listing_fault(_INTERNAL_503), **_SIGN_IN_SERVER)
+
+    with pytest.raises(HTTPException) as unscoped:
+        await _call_cold_tool(manager, server, "billing-charge", None)
+    with pytest.raises(ValueError, match=r"^Tool charge not found$"):
+        await _call_cold_tool(manager, server, "charge", "billing-id")
+
+    assert (unscoped.value.status_code, unscoped.value.detail) == (404, "Tool 'charge' not found")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_fields",
+    [
+        pytest.param(
+            {
+                **_SIGN_IN_SERVER,
+                "authorization_url": "https://idp.example/authorize",
+                "token_url": "https://idp.example/token",
+            },
+            id="endpoints-known",
+        ),
+        pytest.param({"auth_type": "true_passthrough"}, id="passthrough-needs-no-endpoints"),
+        pytest.param({"auth_type": "true_passthrough", "dcr_bridge": True}, id="passthrough-bridge"),
+        pytest.param({"auth_type": "oauth_delegate"}, id="delegate-needs-no-endpoints"),
+    ],
+)
+async def test_first_call_answers_503_when_endpoint_discovery_is_not_the_cause(
+    monkeypatch: pytest.MonkeyPatch, server_fields: dict[str, object]
+) -> None:
+    manager, server = _cold_rig(monkeypatch, _listing_fault(_INTERNAL_503), **server_fields)
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_cold_tool(manager, server, "charge", "billing-id")
+
+    assert refused.value.status_code == 503
 
 
 @pytest.mark.asyncio
