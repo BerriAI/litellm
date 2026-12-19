@@ -2370,29 +2370,6 @@ def server_tool_answers_replaced_by_their_result(messages: Sequence[object]) -> 
     )
 
 
-def _toolset_name_of_declared_tool(tool: object) -> str | None:
-    match tool:
-        case {"type": str() as tool_type}:
-            return next(
-                (
-                    prefix.removesuffix("_toolset_")
-                    for prefix in ANTHROPIC_CLIENT_TOOLSET_PREFIXES
-                    if tool_type.startswith(prefix)
-                ),
-                None,
-            )
-        case _:
-            return None
-
-
-def _name_of_declared_tool(tool: object) -> str | None:
-    match tool:
-        case {"name": str() as name}:
-            return name
-        case _:
-            return None
-
-
 def _toolset_name_the_tool_call_carries(tool_call: object) -> str | None:
     match message_field(tool_call, "provider_specific_fields"):
         case {"toolset_name": str() as toolset_name}:
@@ -2401,33 +2378,15 @@ def _toolset_name_the_tool_call_carries(tool_call: object) -> str | None:
             return None
 
 
-def _sole_toolset_name_for_a_plain_tool_call(
-    tool_call: object, sole_declared_toolset_name: str | None, other_tool_names: frozenset[str]
-) -> str | None:
-    if message_field(message_field(tool_call, "function"), "name") in other_tool_names:
-        return None
-    return sole_declared_toolset_name
-
-
-def _tool_call_id_and_toolset_name(
-    tool_call: object, sole_declared_toolset_name: str | None, other_tool_names: frozenset[str]
-) -> tuple[str, str] | None:
-    toolset_name: Final = _toolset_name_the_tool_call_carries(tool_call) or _sole_toolset_name_for_a_plain_tool_call(
-        tool_call, sole_declared_toolset_name, other_tool_names
-    )
-    match message_field(tool_call, "id"), toolset_name:
-        case str() as tool_call_id, str() as name:
-            return tool_call_id, name
+def _tool_call_id_and_toolset_name(tool_call: object) -> tuple[str, str] | None:
+    match message_field(tool_call, "id"), _toolset_name_the_tool_call_carries(tool_call):
+        case str() as tool_call_id, str() as toolset_name:
+            return tool_call_id, toolset_name
         case _:
             return None
 
 
-def toolset_names_by_tool_call_id(messages: Sequence[object], tools: Sequence[object]) -> Mapping[str, str]:
-    declared_toolset_names: Final = tuple(
-        toolset_name for tool in tools if (toolset_name := _toolset_name_of_declared_tool(tool)) is not None
-    )
-    sole_declared_toolset_name: Final = declared_toolset_names[0] if len(declared_toolset_names) == 1 else None
-    other_tool_names: Final = frozenset(name for tool in tools if (name := _name_of_declared_tool(tool)) is not None)
+def toolset_names_by_tool_call_id(messages: Sequence[object]) -> Mapping[str, str]:
     assistant_tool_calls: Final = itertools.chain.from_iterable(
         parts_of(message_field(message, "tool_calls"))
         for message in messages
@@ -2437,8 +2396,7 @@ def toolset_names_by_tool_call_id(messages: Sequence[object], tools: Sequence[ob
         dict(
             pair
             for tool_call in assistant_tool_calls
-            if (pair := _tool_call_id_and_toolset_name(tool_call, sole_declared_toolset_name, other_tool_names))
-            is not None
+            if (pair := _tool_call_id_and_toolset_name(tool_call)) is not None
         )
     )
 
@@ -3713,7 +3671,6 @@ def anthropic_messages_pt(
     llm_provider: str,
     drop_params: bool = False,
     rewrites_tool_use_ids: bool = True,
-    tools: Sequence[object] = (),
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3742,7 +3699,7 @@ def anthropic_messages_pt(
     messages = [_sanitize_empty_text_content(m) for m in messages]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
-    toolset_names: Final = toolset_names_by_tool_call_id(messages, tools)
+    toolset_names: Final = toolset_names_by_tool_call_id(messages)
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
     split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"

@@ -3360,12 +3360,7 @@ def test_empty_output_produces_null_outputs():
     assert code_results[0].outputs is None, f"Expected outputs=None for empty execution, got {code_results[0].outputs}"
 
 
-def test_non_bash_tool_result_skipped():
-    """
-    Tool result types other than bash_code_execution_tool_result (e.g.
-    text_editor_code_execution_tool_result) should be skipped and NOT
-    produce code_interpreter_call items.
-    """
+def test_text_editor_view_result_streams_as_a_code_interpreter_call_reading_the_file():
     chunks = [
         {
             "type": "message_start",
@@ -3383,21 +3378,25 @@ def test_non_bash_tool_result_skipped():
             "content_block": {
                 "type": "server_tool_use",
                 "id": "srvtoolu_01AAA",
-                "name": "text_editor",
+                "name": "text_editor_code_execution",
                 "input": {"command": "view", "path": "/tmp/test.py"},
             },
         },
         {"type": "content_block_stop", "index": 0},
-        # text_editor result — should NOT become a code_interpreter_call
         {
             "type": "content_block_start",
             "index": 1,
             "content_block": {
                 "type": "text_editor_code_execution_tool_result",
                 "tool_use_id": "srvtoolu_01AAA",
-                "content": [
-                    {"type": "text", "text": "file contents here"},
-                ],
+                "content": {
+                    "type": "text_editor_code_execution_view_result",
+                    "file_type": "text",
+                    "content": "file contents here",
+                    "numLines": 1,
+                    "startLine": 1,
+                    "totalLines": 1,
+                },
             },
         },
         {"type": "content_block_stop", "index": 1},
@@ -3419,11 +3418,9 @@ def test_non_bash_tool_result_skipped():
         if psf and "code_interpreter_results" in psf:
             code_results = psf["code_interpreter_results"]
 
-    # code_interpreter_results should be emitted but empty (no bash results)
-    assert code_results is not None, "Expected code_interpreter_results key to be emitted"
-    assert len(code_results) == 0, (
-        f"Expected 0 code_interpreter_results for text_editor result, got {len(code_results)}"
-    )
+    assert [(result.id, result.code, result.model_dump()["outputs"]) for result in code_results] == [
+        ("srvtoolu_01AAA", "cat /tmp/test.py", [{"type": "logs", "logs": "file contents here"}])
+    ]
 
 
 class TestAnthropicChatCompletionPreCallLogging:

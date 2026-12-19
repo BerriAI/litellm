@@ -130,10 +130,12 @@ from litellm.types.llms.openai import (
     OpenAIWebSearchOptions,
 )
 from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_RESULT_TYPES,
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
     build_code_interpreter_log_outputs,
     build_web_search_call,
+    claude_code_execution_code,
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -3059,9 +3061,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if field_error is None:
                 raise
             raise field_error from error
-        request_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared transform signature
-            dict[str, object], optional_params
-        )
         # Format rest of message according to anthropic guidelines
         try:
             translation: Final = translated_without_malformed_thinking_blocks(
@@ -3071,7 +3070,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
-                    tools=parts_of(request_params.get("tools")),
                 ),
                 conversation,
                 messages,
@@ -3089,6 +3087,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             drop_thinking_without_replayed_blocks(translation.cleaned_conversation)
         anthropic_messages = list(translation.messages)
 
+        request_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared transform signature
+            dict[str, object], optional_params
+        )
         extra_body: Final = request_extra_body(request_params.get("extra_body"))
         if isinstance(extra_body, AnthropicError):
             raise extra_body
@@ -3630,9 +3631,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if not isinstance(args, Mapping):
                     continue
                 call_id = tc.get("id")
-                command: object = args.get("command", "")
                 if isinstance(call_id, str):
-                    code_by_id[call_id] = command if isinstance(command, str) else ""
+                    code_by_id[call_id] = claude_code_execution_code(args)
             except Exception:
                 pass
         return code_by_id
@@ -3645,7 +3645,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     ) -> list[OutputCodeInterpreterCall]:
         code_interpreter_results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in tool_results:
-            if tr.get("type") != "bash_code_execution_tool_result":
+            if tr.get("type") not in CLAUDE_CODE_EXECUTION_RESULT_TYPES:
                 continue
             call_id = tr.get("tool_use_id", "")
             content = tr.get("content", {})

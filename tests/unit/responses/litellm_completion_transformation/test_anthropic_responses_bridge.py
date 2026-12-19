@@ -1,6 +1,8 @@
 import json
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate, chain
+from pathlib import Path
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +27,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     CLAUDE_CODE_EXECUTION_TOOL_TYPE,
@@ -39,6 +42,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import anth
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import Message, ModelResponse
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
@@ -1446,6 +1450,98 @@ def test_streamed_responses_computer_use_preview_emit_a_computer_call_item(respx
     assert [(item.type, item.call_id) for item in completed.response.output] == [("computer_call", "toolu_click")]
 
 
+_NATIVE_COMPUTER_MODEL: Final = "claude-sonnet-4-6"
+_NATIVE_CTRL_CLICK_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_click",
+    "name": "computer",
+    "input": {"action": "left_click", "coordinate": [640, 400], "text": "ctrl"},
+}
+
+
+def _assert_sends_the_native_computer_tool_the_cost_map_names(route: respx.Route) -> None:
+    tool_type: Final = AnthropicModelInfo.computer_use_tool_type(_NATIVE_COMPUTER_MODEL)
+    assert tool_type is not None
+    sent: Final = route.calls[0].request
+    assert json.loads(sent.content)["tools"] == [
+        {"type": tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}
+    ]
+    assert AnthropicModelInfo().get_computer_tool_beta_header(tool_type) in sent.headers["anthropic-beta"]
+
+
+def test_responses_computer_use_preview_runs_the_native_computer_tool_on_a_claude_model_without_the_toolset(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_message(_NATIVE_CTRL_CLICK_CALL), _anthropic_message({"type": "text", "text": "Done."})]
+    )
+    user_turn: Final = {"role": "user", "content": "Click the search box while holding ctrl."}
+
+    first: Final = litellm.responses(
+        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+        input=[user_turn],
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+    assert [(item.type, item.call_id, item.action.model_dump(exclude_none=True)) for item in first.output] == [
+        ("computer_call", "toolu_click", _CTRL_CLICK_ACTION)
+    ]
+
+    litellm.responses(
+        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+        input=[
+            user_turn,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {
+                "type": "computer_call_output",
+                "call_id": "toolu_click",
+                "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+            },
+        ],
+    )
+
+    replayed: Final = json.loads(route.calls[1].request.content)["messages"]
+    assert replayed[1]["content"] == [_NATIVE_CTRL_CLICK_CALL]
+    tool_result: Final = replayed[2]["content"][0]
+    assert (tool_result["type"], tool_result["tool_use_id"], "toolset_name" in tool_result) == (
+        "tool_result",
+        "toolu_click",
+        False,
+    )
+
+
+def test_streamed_native_computer_tool_use_is_one_computer_call_item(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_tool_use_stream(_NATIVE_CTRL_CLICK_CALL)
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+            input="Click the search box while holding ctrl.",
+            tools=[_COMPUTER_USE_PREVIEW],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+    items: Final = [
+        event.model_dump(exclude_none=True)["item"]
+        for event in events
+        if event.type in (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE)
+    ]
+    assert [(item["type"], item["status"], item["action"]) for item in items] == [
+        ("computer_call", "in_progress", _CTRL_CLICK_ACTION),
+        ("computer_call", "completed", _CTRL_CLICK_ACTION),
+    ]
+    assert ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA not in {event.type for event in events}
+
+
 _LOOKUP_TOOL: Final = {
     "type": "function",
     "name": "lookup",
@@ -1512,11 +1608,10 @@ def test_responses_code_interpreter_runs_on_claude_code_execution(
 @pytest.mark.parametrize(
     "container, named_setting",
     [
-        ("cntr_existing", "`container`"),
         ({"type": "auto", "file_ids": ["file_1"]}, "`container.file_ids`"),
         ({"type": "auto", "memory_limit": "4g"}, "`container.memory_limit`"),
     ],
-    ids=["container_id", "file_ids", "memory_limit"],
+    ids=["file_ids", "memory_limit"],
 )
 def test_responses_code_interpreter_setting_claude_lacks_answers_400_or_drops_only_that_setting(
     respx_mock: respx.MockRouter, container: object, named_setting: str
@@ -1546,6 +1641,58 @@ def test_responses_code_interpreter_setting_claude_lacks_answers_400_or_drops_on
 
 
 _CODE_INTERPRETER: Final = {"type": "code_interpreter", "container": {"type": "auto"}}
+
+
+def test_responses_code_interpreter_with_a_container_id_runs_in_that_claude_container(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input="List the files in your container.",
+        tools=[{"type": "code_interpreter", "container": "container_abc"}],
+        api_key="mock_api_key",
+    )
+
+    assert json.loads(route.calls.last.request.content)["container"] == "container_abc"
+
+
+@pytest.mark.parametrize(
+    "replayed_container_id",
+    ["container_abc", ResponsesAPIRequestUtils.build_container_id("anthropic", None, "container_abc")],
+    ids=["provider_id", "litellm_encoded_id"],
+)
+def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_container(
+    respx_mock: respx.MockRouter, replayed_container_id: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "hello-42"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Write hello-42 to /tmp/state.txt."},
+            {
+                "type": "code_interpreter_call",
+                "id": "srvtoolu_write",
+                "code": "printf hello-42 > /tmp/state.txt",
+                "container_id": replayed_container_id,
+                "outputs": [],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Now print /tmp/state.txt."},
+        ],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["container"] == "container_abc"
+    assert "printf hello-42 > /tmp/state.txt" in json.dumps(sent["messages"])
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
@@ -1691,6 +1838,74 @@ def test_responses_code_interpreter_call_comes_before_the_answer_message(
 
     output: Final = tuple(response)[-1].response.output if stream else response.output
     assert [item.type for item in output] == ["code_interpreter_call", "message"]
+
+
+_EDITED_FILE_TEXT: Final = "total = 55\nprint(total)\n"
+
+
+@pytest.mark.parametrize(
+    "editor_input, editor_result, file_text_after, printed, logs",
+    [
+        (
+            {"command": "view", "view_range": [2, -1]},
+            {"type": "text_editor_code_execution_view_result", "file_type": "text", "content": "print(total)\n"},
+            _EDITED_FILE_TEXT,
+            "print(total)\n",
+            "print(total)\n",
+        ),
+        (
+            {"command": "create", "file_text": "print(56)\nEOF\n"},
+            {"type": "text_editor_code_execution_create_result", "is_file_update": True},
+            "print(56)\nEOF\n",
+            "",
+            None,
+        ),
+        (
+            {"command": "str_replace", "old_str": "55", "new_str": "56"},
+            {"type": "text_editor_code_execution_str_replace_result", "lines": ["-total = 55", "+total = 56"]},
+            "total = 56\nprint(total)\n",
+            "",
+            "-total = 55\n+total = 56",
+        ),
+    ],
+    ids=["view_range", "create", "str_replace"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_claude_file_editor_step_is_a_code_interpreter_call_whose_code_makes_the_same_edit(
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    stream: bool,
+    editor_input: Mapping[str, object],
+    editor_result: Mapping[str, object],
+    file_text_after: str,
+    printed: str,
+    logs: str | None,
+) -> None:
+    edited_file: Final = tmp_path / "fib.py"
+    edited_file.write_text(_EDITED_FILE_TEXT)
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(
+            stream,
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_edit",
+                "name": "text_editor_code_execution",
+                "input": {**editor_input, "path": str(edited_file)},
+            },
+            {"type": "text_editor_code_execution_tool_result", "tool_use_id": "srvtoolu_edit", "content": editor_result},
+            _CODE_EXECUTION_ANSWER,
+        )
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Edit the file.", tools=[_CODE_INTERPRETER], stream=stream, api_key="mock_api_key"
+    )
+
+    call: Final = (tuple(response)[-1].response.output if stream else response.output)[0]
+    assert (call.type, call.id) == ("code_interpreter_call", "srvtoolu_edit")
+    assert [output.logs for output in call.outputs or ()] == ([logs] if logs else [])
+    ran: Final = subprocess.run(["bash", "-c", call.code], capture_output=True, text=True, check=True)
+    assert (ran.stdout, edited_file.read_text()) == (printed, file_text_after)
 
 
 def test_streamed_responses_code_interpreter_emit_the_code_interpreter_call_the_response_completes_with(

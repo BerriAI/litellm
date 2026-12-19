@@ -11552,22 +11552,23 @@ def test_claude_toolset_agent_loop_runs_two_turns_on_chat_completions(
     replayed_messages: Final = json.loads(route.calls.last.request.content)["messages"]
     tool_use: Final = replayed_messages[1]["content"][0]
     tool_result: Final = replayed_messages[2]["content"][0]
+    replayed_toolset_name: Final = toolset_name if carries_provider_fields else None
     assert tool_use == {
         "type": "tool_use",
         "id": "toolu_shot",
         "name": "screenshot",
         "input": {},
-        "toolset_name": toolset_name,
+        **({"toolset_name": replayed_toolset_name} if carries_provider_fields else {}),
     }
-    assert (tool_result["type"], tool_result["tool_use_id"], tool_result["toolset_name"]) == (
+    assert (tool_result["type"], tool_result["tool_use_id"], tool_result.get("toolset_name")) == (
         "tool_result",
         "toolu_shot",
-        toolset_name,
+        replayed_toolset_name,
     )
     assert tool_result["content"][0]["type"] == "image"
 
 
-def test_plain_function_call_beside_a_toolset_is_not_given_a_toolset_name(respx_mock: respx.MockRouter):
+def test_plain_tool_calls_beside_a_toolset_replay_without_a_toolset_name(respx_mock: respx.MockRouter):
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=_toolset_member_reply("computer")
     )
@@ -11598,7 +11599,7 @@ def test_plain_function_call_beside_a_toolset_is_not_given_a_toolset_name(respx_
         for message in sent_messages[1:]
         for block in message["content"]
     }
-    assert toolset_name_by_block_id == {"toolu_lookup": None, "toolu_shot": "computer"}
+    assert toolset_name_by_block_id == {"toolu_lookup": None, "toolu_shot": None}
 
 
 @pytest.mark.parametrize(

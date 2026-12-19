@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::error::{DateCause, Error, Repr};
 use crate::vocabulary::{
-    AudioFormat, EffortLevel, Endpoint, InputModality, Mode, OutputModality, VertexAiAudioApi,
+    AudioFormat, ComputerUseToolType, EffortLevel, Endpoint, InputModality, Mode, OutputModality,
+    VertexAiAudioApi,
 };
 use crate::wire::blocks::SearchContextCostPerQuery;
 use crate::wire::lax::{Count, NumericCount};
@@ -306,6 +307,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
+        computer_use_tool_type: ComputerUseToolType,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -642,6 +644,8 @@ mod tests {
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
+    #[case::anthropic_chat_model_config_unknown_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_toolset_20260801"}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]

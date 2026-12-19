@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, takewhile
+from itertools import chain, filterfalse, product, takewhile
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -29,6 +29,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     DROP_UNSUPPORTED_PARAMS_HINT,
 )
+from litellm.cost.row_configs import with_row_configs
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -1223,6 +1224,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def computer_use_tool_type(model: str) -> str | None:
+        from litellm.utils import get_bundled_model_cost_map
+
+        cost_maps: Final = (as_str_mapping(litellm.model_cost) or {}, get_bundled_model_cost_map())
+        rows: Final = (
+            as_str_mapping(cost_map.get(candidate))
+            for cost_map, candidate in product(cost_maps, AnthropicModelInfo._model_map_lookup_candidates(model))
+        )
+        tool_types: Final = (with_row_configs(row).get("computer_use_tool_type") for row in rows if row is not None)
+        return next((tool_type for tool_type in tool_types if isinstance(tool_type, str)), None)
 
     @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:

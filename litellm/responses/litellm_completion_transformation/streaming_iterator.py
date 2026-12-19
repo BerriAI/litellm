@@ -39,7 +39,7 @@ from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_tex
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
-    claude_code_execution_command,
+    claude_code_execution_step_code,
     is_claude_code_execution_use,
     is_computer_member_call,
     openai_computer_call,
@@ -452,7 +452,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _queue_streamed_code_interpreter_call(self, call_id: str, output_index: int, arguments: str) -> None:
         self._queue_code_interpreter_call_added(call_id, output_index)
-        code: Final = claude_code_execution_command(arguments)
+        code: Final = claude_code_execution_step_code(arguments)
         if code is not None:
             self._queue_code_interpreter_call_code(call_id, output_index, code)
 

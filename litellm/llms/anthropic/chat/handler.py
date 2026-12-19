@@ -61,10 +61,12 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_RESULT_TYPES,
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
     build_code_interpreter_log_outputs,
     build_web_search_call,
+    claude_code_execution_code,
 )
 from litellm.types.utils import (
     Delta,
@@ -1084,13 +1086,12 @@ class ModelResponseIterator:
         """
         results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in self.tool_results:
-            if tr.get("type") != "bash_code_execution_tool_result":
+            if tr.get("type") not in CLAUDE_CODE_EXECUTION_RESULT_TYPES:
                 continue
             call_id = tr.get("tool_use_id", "")
             content = tr.get("content", {})
             log_outputs = build_code_interpreter_log_outputs(content)
-            tool_input = self._server_tool_inputs.get(call_id, {})
-            code = tool_input.get("command", "") if is_str_keyed_dict(tool_input) else ""
+            code = claude_code_execution_code(self._server_tool_inputs.get(call_id, {}))
             results.append(
                 OutputCodeInterpreterCall.model_validate(
                     {

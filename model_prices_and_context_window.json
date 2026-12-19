@@ -1271,6 +1271,7 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1290,6 +1291,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -1317,6 +1319,7 @@
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1332,6 +1335,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -1521,6 +1525,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1535,6 +1540,7 @@
         },
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -1563,6 +1569,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1573,6 +1580,7 @@
         "prompt_cache_min_tokens": 1024,
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -1599,6 +1607,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1622,6 +1631,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -1657,6 +1667,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1678,6 +1689,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -1714,6 +1726,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1735,6 +1748,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -1771,6 +1785,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1792,6 +1807,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -1828,6 +1844,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1849,6 +1866,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -1885,6 +1903,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1906,6 +1925,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -1942,6 +1962,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -1966,6 +1987,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -2034,6 +2056,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -2058,6 +2081,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -2095,6 +2119,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -2119,6 +2144,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -2156,6 +2182,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -2180,6 +2207,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -2217,6 +2245,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -2241,6 +2270,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -3881,6 +3911,7 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -3904,6 +3935,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -4323,6 +4355,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4343,6 +4376,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4378,6 +4412,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4398,6 +4433,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4433,6 +4469,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4453,6 +4490,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4488,6 +4526,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4508,6 +4547,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4543,6 +4583,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4563,6 +4604,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4598,6 +4640,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4618,6 +4661,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -4656,6 +4700,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4673,6 +4718,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -4712,6 +4758,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4734,6 +4781,7 @@
             "cache_creation_input_token_cost_above_1hr": 6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -4965,6 +5013,7 @@
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -4983,6 +5032,7 @@
         },
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -5019,6 +5069,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -5036,6 +5087,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -5129,6 +5181,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -5151,6 +5204,7 @@
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.32e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 8.25e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -18286,6 +18340,7 @@
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -18306,6 +18361,7 @@
         "output_cost_per_token_batches": 9e-06,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 7.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -18483,6 +18539,7 @@
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -18503,6 +18560,7 @@
         "output_cost_per_token_batches": 9e-06,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 7.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19155,6 +19213,7 @@
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -19164,6 +19223,7 @@
         "prompt_cache_min_tokens": 4096,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19187,6 +19247,7 @@
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -19197,6 +19258,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19226,6 +19288,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19238,6 +19301,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19267,6 +19331,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19280,6 +19345,7 @@
         "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19431,6 +19497,7 @@
         "supports_legacy_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19449,6 +19516,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -19481,6 +19549,7 @@
         "output_cost_per_token": 1.5e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19499,6 +19568,7 @@
             "cache_creation_input_token_cost_above_1hr": 6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -19537,6 +19607,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19552,6 +19623,7 @@
         "successor_model": "claude-opus-5-5",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -19584,6 +19656,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19599,6 +19672,7 @@
         "successor_model": "claude-opus-5-5",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -19634,6 +19708,7 @@
         "supports_legacy_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19653,6 +19728,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -19689,6 +19765,7 @@
         "supports_legacy_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19707,6 +19784,7 @@
         "prompt_cache_min_tokens": 4096,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -19744,6 +19822,7 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19764,6 +19843,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -19797,6 +19877,7 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -19816,6 +19897,7 @@
         "prompt_cache_min_tokens": 2048,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -31311,6 +31393,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -31330,6 +31413,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -31470,6 +31554,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -31487,6 +31572,7 @@
         },
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -31515,6 +31601,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -31525,6 +31612,7 @@
         "prompt_cache_min_tokens": 1024,
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -31556,6 +31644,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -31573,6 +31662,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -31612,6 +31702,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -31634,6 +31725,7 @@
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.32e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 8.25e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -42943,6 +43035,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -42965,6 +43058,7 @@
             "cache_creation_input_token_cost_above_1hr": 6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -43001,6 +43095,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -43018,6 +43113,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -43045,6 +43141,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -43064,6 +43161,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -49949,6 +50047,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -49971,6 +50070,7 @@
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.32e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 8.25e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -49998,6 +50098,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -50017,6 +50118,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -61605,6 +61707,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -61624,6 +61727,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -61767,6 +61871,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -61782,6 +61887,7 @@
         },
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -61820,6 +61926,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -61842,6 +61949,7 @@
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.32e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 8.25e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -61876,6 +61984,7 @@
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -61898,6 +62007,7 @@
             "cache_creation_input_token_cost_above_1hr": 7.2e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.44e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 9e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -62392,6 +62502,7 @@
         "output_cost_per_token": 5.5e-06,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62412,6 +62523,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -62441,6 +62553,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62451,6 +62564,7 @@
         "prompt_cache_min_tokens": 1024,
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -62477,6 +62591,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62500,6 +62615,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -62533,6 +62649,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62556,6 +62673,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -62589,6 +62707,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62612,6 +62731,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -62650,6 +62770,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -62667,6 +62788,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -64574,6 +64696,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64586,6 +64709,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -64620,6 +64744,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64633,6 +64758,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -64668,6 +64794,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64681,6 +64808,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -64717,6 +64845,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64730,6 +64859,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -64765,6 +64895,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64779,6 +64910,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -64812,6 +64944,7 @@
         },
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -64826,6 +64959,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -65589,6 +65723,7 @@
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -65603,6 +65738,7 @@
             "cache_creation_input_token_cost_above_1hr": 6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -65677,6 +65813,7 @@
         "output_cost_per_token_batches": 7.5e-06,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -65695,6 +65832,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -65734,6 +65872,7 @@
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -65749,6 +65888,7 @@
             "cache_creation_input_token_cost_above_1hr": 6e-06,
             "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
             "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -73868,6 +74008,7 @@
         "output_cost_per_token_batches": 7.5e-06,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -73886,6 +74027,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -76630,6 +76772,7 @@
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -76647,6 +76790,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.4e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -76674,6 +76818,7 @@
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -76691,6 +76836,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.4e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -93210,6 +93356,7 @@
         "mode": "chat",
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -93239,6 +93386,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -93448,6 +93596,7 @@
         "mode": "chat",
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -93473,6 +93622,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6.6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -99987,6 +100137,7 @@
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -99998,6 +100149,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -100104,6 +100256,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100120,6 +100273,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": null,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -100155,6 +100309,7 @@
         "supports_legacy_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100174,6 +100329,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -100210,6 +100366,7 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100231,6 +100388,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -100441,6 +100599,7 @@
         },
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100454,6 +100613,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null
@@ -100487,6 +100647,7 @@
         "supports_legacy_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -100506,6 +100667,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 6e-06,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_legacy_thinking": true,
             "supports_output_config": true,
@@ -123700,6 +123862,7 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20251124",
         "supports_function_calling": true,
         "supports_max_reasoning_effort": true,
         "supports_native_structured_output": false,
@@ -123718,6 +123881,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+            "computer_use_tool_type": "computer_20251124",
             "supports_adaptive_thinking": true,
             "supports_output_config": true,
             "supports_per_turn_effort": null,
@@ -123913,6 +124077,7 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
+        "computer_use_tool_type": "computer_20250124",
         "supports_function_calling": true,
         "supports_native_structured_output": true,
         "supports_parallel_tool_use_config": true,
@@ -123927,6 +124092,7 @@
         "supports_tool_schema_defs": true,
         "anthropic_chat_model_config": {
             "cache_creation_input_token_cost_above_1hr": 2.2e-06,
+            "computer_use_tool_type": "computer_20250124",
             "supports_adaptive_thinking": null,
             "supports_per_turn_effort": null,
             "thinking_on_by_default": null

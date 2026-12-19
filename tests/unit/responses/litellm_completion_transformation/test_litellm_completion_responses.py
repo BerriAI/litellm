@@ -6114,6 +6114,7 @@ def test_anthropic_code_execution_is_never_a_client_function_call_on_responses()
         if item.type != "message"
     ] == [
         ("code_interpreter_call", "srvtoolu_01Bash", "completed"),
+        ("code_interpreter_call", "srvtoolu_02Edit", "incomplete"),
         ("code_interpreter_call", "srvtoolu_03Bash", "incomplete"),
         ("function_call", "toolu_01Weather", "completed"),
     ]
@@ -8900,6 +8901,8 @@ def test_hosted_tool_reaches_a_route_that_builds_no_anthropic_request_as_sent(ho
     )
 
     assert result["tools"] == [hosted_tool]
+
+
 def test_a_hosted_mcp_tool_sent_to_responses_on_bedrock_converse_answers_400(monkeypatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     with pytest.raises(litellm.UnsupportedParamsError) as raised:

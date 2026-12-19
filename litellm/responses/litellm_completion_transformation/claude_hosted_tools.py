@@ -21,7 +21,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -30,10 +30,11 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
 )
+from litellm.types.responses.main import claude_code_execution_code
 
 CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
 CLAUDE_CODE_EXECUTION_TOOL_TYPE: Final = "code_execution_20260521"
-CLAUDE_BASH_CODE_EXECUTION_TOOL_NAME: Final = "bash_code_execution"
+CLAUDE_CODE_EXECUTION_TOOL_NAMES: Final = frozenset({"bash_code_execution", "text_editor_code_execution"})
 COMPUTER_TOOLSET_NAME: Final = "computer"
 COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION: Final = (
     "zoom",
@@ -100,28 +101,32 @@ class _ClaudeMemberInput(LiteLLMBaseModel):
     text: str | None = None
     scroll_direction: Literal["up", "down", "left", "right"] | None = None
     scroll_amount: int | None = None
-
-
-class _ClaudeCodeExecutionInput(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    command: str
+    action: str | None = None
 
 
 def claude_tools_for_openai_hosted_tools(
-    tools: Sequence[Mapping[str, object]], drop_params: bool
+    tools: Sequence[Mapping[str, object]], drop_params: bool, computer_use_tool_type: str | None
 ) -> tuple[Mapping[str, object], ...]:
-    return tuple(_claude_tool_for(tool, drop_params) for tool in tools)
+    return tuple(_claude_tool_for(tool, drop_params, computer_use_tool_type) for tool in tools)
 
 
-def _claude_tool_for(tool: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
-    match tool.get("type"):
-        case "computer_use_preview":
+def _claude_tool_for(
+    tool: Mapping[str, object], drop_params: bool, computer_use_tool_type: str | None
+) -> Mapping[str, object]:
+    match tool.get("type"), computer_use_tool_type:
+        case "computer_use_preview", None:
             return {
                 "type": CLAUDE_COMPUTER_TOOLSET_TYPE,
                 "configs": {member: {"enabled": False} for member in COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION},
             }
-        case "code_interpreter":
+        case "computer_use_preview", str() as tool_type:
+            return {
+                "type": tool_type,
+                "name": COMPUTER_TOOLSET_NAME,
+                "display_width_px": tool.get("display_width"),
+                "display_height_px": tool.get("display_height"),
+            }
+        case "code_interpreter", _:
             return _claude_code_execution_tool(_container_settings_claude_lacks(tool.get("container")), drop_params)
         case _:
             return tool
@@ -147,7 +152,7 @@ def _claude_code_execution_tool(settings_claude_lacks: tuple[str, ...], drop_par
 
 
 def _container_settings_claude_lacks(container: object) -> tuple[str, ...]:
-    if container is None:
+    if container is None or isinstance(container, str):
         return ()
     settings: Final = as_str_mapping(container)
     if settings is None or settings.get("type") != "auto":
@@ -172,22 +177,23 @@ def requests_openai_computer_use(tools: object) -> bool:
 
 
 def is_computer_member_call(tool_call: object) -> bool:
-    match message_field(tool_call, "provider_specific_fields"):
-        case {"toolset_name": "computer"}:
+    match (
+        message_field(tool_call, "provider_specific_fields"),
+        message_field(message_field(tool_call, "function"), "name"),
+    ):
+        case ({"toolset_name": "computer"}, _) | (_, "computer"):
             return True
         case _:
             return False
 
 
 def is_claude_code_execution_use(call_id: str, tool_name: str) -> bool:
-    return call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) and tool_name == CLAUDE_BASH_CODE_EXECUTION_TOOL_NAME
+    return call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) and tool_name in CLAUDE_CODE_EXECUTION_TOOL_NAMES
 
 
-def claude_code_execution_command(arguments: str) -> str | None:
-    try:
-        return _ClaudeCodeExecutionInput.model_validate_json(arguments).command
-    except ValidationError:
-        return None
+def claude_code_execution_step_code(arguments: str) -> str | None:
+    tool_input: Final = loads_json_object(arguments)
+    return None if tool_input is None else claude_code_execution_code(tool_input)
 
 
 def openai_computer_call(
@@ -197,7 +203,9 @@ def openai_computer_call(
         member_input: Final = _ClaudeMemberInput.model_validate_json(arguments or "{}")
     except ValidationError:
         return None
-    action: Final = openai_computer_action(member, member_input)
+    action: Final = openai_computer_action(
+        member_input.action or "" if member == COMPUTER_TOOLSET_NAME else member, member_input
+    )
     if action is None:
         return None
     return ResponseComputerToolCall(
@@ -290,6 +298,58 @@ def claude_computer_member_call_message(computer_call: Mapping[str, object]) -> 
             )
         ],
     )
+
+
+def with_native_computer_calls(completion_request: Mapping[str, object]) -> Mapping[str, object]:
+    if not any(_is_native_computer_tool(tool) for tool in parts_of(completion_request.get("tools"))):
+        return completion_request
+    return {
+        **completion_request,
+        "messages": [_with_native_computer_call(message) for message in parts_of(completion_request.get("messages"))],
+    }
+
+
+def _is_native_computer_tool(tool: object) -> bool:
+    tool_type: Final = message_field(tool, "type")
+    return (
+        isinstance(tool_type, str)
+        and tool_type != CLAUDE_COMPUTER_TOOLSET_TYPE
+        and tool_type.startswith("computer_")
+        and message_field(tool, "name") == COMPUTER_TOOLSET_NAME
+    )
+
+
+def _with_native_computer_call(message: object) -> object:
+    fields: Final = as_str_mapping(message)
+    tool_calls: Final = parts_of(message_field(message, "tool_calls"))
+    if fields is None or not any(map(_is_toolset_computer_call, tool_calls)):
+        return message
+    return {**fields, "tool_calls": [_native_computer_call(tool_call) for tool_call in tool_calls]}
+
+
+def _is_toolset_computer_call(tool_call: object) -> bool:
+    match tool_call:
+        case {"provider_specific_fields": {"toolset_name": "computer"}}:
+            return True
+        case _:
+            return False
+
+
+def _native_computer_call(tool_call: object) -> object:
+    match as_str_mapping(tool_call):
+        case {
+            "provider_specific_fields": {"toolset_name": "computer"},
+            "function": {"name": str() as member, "arguments": str() as arguments},
+        } as fields:
+            return {
+                **{key: value for key, value in fields.items() if key != "provider_specific_fields"},
+                "function": {
+                    "name": COMPUTER_TOOLSET_NAME,
+                    "arguments": json.dumps({"action": member, **(loads_json_object(arguments) or {})}),
+                },
+            }
+        case _:
+            return tool_call
 
 
 def first_unrunnable_computer_call(input: str | Sequence[object]) -> UnsupportedParamsError | None:

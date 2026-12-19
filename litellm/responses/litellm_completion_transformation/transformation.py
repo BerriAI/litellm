@@ -103,6 +103,7 @@ from litellm.litellm_core_utils.tool_fields import (
     qualified_member_name,
 )
 from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
     supports_anthropic_cache_control,
@@ -193,7 +194,7 @@ from litellm.types.utils import (
 )
 
 from .claude_hosted_tools import (
-    claude_code_execution_command,
+    claude_code_execution_step_code,
     claude_computer_member_call_message,
     claude_tools_for_openai_hosted_tools,
     first_unrunnable_computer_call,
@@ -1549,11 +1550,39 @@ def _code_execution_call_awaiting_result(tool_call: object) -> OutputCodeInterpr
     return OutputCodeInterpreterCall(
         type="code_interpreter_call",
         id=tool_call.id,
-        code=claude_code_execution_command(tool_call.function.arguments) or "",
+        code=claude_code_execution_step_code(tool_call.function.arguments) or "",
         container_id=None,
         status="incomplete",
         outputs=None,
     )
+
+
+def _claude_container_to_reuse(
+    tools: object, input_items: object, model: str, custom_llm_provider: str | None
+) -> str | None:
+    containers_named: Final = tuple(
+        message_field(tool, "container")
+        for tool in parts_of(tools)
+        if message_field(tool, "type") == "code_interpreter"
+    )
+    if not containers_named:
+        return None
+    replayed_container_ids: Final = tuple(
+        message_field(item, "container_id")
+        for item in parts_of(input_items)
+        if message_field(item, "type") == "code_interpreter_call"
+    )
+    container_id: Final = next(
+        (
+            container
+            for container in (*containers_named, *reversed(replayed_container_ids))
+            if isinstance(container, str) and container
+        ),
+        None,
+    )
+    if container_id is None or not provider_builds_anthropic_request(model, custom_llm_provider):
+        return None
+    return ResponsesAPIRequestUtils.decode_container_id_to_original(container_id)
 
 
 def _code_execution_calls_awaiting_result(
@@ -1776,7 +1805,11 @@ class LiteLLMCompletionResponsesConfig:
             return tools
         if not provider_builds_anthropic_request(model, custom_llm_provider):
             return tools
-        return claude_tools_for_openai_hosted_tools(tools or (), drops_unsupported_params(drop_params))
+        return claude_tools_for_openai_hosted_tools(
+            tools or (),
+            drops_unsupported_params(drop_params),
+            AnthropicModelInfo.computer_use_tool_type(model) if requests_openai_computer_use(tools) else None,
+        )
 
     @staticmethod
     def _deferral_the_route_honors(
@@ -2035,6 +2068,9 @@ class LiteLLMCompletionResponsesConfig:
             "reasoning_effort": reasoning.effort,
             "reasoning_summary": reasoning.summary,
             "context_management": context_management,
+            "container": _claude_container_to_reuse(
+                responses_api_request.get("tools"), request_input, model, custom_llm_provider
+            ),
             # litellm specific params
             "custom_llm_provider": custom_llm_provider,
             "extra_headers": extra_headers,
@@ -3091,6 +3127,12 @@ class LiteLLMCompletionResponsesConfig:
         """
         if input_item.get("type") == "web_search_call":
             return list(_web_search_call_messages(input_item, late_hosted_tool_results))
+        if input_item.get("type") == "code_interpreter_call":
+            return [
+                GenericChatCompletionMessage(
+                    role="assistant", content="Hosted code interpreter: " + json.dumps(dict(input_item), default=str)
+                )
+            ]
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
