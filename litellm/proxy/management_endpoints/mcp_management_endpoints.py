@@ -214,6 +214,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.audit import audit_mcp_server_change, audit_mcp_toolset_change
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -242,6 +243,7 @@ if MCP_AVAILABLE:
         merge_user_env_vars,
         oauth_credentials_for_upstream_edit,
         purge_user_oauth_credentials_for_server,
+        readable_mcp_server,
         reject_mcp_server,
         set_mcp_server_pinned_tools,
         stale_mcp_auth_fields,
@@ -1682,6 +1684,7 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpServerWriteFailure):
             raise_mcp_write_failure(new_mcp_server)
+        await audit_mcp_server_change("created", new_mcp_server.server_id, user_api_key_dict, after=new_mcp_server)
         # Do NOT add to runtime registry — pending servers are not active
         return _redact_mcp_credentials(new_mcp_server)
 
@@ -1812,7 +1815,7 @@ if MCP_AVAILABLE:
                     "error": f"MCP server '{server_id}' exposes no tools that pass the guardrails; nothing to pin."
                 },
             )
-        await _store_pinned_tools(server_id, snapshot, user_api_key_dict)
+        await _store_pinned_tools(stored, snapshot, user_api_key_dict)
         return snapshot
 
     @router.delete(
@@ -1837,24 +1840,27 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},
             )
-        await _store_pinned_tools(server_id, None, user_api_key_dict)
+        await _store_pinned_tools(stored, None, user_api_key_dict)
         return {"server_id": server_id, "status": "unpinned"}
 
     async def _store_pinned_tools(
-        server_id: str, pinned_tools: Mapping[str, PinnedMCPTool] | None, user_api_key_dict: UserAPIKeyAuth
+        stored: LiteLLM_MCPServerTable,
+        pinned_tools: Mapping[str, PinnedMCPTool] | None,
+        user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         record: Final = await set_mcp_server_pinned_tools(
             prisma_client,
-            server_id,
+            stored.server_id,
             pinned_tools,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
         )
         if record is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error": f"MCP server '{server_id}' not found in the database."},
+                detail={"error": f"MCP server '{stored.server_id}' not found in the database."},
             )
+        await audit_mcp_server_change("updated", record.server_id, user_api_key_dict, before=stored, after=record)
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 
@@ -1897,6 +1903,7 @@ if MCP_AVAILABLE:
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
         )
+        await audit_mcp_server_change("updated", server_id, user_api_key_dict, before=existing, after=approved)
         await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(approved.submitted_by)
         await global_mcp_server_manager.reload_servers_from_database()
 
@@ -1944,6 +1951,7 @@ if MCP_AVAILABLE:
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
         )
+        await audit_mcp_server_change("updated", server_id, user_api_key_dict, before=existing, after=rejected)
         # Only evict from the runtime registry if the server was previously active
         if was_active:
             await global_mcp_server_manager.reload_servers_from_database()
@@ -2095,8 +2103,6 @@ if MCP_AVAILABLE:
                     detail={"error": f"MCP Server with id {payload.server_id} already exists. Cannot create another."},
                 )
 
-        # TODO: audit log for create
-
         # Admin-created servers are always active — clear any submission lifecycle
         # fields the caller may have provided to prevent fake entries appearing in
         # the submissions queue.
@@ -2123,6 +2129,13 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpServerWriteFailure):
             raise_mcp_write_failure(new_mcp_server)
+        await audit_mcp_server_change(
+            "created",
+            new_mcp_server.server_id,
+            user_api_key_dict,
+            after=new_mcp_server,
+            changed_by=litellm_changed_by,
+        )
 
         warn_if_id_jag_server_outruns_sso(new_mcp_server.server_id, new_mcp_server.auth_type)
 
@@ -2218,6 +2231,7 @@ if MCP_AVAILABLE:
                 return MCPConnectorImportFailure(name=conversion.name, error=created.detail)
             if isinstance(created, McpIdentifierConflict):
                 return MCPConnectorImportSkipped(name=conversion.name, reason=mcp_identifier_conflict_message(created))
+            await audit_mcp_server_change("created", created.server_id, user_api_key_dict, after=created)
             try:
                 await global_mcp_server_manager.add_server(created)
             except Exception as e:  # noqa: BLE001  # the row is committed; the reload after the loop retries registration
@@ -2711,14 +2725,17 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP Server not found, passed server_id={server_id}"},
             )
+        await audit_mcp_server_change(
+            "deleted",
+            server_id,
+            user_api_key_dict,
+            before=readable_mcp_server(mcp_server_record_deleted),  # pyright: ignore[reportArgumentType]  # a Prisma row behind the pin
+            changed_by=litellm_changed_by,
+        )
         global_mcp_server_manager.remove_server(mcp_server_record_deleted)
 
         # Ensure registry is up to date by reloading from database
         await global_mcp_server_manager.reload_servers_from_database()
-
-        # TODO: Enterprise: Finish audit log trail
-        if is_audit_logging_enabled():
-            pass
 
         # TODO: Delete from virtual keys
 
@@ -3436,6 +3453,14 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP Server not found, passed server_id={payload.server_id}"},
             )
+        await audit_mcp_server_change(
+            "updated",
+            payload.server_id,
+            user_api_key_dict,
+            before=old_server_record,
+            after=mcp_server_record_updated,
+            changed_by=litellm_changed_by,
+        )
         warn_if_id_jag_server_outruns_sso(mcp_server_record_updated.server_id, mcp_server_record_updated.auth_type)
         await global_mcp_server_manager.update_server(mcp_server_record_updated)
 
@@ -3659,9 +3684,20 @@ if MCP_AVAILABLE:
         update_mcp_toolset,
     )
     from litellm.types.mcp_server.mcp_toolset import (
+        MCPToolset,
         NewMCPToolsetRequest,
         UpdateMCPToolsetRequest,
     )
+
+    async def _toolset_before_change(prisma_client: "PrismaClient", toolset_id: str) -> MCPToolset | None:
+        """Only the audit row needs it, so an unreadable toolset can still be replaced."""
+        if not is_audit_logging_enabled():
+            return None
+        try:
+            return await get_mcp_toolset(prisma_client, toolset_id)
+        except Exception as e:  # noqa: BLE001  # a failed read must not stop the write
+            verbose_proxy_logger.warning("Could not read toolset %s before its update: %s", toolset_id, e)
+            return None
 
     @router.post(
         "/toolset",
@@ -3696,6 +3732,7 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"error": f"A toolset named '{payload.toolset_name}' already exists."},
             )
+        await audit_mcp_toolset_change("created", user_api_key_dict, after=result, changed_by=litellm_changed_by)
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
@@ -3774,6 +3811,7 @@ if MCP_AVAILABLE:
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
+        replaced: Final = await _toolset_before_change(prisma_client, payload.toolset_id)
         try:
             result: Final = await update_mcp_toolset(prisma_client, payload, touched_by)
         except UniqueViolationError:
@@ -3792,6 +3830,9 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Toolset '{payload.toolset_id}' not found."},
             )
+        await audit_mcp_toolset_change(
+            "updated", user_api_key_dict, before=replaced, after=result, changed_by=litellm_changed_by
+        )
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
@@ -3822,6 +3863,7 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Toolset '{toolset_id}' not found."},
             )
+        await audit_mcp_toolset_change("deleted", user_api_key_dict, before=deleted, changed_by=litellm_changed_by)
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )

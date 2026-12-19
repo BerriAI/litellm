@@ -7,7 +7,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -937,6 +937,15 @@ def _readable_mcp_servers(
             continue
         decrypt_global_env_var_values(table.env_vars)
         yield table
+
+
+def readable_mcp_server(row: "prisma_db_models.LiteLLM_MCPServerTable") -> LiteLLM_MCPServerTable | None:
+    """A database row as the typed server, or None when what is stored can no longer be read."""
+    try:
+        return next(iter(_readable_mcp_servers((row,))), None)
+    except ValidationError:
+        verbose_proxy_logger.warning("MCP server %s holds a value that cannot be read", row.server_id)
+        return None
 
 
 async def get_all_mcp_servers(
