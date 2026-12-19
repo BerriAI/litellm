@@ -830,6 +830,31 @@ class TestLangfuseUsageDetails(unittest.TestCase):
         assert generation_metadata["litellm_response_cost"] == 0.25
         assert generation_metadata["api_base"] == "https://real-api-base"
 
+    def test_caller_sent_is_silent_experiment_cannot_hide_the_mirrored_call_flag(self):
+        payload = self._build_standard_logging_payload(trace_id="canary-trace-id")
+        payload["metadata"]["is_silent_experiment"] = True
+        payload["metadata"]["requester_metadata"] = {"is_silent_experiment": False}
+        kwargs = self._build_langfuse_kwargs(payload)
+        metadata = self._canary_request_metadata()
+        self.use_real_langfuse_client()
+
+        self.logger._log_langfuse_v2(
+            user_id="user-1",
+            metadata=metadata,
+            litellm_params={"metadata": metadata},
+            output=None,
+            start_time=datetime.datetime(2024, 1, 1, 12, 0, 0),
+            end_time=datetime.datetime(2024, 1, 1, 12, 0, 1),
+            kwargs=kwargs,
+            optional_params={},
+            input=None,
+            response_obj=None,
+            level="INFO",
+            litellm_call_id="canary-call-id",
+        )
+
+        assert self.exported_generation_metadata()["is_silent_experiment"] is True
+
     def test_generation_metadata_carries_the_call_id_and_response_id(self):
         """
         v2's generation id was ``time-<hh-mm-ss-us>_<response id>``, so a generation could
@@ -1942,6 +1967,56 @@ def test_session_header_classifier_survives_non_string_header_keys():
     headers: Final = {7: "numeric key", "x-litellm-session-id": session}
     assert _is_session_header_trace(session, session, {"headers": headers}) is True
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
+
+
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeating_an_object_tag():
+    logger, exporter = _steering_logger()
+    now: Final = datetime.datetime.now()
+
+    logger.log_event_on_langfuse(
+        kwargs={
+            "call_type": "completion",
+            "litellm_params": {
+                "metadata": {"tags": ["team:a"]},
+                "proxy_server_request": {"headers": {"langfuse_tags": '["org:x", "agent:y", {"env": "prod"}]'}},
+            },
+            "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
+            "messages": [{"role": "user", "content": "the-input"}],
+            "optional_params": {},
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "the-output"}}]),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert list(_trace_params(_exported_span(logger, exporter))["tags"]) == [
+        "org:x",
+        "agent:y",
+        '{"env": "prod"}',
+        "team:a",
+        "User-Agent: curl",
+    ]
+
+
+def test_request_tags_reach_the_trace_as_sent_when_no_tags_header_is_present():
+    assert LangFuseLogger._get_langfuse_tags({"request_tags": ["x", "x", {"env": "prod"}]}) == [
+        "x",
+        "x",
+        {"env": "prod"},
+    ]
+
+
+def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
+    request_metadata: Final = {"tags": ["team:a"]}
+    litellm_params: Final = {
+        "metadata": request_metadata,
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y", "langfuse_session_id": "s-1"}},
+    }
+
+    logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
+
+    assert logged["tags"] == "org:x,agent:y"
+    assert litellm_params["metadata"] == {"tags": ["team:a"], "session_id": "s-1"}
 
 
 def test_mask_input_header_false_keeps_the_prompt():

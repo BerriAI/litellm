@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Daily Claude Code compatibility-matrix populator.
 #
-# Runs daily as the Render cron job `litellm-compat-matrix`, built from
-# the Dockerfile in this directory (see README.md). The flow is:
+# README.md says how it is scheduled. The flow is:
 #
 #   1. Resolve the latest LiteLLM final release tag from the GitHub
 #      Releases API.
 #   2. Update a long-lived worktree at $WORKTREE to that tag and `uv sync` it.
 #   3. Resolve the Claude Code CLI version under test (the newest npm
-#      release at least 3 days old, via pr_gate_version_resolver.py, or
+#      release at least 3 days old, via cli_harness/npm_version_resolver.py, or
 #      $CLAUDE_CODE_VERSION when set) and download that release's
 #      linux-x64 binary into the run's scratch dir, checksum-verified
 #      against the vendor's release manifest (install_claude_code.sh).
@@ -122,8 +121,8 @@ for cmd in git uv gh jq curl; do
 done
 
 # Publishing pushes the branch straight to BerriAI/litellm-docs and opens
-# the PR as mateo-berri, who has write access on the docs repo. On
-# Render the PAT arrives as a secret file under ${CREDENTIALS_DIRECTORY},
+# the PR as mateo-berri, who has write access on the docs repo. A
+# service can hand the PAT over as a secret file under ${CREDENTIALS_DIRECTORY},
 # NOT via an env var: several suite cells let the model-driven claude CLI
 # read arbitrary files as this user, and /proc/<pid>/environ of the
 # script, pytest, and the proxy would hand an env-borne token to any
@@ -329,7 +328,7 @@ PROXY_CONFIG="${WORKTREE}/tests/e2e/claude_code/test_config.yaml"
 if [[ -z "${CLAUDE_CODE_VERSION}" ]]; then
   CLAUDE_CODE_VERSION="$(
     cd "${WORKTREE}" \
-      && "${WORKTREE_UV}" run --no-sync python "${POPULATOR_DIR}/../pr_gate_version_resolver.py"
+      && "${WORKTREE_UV}" run --no-sync python "${POPULATOR_DIR}/../../cli_harness/npm_version_resolver.py" @anthropic-ai/claude-code
   )" || die "could not resolve the Claude Code version to test"
   log "resolved claude code: ${CLAUDE_CODE_VERSION}"
 else

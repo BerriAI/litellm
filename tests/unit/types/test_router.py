@@ -17,6 +17,7 @@ from litellm.types.router import (
     reject_server_owned_wif_params,
     server_owned_wif_fields_named,
     server_owned_wif_fields_present,
+    server_owned_wif_fields_written,
 )
 from litellm.types.utils import (
     CustomPricingLiteLLMParams,
@@ -25,6 +26,7 @@ from litellm.types.utils import (
     github_copilot_oauth_litellm_params,
     oauth_token_exchange_litellm_params,
     openai_wif_litellm_params,
+    provider_oauth_litellm_params,
     server_owned_wif_litellm_params,
 )
 
@@ -133,7 +135,9 @@ def test_invalid_pricing_is_rejected():
     ],
 )
 def test_drop_params_coerces_flags_and_keeps_unresolved_strings(value, expected):
-    assert GenericLiteLLMParams(drop_params=value).drop_params == expected
+    canonical = GenericLiteLLMParams(drop_params=value)
+    assert canonical.drop_params == expected
+    assert GenericLiteLLMParams(best_effort=value).model_dump() == canonical.model_dump()
 
 
 @pytest.mark.parametrize("value", [2, 2.5, [], {}])
@@ -258,6 +262,14 @@ def test_model_info_rejects_offset_aware_access_window_times():
         )
 
 
+@pytest.mark.parametrize("params_class", [GenericLiteLLMParams, LiteLLM_Params])
+def test_a_numeric_workspace_id_is_kept_as_a_string(params_class: type[GenericLiteLLMParams]):
+    params: Final = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
+
+    assert params.workspace_id == "123"
+    assert params.model_dump(exclude_none=True)["workspace_id"] == "123"
+
+
 def test_credential_litellm_params_declares_every_anthropic_wif_field():
     """Without these, get_deployment_credentials_with_provider round-trips litellm_params
     through a strict Pydantic dump and silently drops every WIF field before files/batches/
@@ -312,6 +324,23 @@ def test_server_owned_wif_fields_named_is_derived_from_the_shared_list():
     )
 
 
+@pytest.mark.parametrize(
+    "api_key", ["oidc/file//var/run/secrets/kubernetes.io/serviceaccount/token", "oidc/env/SA_TOKEN", "oidc/google/aud"]
+)
+def test_an_oidc_reference_api_key_is_server_owned(api_key: str):
+    assert server_owned_wif_fields_present({"api_key": api_key}) == ("api_key",)
+    assert server_owned_wif_fields_written({"api_key": api_key}) == ("api_key",)
+    with pytest.raises(ValueError, match="api_key holds an oidc/ secret reference"):
+        reject_server_owned_wif_params({"api_key": api_key})
+
+
+@pytest.mark.parametrize("api_key", ["sk-static", "os.environ/MISTRAL_API_KEY", None])
+def test_a_plain_api_key_stays_client_settable(api_key: str | None):
+    assert server_owned_wif_fields_present({"api_key": api_key}) == ()
+    assert server_owned_wif_fields_written({"api_key": api_key}) == ()
+    reject_server_owned_wif_params({"api_key": api_key})
+
+
 @pytest.mark.parametrize("param_name", ["anthropic_issuer_signing_key_ref", "anthropic_keycloak_client_secret_ref"])
 def test_wif_ref_fields_hold_secret_pointers(param_name: str):
     assert holds_secret_pointer(param_name)
@@ -343,12 +372,21 @@ def test_server_owned_registry_includes_anthropic_openai_and_oauth_token_exchang
         "token_exchange_profile",
         "token_exchange_scope",
     )
-    assert github_copilot_oauth_litellm_params == ("github_copilot_auth_type",)
+    assert github_copilot_oauth_litellm_params == (
+        "github_copilot_auth_type",
+        "github_copilot_host",
+        "github_copilot_app_id",
+        "github_copilot_app_installation_id",
+        "github_copilot_app_private_key_ref",
+        "github_copilot_app_private_key",
+    )
     assert server_owned_wif_litellm_params == (
         anthropic_wif_litellm_params
         + openai_wif_litellm_params
         + oauth_token_exchange_litellm_params
         + github_copilot_oauth_litellm_params
+        + provider_oauth_litellm_params
+        + ("chatgpt_auth_file",)
     )
     assert set(openai_wif_litellm_params) == {
         "openai_identity_provider_id",

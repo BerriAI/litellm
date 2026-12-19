@@ -294,13 +294,9 @@ def test_owner_create_returns_the_unified_job_id(fixture: str, request: pytest.F
     built: Final[Rig] = request.getfixturevalue(fixture)
     created: Final = Job.model_validate_json(built.created_text)
     expected: Final = _client_job(
-        _unified_job_id(built.deployment_id, built.provider_job), "validating_files", built.provider_file
+        _unified_job_id(built.deployment_id, built.provider_job), "validating_files", built.managed_file
     )
-    assert created.model_dump(exclude={"training_file"}) == expected.model_dump(exclude={"training_file"}), (
-        "training_file is excluded because test_managed_create_sends_the_provider_file_id_of_the_pinned_deployment "
-        "documents the known managed-create bug",
-        built.created_text,
-    )
+    assert created == expected, built.created_text
 
 
 def test_another_key_cannot_create_with_or_cancel_the_owners_managed_ids(rig: Rig) -> None:
@@ -455,7 +451,6 @@ def test_keys_granted_the_retrieve_route_get_default_job_ownership_and_decoded_i
 
 
 def test_owner_retrieve_reaches_the_provider_with_the_decoded_job_id(rig: Rig) -> None:
-    pytest.skip("BUG: a virtual key gets 401 on GET /v1/fine_tuning/jobs/{id}, the route is missing from openai_routes")
     _refused(
         rig.proxy.request("GET", f"/v1/fine_tuning/jobs/{rig.managed_job}", key=rig.intruder),
         rig.wire,

@@ -21,10 +21,13 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.common_utils.prompt_cache_prediction import has_request_transforms, predict_arm
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (  # noqa: F401  # legacy module exports
-    PROXY_MaxParallelRequestsHandler_v3,
+    ParallelRequestLimiterHook,
+    PROXY_MaxParallelRequestsHandler_v3,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     _PROXY_MaxParallelRequestsHandler_v3,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    request_capacity,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.prompt_cache_prediction import (
     CachePredictionArm,
@@ -41,13 +44,13 @@ class _CallerSettings(LiteLLMBaseModel):
 
 
 def _capacity_counter(
-    limiter: PROXY_MaxParallelRequestsHandler_v3,
+    limiter: ParallelRequestLimiterHook,
     caller: UserAPIKeyAuth,
     model_name: str,
     request_data: Mapping[str, object],
 ) -> TokenCounter:
     async def count(model: str, api_key: str, body: Mapping[str, JsonValue]) -> int | None:
-        async with limiter.request_capacity(caller, model_name, request_data=request_data):
+        async with request_capacity(limiter, caller, model_name, request_data=request_data):
             return await count_prompt_tokens(model, api_key, body)
 
     return count
@@ -66,6 +69,7 @@ def _capacity_request_data(
 
 @router.post(
     "/cost/predict-cache",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Cost Tracking"],
     response_model=CachePredictionResponse,
 )
@@ -101,7 +105,7 @@ async def predict_cache_cost(
     for deployment in (current, candidate):
         await can_key_call_resolved_model(
             model=deployment.model_name,
-            llm_model_list=llm_router.get_model_list(),
+            llm_model_list=llm_router.registry().deployments(),
             valid_token=user_api_key_dict,
             llm_router=llm_router,
         )
@@ -116,7 +120,7 @@ async def predict_cache_cost(
         or not caller
         or unsupported_transform
         or unsupported_headers
-        or not isinstance(limiter, PROXY_MaxParallelRequestsHandler_v3)
+        or not isinstance(limiter, ParallelRequestLimiterHook)
     ):
         reason: Final = (
             "unsupported_provider_headers"

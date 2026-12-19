@@ -1,5 +1,6 @@
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
@@ -7,6 +8,7 @@ from typing import Final
 
 import httpx
 import pytest
+from integration._support.actors import GatewayClient, owned_settings_client
 from integration._support.client import Gateway, object_value
 from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
@@ -101,6 +103,15 @@ class _SubmissionItem(BaseModel):
 class _SubmissionsResponse(BaseModel):
     submissions: list[_SubmissionItem]
     summary: dict[str, int]
+
+
+@pytest.fixture(scope="module")
+def gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("guardrail-submissions")
+    with owned_settings_client(
+        GatewayClient(session_gateway, {}), directory, {"user_url_allowed_hosts": ["127.0.0.1"]}
+    ) as client:
+        yield client.gateway
 
 
 def _delete_guardrail(gateway: Gateway, guardrail_id: str) -> None:
@@ -310,7 +321,7 @@ def test_non_admin_keys_scoped_to_the_submission_routes_get_403_from_the_admin_c
                         f"Your user_id={_mask_user_id(user_id)}"
                     ),
                     type="auth_error",
-                    param="None",
+                    param=None,
                     code="401",
                 )
             )
@@ -432,7 +443,7 @@ def test_team_guardrail_submissions_require_admin_approval(
                     f"Guardrail '{first_name}' not found. "
                     "Please ensure the guardrail is configured in your LiteLLM proxy."
                 ),
-                "type": "internal_server_error",
+                "type": "invalid_request_error",
                 "param": None,
                 "code": "404",
             }
@@ -481,7 +492,7 @@ def test_team_guardrail_submissions_require_admin_approval(
                     f"Guardrail '{second_name}' not found. "
                     "Please ensure the guardrail is configured in your LiteLLM proxy."
                 ),
-                "type": "internal_server_error",
+                "type": "invalid_request_error",
                 "param": None,
                 "code": "404",
             }

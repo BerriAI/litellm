@@ -69,33 +69,48 @@ your own RSA keypair. If unset, an RSA-2048 keypair is auto-generated at startup
 """
 
 import base64
+import contextlib
 import hashlib
+import itertools
 import os
 import re
 import time
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Optional
+from typing import TYPE_CHECKING, Final, Optional
 
 import httpx
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from fastapi import HTTPException
+from pydantic import TypeAdapter
+from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.constants import MCP_SPEND_LOG_MODEL_PREFIX
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.guardrail_base_init import GuardrailBaseInitKwargs
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
 if TYPE_CHECKING:
     from jwt.types import Options
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+
+
+class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
+    pass
 
 
 class _OIDCDiscoveryDocument(TypedDict, total=False):
@@ -128,7 +143,7 @@ _mcp_jwt_signer_instance: Optional["MCPJWTSigner"] = None
 _MCP_JWT_CALL_TYPES: Final = frozenset({"call_mcp_tool", "list_mcp_tools"})
 
 # Simple in-memory JWKS cache: keyed by JWKS URI → (keys_list, fetched_at).
-_jwks_cache: Final[dict[str, tuple[Sequence[Mapping[str, object]], float]]] = {}
+_jwks_cache: Final[dict[str, tuple[object, float]]] = {}
 _JWKS_CACHE_TTL: Final = 3600  # 1 hour
 
 
@@ -174,7 +189,7 @@ def _compute_kid(public_key: RSAPublicKey) -> str:
     return hashlib.sha256(der_bytes).hexdigest()[:16]
 
 
-async def _fetch_jwks(jwks_uri: str, timeout: float | httpx.Timeout | None = None) -> Sequence[Mapping[str, object]]:
+async def _fetch_jwks(jwks_uri: str, timeout: float | httpx.Timeout | None = None) -> object:
     """
     Fetch and cache a JWKS from the given URI.
 
@@ -195,7 +210,7 @@ async def _fetch_jwks(jwks_uri: str, timeout: float | httpx.Timeout | None = Non
     client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
     resp: Final = await client.get(jwks_uri, headers={"Accept": "application/json"}, timeout=timeout)
     resp.raise_for_status()
-    jwks_body: Final[Mapping[str, Sequence[Mapping[str, object]]]] = resp.json()
+    jwks_body: Final = decoded_json_object(_DECODED_JSON.validate_python(resp.json()))
     fetched_keys: Final = jwks_body.get("keys", [])
     _jwks_cache[jwks_uri] = (fetched_keys, now)
     return fetched_keys
@@ -279,11 +294,13 @@ class MCPJWTSigner(CustomGuardrail):
         debug_headers: bool = False,
         # FR-10: Configurable scopes
         allowed_scopes: list[str] | None = None,
-        **kwargs: Any,
+        **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
-        kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
-        base_kwargs: Final[GuardrailBaseInitKwargs] = kwargs
-        super().__init__(**base_kwargs)
+        options: Final[_CustomGuardrailOptions] = {
+            "supported_event_hooks": list(self.get_supported_event_hooks()),
+            **kwargs,
+        }
+        super().__init__(**options)
 
         # --- Signing key setup ---
         key_material: Final = os.environ.get(self.SIGNING_KEY_ENV)
@@ -491,7 +508,7 @@ class MCPJWTSigner(CustomGuardrail):
         payload: Final[dict[str, object]] = jwt.decode(raw_token, signing_jwk.key, **decode_kwargs)
         return payload
 
-    async def _introspect_opaque_token(self, token: str) -> dict[str, object]:
+    async def _introspect_opaque_token(self, token: str) -> Mapping[str, object]:
         """
         Perform RFC 7662 token introspection for opaque (non-JWT) tokens.
 
@@ -517,7 +534,7 @@ class MCPJWTSigner(CustomGuardrail):
             timeout=self.timeout,
         )
         resp.raise_for_status()
-        result: Final[dict[str, object]] = resp.json()
+        result: Final = decoded_json_object(_DECODED_JSON.validate_python(resp.json()))
         if not result.get("active", False):
             raise jwt.exceptions.ExpiredSignatureError(
                 "MCPJWTSigner: incoming token is inactive (introspection returned active=false)"
@@ -816,7 +833,7 @@ class MCPJWTSigner(CustomGuardrail):
         # ------------------------------------------------------------------
         # FR-5: Verify incoming token before re-signing
         # ------------------------------------------------------------------
-        jwt_claims: dict[str, object] | None = None
+        jwt_claims: Mapping[str, object] | None = None
         raw_token: Final[str | None] = hook_data.get("incoming_bearer_token")
 
         if self.access_token_discovery_uri and raw_token:
@@ -914,6 +931,23 @@ class MCPJWTSigner(CustomGuardrail):
         return hook_data
 
 
+_TAG_SOURCES: Final = ("metadata", "team_metadata", "project_metadata")
+
+
+def _string_tags(metadata: object) -> tuple[str, ...]:
+    tags: Final = (as_str_mapping(metadata) or {}).get("tags")
+    if not isinstance(tags, list):
+        return ()
+    return tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(tags) if isinstance(tag, str))
+
+
+def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
+    """The caller's key, team, and project tags, reading only the string entries of each stored ``tags`` list."""
+    stored: Final = user_api_key_dict.model_dump(include=set(_TAG_SOURCES))
+    tags: Final = itertools.chain.from_iterable(_string_tags(stored.get(source)) for source in _TAG_SOURCES)
+    return tuple(tag for tag in dict.fromkeys(tags) if not is_system_tag(tag))
+
+
 async def inject_mcp_jwt_headers_for_upstream(
     user_api_key_dict: UserAPIKeyAuth | None,
     extra_headers: dict[str, str] | None = None,
@@ -921,26 +955,75 @@ async def inject_mcp_jwt_headers_for_upstream(
     *,
     for_list_tools: bool = False,
     mcp_tool_name: str = "",
+    server_guardrails: Sequence[str] = (),
 ) -> dict[str, str]:
     """
-    Sign outbound MCP headers when MCPJWTSigner is configured.
+    Sign outbound MCP headers when MCPJWTSigner is enabled for the caller or the MCP server.
 
     Used by tools/list paths that do not go through proxy pre_call_hook.
     """
     merged: Final = dict(extra_headers or {})
-    signer: Final = get_mcp_jwt_signer()
-    if signer is None or user_api_key_dict is None:
+    latest_signer: Final = get_mcp_jwt_signer()
+    if latest_signer is None or user_api_key_dict is None:
         return merged
 
-    normalized_raw: Final = {k.lower(): v for k, v in (raw_headers or {}).items()}
-    incoming_bearer_token: str | None = None
-    auth_hdr: Final = normalized_raw.get("authorization", "")
-    if auth_hdr.lower().startswith("bearer "):
-        incoming_bearer_token = auth_hdr[len("bearer ") :]
+    from litellm.proxy.litellm_pre_call_utils import (
+        LiteLLMProxyRequestSetup,
+        add_guardrails_from_auth_metadata,
+        add_guardrails_from_policy_engine,
+    )
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
+        MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
+        "model": f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}",
+        "metadata": {
+            "user_api_key_metadata": (
+                user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
+            ),
+            "user_api_key_team_metadata": user_api_key_dict.team_metadata,
+            "user_api_key_team_id": user_api_key_dict.team_id,
+            "tags": [
+                *_inherited_tags(user_api_key_dict),
+                *(
+                    LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
+                        None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
+                    )
+                    or ()
+                ),
+            ],
+        },
+    }
+    with contextlib.suppress(HTTPException):
+        add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
+    await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
+    signer: Final = next(
+        (
+            candidate
+            for candidate in (
+                latest_signer,
+                *(
+                    registered
+                    for registered in reversed(
+                        litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner)
+                    )
+                    if isinstance(registered, MCPJWTSigner)
+                ),
+            )
+            if candidate.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+                data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
+            )
+        ),
+        None,
+    )
+    if signer is None:
+        return merged
+
+    incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)
 
     hook_data: Final = {
         "mcp_tool_name": "" if for_list_tools else mcp_tool_name,
-        "incoming_bearer_token": incoming_bearer_token,
+        "incoming_bearer_token": incoming_bearer_token.get_secret_value() if incoming_bearer_token else None,
         "extra_headers": merged,
     }
     call_type: Final[CallTypesLiteral] = "list_mcp_tools" if for_list_tools else "call_mcp_tool"
@@ -962,3 +1045,25 @@ async def inject_mcp_jwt_headers_for_upstream(
     if isinstance(result, dict) and result.get("extra_headers"):
         merged.update(result["extra_headers"])
     return merged
+
+
+async def inject_mcp_jwt_headers_for_listing(
+    listing_auths: Sequence[UserAPIKeyAuth],
+    extra_headers: Mapping[str, str] | None = None,
+    raw_headers: Mapping[str, str] | None = None,
+    *,
+    server_guardrails: Sequence[str] = (),
+) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
+    """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
+    unsigned: Final = dict(extra_headers or {})
+    for listing_auth in listing_auths:
+        signed = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=listing_auth,
+            extra_headers=unsigned,
+            raw_headers=dict(raw_headers) if raw_headers is not None else None,
+            for_list_tools=True,
+            server_guardrails=server_guardrails,
+        )
+        if signed != unsigned:
+            return signed
+    return unsigned
