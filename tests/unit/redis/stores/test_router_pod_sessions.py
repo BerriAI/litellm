@@ -23,7 +23,7 @@ def _reserve(
     return result
 
 
-def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
+def test_pod_pins_slide_and_follow_each_retry_to_the_next_pod() -> None:
     clock: Final = _Clock()
     store: Final = RouterPodSessionStore(clock)
     pods: Final = ("a", "b", "c")
@@ -31,8 +31,17 @@ def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
     clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
     assert _reserve(store, "session", pods, 1, "retry").ip == "b"
     clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2 + 1)
-    assert _reserve(store, "session", ("b", "a", "c"), 0, "followup").ip == "a"
-    assert _reserve(store, "session", ("b", "c"), 0, "removed").ip == "c"
+    assert _reserve(store, "session", pods, 0, "followup").ip == "b"
+    assert _reserve(store, "session", pods, 1, "first retry").ip == "c"
+    assert _reserve(store, "session", pods, 2, "second retry").ip == "a"
+    assert _reserve(store, "session", pods, 0, "next").ip == "a"
+
+
+def test_a_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    assert _reserve(store, "session", ("a", "b", "c"), 0, "first").ip == "a"
+    retry: Final = _reserve(store, "session", ("b", "c"), 1, "retry")
+    assert _reserve(store, "session", ("b", "c"), 0, "next").ip == retry.ip
 
 
 def test_abandoned_attempt_expires_even_if_the_pod_remains_busy() -> None:

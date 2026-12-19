@@ -389,6 +389,10 @@ class WalkMetadata:
         """The level's ``request_retry_count``, as the retry loop has counted it so far."""
         return self._scope(step.get("scope")).metadata.get("request_retry_count")
 
+    def previous_models(self, step: Mapping[str, object]) -> object:
+        """The level's ``previous_models``, the failures the retry loop has recorded so far."""
+        return self._scope(step.get("scope")).metadata.get("previous_models")
+
     def stamp(
         self, step: Mapping[str, object], kwargs: Mapping[str, object], shape: "AttemptShape"
     ) -> Mapping[str, object]:

@@ -2355,7 +2355,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "LLM Deployment Analytics - Number of successful fallback requests from primary model -> fallback model",
+      "description": "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2377,6 +2377,63 @@
         "w": 12,
         "x": 12,
         "y": 157
+      },
+      "id": 122,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(litellm_deployment_pod_cooled_down_total[$__rate_interval])) by (litellm_model_name, exception_status)",
+          "legendFormat": "{{litellm_model_name}} / {{exception_status}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "litellm_deployment_pod_cooled_down rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "LLM Deployment Analytics - Number of successful fallback requests from primary model -> fallback model",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 165
       },
       "id": 42,
       "options": {
@@ -2432,7 +2489,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 165
       },
       "id": 43,
@@ -2489,8 +2546,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 165
+        "x": 0,
+        "y": 173
       },
       "id": 44,
       "options": {
@@ -2546,7 +2603,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 173
       },
       "id": 45,
@@ -2603,8 +2660,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 173
+        "x": 0,
+        "y": 181
       },
       "id": 46,
       "options": {
@@ -2660,7 +2717,7 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
+        "x": 12,
         "y": 181
       },
       "id": 47,

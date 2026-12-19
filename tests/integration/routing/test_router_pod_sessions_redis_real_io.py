@@ -40,7 +40,7 @@ def _reserved(result: PodReservation | PodReservationFailure) -> PodReservation:
 
 
 @pytest.mark.asyncio
-async def test_redis_pin_is_shared_and_its_ttl_slides_without_moving_on_retry(
+async def test_redis_pin_is_shared_its_ttl_slides_and_it_follows_the_retry(
     caches: tuple[RedisCache, RedisCache],
 ) -> None:
     first_cache, second_cache = caches
@@ -51,14 +51,30 @@ async def test_redis_pin_is_shared_and_its_ttl_slides_without_moving_on_retry(
     assert first_cache.redis_client.expire(pin, KUBERNETES_POD_SESSION_TTL_SECONDS // 2)
 
     retry: Final = _reserved(await second.async_reserve("pool", "session", _PODS, 1, "retry", second_cache))
-    followup: Final = _reserved(await second.async_reserve("pool", "session", ("b", "a"), 0, "next", second_cache))
+    followup: Final = _reserved(await first.async_reserve("pool", "session", _PODS, 0, "next", first_cache))
+    second_retry: Final = _reserved(await second.async_reserve("pool", "session", _PODS, 1, "again", second_cache))
 
-    assert (original.ip, retry.ip, followup.ip) == ("a", "b", "a")
+    assert (original.ip, retry.ip, followup.ip, second_retry.ip) == ("a", "b", "b", "a")
     assert (
         KUBERNETES_POD_SESSION_TTL_SECONDS // 2
         < first_cache.redis_client.ttl(pin)
         <= (KUBERNETES_POD_SESSION_TTL_SECONDS)
     )
+
+
+@pytest.mark.asyncio
+async def test_redis_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    first: Final = RouterPodSessionStore()
+    second: Final = RouterPodSessionStore()
+    _ = _reserved(first.reserve("pool", "session", ("a", "b", "c"), 0, "first", first_cache))
+
+    retry: Final = _reserved(await second.async_reserve("pool", "session", ("b", "c"), 1, "retry", second_cache))
+    followup: Final = _reserved(await first.async_reserve("pool", "session", ("b", "c"), 0, "next", first_cache))
+
+    assert followup.ip == retry.ip
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@ Callbacks triggered on cooling down deployments
 """
 
 import copy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import litellm
@@ -12,8 +13,36 @@ from litellm.router_deprecated import renamed_router_param
 if TYPE_CHECKING:
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.router_api import RoutingContext
+    from litellm.types.router import Deployment
 else:
     PrometheusLogger = Any
+
+
+@dataclass(frozen=True, slots=True)
+class _DeploymentLabels:
+    model_name: str
+    model_id: str | None
+    api_base: str
+    api_provider: str
+
+
+def _deployment_labels(deployment: "Deployment") -> _DeploymentLabels:
+    litellm_params: Final = dict(copy.deepcopy(deployment.litellm_params))
+    model_name: Final = deployment.model_name or ""
+    return _DeploymentLabels(
+        model_name=model_name,
+        model_id=deployment.model_info.id,
+        api_base=litellm.get_api_base(model=model_name, optional_params=litellm_params) or "",
+        api_provider=_api_provider(litellm_params.get("model") or "", litellm_params.get("custom_llm_provider")),
+    )
+
+
+def _api_provider(model: str, custom_llm_provider: str | None) -> str:
+    try:
+        _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:
+        return ""
+    return provider
 
 
 @renamed_router_param("litellm_router_instance")
@@ -30,50 +59,44 @@ async def router_cooldown_event_callback(
     - Increments cooldown metric for deployment on Prometheus
     """
     verbose_logger.debug("In router_cooldown_event_callback - updating prometheus")
-    _deployment: Final = ctx.registry().deployment(deployment_id)
-    if _deployment is None:
+    deployment: Final = ctx.registry().deployment(deployment_id)
+    if deployment is None:
         verbose_logger.warning(
             "in router_cooldown_event_callback but _deployment is None for deployment_id=%s. Doing nothing",
             deployment_id,
         )
         return
-    _litellm_params: Final = _deployment.litellm_params
-    temp_litellm_params = copy.deepcopy(_litellm_params)
-    temp_litellm_params = dict(temp_litellm_params)
-    _model_name: Final = _deployment.model_name or ""
-    _api_base: Final = litellm.get_api_base(model=_model_name, optional_params=temp_litellm_params) or ""
-    model_id: Final = _deployment.model_info.id
-
-    litellm_model_name: Final = temp_litellm_params.get("model") or ""
-    llm_provider = ""
-    try:
-        _, llm_provider, _, _ = litellm.get_llm_provider(
-            model=litellm_model_name,
-            custom_llm_provider=temp_litellm_params.get("custom_llm_provider"),
-        )
-    except Exception:
-        pass
-
-    # get the prometheus logger from in memory loggers
     prometheusLogger: Final[PrometheusLogger | None] = get_prometheus_logger_from_callbacks()
+    if prometheusLogger is None:
+        return
+    labels: Final = _deployment_labels(deployment)
+    prometheusLogger.set_deployment_complete_outage(
+        litellm_model_name=labels.model_name,
+        model_id=labels.model_id,
+        api_base=labels.api_base,
+        api_provider=labels.api_provider,
+    )
+    prometheusLogger.increment_deployment_cooled_down(
+        litellm_model_name=labels.model_name,
+        model_id=str(labels.model_id),
+        api_base=labels.api_base,
+        api_provider=labels.api_provider,
+        exception_status=str(exception_status),
+    )
 
-    if prometheusLogger is not None:
-        prometheusLogger.set_deployment_complete_outage(
-            litellm_model_name=_model_name,
-            model_id=model_id,
-            api_base=_api_base,
-            api_provider=llm_provider,
-        )
 
-        prometheusLogger.increment_deployment_cooled_down(
-            litellm_model_name=_model_name,
-            model_id=str(model_id),
-            api_base=_api_base,
-            api_provider=llm_provider,
-            exception_status=str(exception_status),
-        )
-
-    return
+def pod_cooldown_event(deployment: "Deployment", exception_status: str | int) -> None:
+    prometheus: Final = get_prometheus_logger_from_callbacks()
+    if prometheus is None:
+        return
+    labels: Final = _deployment_labels(deployment)
+    prometheus.increment_deployment_pod_cooled_down(
+        litellm_model_name=labels.model_name,
+        model_id=str(labels.model_id),
+        api_base=labels.api_base,
+        api_provider=labels.api_provider,
+        exception_status=str(exception_status),
+    )
 
 
 def get_prometheus_logger_from_callbacks() -> PrometheusLogger | None:

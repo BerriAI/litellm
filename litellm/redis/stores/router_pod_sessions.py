@@ -48,16 +48,13 @@ for i = 2, #KEYS do
 end
 local selected = 2
 if session == '1' then
+    local moved = pin and not pinned
     pinned = pinned or best
-    redis.call('SET', KEYS[1], KEYS[pinned], 'EX', pin_ttl)
     selected = pinned
-    if retry > 0 then
-        local alternate = retry % (#KEYS - 1)
-        if alternate > 0 then
-            selected = alternate + 1
-            if selected >= pinned then selected = selected + 1 end
-        end
+    if retry > 0 and not moved then
+        selected = (pinned - 1) % (#KEYS - 1) + 2
     end
+    redis.call('SET', KEYS[1], KEYS[selected], 'EX', pin_ttl)
 end
 redis.call('ZADD', KEYS[selected], now + lease_ttl, id)
 redis.call('EXPIRE', KEYS[selected], lease_ttl)
@@ -254,6 +251,7 @@ class RouterPodSessionStore:
             now: Final = self._clock()
             self._prune_idle(now)
             pinned, expiry = self._pins.get(pin_key, ("", now))
+            moved: Final = expiry > now and pinned not in pods
             can_pin: Final = session is not None and (pin_key in self._pins or len(self._pins) < _LOCAL_PIN_LIMIT)
             primary: Final = (
                 pods[0]
@@ -262,10 +260,13 @@ class RouterPodSessionStore:
                 if expiry > now and pinned in pods
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
-            ranked: Final = (primary, *(pod for pod in pods if pod != primary))
-            selected: Final = ranked[retry % len(pods)] if session is not None else primary
+            selected: Final = (
+                pods[(pods.index(primary) + 1) % len(pods)]
+                if session is not None and retry > 0 and not moved
+                else primary
+            )
             if can_pin:
-                self._pins[pin_key] = (primary, now + KUBERNETES_POD_SESSION_TTL_SECONDS)
+                self._pins[pin_key] = (selected, now + KUBERNETES_POD_SESSION_TTL_SECONDS)
                 self._pins.move_to_end(pin_key)
             deadline: Final = now + KUBERNETES_POD_ATTEMPT_TTL_SECONDS
             leases: Final = self._leases.setdefault(selected, OrderedDict())
