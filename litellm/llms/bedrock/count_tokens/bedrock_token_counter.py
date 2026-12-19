@@ -15,8 +15,6 @@ from litellm._logging import CALLER_ERROR_LOG_EXTRA, verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
-    context_management_betas,
-    context_management_with_edits,
     without_unrendered_blocks,
 )
 from litellm.llms.anthropic.count_tokens.transformation import (
@@ -27,7 +25,6 @@ from litellm.llms.anthropic.count_tokens.transformation import (
 from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litellm_params
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.bedrock.common_utils import (
-    BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     bedrock_capability_model,
     get_bedrock_base_model,
@@ -41,6 +38,7 @@ from litellm.llms.bedrock.count_tokens.handler import (
     is_caller_refusal,
 )
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
+from litellm.llms.bedrock.count_tokens.transformation import invoke_context_management
 from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import (
@@ -199,26 +197,6 @@ def _invoke_model_message(message: Mapping[str, object]) -> Mapping[str, object]
     )
 
 
-def _invoke_supports_edit(edit: JsonValue) -> bool:
-    edit_type: Final = edit.get("type") if isinstance(edit, dict) else None
-    return isinstance(edit_type, str) and edit_type in BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS
-
-
-def _invoke_context_management(context_management: CountContextManagement | None) -> Mapping[str, JsonValue]:
-    spec: Final = context_management_with_edits(None if context_management is None else context_management.spec)
-    edits: Final = spec.get("edits") if isinstance(spec, dict) else None
-    supported_edits: Final = tuple(filter(_invoke_supports_edit, edits if isinstance(edits, list) else ()))
-    if not isinstance(spec, dict) or not supported_edits:
-        return MappingProxyType({})
-    supported_spec: Final[JsonValue] = {**spec, "edits": list(supported_edits)}
-    return MappingProxyType(
-        {
-            "context_management": supported_spec,
-            "anthropic_beta": list(context_management_betas(supported_spec)),
-        }
-    )
-
-
 class BedrockTokenCounter(BaseTokenCounter):
     """Counts on the configured Bedrock endpoint, with Mantle retry when Runtime rejects a Claude model"""
 
@@ -355,7 +333,9 @@ class BedrockTokenCounter(BaseTokenCounter):
         )
         if isinstance(options, ChatCountTranslationError):
             return options.response(request_model, model_to_use, primary_tokenizer)
-        native_context_management: Final = _invoke_context_management(context_management if claude else None)
+        native_context_management: Final = invoke_context_management(
+            context_management.spec if claude and context_management is not None else None
+        )
         counted_messages: Final = counted_input if translated is None else translated.messages
         runtime_request: Final = {
             **_request_data(
