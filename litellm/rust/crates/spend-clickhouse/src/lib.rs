@@ -1,10 +1,17 @@
 mod error;
 mod insert;
+mod read;
 mod schema;
 
 pub use error::Error;
 pub use insert::{encode_rows, insert_rows};
 use litellm_storage_clickhouse::{Error as StorageError, Storage};
+pub use read::{
+    SessionFilter, SpendLogCount, SpendLogFilter, SpendLogLookup, SpendLogPage, SpendLogPayload,
+    SpendLogPickedSessions, SpendLogSessionCount, SpendLogSessionPage, SpendLogSessionsCount,
+    SpendLogSessionsNewestFirst, SpendLogSessionsOldestFirst, SpendLogSessionsPicked,
+    SpendLogsCount, SpendLogsNewestFirst, SpendLogsOldestFirst, read,
+};
 pub use schema::ensure_schema;
 
 #[derive(Clone)]
