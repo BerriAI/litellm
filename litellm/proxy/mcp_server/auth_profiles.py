@@ -84,11 +84,9 @@ def _is_valid_token_url(value: str) -> bool:
         and port != 0
         and parts.username is None
         and parts.password is None
-        and not parts.fragment
         and parsed.scheme in ("http", "https")
         and bool(parsed.host)
         and not parsed.userinfo
-        and not parsed.fragment
     )
 
 
