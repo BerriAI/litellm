@@ -425,21 +425,33 @@ async def aresponses_api_with_mcp(
         else _listing_trace_id(request_kwargs, bridged_first_turn=bridged_first_turn)
     )
 
-    # Get original MCP tools (for events) and OpenAI tools (for LLM) by reusing existing methods
-    (
-        original_mcp_tools,
-        tool_server_map,
-    ) = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
-        user_api_key_auth=user_api_key_auth,
-        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy,
-        litellm_trace_id=listing_trace_id,
-        request_trace_id=None if stream else _langfuse_request_trace_id(request_kwargs, listing_trace_id),
-        mcp_auth_header=mcp_auth_header,
-        mcp_server_auth_headers=mcp_server_auth_headers,
-        request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(kwargs),
-        raw_headers=discovery_raw_headers,
+    mcp_tool_search_enabled: Final = LiteLLM_Proxy_MCP_Handler.is_mcp_tool_search_enabled(user_api_key_auth)
+    scoped_mcp_servers: Final = (
+        LiteLLM_Proxy_MCP_Handler.extract_scoped_mcp_servers(mcp_tools_with_litellm_proxy)
+        if mcp_tool_search_enabled
+        else None
     )
-    openai_tools: Final = LiteLLM_Proxy_MCP_Handler.transform_mcp_tools_to_openai(original_mcp_tools)
+
+    if mcp_tool_search_enabled:
+        original_mcp_tools = []
+        tool_server_map = {}
+        openai_tools = LiteLLM_Proxy_MCP_Handler.get_virtual_tool_search_openai_tools()
+    else:
+        # Get original MCP tools (for events) and OpenAI tools (for LLM) by reusing existing methods
+        (
+            original_mcp_tools,
+            tool_server_map,
+        ) = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user_api_key_auth=user_api_key_auth,
+            mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy,
+            litellm_trace_id=listing_trace_id,
+            request_trace_id=None if stream else _langfuse_request_trace_id(request_kwargs, listing_trace_id),
+            mcp_auth_header=mcp_auth_header,
+            mcp_server_auth_headers=mcp_server_auth_headers,
+            request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(kwargs),
+            raw_headers=discovery_raw_headers,
+        )
+        openai_tools = LiteLLM_Proxy_MCP_Handler.transform_mcp_tools_to_openai(original_mcp_tools)
     gateway: Final = await LiteLLM_Proxy_MCP_Handler.gateway_tools(
         tool_choice_in_effect, tool_server_map, mcp_tools_with_litellm_proxy, user_api_key_auth
     )
@@ -577,6 +589,7 @@ async def aresponses_api_with_mcp(
                         MappingProxyType({**kwargs, "metadata": metadata, "model": model})
                     ),
                     request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                    mcp_servers=scoped_mcp_servers,
                 )
 
                 if tool_results:
@@ -636,6 +649,62 @@ async def aresponses_api_with_mcp(
 
                     # Add custom output elements to the final response (for non-streaming)
                     elif isinstance(final_response, ResponsesAPIResponse):
+                        all_tool_results = list(tool_results)
+                        current_response: ResponsesAPIResponse = final_response
+                        if mcp_tool_search_enabled:
+                            for _round in range(9):
+                                next_tool_calls = LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
+                                    LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_response(
+                                        response=current_response
+                                    ),
+                                    tool_choice_in_effect,
+                                    gateway,
+                                )
+                                if not next_tool_calls:
+                                    break
+                                next_tool_results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+                                    tool_server_map=tool_server_map,
+                                    served_tools=original_mcp_tools,
+                                    tool_calls=next_tool_calls,
+                                    user_api_key_auth=user_api_key_auth,
+                                    mcp_auth_header=mcp_auth_header,
+                                    mcp_server_auth_headers=mcp_server_auth_headers,
+                                    oauth2_headers=oauth2_headers,
+                                    raw_headers=raw_headers_from_request,
+                                    litellm_call_id=_request_call_id(request_kwargs),
+                                    litellm_trace_id=tool_trace_id,
+                                    request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(kwargs),
+                                    guardrail_context=MCPRequestContext.resolve_guardrail_context(
+                                        MappingProxyType({**kwargs, "metadata": metadata, "model": model})
+                                    ),
+                                    request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                                    mcp_servers=scoped_mcp_servers,
+                                )
+                                if not next_tool_results:
+                                    break
+                                all_tool_results.extend(next_tool_results)
+                                next_follow_up_input = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
+                                    response=current_response,
+                                    tool_results=next_tool_results,
+                                    original_input=follow_up_input,
+                                    preserve_reasoning=not chains_on_first_round,
+                                )
+                                follow_up_input = next_follow_up_input
+                                with internal_sub_call(
+                                    logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None
+                                ):
+                                    next_resp = await LiteLLM_Proxy_MCP_Handler.make_follow_up_call(
+                                        follow_up_input=follow_up_input,
+                                        model=model,
+                                        all_tools=all_tools,
+                                        response_id=(
+                                            current_response.id if chains_on_first_round else previous_response_id
+                                        ),
+                                        **follow_up_call_params,
+                                    )
+                                if not isinstance(next_resp, ResponsesAPIResponse):
+                                    return next_resp
+                                current_response = next_resp
                         final_round_breakdown: Final = (
                             logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
                         )
@@ -643,16 +712,16 @@ async def aresponses_api_with_mcp(
                             logging_obj.cost_breakdown = summed_cost_breakdown(
                                 first=response,
                                 first_breakdown=first_round_breakdown,
-                                final=final_response,
+                                final=current_response,
                                 final_breakdown=final_round_breakdown,
                             )
                         return billed_for_every_round(
                             first=response,
                             first_breakdown=first_round_breakdown,
                             final=LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
-                                response=final_response,
+                                response=current_response,
                                 mcp_tools_fetched=original_mcp_tools,
-                                tool_results=tool_results,
+                                tool_results=all_tool_results,
                             ),
                             final_breakdown=final_round_breakdown,
                         )
