@@ -2910,6 +2910,12 @@ def _unloaded_served_deployment(model_id: str, deployment: Deployment) -> Unload
     return UnloadedDbModel(model_id=model_id, names=frozenset(names), team_id=deployment.model_info.team_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _DbModelLoad:
+    unloaded: tuple[UnloadedDbModel, ...]
+    changed: bool
+
+
 def _first_router_reload(rows: Sequence[_ProxyModelRow]) -> ModelRoutesReload:
     router: Final = llm_router
     if router is None:
@@ -9063,7 +9069,10 @@ class ProxyConfig:
         if not await self._reload_db_router_settings(router, prisma_client):
             return ModelRoutesReload(routes_current=False)
         self._evict_db_models_missing_from(router, frozenset(row.model_id for row in rows))
-        unloaded: Final = frozenset(itertools.chain.from_iterable(self._load_db_model(router, row) for row in rows))
+        loads: Final = tuple(self._load_db_model(router, row) for row in rows)
+        if any(load.changed for load in loads):
+            ProxyStartupEvent.schedule_model_info_refresh()
+        unloaded: Final = frozenset(itertools.chain.from_iterable(load.unloaded for load in loads))
         return ModelRoutesReload(routes_current=True, unloaded=unloaded)
 
     async def _upsert_db_credentials(self, prisma_client: PrismaClient) -> bool:
@@ -9090,22 +9099,25 @@ class ProxyConfig:
         if missing:
             router.apply(ChangeSet(delete=missing))
 
-    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> tuple[UnloadedDbModel, ...]:
+    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> _DbModelLoad:
         served: Final = router.registry().deployment(row.model_id)
-        if self._router_loads(router, row):
-            return ()
-        return (
-            _unloaded_db_row(row),
-            *(() if served is None else (_unloaded_served_deployment(row.model_id, served),)),
+        applied: Final = self._apply_db_model(router, row)
+        if applied is not None and not applied.rejected:
+            return _DbModelLoad(unloaded=(), changed=applied.upserted[0] is not None)
+        return _DbModelLoad(
+            unloaded=(
+                _unloaded_db_row(row),
+                *(() if served is None else (_unloaded_served_deployment(row.model_id, served),)),
+            ),
+            changed=False,
         )
 
-    def _router_loads(self, router: Router, row: _ProxyModelRow) -> bool:
+    def _apply_db_model(self, router: Router, row: _ProxyModelRow) -> ApplyResult | None:
         try:
-            applied: Final = self._add_db_model(router, row)
+            return self._add_db_model(router, row)
         except Exception as e:
             verbose_proxy_logger.exception("Could not load model %s from the database: %s", row.model_name, e)
-            return False
-        return applied is not None and not applied.rejected
+            return None
 
     async def _reload_db_router_settings(self, router: Router, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError

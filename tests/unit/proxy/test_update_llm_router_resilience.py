@@ -394,6 +394,32 @@ class TestModelRoutesReloadForQuotaChecks:
         assert outcome == ModelRoutesReload(routes_current=True)
         assert sorted(router.registry().names(kind="ids")) == ["config-model", "db-kept"]
 
+    @pytest.mark.parametrize(
+        "changed_rows",
+        [
+            pytest.param((_db_row("db-kept", _NEW_ROUTE),), id="a model moves"),
+            pytest.param((_db_row("db-kept", _OLD_ROUTE), _db_row("db-added", _OLD_ROUTE)), id="a model is added"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_reload_refreshes_discovered_model_info_only_when_it_adds_or_moves_a_model(
+        self, monkeypatch: pytest.MonkeyPatch, changed_rows: Sequence[LiteLLM_ProxyModelTable]
+    ):
+        refresh: Final = AsyncMock()
+        monkeypatch.setattr(proxy_server.ProxyStartupEvent, "refresh_model_info", refresh)
+        router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+        await self._reload(monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)])
+        await asyncio.sleep(0)
+        refresh.reset_mock()
+
+        await self._reload(monkeypatch, router, changed_rows)
+        await asyncio.sleep(0)
+        refreshes_after_the_change: Final = refresh.await_count
+        await self._reload(monkeypatch, router, changed_rows)
+        await asyncio.sleep(0)
+
+        assert (refreshes_after_the_change, refresh.await_count) == (1, 1)
+
 
 class TestDeleteDeploymentResilience:
     """Test _delete_deployment handles get_config failures gracefully."""
