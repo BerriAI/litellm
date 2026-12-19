@@ -447,6 +447,27 @@ def test_entry_reads_that_find_two_entries_for_one_member_fail_the_group_instead
     )
 
 
+@pytest.mark.parametrize(
+    ("unsearchable", "failing"),
+    [
+        (frozenset({"uid"}), MappingProxyType({})),
+        (frozenset(), MappingProxyType({"(uid=": LDAPNoSuchObjectResult(result=32)})),
+    ],
+    ids=["unsearchable", "failed_batch"],
+)
+def test_member_resolves_when_one_spelling_reads_nothing_and_another_reads_its_entry(
+    unsearchable: frozenset[str], failing: Mapping[str, Answer]
+):
+    connection: Final = Connection(
+        [group(member=["uid=Alice,ou=people,dc=example,dc=org", ALICE])],
+        [person("alice")],
+        case_exact=frozenset({"uid"}),
+        unsearchable=unsearchable,
+        failing=failing,
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"),)
+
+
 def test_entry_read_that_fails_for_one_spelling_fails_the_group_even_when_another_spelling_resolves():
     connection: Final = Connection(
         [group(member=[ALICE, "UID=Alice,OU=People,dc=example,dc=org"])],
