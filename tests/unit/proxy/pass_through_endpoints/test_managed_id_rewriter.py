@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Iterable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.managed_id_codec import(
@@ -1689,6 +1690,505 @@ class TestRawProviderIdInputGuard:
             _managed_files_hook(),
         )
         assert result == "/openai/v1/files/file-victim"
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_file_path(self):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/files/file-abc123",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_batch_cancel_path(self):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/batches/batch_abc123/cancel",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize("allow_unmanaged_passthrough_ids", [None, True])
+    @pytest.mark.asyncio
+    async def test_permissive_mode_forwards_unmanaged_raw_batch_cancel_path(
+        self, allow_unmanaged_passthrough_ids: bool | None
+    ):
+        pc = _prisma_client_passthrough_managed()
+        result = await rewrite_path_ids(
+            "/openai/v1/batches/batch_abc123/cancel",
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=allow_unmanaged_passthrough_ids,
+        )
+        assert result == "/openai/v1/batches/batch_abc123/cancel"
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_keeps_owned_raw_file_passing(self):
+        own_row = MagicMock()
+        own_row.created_by = "user-1"
+        own_row.team_id = "team-1"
+        own_row.unified_file_id = encode("openai", "u", "file-mine123")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[own_row])
+        result = await rewrite_path_ids(
+            "/openai/v1/files/file-mine123",
+            "openai",
+            _user_passthrough_managed("user-1", "team-1"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == "/openai/v1/files/file-mine123"
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_cross_provider_only_raw_file(self):
+        azure_row = MagicMock()
+        azure_row.created_by = "victim"
+        azure_row.team_id = "victim-team"
+        azure_row.unified_file_id = encode("azure", "victim", "file-victim123")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[azure_row])
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/files/file-victim123",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_leaves_unmanaged_response_id_untouched(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {"previous_response_id": "resp_never_managed"}
+        result = await rewrite_body_ids(
+            body,
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == body
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_file_query(self):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_query_ids(
+                {"file_id": "file-abc123"},
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"input_file_id": "file-abc123"},
+            {"batch_id": "batch_abc123"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_file_and_batch_body(self, body):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_body_ids(
+                body,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_keeps_owned_raw_batch_passing(self):
+        own_row = MagicMock()
+        own_row.created_by = "user-1"
+        own_row.team_id = "team-1"
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=own_row)
+        result = await rewrite_path_ids(
+            "/openai/v1/batches/batch_mine123",
+            "openai",
+            _user_passthrough_managed("user-1", "team-1"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == "/openai/v1/batches/batch_mine123"
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_fails_closed_on_file_lookup_error(self):
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(side_effect=RuntimeError("db down"))
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/files/file-abc123",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_fails_closed_on_batch_lookup_error(self):
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(side_effect=RuntimeError("db down"))
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/batches/batch_abc123/cancel",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/openai/v1/files/file-abc123", "/openai/v1/batches/batch_abc123/cancel"],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_fails_closed_without_prisma(self, path: str):
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                path,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                None,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize("allow_unmanaged_passthrough_ids", [None, True])
+    @pytest.mark.asyncio
+    async def test_permissive_mode_forwards_without_prisma(self, allow_unmanaged_passthrough_ids: bool | None):
+        path = "/openai/v1/files/file-abc123"
+        result = await rewrite_path_ids(
+            path,
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            None,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=allow_unmanaged_passthrough_ids,
+        )
+        assert result == path
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/openai/v1/files/file-12345", "/openai/v1/batches/batch_12345/cancel"],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_short_unmanaged_raw_path(self, path: str):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                path,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"input_file_id": "file-abcdefghijklmnopqrstuv"},
+            {"file_id": "file-12345"},
+            {"file_ids": ["file-abc123"]},
+            {"batch_id": "batch_alphaonly"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_body_ids_by_key(self, body: dict[str, object]):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_body_ids(
+                body,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"file_id": "file-abcdefghijklmnopqrstuv"},
+            {"batch_id": "batch_alphaonly"},
+            {"after": "file-12345"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_unmanaged_raw_query_ids_by_key(self, params: dict[str, object]):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_query_ids(
+                params,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/azure/openai/deployments/file-summarizer/chat/completions",
+            "/openai/deployments/batch_processing/chat/completions",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_ignores_raw_looking_non_resource_paths(self, path: str):
+        pc = _prisma_client_passthrough_managed()
+        result = await rewrite_path_ids(
+            path,
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == path
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_ignores_query_non_id_keys(self):
+        pc = _prisma_client_passthrough_managed()
+        params = {"purpose": "batch_processing", "filter": "file-upload"}
+        result = await rewrite_query_ids(
+            params,
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == params
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"purpose": "file-abc123", "input_file_id": "file-abc123"},
+            {"purpose": "batch_abc123", "batch_id": "batch_abc123"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_duplicate_unmanaged_raw_id_in_query(self, params):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_query_ids(
+                params,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"metadata": {"x": "file-abc123"}, "input_file_id": "file-abc123"},
+            {"metadata": {"x": "batch_abc123"}, "batch_id": "batch_abc123"},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_duplicate_unmanaged_raw_id_in_body(self, body):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_body_ids(
+                body,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_keeps_owned_duplicate_raw_id_in_body(self):
+        own_row = MagicMock()
+        own_row.created_by = "user-1"
+        own_row.team_id = "team-1"
+        own_row.unified_file_id = encode("openai", "u", "file-mine123")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[own_row])
+        body = {"metadata": {"x": "file-mine123"}, "input_file_id": "file-mine123"}
+        result = await rewrite_body_ids(
+            body,
+            "openai",
+            _user_passthrough_managed("user-1", "team-1"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == body
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_duplicate_after_lookup_error(self):
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(side_effect=RuntimeError("db down"))
+        body = {"metadata": {"x": "file-abc123"}, "input_file_id": "file-abc123"}
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_body_ids(
+                body,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/openai/v1/%66iles/file-abc123",
+            "/openai/v1/%2566iles/file-abc123",
+            "/openai/v1/files//file-abc123",
+            "/openai/v1/files/./file-abc123",
+            "/openai/v1/files/foo/../file-abc123",
+            "/openai/v1/b%61tches/batch_abc123/cancel",
+            "/openai/v1/batches//batch_abc123/cancel",
+            "/openai/v1/files%2Ffile-abc123",
+            "/openai/v1/files%252Ffile-abc123",
+            "/openai/v1/files/file-abc123%2Fcontent",
+            "/openai/v1/files/%2566ile-abc123",
+            "/openai/v1/batches%2Fbatch_abc123/cancel",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_encoded_or_unnormalized_parent_path(self, path: str):
+        pc = _prisma_client_passthrough_managed()
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                path,
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_other_tenant_raw_file(self):
+        victim_row = MagicMock()
+        victim_row.created_by = "victim"
+        victim_row.team_id = "victim-team"
+        victim_row.unified_file_id = encode("openai", "victim", "file-victim")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedfiletable.find_many = AsyncMock(return_value=[victim_row])
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/files/file-victim",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_rejects_other_tenant_raw_batch(self):
+        victim_row = MagicMock()
+        victim_row.created_by = "victim"
+        victim_row.team_id = "victim-team"
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=victim_row)
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                "/openai/v1/batches/batch_victim/cancel",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                _managed_files_hook(),
+                allow_unmanaged_passthrough_ids=False,
+            )
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Managed resource not found."
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_ignores_non_id_prose_strings(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {
+            "model": "file-gpt4o",
+            "metadata": {"job": "batch_2026_04", "hash": "file-sha256"},
+            "name": "batch_job_01",
+            "note": "file-based config is documented",
+            "config": "batch_size = 32",
+            "short_token": "batch_size",
+            "prose_word": "file-based",
+            "file_upload": "file-upload",
+            "file_system": "file-system",
+            "file_format": "file-format",
+            "file_search": "file-search",
+            "batch_export": "batch_export",
+            "batch_config": "batch_config",
+            "batch_status": "batch_status",
+            "batch_output": "batch_output",
+            "batch_processing": "batch_processing",
+            "short_body_id": "file-12345",
+        }
+        result = await rewrite_body_ids(
+            body,
+            "openai",
+            _user_passthrough_managed("attacker", "attacker-team"),
+            pc,
+            _managed_files_hook(),
+            allow_unmanaged_passthrough_ids=False,
+        )
+        assert result == body
 
 @pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
 class TestRawProviderIdGuardBudget:
