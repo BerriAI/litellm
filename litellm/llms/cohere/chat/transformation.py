@@ -1,6 +1,7 @@
 import json
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -9,7 +10,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import cohere_messages_pt_v2
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 
@@ -99,14 +101,14 @@ class CohereChatConfig(BaseConfig):
     """
 
     preamble: str | None = None
-    chat_history: list | None = None
+    chat_history: list[object] | None = None
     generation_id: str | None = None
     response_id: str | None = None
     conversation_id: str | None = None
     prompt_truncation: str | None = None
-    connectors: list | None = None
+    connectors: list[object] | None = None
     search_queries_only: bool | None = None
-    documents: list | None = None
+    documents: list[object] | None = None
     temperature: int | None = None
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
@@ -114,21 +116,21 @@ class CohereChatConfig(BaseConfig):
     p: int | None = None
     frequency_penalty: int | None = None
     presence_penalty: int | None = None
-    tools: list | None = None
-    tool_results: list | None = None
+    tools: list[object] | None = None
+    tool_results: list[object] | None = None
     seed: int | None = None
 
     def __init__(
         self,
         preamble: str | None = None,
-        chat_history: list | None = None,
+        chat_history: Sequence[object] | None = None,
         generation_id: str | None = None,
         response_id: str | None = None,
         conversation_id: str | None = None,
         prompt_truncation: str | None = None,
-        connectors: list | None = None,
+        connectors: Sequence[object] | None = None,
         search_queries_only: bool | None = None,
-        documents: list | None = None,
+        documents: Sequence[object] | None = None,
         temperature: int | None = None,
         max_tokens: int | None = None,
         max_completion_tokens: int | None = None,
@@ -136,8 +138,8 @@ class CohereChatConfig(BaseConfig):
         p: int | None = None,
         frequency_penalty: int | None = None,
         presence_penalty: int | None = None,
-        tools: list | None = None,
-        tool_results: list | None = None,
+        tools: Sequence[object] | None = None,
+        tool_results: Sequence[object] | None = None,
         seed: int | None = None,
     ) -> None:
         locals_: Final[dict[str, object]] = locals().copy()
@@ -147,11 +149,11 @@ class CohereChatConfig(BaseConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -182,11 +184,11 @@ class CohereChatConfig(BaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         for param, value in non_default_params.items():
             if param == "stream":
                 optional_params["stream"] = value
@@ -218,7 +220,7 @@ class CohereChatConfig(BaseConfig):
         messages: list[AllMessageValues],
         optional_params: dict,
         litellm_params: dict,
-        headers: dict,
+        headers: dict[str, object],
     ) -> dict:
         ## Load Config
         config: Final[Mapping[str, object]] = litellm.CohereChatConfig.get_config()
@@ -254,10 +256,10 @@ class CohereChatConfig(BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -276,7 +278,7 @@ class CohereChatConfig(BaseConfig):
         cohere_tools_response: Final = raw_response_json.get("tool_calls", None)
         if cohere_tools_response is not None and cohere_tools_response != []:
             # convert cohere_tools_response to OpenAI response format
-            tool_calls: Final = []
+            tool_calls: Final[list[Mapping[str, object]]] = []
             for tool in cohere_tools_response:
                 function_name = tool.get("name", "")
                 generation_id = tool.get("generation_id", "")
@@ -315,10 +317,10 @@ class CohereChatConfig(BaseConfig):
     def _construct_cohere_tool(
         self,
         tools: list | None = None,
-    ):
+    ) -> list[Mapping[str, object]]:
         if tools is None:
             tools = []
-        cohere_tools: Final = []
+        cohere_tools: Final[list[Mapping[str, object]]] = []
         for tool in tools:
             cohere_tool = self._translate_openai_tool_to_cohere(tool)
             cohere_tools.append(cohere_tool)
@@ -327,7 +329,7 @@ class CohereChatConfig(BaseConfig):
     def _translate_openai_tool_to_cohere(
         self,
         openai_tool: dict,
-    ):
+    ) -> Mapping[str, object]:
         # cohere tools look like this
         """
         {
@@ -393,5 +395,22 @@ class CohereChatConfig(BaseConfig):
             json_mode=json_mode,
         )
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         return CohereError(status_code=status_code, message=error_message)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.cohere_key
+            or get_secret_str("COHERE_API_KEY")
+            or get_secret_str("CO_API_KEY")
+            or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("COHERE_API_BASE")
+            or "https://api.cohere.ai/v1/chat",
+            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
+        )

@@ -29,11 +29,8 @@ fn hooks(
 async fn run_hooked(hooks: Arc<Hooks>, call: MessagesCall) -> Result<MessagesOutput, Error> {
     let host = LocalMessagesHost::new(call);
     let route = messages_route(Arc::new(RecordingSecrets::empty())).with_pre_request_hooks(hooks);
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 fn mocked(call: MessagesCall, mock: Map<String, Value>) -> MessagesCall {

@@ -1,10 +1,11 @@
-import { Page, PageContent } from "@/components/shared/Page";
+import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 /**
  * Allow proxy admin to add other people to view global spend
  * Use this to avoid sharing master key with others
  */
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { LensExclusions } from "@/components/lens/LensExclusions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -40,6 +41,7 @@ import { FormField } from "@/components/shared/form/FormField";
 import { Input } from "@/components/ui/input";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const allowedIPSchema = z.object({
   ip: z.string().min(1, { error: () => i18n.t("adminPanel.page.addIp.required") }),
@@ -71,7 +73,7 @@ interface AdminPanelProps {
 
 const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   const { t } = useTranslation();
-  const { premiumUser, accessToken, userId: userID } = useAuthorized();
+  const { premiumUser, accessToken, userId: userID, userRole, isViewOnly } = useAuthorized();
   const form = useSSOSettingsForm("admin-panel");
   const [isAddSSOModalVisible, setIsAddSSOModalVisible] = useState(false);
   const [isInstructionsModalVisible, setIsInstructionsModalVisible] = useState(false);
@@ -409,6 +411,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
       label: t("adminPanel.page.tabs.loggingSettings"),
       children: <LoggingSettings />,
     },
+    ...(userID && isProxyAdminRole(userRole) && !isViewOnly
+      ? [{ key: "lens-settings", label: t("lensPrivacy.settingsTab"), children: <LensExclusions adminId={userID} /> }]
+      : []),
     {
       key: "hashicorp-vault",
       label: "Hashicorp Vault",
@@ -432,31 +437,29 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   ];
 
   return (
-    <Page>
-      <PageContent>
-        <PageHeader>
-          <PageHeaderTitle>
-            <Settings />
-            {t("shell.nav.items.adminSettings")}
-          </PageHeaderTitle>
-          <PageHeaderDescription>{t("adminPanel.page.subtitle")}</PageHeaderDescription>
-        </PageHeader>
-        <Tabs defaultValue={tabItems[0].key} className="gap-6">
-          <TabsList variant="line" className="h-auto max-w-full justify-start overflow-x-auto">
-            {tabItems.map((item) => (
-              <TabsTrigger key={item.key} value={item.key} className="flex-none">
-                {item.label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
+    <PageContent>
+      <PageHeader>
+        <PageHeaderTitle>
+          <Settings />
+          {t("shell.nav.items.adminSettings")}
+        </PageHeaderTitle>
+        <PageHeaderDescription>{t("adminPanel.page.subtitle")}</PageHeaderDescription>
+      </PageHeader>
+      <Tabs defaultValue={tabItems[0].key} className="gap-6">
+        <TabsList variant="line" className="h-auto max-w-full justify-start overflow-x-auto">
           {tabItems.map((item) => (
-            <TabsContent key={item.key} value={item.key}>
-              {item.children}
-            </TabsContent>
+            <TabsTrigger key={item.key} value={item.key} className="flex-none">
+              {item.label}
+            </TabsTrigger>
           ))}
-        </Tabs>
-      </PageContent>
-    </Page>
+        </TabsList>
+        {tabItems.map((item) => (
+          <TabsContent key={item.key} value={item.key}>
+            {item.children}
+          </TabsContent>
+        ))}
+      </Tabs>
+    </PageContent>
   );
 };
 

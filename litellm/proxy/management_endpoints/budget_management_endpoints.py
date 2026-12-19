@@ -24,12 +24,17 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, require_attributes
-from litellm.models.budget import BudgetLimit, carry_budget_limit_resets, initialize_budget_limits
+from litellm.models.budget import (
+    BudgetLimit,
+    active_rollover_credit,
+    carry_budget_limit_resets,
+    initialize_budget_limits,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.customer_hierarchy_auth import (
     forget_customer_hierarchies,
@@ -43,9 +48,11 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
     validate_budget_duration,
+    validate_rollover_budget_patch,
 )
 from litellm.proxy.management_helpers.customer_hierarchy import (
     BudgetGroupScope,
@@ -62,7 +69,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, lock_budget_limits
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import (
     CustomerMemberRepository,
     CustomerOrganizationRepository,
@@ -74,6 +81,27 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
+_UNLINK_TEAM_MEMBER_BUDGET: Final = """UPDATE "LiteLLM_TeamTable" SET metadata = metadata - 'team_member_budget_id'
+WHERE metadata->>'team_member_budget_id' = $1 RETURNING team_id, team_alias"""
+
+
+class _UnlinkedTeam(BaseModel, frozen=True):
+    team_id: str
+    team_alias: str | None
+
+
+_UNLINKED_TEAM_ROWS: Final = TypeAdapter(tuple[_UnlinkedTeam, ...])
+_MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
+
+
+def _with_json_nulls(data: Mapping[str, object]) -> Mapping[str, object]:
+    from prisma import Json
+
+    def cleared(key: str) -> object:
+        # a JSON null on the budget's model_max_budget shadows the key's own value in the key view's COALESCE
+        return "{}" if key == "model_max_budget" else Json(None) if key in _MODEL_LIMIT_COLUMNS else None
+
+    return {key: cleared(key) if value is None else value for key, value in data.items()}
 
 
 class _BudgetUpdateTx(BudgetLimitsTransaction, Protocol):
@@ -88,23 +116,60 @@ def _stored_budget_limit(window: Mapping[str, object]) -> BudgetLimit | None:
         return None
 
 
+def _validate_member_rollover(budget: TeamMemberBudgetWrite) -> None:
+    if (
+        budget.rollover_max_budget is not None
+        and active_rollover_credit(budget.max_budget, budget.rollover_max_budget, budget.budget_duration, None) is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Member rollover requires a reset period and a positive member budget below the rollover cap.",
+        )
+
+
 async def _write_budget_update(
     prisma_client: PrismaClient,
     budget_id: str,
     data: Mapping[str, object],
     limits: tuple[BudgetLimit, ...] | None,
 ) -> "prisma_models.LiteLLM_BudgetTable | None":
-    if "budget_limits" not in data and "budget_duration" not in data:
+    changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
+    if not changes_rollover and "budget_limits" not in data:
         return await BudgetRepository(prisma_client).table.update(where={"budget_id": budget_id}, data=data)
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+        uncapped: Final = await BudgetRepository(prisma_client).table.update(
+            where={"budget_id": budget_id, "rollover_max_budget": None}, data=data
+        )
+        if uncapped is not None:
+            return uncapped
     async with prisma_client.tx() as tx_ctx:
         tx: Final = cast("_BudgetUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        if "rollover_max_budget" in data and data["rollover_max_budget"] is None:
+            # Match the reset cascade's membership-first lock order.
+            await tx.query_raw(
+                'SELECT 1 AS locked FROM "LiteLLM_TeamMembership" WHERE budget_id = $1::text '
+                'ORDER BY team_id COLLATE "C", user_id COLLATE "C" FOR UPDATE',
+                budget_id,
+            )
+            await tx.execute_raw(
+                'UPDATE "LiteLLM_TeamMembership" SET rollover_credit = NULL'
+                " WHERE budget_id = $1 AND rollover_credit IS NOT NULL",
+                budget_id,
+            )
         current: Final = await lock_budget_limits(tx, "LiteLLM_BudgetTable", budget_id)
         duration: Final = data.get("budget_duration")
         stored: Final = (
-            await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
-            if isinstance(duration, str) and "budget_reset_at" not in data
-            else None
+            await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id}) if changes_rollover else None
         )
+        if stored is not None and changes_rollover:
+            validate_rollover_budget_patch(
+                data,
+                {
+                    "max_budget": stored.max_budget,
+                    "rollover_max_budget": stored.rollover_max_budget,
+                    "budget_duration": stored.budget_duration,
+                },
+            )
         reset_data: Final = (
             {"budget_reset_at": get_budget_reset_time(budget_duration=duration)}
             if isinstance(duration, str)
@@ -155,7 +220,9 @@ def _field_default(field: _FieldWithDefault) -> object:
 async def new_budget(
     budget_obj: BudgetNewRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+    *,
+    transaction: TransactionDatabase | None = None,
+) -> "prisma_models.LiteLLM_BudgetTable":
     """
     Create a new budget object. Can apply this to teams, orgs, end-users, keys.
 
@@ -178,7 +245,7 @@ async def new_budget(
 
     from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client
 
-    if prisma_client is None:
+    if transaction is None and prisma_client is None:
         raise HTTPException(
             status_code=500,
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
@@ -197,6 +264,8 @@ async def new_budget(
         )
 
     validate_budget_duration(budget_obj.budget_duration)
+    if isinstance(budget_obj, TeamMemberBudgetWrite):
+        _validate_member_rollover(budget_obj)
 
     # Validate model_max_budget if present
     if budget_obj.model_max_budget is not None and len(budget_obj.model_max_budget) > 0:
@@ -232,7 +301,7 @@ async def new_budget(
         else {}
     )
     try:
-        response: Final = await BudgetRepository(prisma_client).table.create(
+        response: Final = await BudgetRepository(prisma_client if transaction is None else transaction).table.create(
             data={
                 **budget_obj_jsonified,
                 **window_data,
@@ -268,9 +337,9 @@ async def update_budget(
     - tpm_limit: Optional[int] - The tokens per minute limit for the budget.
     - rpm_limit: Optional[int] - The requests per minute limit for the budget.
     - tpd_limit: Optional[int] - The tokens per day limit for the budget. Charged by batch submissions instead of tpm_limit/rpm_limit.
-    - model_max_budget: Optional[dict] - Specify max budget for a given model. Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
-    - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Example: {"gpt-4o": 400000}
-    - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Example: {"gpt-4o": 200}
+    - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it (stored as {}). Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
+    - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 400000}
+    - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 200}
     - budget_reset_at: Optional[datetime] - Update the Datetime when the budget was last reset.
     """
     from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client, user_api_key_cache
@@ -308,12 +377,14 @@ async def update_budget(
         except ValueError as e:
             raise HTTPException(status_code=400, detail={"error": str(e)})
 
-    budget_obj_jsonified: Final = _WRITE_VALUES.validate_python(
-        jsonify_object(
-            {
-                **budget_obj.model_dump(exclude_unset=True),
-                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-            }
+    budget_obj_jsonified: Final = _with_json_nulls(
+        _WRITE_VALUES.validate_python(
+            jsonify_object(
+                {
+                    **budget_obj.model_dump(exclude_unset=True),
+                    "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
+                }
+            )
         )
     )
 
@@ -363,6 +434,13 @@ async def update_budget(
     return response
 
 
+def _budget_response(row: "prisma_models.LiteLLM_BudgetTable | None") -> Mapping[str, object] | None:
+    if row is None:
+        return None
+    excluded: Final = {"rollover_max_budget"} if row.rollover_max_budget is None else None
+    return row.model_dump(mode="json", exclude=excluded)
+
+
 @router.post(
     "/budget/new",
     tags=["budget management"],
@@ -373,7 +451,7 @@ async def new_budget_endpoint(
     budget_obj: BudgetWriteRequest,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> object:
-    return await new_budget(budget_obj, user_api_key_dict)
+    return _budget_response(await new_budget(budget_obj, user_api_key_dict))
 
 
 @router.post(
@@ -386,7 +464,7 @@ async def update_budget_endpoint(
     budget_obj: BudgetWriteRequest,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> object:
-    return await update_budget(budget_obj, user_api_key_dict)
+    return _budget_response(await update_budget(budget_obj, user_api_key_dict))
 
 
 @router.post(
@@ -415,7 +493,7 @@ async def info_budget(data: BudgetRequest):
         where={"budget_id": {"in": data.budgets}},
     )
 
-    return response
+    return tuple(_budget_response(row) for row in response)
 
 
 @router.get(
@@ -471,7 +549,7 @@ async def budget_settings(
         "budget_limits": {"type": "Object"},
     }
 
-    return_val: Final = []
+    return_val: Final[list[ConfigList]] = []
 
     for field_name, field_info in BudgetWriteRequest.model_fields.items():
         if field_name in allowed_args:
@@ -515,7 +593,7 @@ async def list_budget(
 
     response: Final = await BudgetRepository(prisma_client).table.find_many()
 
-    return response
+    return tuple(_budget_response(row) for row in response)
 
 
 @router.post(
@@ -533,7 +611,7 @@ async def delete_budget(
     Parameters:
     - id: str - The budget id to delete
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -567,11 +645,24 @@ async def delete_budget(
             },
         )
 
-    response: Final = await delete_unattached_customer_budget(BudgetRepository(prisma_client).table, data.id)
-    if isinstance(response, Failure):
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "Budget is attached to a customer or app. Remove it through the owning entity."},
+    async with prisma_client.tx() as tx_ctx:
+        tx: Final = cast("_BudgetUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        response: Final = await delete_unattached_customer_budget(tx.litellm_budgettable, data.id)
+        if isinstance(response, Failure):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "Budget is attached to a customer or app. Remove it through the owning entity."},
+            )
+        unlinked_teams: Final = _UNLINKED_TEAM_ROWS.validate_python(
+            await tx.query_raw(_UNLINK_TEAM_MEMBER_BUDGET, data.id)
         )
+    await evict_and_broadcast(
+        (
+            *(AuthObject.team(team.team_id).key for team in unlinked_teams),
+            *(AuthObject.team_alias(team.team_alias).key for team in unlinked_teams if team.team_alias),
+            AuthObject.team_member_default_budget(data.id).key,
+        ),
+        user_api_key_cache,
+    )
 
-    return response
+    return _budget_response(response)

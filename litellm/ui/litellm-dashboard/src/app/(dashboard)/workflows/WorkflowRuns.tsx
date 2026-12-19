@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
-import { Page, PageContent } from "@/components/shared/Page";
+import { PageContent } from "@/components/shared/Page";
 import { DeprecationBanner } from "@/components/DeprecationBanner";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import { ArrowLeft, ChevronDown, RefreshCw, Workflow } from "lucide-react";
@@ -521,7 +521,7 @@ const WorkflowRuns: React.FC<WorkflowRunsProps> = ({ accessToken }) => {
   const statusLabels = Object.fromEntries(RUN_STATUS_OPTIONS.map((status) => [status, t(STATUS_LABEL_KEYS[status])]));
 
   return (
-    <Page>
+    <>
       <PageHeader>
         <PageHeaderTitle>
           <Workflow />
@@ -548,6 +548,7 @@ const WorkflowRuns: React.FC<WorkflowRunsProps> = ({ accessToken }) => {
           globalFilter={globalFilter}
           onGlobalFilterChange={setGlobalFilter}
           onRowClick={fetchRunDetail}
+          getRowLabel={(run) => t("workflows.table.openRunRowLabel", { id: run.run_id })}
           size="compact"
           toolbar={(table) => (
             <>
@@ -664,7 +665,7 @@ const WorkflowRuns: React.FC<WorkflowRunsProps> = ({ accessToken }) => {
           </SheetContent>
         </Sheet>
       </PageContent>
-    </Page>
+    </>
   );
 };
 
