@@ -1746,3 +1746,31 @@ def test_get_and_list_access_group_return_skill_names(client_and_mocks):
 
     assert client.get("/v1/access_group/ag-skills").json()["access_skill_names"] == ["private-plugin"]
     assert client.get("/v1/access_group").json()[0]["access_skill_names"] == ["private-plugin"]
+
+
+@pytest.mark.asyncio
+async def test_detach_access_group_from_agents_updates_in_sorted_agent_id_order() -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints.access_group_endpoints import _detach_access_group_from_agents
+
+    updated_order: Final[list[str]] = []
+    agents: Final = [
+        SimpleNamespace(agent_id="agent-z", access_group_ids=["ag-1", "ag-keep"]),
+        SimpleNamespace(agent_id="agent-a", access_group_ids=["ag-1"]),
+        SimpleNamespace(agent_id="agent-m", access_group_ids=["ag-keep", "ag-1"]),
+    ]
+
+    async def record_update(*, where: Mapping[str, object], data: Mapping[str, object]) -> None:
+        updated_order.append(str(where["agent_id"]))
+        groups: Final = data["access_group_ids"]
+        assert isinstance(groups, Sequence) and not isinstance(groups, str) and "ag-1" not in groups
+
+    tx: Final = MagicMock()
+    tx.litellm_agentstable.find_many = AsyncMock(return_value=agents)
+    tx.litellm_agentstable.update = AsyncMock(side_effect=record_update)
+
+    detached: Final = await _detach_access_group_from_agents(tx, "ag-1")
+
+    assert updated_order == ["agent-a", "agent-m", "agent-z"]
+    assert detached == ("agent-a", "agent-m", "agent-z")
