@@ -2902,13 +2902,24 @@ class TestWSModelExtraction:
 
 class TestResponsesWSFirstFrameValidation:
     @pytest.mark.asyncio
-    async def test_rejects_non_response_create_first_frame(self):
+    @pytest.mark.parametrize(
+        "first_frame",
+        [
+            {"type": "session.update", "model": "gpt-4o"},
+            {"type": [], "model": "gpt-4o"},
+            {"type": {}, "model": "gpt-4o"},
+            {"type": ["response.create"], "model": "gpt-4o"},
+            {"model": "gpt-4o"},
+        ],
+        ids=["other_event", "list_type", "object_type", "wrapped_type", "missing_type"],
+    )
+    async def test_rejects_non_response_create_first_frame(self, first_frame):
         from litellm.proxy.response_api_endpoints.endpoints import (
             _read_ws_model_from_first_frame,
         )
 
         ws = MagicMock()
-        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "session.update", "model": "gpt-4o"}))
+        ws.receive_text = AsyncMock(return_value=json.dumps(first_frame))
         ws.send_text = AsyncMock()
         ws.close = AsyncMock()
 
