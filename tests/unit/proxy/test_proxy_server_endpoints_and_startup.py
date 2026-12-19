@@ -2498,10 +2498,10 @@ async def test_proxy_startup_boots_an_unsafe_master_key_under_the_override(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured", [None, "sk-a-safe-master-key"], ids=["no-key", "key-configured"])
+@pytest.mark.parametrize("configured", [None, "<MASTER_KEY>"], ids=["no-key", "key-configured"])
 async def test_proxy_startup_boots_with_the_master_key_disabled_and_drops_a_configured_one(
-    monkeypatch, tmp_path, configured
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: str | None
+) -> None:
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event
@@ -2509,7 +2509,7 @@ async def test_proxy_startup_boots_with_the_master_key_disabled_and_drops_a_conf
     _, announced = _boot_with_general_settings(
         monkeypatch, tmp_path, {"disable_master_key": True, **({"master_key": configured} if configured else {})}
     )
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-a-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
     monkeypatch.setattr("litellm.proxy.auth.master_key_boot_check._master_key_disabled_at_load", threading.Event())
 
     async with proxy_startup_event(FastAPI()):
@@ -2524,7 +2524,9 @@ async def test_proxy_startup_boots_with_the_master_key_disabled_and_drops_a_conf
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("salt_key", [None, ""], ids=["unset", "empty"])
-async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(monkeypatch, tmp_path, salt_key):
+async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, salt_key: str | None
+) -> None:
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event

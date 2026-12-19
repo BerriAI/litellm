@@ -1,5 +1,6 @@
 import dataclasses
 import threading
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Final, cast
@@ -216,12 +217,13 @@ async def test_a_master_key_loaded_while_serving_admits_the_next_request(monkeyp
     assert (await _authenticate("Bearer sk-after-reload")).user_role == LitellmUserRoles.PROXY_ADMIN
 
 
-@pytest.mark.parametrize("token", ["sk-anything", ""])
+@pytest.mark.parametrize("presents_a_key", [True, False], ids=["unknown-key", "empty"])
 @pytest.mark.parametrize("reloaded", [False, True], ids=["as-loaded", "after-a-reload-dropped-the-flag"])
 @pytest.mark.asyncio
 async def test_with_the_master_key_disabled_an_unknown_key_is_refused(
-    monkeypatch: pytest.MonkeyPatch, token: str, reloaded: bool
+    monkeypatch: pytest.MonkeyPatch, presents_a_key: bool, reloaded: bool
 ) -> None:
+    token: Final = f"sk-{uuid.uuid4().hex}" if presents_a_key else ""
     monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
     master_key_boot_check.disable_master_key_until_restart()
     monkeypatch.setattr(proxy_server, "general_settings", {} if reloaded else {"disable_master_key": True})

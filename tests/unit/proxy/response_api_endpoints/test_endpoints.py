@@ -5533,7 +5533,7 @@ class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("master_key", "settings"),
-        [("sk-test", {}), (None, {"disable_master_key": True})],
+        [("<MASTER_KEY>", {}), (None, {"disable_master_key": True})],
         ids=["master-key", "master-key-disabled"],
     )
     async def test_reruns_model_auth_for_first_frame_model(self, master_key: str | None, settings: dict[str, object]):

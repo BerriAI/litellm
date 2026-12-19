@@ -4,7 +4,7 @@ proxy's settings, and the loop that runs a call to its outcome by answering each
 
 from __future__ import annotations
 
-import secrets
+import ssl
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -121,7 +121,7 @@ def request(
     )
 
 
-_UNPRESENTABLE_MASTER_KEY: Final = secrets.token_hex(32)
+_UNPRESENTABLE_MASTER_KEY: Final = ssl.RAND_bytes(32).hex()
 
 
 def core_master_key(master_key: str | None, general_settings: Mapping[str, object]) -> str | None:
