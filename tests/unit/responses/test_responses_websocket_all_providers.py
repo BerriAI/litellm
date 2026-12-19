@@ -1984,7 +1984,7 @@ class TestWebSocketErrorHandling:
         ],
         ids=lambda event: event["type"],
     )
-    async def test_managed_handler_answers_an_audio_buffer_event_with_an_error_and_keeps_the_socket_open(
+    async def test_managed_handler_answers_an_audio_buffer_first_frame_with_an_error_and_keeps_the_socket_open(
         self, buffer_event: dict[str, object]
     ) -> None:
         from litellm.litellm_core_utils.litellm_logging import Logging
