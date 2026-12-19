@@ -6927,8 +6927,10 @@
       "description": "这些设置适用于此网关的所有用户。",
       "deprecations": "模型弃用",
       "deprecationsDescription": "显示停用告警，并发送已配置的邮件和 Slack 提醒。",
+      "promptCache": "提示缓存告警",
+      "promptCacheDescription": "当某个 Anthropic 部署不再读取或写入之前使用过的提示缓存时发出告警。需要 Redis，最多一分钟后生效。",
       "adminOnly": "只有网关管理员可以更改这些设置。",
-      "notifications": "在邮件或 Slack 设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
+      "notifications": "在 Slack 设置中开启全部、服务或支出告警，或在邮件设置中开启性能告警，即可每天接收新发现的摘要。邮件摘要将发送给网关管理员。",
       "connections": "管理邮件和 Slack 连接",
       "freeNote": "模型弃用告警不限数量。性能监控包含 5 条免费告警，之后需要企业版。",
       "enterpriseNote": "企业版提供不限数量的模型弃用告警和性能告警。",
@@ -7483,7 +7485,9 @@
         "outageAlerts": "服务中断告警",
         "regionOutageAlerts": "区域中断告警",
         "modelDeprecationWarnings": "模型弃用警告",
-        "performanceAlerts": "性能告警"
+        "performanceAlerts": "全部告警（服务与支出告警的每日摘要）",
+        "serviceAlerts": "服务告警（流量激增、失败请求和响应变慢的每日摘要）",
+        "spendAlerts": "支出告警（支出激增和提示缓存未命中的每日摘要）"
       },
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
@@ -13598,7 +13602,10 @@
     "logoSelector": {
       "label": "标志",
       "tooltipLabel": "关于标志",
-      "tooltip": "选择预置标志或粘贴图片 URL，标志将显示在管理和对话页面。",
+      "tooltip": "选择预置标志、上传不超过 2 MB 的 PNG、JPEG 或 WebP 图片，或粘贴图片 URL。标志将显示在管理和对话页面。",
+      "upload": "上传图片",
+      "uploaded": "已上传的图片",
+      "uploadError": "无法加载图片。请选择不超过 2 MB 的 PNG、JPEG 或 WebP 图片。",
       "selectedLabel": "已选择",
       "customUrlPlaceholder": "或粘贴自定义标志 URL…"
     },
@@ -15583,6 +15590,7 @@
         "outcome": {
           "passed": "通过",
           "flagged": "已标记",
+          "intervened": "已干预",
           "failed": "失败",
           "notRun": "未运行"
         },
@@ -16236,80 +16244,6 @@
     "placeholder": "选择策略（生产或已发布版本）"
   },
   "usage": {
-    "wrapped": {
-      "open": "LiteLLM 年度回顾",
-      "announcement": "查看你的 {{year}} 年度回顾",
-      "homeBadge": "新",
-      "banner": {
-        "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
-        "open": "打开年度回顾",
-        "dismiss": "关闭提示"
-      },
-      "release": "已安装 v{{version}}",
-      "version": "v{{version}}",
-      "cardTitle": "我的 {{year}}",
-      "insights": {
-        "growth": "请求增长",
-        "growthMonths": "{{first}}至{{last}}",
-        "tool": "最常用的 AI 工具",
-        "multiple": "{{value}} 倍",
-        "cacheBaseline": "占预计未使用缓存时支出的比例"
-      },
-      "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
-      "share": {
-        "linkedIn": "分享到 LinkedIn",
-        "x": "分享到 X",
-        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
-        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
-      },
-      "releaseNotes": "阅读发行说明",
-      "download": "下载 PNG",
-      "downloading": "正在下载 PNG",
-      "downloadFailed": "无法下载图片，请重试。",
-      "metric": {
-        "label": "回顾指标",
-        "spend": "费用"
-      },
-      "close": "关闭",
-      "requests": "请求",
-      "tokens": "令牌",
-      "routed": "通过 LiteLLM 路由",
-      "topModel": "最常用模型",
-      "topAgents": "请求数最多的智能体",
-      "topClients": "请求数最多的客户端",
-      "empty": "今年尚无使用记录。",
-      "preparing": "正在准备您的年度回顾",
-      "unavailable": "暂时无法查看年度回顾",
-      "partial": "此回顾不完整，部分用量未能纳入。",
-      "peakDay": "峰值日期",
-      "requestCount_one": "{{formatted}} 次请求",
-      "requestCount_other": "{{formatted}} 次请求",
-      "cacheSaved": "缓存节省",
-      "providers": "提供商",
-      "unattributed": "未归属",
-      "modelsUsed": "使用的模型",
-      "busiestWeekday": "最繁忙的星期",
-      "totalSpend": "总费用",
-      "gatewayLevel": "网关等级",
-      "monthlyRequests": "每月请求",
-      "dailyRequests": "每日请求",
-      "weekdays": {
-        "Monday": "星期一",
-        "Tuesday": "星期二",
-        "Wednesday": "星期三",
-        "Thursday": "星期四",
-        "Friday": "星期五",
-        "Saturday": "星期六",
-        "Sunday": "星期日"
-      },
-      "levels": {
-        "active": "活跃网关",
-        "single_model": "模型专家",
-        "multi_model": "多模型专家",
-        "multi_provider": "多提供商专家"
-      }
-    },
     "pageView": {
       "accessDenied": "无权访问此用量视图",
       "linkCopied": "链接已复制",
@@ -16323,7 +16257,8 @@
         "mcpServerActivity": "MCP 服务器活动",
         "endpointActivity": "端点活动",
         "errors": "错误",
-        "providerCostReconciliation": "提供商成本对账 (Beta)"
+        "providerCostReconciliation": "提供商成本对账",
+        "more": "更多"
       },
       "exportData": "导出数据",
       "gatewayByEndpoint": {
@@ -16493,8 +16428,24 @@
       }
     },
     "overview": {
+      "viewAll": "查看全部",
+      "selectedPeriod": "所选时间段内",
+      "description": "了解费用、流量和请求健康状况。",
+      "viewModels": "查看所有模型",
+      "viewKeys": "查看所有虚拟密钥",
+      "viewUsers": "查看所有用户",
+      "successRate": "成功率",
+      "successDescription": "成功请求数 / 总请求数",
+      "notAvailable": "暂无数据",
+      "noRequests": "此时间段内没有请求",
+      "investigateFailures_one": "排查 {{count}} 个失败请求",
+      "investigateFailures_other": "排查 {{count}} 个失败请求",
+      "metricHint": "选择指标以查看下方趋势",
+      "trendControls": "用量趋势控件",
       "topVirtualKeys": "热门虚拟密钥",
       "topUsersBySpend": "费用最高的用户",
+      "requestCount_one": "{{total}} 次请求",
+      "requestCount_other": "{{total}} 次请求",
       "otherSeries": "其他",
       "weekOf": "{{date}} 当周"
     },
@@ -16693,6 +16644,7 @@
         "remove": "移除",
         "noDeployments": "无",
         "notTracked": "未跟踪固定成本",
+        "feeNotSet": "尚未为 {{provider}} 订阅账号 {{accountId}} 设置月费，因此未跟踪其固定成本",
         "noPeriodsInRange": "范围内无",
         "title": "订阅固定成本",
         "loadFailed": "无法加载此时间范围内的订阅账号。",
@@ -17015,6 +16967,13 @@
       "loadMore": "加载更多",
       "panelTitle": "用户活动",
       "noUser": "（无用户）"
+    },
+    "topTeams": {
+      "title": "费用最高的团队",
+      "viewAll": "查看所有团队",
+      "loading": "正在加载团队用量",
+      "failed": "无法加载团队用量。",
+      "empty": "此时间范围内暂无团队用量"
     },
     "topUsers": {
       "failed": "无法加载热门用户。",
@@ -21189,6 +21148,15 @@
       },
       "team": {
         "label": "团队"
+      },
+      "longContextInputCost": {
+        "label": "超过 {{threshold}} Token 的输入成本（每百万 Token）"
+      },
+      "longContextOutputCost": {
+        "label": "超过 {{threshold}} Token 的输出成本（每百万 Token）"
+      },
+      "longContextCost": {
+        "placeholder": "留空则使用成本表"
       }
     },
     "validation": {
@@ -21204,6 +21172,14 @@
     "actions": {
       "cancel": "取消",
       "saveChanges": "保存更改"
+    },
+    "customPricing": {
+      "label": "自定义定价",
+      "onDescription": "此处设置的价格会覆盖该模型的模型成本表。关闭并保存即可清除。",
+      "offDescription": "该模型使用模型成本表。开启后可设置自己的价格。",
+      "warningTitle": "不建议使用自定义定价",
+      "warning": "设置自定义定价有风险，后果自负。我们建议改用模型成本表并定期刷新。如果您的网络不允许出站访问，请参阅 <docs/>。自定义设置的价格在成本表刷新后保持不变。",
+      "customBadge": "自定义"
     }
   },
   "modelInfoView": {
@@ -21336,6 +21312,25 @@
       "cancel": "取消",
       "schedule": "设置计划"
     }
+  },
+  "modelRuntimePricing": {
+    "title": "运行时定价",
+    "description": "此代理为该模型的调用计费所用的价格，读取自其正在运行的成本计算。",
+    "billedFromDeployment": "此模型设置了自己的价格。未设置的字段取自 {{row}} 的成本表条目，此表中缺失的费率按 $0 计费。",
+    "billedFromPtu": "此模型按其预置吞吐量（PTU）收取固定的每小时费用，因此按 Token 计的价格不适用。Azure 溢出到即用即付容量的调用仍按 token 计费。",
+    "ptuHourlyRate": "每 PTU 每小时 {{cost}} 美元",
+    "ptuNotBilled": "此模型设置了 PTU 字段，但它们不参与计费：PTU 成本归属已关闭或 PTU 配置不完整。以下按 Token 计的价格适用。",
+    "billedFromCostMap": "按成本表条目 {{row}} 计费。",
+    "requestDependent": "该条目可能随提供商在响应中返回的模型、区域或服务层级而变化。",
+    "providerCostBeatsCustomPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费，图像和视频调用除外。在 litellm_settings 下设置 custom_pricing_overrides_provider_returned_cost: true 可改为按这些价格计费。",
+    "providerCostBeatsListedPrice": "当提供商在响应中返回总费用时，将按该总费用计费，而不是按这些价格计费。",
+    "unresolved": "在调用之前无法确定此模型的价格。其调用按响应所指的成本表条目计费，若没有条目为其定价则按 $0 计费。",
+    "baseModel": "base_model: {{value}}",
+    "pricingProvider": "pricing_provider: {{value}}",
+    "field": "字段",
+    "price": "价格",
+    "source": "来源",
+    "sourceCostMap": "成本表（{{row}}）"
   },
   "modelPricingSummary": {
     "followsCostMap": "沿用模型定价表",

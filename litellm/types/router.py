@@ -448,7 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
-    workspace_id: str | None = None
+    workspace_id: str | None = Field(default=None, coerce_numbers_to_str=True)
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -867,7 +867,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     daily_reset_time: ReadOnly[str | None]
     tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None

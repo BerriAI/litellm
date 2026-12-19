@@ -87,6 +87,8 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_pricing_provider,
     bedrock_arn_without_rates,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
@@ -233,6 +235,7 @@ from litellm.litellm_core_utils.tool_fields import (
     full_names_by_sent_name,
     with_renamed_tool_calls,
 )
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
@@ -696,6 +699,38 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **carried_output,
     }
     return priced
+
+
+def batch_pricing_model_info(
+    model_id: str | None,
+    deployment_model: str | None,
+    base_model: object = None,
+    custom_llm_provider: str | None = None,
+) -> ModelInfo | None:
+    """``deployment_pricing_model_info``, or the cost map row of the ``base_model`` a deployment with no price of its
+    own names, so a batch bills the same model its other calls do. ``base_model`` is the one set in the deployment's
+    ``litellm_params``, which wins over the ``model_info`` one the router registered"""
+    declared: Final = deployment_pricing_model_info(model_id=model_id, deployment_model=deployment_model)
+    if declared is not None or model_id is None:
+        return declared
+    registered: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    priced_base_model: Final = base_model_for_pricing(base_model) or base_model_for_pricing(
+        registered.get("base_model")
+    )
+    if priced_base_model is None:
+        return None
+    try:
+        provider: Final = (
+            litellm.get_llm_provider(model=deployment_model, custom_llm_provider=custom_llm_provider)[1]
+            if deployment_model
+            else custom_llm_provider
+        )
+        return litellm.get_model_info(
+            model=priced_base_model,
+            custom_llm_provider=base_model_pricing_provider(priced_base_model, provider) or provider,
+        )
+    except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
+        return _published_pricing(priced_base_model)
 
 
 def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
@@ -1940,10 +1975,12 @@ class Logging(LiteLLMLoggingBaseClass):
         return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
 
     def get_router_deployment_model_info(self) -> ModelInfo | None:
-        """See deployment_pricing_model_info; None means fall back to the global cost map."""
-        return deployment_pricing_model_info(
+        """See batch_pricing_model_info; None means fall back to the global cost map."""
+        return batch_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+            base_model=get_base_model_from_metadata(self.model_call_details),
+            custom_llm_provider=_text(self.model_call_details.get("custom_llm_provider")),
         )
 
     def record_recovered_provider_errors(
@@ -3864,12 +3901,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return True
         if self.model_call_details.get("cache_hit") is True or _served_from_cache_at_no_charge(result):
             return True
-        params: Final = _LITELLM_PARAMS.validate_python(self._model_call_details_view.get("litellm_params") or {})
         if is_unbilled_non_inference_call(
-            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(params), result
+            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(self._litellm_params_view), result
         ):
             return True
-        if self.custom_cost_per_token is not None or self.custom_cost_per_second is not None:
+        if (
+            self.custom_cost_per_token is not None
+            or self.custom_cost_per_second is not None
+            or self.custom_pricing_for(result)
+        ):
             return True
         passthrough: Final = _LITELLM_PARAMS.validate_python(
             self._model_call_details_view.get("passthrough_logging_payload") or {}
@@ -4750,6 +4790,10 @@ class Logging(LiteLLMLoggingBaseClass):
             status="success",
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
+        if payload is not None:
+            self.model_call_details["response_price_is_known"] = self._response_price_is_known(
+                init_response_obj, payload["response_cost"], payload
+            )
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 
@@ -7446,7 +7490,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if isinstance(
             result,
-            (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
+            (
+                FakeAnthropicMessagesStreamIterator,
+                ResponseCompletedEvent,
+                ResponseIncompleteEvent,
+                ResponseFailedEvent,
+            ),
         ):
             result = result.response
         if isinstance(result, ResponsesAPIResponse):

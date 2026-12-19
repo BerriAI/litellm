@@ -515,6 +515,7 @@ prometheus_end_user_metrics_ttl_seconds: Optional[float] = 3600.0
 prometheus_end_user_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 prometheus_metrics_max_series_per_metric: Optional[int] = None
 prometheus_metrics_ttl_seconds: Optional[float] = None
+prometheus_metrics_export_mode: Literal["prometheus", "otlp", "both"] = "prometheus"
 prometheus_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 disable_add_prefix_to_prompt: bool = False  # used by anthropic, to disable adding prefix to prompt
 disable_copilot_system_to_assistant: bool = False  # If false (default), converts all 'system' role messages to 'assistant' for GitHub Copilot compatibility. Set to true to disable this behavior.
@@ -1954,6 +1955,9 @@ if TYPE_CHECKING:
     from .llms.gemini.decisions.transformation import (
         GeminiDecisionsConfig as GeminiDecisionsConfig,
     )
+    from .llms.vertex_ai.decisions.transformation import (
+        VertexAIDecisionsConfig as VertexAIDecisionsConfig,
+    )
     from .llms.nace.decisions.transformation import (
         NaceDecisionsConfig as NaceDecisionsConfig,
     )
@@ -2584,6 +2588,7 @@ if TYPE_CHECKING:
     get_response_string: Callable[..., str]
     supports_function_calling: Callable[..., bool]
     supports_web_search: Callable[..., bool]
+    supports_service_tier: Callable[..., bool]
     supports_tool_search: Callable[..., bool]
     supports_url_context: Callable[..., bool]
     supports_continuation: Callable[..., bool]

@@ -29,6 +29,7 @@ from litellm.llms.databricks.chat.transformation import (
     DatabricksChatResponseIterator,
     DatabricksConfig,
     _sanitize_empty_content,
+    _should_replay_reasoning_as_content_block,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream, StreamingChoices
@@ -796,25 +797,98 @@ def test_transform_request_json_object_drops_last_message_cache_control_under_dr
 _THINKING_BLOCK: Final = {"type": "thinking", "thinking": "Plan the reply.", "signature": "sig"}
 
 
+def _reasoning_summary_block(text: str) -> dict[str, object]:
+    return {"type": "reasoning", "summary": [{"type": "summary_text", "text": text}]}
+
+
 @pytest.mark.parametrize(
-    "dropped_turn",
+    "model,dropped_turn,expected",
     [
-        pytest.param({"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]}, id="thinking-only"),
-        pytest.param({"role": "assistant", "content": None, "reasoning_content": "Plan."}, id="reasoning-only"),
-        pytest.param({"role": "assistant", "content": [{"type": "text", "text": " "}]}, id="blank-text-part"),
+        pytest.param(
+            "databricks-gemini-2-5-pro",
+            {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="gemini-still-drops-a-thinking-only-turn",
+        ),
+        pytest.param(
+            "databricks-gpt-5",
+            {"role": "assistant", "content": None, "reasoning_content": "Plan."},
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="gpt-5-still-drops-a-reasoning-only-turn",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
+            {"role": "assistant", "content": [{"type": "text", "text": " "}]},
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="blank-text-part-still-dropped",
+        ),
+        pytest.param(
+            "databricks-gpt-oss-120b",
+            {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
+            [
+                {"role": "user", "content": _TWO_TEXT_BLOCKS},
+                {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
+            ],
+            id="hosted-thinking-only-turn-is-replayed-not-dropped",
+        ),
+        pytest.param(
+            "databricks-gpt-oss-120b",
+            {"role": "assistant", "content": None, "reasoning_content": "Plan."},
+            [
+                {"role": "user", "content": _TWO_TEXT_BLOCKS},
+                {"role": "assistant", "content": [_reasoning_summary_block("Plan.")]},
+            ],
+            id="hosted-reasoning-only-turn-is-replayed-not-dropped",
+        ),
     ],
 )
 def test_transform_request_json_object_joins_the_message_before_a_dropped_assistant_turn(
+    model: str,
     dropped_turn: AllMessageValues,
+    expected: list[dict[str, object]],
 ) -> None:
-    assert _outgoing_messages(
-        "databricks-meta-llama-3-3-70b-instruct",
-        [{"role": "user", "content": _TWO_TEXT_BLOCKS}, dropped_turn],
-        _JSON_OBJECT,
-    ) == [{"role": "user", "content": "Reply in JSON"}]
+    """json_object mode may only rewrite messages up to the last one that will actually be sent, so its
+    drop prediction must match `_transform_messages`: hosted models replay reasoning instead of dropping."""
+    assert (
+        _outgoing_messages(
+            model,
+            [{"role": "user", "content": _TWO_TEXT_BLOCKS}, dropped_turn],
+            _JSON_OBJECT,
+        )
+        == expected
+    )
 
 
-def test_transform_request_json_object_joins_a_system_run_split_by_a_dropped_assistant_turn() -> None:
+def test_transform_request_json_object_keeps_a_system_run_split_by_a_replayed_assistant_turn() -> None:
+    """A thinking-only assistant turn that will be replayed is not predicted as dropped, so the system
+    run it sits in stays split (the earlier system message is left untouched) while the trailing system
+    message still gets the json instruction."""
+    earlier_turn: Final[AllMessageValues] = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Say"}, {"type": "text", "text": " hi"}],
+    }
+    system_alpha: Final[AllMessageValues] = {
+        "role": "system",
+        "content": [{"type": "text", "text": "Alpha"}, {"type": "text", "text": " rule."}],
+    }
+    messages: Final[list[AllMessageValues]] = [
+        earlier_turn,
+        system_alpha,
+        {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
+        {"role": "system", "content": _TWO_TEXT_BLOCKS},
+    ]
+
+    assert _outgoing_messages("databricks-gpt-oss-120b", messages, _JSON_OBJECT) == [
+        earlier_turn,
+        system_alpha,
+        {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
+        {"role": "system", "content": "Reply in JSON"},
+    ]
+
+
+def test_transform_request_json_object_still_joins_a_system_run_split_by_a_dropped_assistant_turn() -> None:
+    """For a model that drops reasoning (Gemini), the thinking-only turn is still predicted as dropped,
+    so the system run around it is joined exactly as before."""
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
         "content": [{"type": "text", "text": "Say"}, {"type": "text", "text": " hi"}],
@@ -826,7 +900,7 @@ def test_transform_request_json_object_joins_a_system_run_split_by_a_dropped_ass
         {"role": "system", "content": _TWO_TEXT_BLOCKS},
     ]
 
-    assert _outgoing_messages("databricks-meta-llama-3-3-70b-instruct", messages, _JSON_OBJECT) == [
+    assert _outgoing_messages("databricks-gemini-2-5-pro", messages, _JSON_OBJECT) == [
         earlier_turn,
         {"role": "system", "content": "Alpha rule.\n\nReply in JSON"},
     ]
@@ -951,6 +1025,332 @@ def test_transform_request_drops_thinking_only_assistant_turn_but_keeps_tool_cal
         {"role": "assistant", "tool_calls": [tool_call]},
         {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
     ]
+
+
+# Hosted FMAPI reasoning models: they accept Databricks's public `reasoning` content block on replay.
+_HOSTED_REASONING_MODELS: Final = [
+    "system.ai.glm-5-4",
+    "databricks-glm-5-4",
+    "databricks-kimi-k3-1-pro",
+    "databricks-gpt-oss-120b",
+]
+# Models whose Databricks translator or upstream 400s on unsigned replayed reasoning.
+_NO_REPLAY_MODELS: Final = [
+    "databricks-claude-opus-5",
+    "databricks-gemini-2-5-pro",
+    "databricks-gpt-5",
+    "databricks-o3",
+    "gpt-5-mini",
+    "databricks-qwen3-next-80b-a3b-instruct",
+    "databricks-meta-llama-3-3-70b-instruct",
+    "my-custom-serving-endpoint",
+]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_replays_reasoning_content_as_a_reasoning_block_for_hosted_models(model: str) -> None:
+    """Hosted FMAPI reasoning models must see prior assistant reasoning replayed as Databricks's public
+    `reasoning` content block, or multi-turn conversations lose the earlier reasoning entirely."""
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "Hello! How can I help?",
+            "reasoning_content": "greet briefly",
+        },
+        {"role": "user", "content": "thanks"},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[1]["content"] == [
+        _reasoning_summary_block("greet briefly"),
+        {"type": "text", "text": "Hello! How can I help?"},
+    ]
+    assert not any(
+        key in message
+        for message in result
+        for key in ("reasoning_content", "thinking_blocks", "provider_specific_fields")
+    )
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_prepends_the_reasoning_block_to_existing_content_blocks(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "answer"}],
+            "reasoning_content": "why",
+        },
+        {"role": "user", "content": "ok"},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[0]["content"] == [
+        _reasoning_summary_block("why"),
+        {"type": "text", "text": "answer"},
+    ]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_keeps_tool_calls_with_the_replayed_reasoning_block(model: str) -> None:
+    config: Final = DatabricksConfig()
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [tool_call],
+            "reasoning_content": "call f",
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result == [
+        {
+            "role": "assistant",
+            "content": [_reasoning_summary_block("call f")],
+            "tool_calls": [tool_call],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_preserves_a_thinking_only_assistant_turn_for_hosted_models(model: str) -> None:
+    """A replayed thinking-only assistant turn must survive as a reasoning block for hosted models, not be
+    dropped the way it still is for Claude, whose upstream 400s on unsigned thinking."""
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "hmm",
+            "thinking_blocks": [{"type": "thinking", "thinking": "hmm", "signature": "sig_1"}],
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [_reasoning_summary_block("hmm")]},
+        {"role": "user", "content": "again"},
+    ]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_replays_reasoning_from_provider_specific_fields(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": "answer",
+            "provider_specific_fields": {"reasoning_content": "why"},
+        }
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[0]["content"] == [
+        _reasoning_summary_block("why"),
+        {"type": "text", "text": "answer"},
+    ]
+    assert "provider_specific_fields" not in result[0]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_replays_reasoning_from_thinking_blocks(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": "answer",
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "part 1", "signature": "sig_1"},
+                {"type": "thinking", "thinking": "part 2", "signature": "sig_2"},
+            ],
+        }
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[0]["content"] == [
+        _reasoning_summary_block("part 1\npart 2"),
+        {"type": "text", "text": "answer"},
+    ]
+    assert "thinking_blocks" not in result[0]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_does_not_duplicate_an_existing_reasoning_block(model: str) -> None:
+    config: Final = DatabricksConfig()
+    existing_block: Final = _reasoning_summary_block("already there")
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [existing_block, {"type": "text", "text": "answer"}],
+            "reasoning_content": "fresh reasoning",
+        }
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[0]["content"] == [existing_block, {"type": "text", "text": "answer"}]
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS)
+def test_transform_request_skips_an_empty_reasoning_content(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {"role": "assistant", "content": "answer", "reasoning_content": ""},
+        {"role": "assistant", "content": None, "reasoning_content": "   "},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    # The first turn keeps its plain content; the second has nothing left to send and is dropped.
+    assert result == [{"role": "assistant", "content": "answer"}]
+
+
+@pytest.mark.parametrize("model", _NO_REPLAY_MODELS)
+def test_transform_request_still_strips_replayed_reasoning_for_partner_models(model: str) -> None:
+    """Claude and Gemini translators mint empty signatures for unsigned reasoning, and OpenAI partner
+    models reject replayed reasoning outright, so these keep the LIT-6762 stripping behavior."""
+    config: Final = DatabricksConfig()
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "Hello! How can I help?",
+            "reasoning_content": "greet briefly",
+            "thinking_blocks": [{"type": "thinking", "thinking": "greet briefly", "signature": "sig_abc"}],
+        },
+        {"role": "user", "content": "thanks"},
+    ]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result[1]["content"] == "Hello! How can I help?"
+    assert not any(
+        key in message
+        for message in result
+        for key in ("reasoning_content", "thinking_blocks", "provider_specific_fields")
+    )
+    assert not any(
+        isinstance(block, dict) and block.get("type") == "reasoning"
+        for message in result
+        for block in (message["content"] if isinstance(message["content"], list) else [])
+    )
+
+
+@pytest.mark.parametrize("model", _HOSTED_REASONING_MODELS + _NO_REPLAY_MODELS)
+def test_transform_request_strips_reasoning_content_from_user_messages(model: str) -> None:
+    config: Final = DatabricksConfig()
+    messages: Final = [{"role": "user", "content": "hi", "reasoning_content": "not for user messages"}]
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert result == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("databricks-glm-5-4", True),
+        ("system.ai.kimi-k3-1-pro", True),
+        ("databricks-qwen35-122b-a10b", True),
+        ("databricks-deepseek-v4-pro-0813", True),
+        ("databricks-gpt-oss-120b", True),
+        ("system.ai.gpt-oss-120b", True),
+        ("gpt-oss-20b", True),
+        ("databricks-llama-4-maverick", False),
+        ("databricks-qwen3-next-80b-a3b-instruct", False),
+        ("databricks-cohere-embed-english", False),
+        ("my-custom-serving-endpoint", False),
+        ("databricks-claude-opus-5", False),
+        ("databricks-gemini-2-5-pro", False),
+        ("databricks-gpt-5", False),
+        ("system.ai.gpt-5-mini", False),
+        ("gpt-5", False),
+        ("gpt-4o", False),
+        ("databricks-gpt-4-1", False),
+        ("databricks-o3", False),
+        ("databricks-o4-mini", False),
+        ("o1-preview", False),
+        ("chatgpt-4o-latest", False),
+    ],
+)
+def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool) -> None:
+    """Only hosted models known to reason replay it, and `gpt-oss` must not be mistaken for an OpenAI partner model."""
+    assert _should_replay_reasoning_as_content_block(model) is expected
 
 
 def _parallel_tool_calls():
@@ -3315,6 +3715,45 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mock: respx.MockRouter) -> None:
+    tool_call: Final = {
+        "id": "call_weather",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}, "finish_reason": "tool_calls"}
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<API_KEY>",
+        num_retries=0,
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert choice.message.content is None
+    assert [tool.model_dump() for tool in choice.message.tool_calls] == [tool_call]
+    usage: Final = response.usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (9, 3, 12)
 
 
 _EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
