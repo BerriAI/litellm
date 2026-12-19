@@ -1057,6 +1057,31 @@ async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
     assert upstream.call_count == 0
 
 
+def _upload_failure_recorder() -> object:
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.core_helpers import error_status_code
+
+    class _FailureRecorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures: tuple[tuple[int, Mapping[str, object]], ...] = ()
+            self.logged_call_types: tuple[object, ...] = ()
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict,
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.failures = (*self.failures, (error_status_code(original_exception, 0), dict(request_data)))
+
+        async def async_log_failure_event(self, kwargs, response_obj: object, start_time, end_time) -> None:
+            self.logged_call_types = (*self.logged_call_types, kwargs.get("call_type"))
+
+    return _FailureRecorder()
+
+
 @pytest.mark.asyncio
 async def test_gemini_upload_from_a_client_that_hangs_up_answers_client_disconnected(
     respx_mock: "respx.MockRouter",
@@ -1074,6 +1099,8 @@ async def test_gemini_upload_from_a_client_that_hangs_up_answers_client_disconne
     upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
         return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
     )
+    recorder: Final = _upload_failure_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
 
     with pytest.raises(HTTPException) as refused:
         await _call_gemini_pass_through(
@@ -1081,6 +1108,7 @@ async def test_gemini_upload_from_a_client_that_hangs_up_answers_client_disconne
         )
 
     assert refused.value.status_code == LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+    assert (recorder.failures, recorder.logged_call_types) == ((), ())
     assert upstream.call_count == 0
 
 
@@ -1106,34 +1134,15 @@ async def test_refused_gemini_upload_reaches_the_failure_hook(
 
     from fastapi import HTTPException
 
-    from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.core_helpers import error_status_code
     from litellm.proxy._types import ProxyException
-
-    class _FailureRecorder(CustomLogger):
-        def __init__(self) -> None:
-            super().__init__()
-            self.failures: tuple[tuple[int, Mapping[str, object]], ...] = ()
-            self.logged_call_types: tuple[object, ...] = ()
-
-        async def async_post_call_failure_hook(
-            self,
-            request_data: dict,
-            original_exception: Exception,
-            user_api_key_dict: UserAPIKeyAuth,
-            traceback_str: str | None = None,
-        ) -> None:
-            self.failures = (*self.failures, (error_status_code(original_exception, 0), dict(request_data)))
-
-        async def async_log_failure_event(self, kwargs, response_obj: object, start_time, end_time) -> None:
-            self.logged_call_types = (*self.logged_call_types, kwargs.get("call_type"))
 
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
     monkeypatch.delenv("GEMINI_API_BASE", raising=False)
     upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
         return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
     )
-    recorder: Final = _FailureRecorder()
+    recorder: Final = _upload_failure_recorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
 
     with pytest.raises((HTTPException, ProxyException)) as refused:

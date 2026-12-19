@@ -210,7 +210,13 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     set_passthrough_fallback_plan,
 )
 from litellm.proxy.utils import ProxyLogging as ProxyLoggingType
-from litellm.proxy.utils import get_custom_url, hash_token, is_known_model, normalize_route_for_root_path
+from litellm.proxy.utils import (
+    get_custom_url,
+    hash_token,
+    is_known_model,
+    is_proxy_client_disconnect,
+    normalize_route_for_root_path,
+)
 from litellm.proxy.vector_store_endpoints.endpoints import build_request_data_from_managed_vector_store
 from litellm.proxy.vector_store_endpoints.utils import (
     assert_proxy_admin_for_vector_store_index_management,
@@ -956,9 +962,10 @@ async def gemini_proxy_route(
         try:
             await _prepare_gemini_upload(request, base_url, updated_url, merged_params)
         except Exception as e:
-            await log_refused_builtin_provider_request(
-                e, user_api_key_dict, get_request_route(request), updated_url, "gemini"
-            )
+            if not is_proxy_client_disconnect(e):
+                await log_refused_builtin_provider_request(
+                    e, user_api_key_dict, get_request_route(request), updated_url, "gemini"
+                )
             raise
 
     ## CREATE PASS-THROUGH
