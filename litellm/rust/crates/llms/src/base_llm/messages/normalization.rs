@@ -45,6 +45,7 @@ pub fn normalize_system_role_messages(
             remaining,
             &BetaSet::default(),
             drops_unsupported_params,
+            false,
             &request.model,
             provider,
         ))
