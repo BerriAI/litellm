@@ -70,6 +70,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
 ) -> Result<(ClaimIdentity<UserRow<H>>, Option<HostUser<H>>), Error> {
     let info = claims::user_info(claims, settings);
     let user_id = claims::effective_user_id(
+        &settings.user_id_affixes,
         claims::rbac_role(claims, settings)?,
         claims::object_id(claims, settings).as_deref(),
         info.user_id,

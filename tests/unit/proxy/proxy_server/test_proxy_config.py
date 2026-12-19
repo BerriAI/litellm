@@ -3163,6 +3163,47 @@ async def test_load_config_rejects_non_boolean_deny_by_default(
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    ["[{suffix: ''}]", "[{suffix: _example, prefix: ext-}]", "[{infix: _example}]", "[_example]"],
+    ids=["empty_affix", "two_keys_in_one_rule", "unknown_key", "bare_text"],
+)
+async def test_load_config_refuses_a_user_id_affix_rule_it_cannot_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules: str
+):
+    config_file: Final = tmp_path / "affixes.yaml"
+    config_file.write_text(
+        f"model_list: []\nlitellm_settings: {{}}\ngeneral_settings:\n  strip_user_id_affixes: {rules}\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    with pytest.raises(ValidationError, match="strip_user_id_affixes"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+
+@pytest.mark.asyncio
+async def test_load_config_strips_the_user_id_affixes_it_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.auth import core
+
+    config_file: Final = tmp_path / "affixes.yaml"
+    config_file.write_text(
+        "model_list: []\nlitellm_settings: {}\ngeneral_settings:\n"
+        "  strip_user_id_affixes:\n    - suffix: _example\n    - prefix: ext-\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    settings: Final = core.proxy_settings()
+    assert [settings.canonical_user_id(user_id) for user_id in ("a1_example", "ext-a1", "a1")] == ["a1", "a1", "a1"]
+
+
 _PANW_GUARDRAIL_WITHOUT_API_KEY_YAML: Final = (
     "model_list: []\n"
     "guardrails:\n"

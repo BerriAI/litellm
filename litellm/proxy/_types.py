@@ -2548,6 +2548,18 @@ class UserHeaderMapping(LiteLLMPydanticObjectBase):
     }
 
 
+class UserIdPrefixRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    prefix: Annotated[str, Field(min_length=1)]
+
+
+class UserIdSuffixRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    suffix: Annotated[str, Field(min_length=1)]
+
+
 UserMCPManagementMode = Literal["restricted", "view_all"]
 
 
@@ -3137,6 +3149,18 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description="[DEPRECATED] Use 'user_header_mappings' instead. When set, the header value is treated as the end user id unless overridden by user_header_mappings.",
     )
     user_header_mappings: list[UserHeaderMapping] | None = None
+    strip_user_id_affixes: tuple[UserIdPrefixRule | UserIdSuffixRule, ...] | None = Field(
+        default=None,
+        description=(
+            "Ordered prefix or suffix rules that map a caller's user id to its LiteLLM user id, so "
+            "[{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching "
+            "is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an "
+            "internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user "
+            "header in user_header_mappings and an ID-JAG subject, never to an email fallback or an end-user id. Set "
+            "it only when every source of those ids is trusted, since ids that differ only by an affix then share "
+            "one user, budget and spend. YAML only."
+        ),
+    )
     customer_org_alias_header: str | None = Field(
         default=None,
         pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$",

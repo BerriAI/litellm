@@ -1,0 +1,57 @@
+# With `strip_user_id_affixes` set, a JWT user id that carries a listed suffix or prefix names the
+# user without it, so a caller who signs in under either form is one user with one budget. A user
+# with a budget is refused by its own budget under the suffixed id, and a user the database does not
+# hold is created under the id without its suffix. `users_after` is what the database holds for
+# each user once every request was answered, `null` for one it does not hold.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    strip_user_id_affixes:
+      - suffix: _example
+      - prefix: ext-
+    litellm_jwtauth:
+      user_id_jwt_field: sub
+      user_email_jwt_field: email
+      user_id_upsert: true
+
+users:
+  a1: {sso_user_id: a1}
+  a2: {sso_user_id: a2, max_budget: 10}
+
+users_after:
+  a1: {sso_user_id: a1}
+  a1_example: null
+  ext-a1: null
+  a3: {sso_user_id: a3, user_email: a3@example.com}
+  a3_example: null
+
+requests:
+  - name: a JWT naming a held user with its suffix
+    jwt: {claims: {sub: a1_example}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT naming a held user with its prefix
+    jwt: {claims: {sub: ext-a1}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a JWT naming a user with a budget with its suffix
+    jwt: {claims: {sub: a2_example}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: max_budget
+
+  - name: a JWT naming a user the database does not hold with its suffix
+    jwt: {claims: {sub: a3_example, email: a3@example.com}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

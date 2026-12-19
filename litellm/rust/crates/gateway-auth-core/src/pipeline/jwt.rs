@@ -119,8 +119,12 @@ fn claimed_ids<R: Rows>(
         return (None, info.user_id.clone());
     }
     let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    let user_id =
-        claims::effective_user_id(caller.rbac_role, object_id.as_deref(), info.user_id.clone());
+    let user_id = claims::effective_user_id(
+        &settings.user_id_affixes,
+        caller.rbac_role,
+        object_id.as_deref(),
+        info.user_id.clone(),
+    );
     let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
     (team_id, user_id)
 }
@@ -572,8 +576,8 @@ mod tests {
     use std::collections::HashMap;
 
     use litellm_config::{
-        JwtAuthSettings, JwtLitellmRoleMap, RoleMapping, ScopeMapping,
-        UnregisteredJwtClientBehavior,
+        Affix, JwtAuthSettings, JwtLitellmRoleMap, RoleMapping, ScopeMapping,
+        UnregisteredJwtClientBehavior, UserIdAffix,
     };
     use rstest::rstest;
     use serde_json::json;
@@ -1359,6 +1363,59 @@ mod tests {
             Err(Error::Jwt(JwtDenial::EmailDomainNotAllowed { .. }))
         ));
         assert_eq!(calls(&host), ["managed_agent"]);
+    }
+
+    fn stripping_example_suffix(settings: JwtSettings) -> JwtSettings {
+        JwtSettings {
+            user_id_affixes: Box::new([UserIdAffix::Suffix(
+                Affix::try_from("_example".to_owned()).unwrap(),
+            )]),
+            ..settings
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suffixed_user_id_claim_is_looked_up_and_upserted_without_its_suffix() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let provisioning = Some(Provisioning {
+            user_id_upsert: true,
+            team_id_upsert: false,
+        });
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            provisioning,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Ok(Some("a1".to_owned()))
+        );
+        assert_eq!(
+            calls(&host),
+            ["managed_agent", "resolve_user a1 team=- upsert"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_admin_user_id_claim_loses_its_suffix() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "proxy_admin", &[]))]),
+            ..host(json!({"sub": "a1_example", "scope": "litellm_proxy_admin"}))
+        };
+        let settings = stripping_example_suffix(settings(JwtAuthSettings {
+            admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
+            ..config()
+        }));
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.is_proxy_admin)),
+            Ok((Some("a1".to_owned()), true))
+        );
     }
 
     /// `auth_builder` never applied the email domain rule to a proxy admin, and still does not.

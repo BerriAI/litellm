@@ -418,6 +418,7 @@ impl Sent {
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
+#[case::jwt_user_id_affixes("jwt_user_id_affixes")]
 #[case::model_info_mode("model_info_mode")]
 #[case::customer_apps("customer_apps")]
 #[case::customer_apps_undefined("customer_apps_undefined")]

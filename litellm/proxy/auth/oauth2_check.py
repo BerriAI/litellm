@@ -11,6 +11,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth import core
 from litellm.proxy.utils import hash_token
 
 _TOKEN_INFO_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
@@ -207,7 +208,7 @@ class Oauth2Handler:
             auth: Final = UserAPIKeyAuth(
                 api_key=hash_token(token),
                 team_id=user_team_id,
-                user_id=user_id,
+                user_id=user_id if user_id is None else core.proxy_settings().canonical_user_id(user_id),
                 user_role=cast(LitellmUserRoles, user_role),
             )
             auth.via_oauth2_introspection = True

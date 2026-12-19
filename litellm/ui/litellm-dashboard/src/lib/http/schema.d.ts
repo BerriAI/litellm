@@ -34592,6 +34592,11 @@ export interface components {
              */
             store_prompts_in_spend_logs?: boolean | null;
             /**
+             * Strip User Id Affixes
+             * @description Ordered prefix or suffix rules that map a caller's user id to its LiteLLM user id, so [{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user header in user_header_mappings and an ID-JAG subject, never to an email fallback or an end-user id. Set it only when every source of those ids is trusted, since ids that differ only by an affix then share one user, budget and spend. YAML only.
+             */
+            strip_user_id_affixes?: (components["schemas"]["UserIdPrefixRule"] | components["schemas"]["UserIdSuffixRule"])[] | null;
+            /**
              * Supported Db Objects
              * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).
              */
@@ -57524,6 +57529,16 @@ export interface components {
              * @enum {string}
              */
             litellm_user_role: "internal_user" | "customer";
+        };
+        /** UserIdPrefixRule */
+        UserIdPrefixRule: {
+            /** Prefix */
+            prefix: string;
+        };
+        /** UserIdSuffixRule */
+        UserIdSuffixRule: {
+            /** Suffix */
+            suffix: string;
         };
         /** UserInfoResponse */
         UserInfoResponse: {

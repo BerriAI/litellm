@@ -5,6 +5,7 @@ from fastapi import Request
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth import core
 from litellm.proxy.auth.trusted_proxy_utils import require_trusted_proxy_request
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
@@ -86,7 +87,13 @@ async def handle_oauth2_proxy_request(request: Request) -> UserAPIKeyAuth:
         )
 
     auth_data: Final[Mapping[str, str | list[str]]] = {
-        key: [model.strip() for model in value.split(",")] if key == "models" else value
+        key: (
+            [model.strip() for model in value.split(",")]
+            if key == "models"
+            else core.proxy_settings().canonical_user_id(value)
+            if key == "user_id"
+            else value
+        )
         for key, header in oauth2_config_mappings.items()
         if (value := request.headers.get(header))
     }

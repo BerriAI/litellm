@@ -152,6 +152,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "spend_logs_prompt_storage",
     "store_model_in_db",
     "store_prompts_in_spend_logs",
+    "strip_user_id_affixes",
     "supported_db_objects",
     "transcribe_media_buckets",
     "trusted_proxy_ranges",

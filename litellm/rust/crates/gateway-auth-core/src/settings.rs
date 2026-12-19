@@ -110,6 +110,7 @@ impl Settings {
                 has_db: facts.has_db,
                 has_master_key,
                 enforce_rbac: general.enforce_rbac,
+                user_id_affixes: general.strip_user_id_affixes.clone(),
                 route_groups: facts.route_groups.clone(),
                 ..jwt_settings(
                     &general.litellm_jwtauth.clone().unwrap_or_default(),

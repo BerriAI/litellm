@@ -68,7 +68,11 @@ def presents_claims(token: str, verified: Mapping[str, object]) -> bool:
 
 
 def claims(verified: Mapping[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims:
-    return jwt_claims(dict(verified), litellm_jwtauth)
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    return jwt_claims(
+        dict(verified), litellm_jwtauth, proxy_server.current_general_settings().get("strip_user_id_affixes")
+    )
 
 
 async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome:

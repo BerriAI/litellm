@@ -47,12 +47,13 @@ def configure_proxy(monkeypatch):
     """
     import litellm.proxy.proxy_server as proxy_server
 
-    def _configure(*, mappings=None, trusted_proxy_ranges=("127.0.0.1/32",)):
+    def _configure(*, mappings=None, trusted_proxy_ranges=("127.0.0.1/32",), strip_user_id_affixes=None):
         if mappings is None:
             mappings = {"user_id": "x-user-id"}
         settings = {
             "oauth2_config_mappings": mappings,
             "trusted_proxy_ranges": trusted_proxy_ranges,
+            "strip_user_id_affixes": strip_user_id_affixes,
         }
         monkeypatch.setattr(
             proxy_server,
@@ -73,6 +74,19 @@ async def test_returns_auth_for_simple_user_id_mapping(configure_proxy):
 
     assert auth.user_id == "alice"
     assert auth.user_role is None
+
+
+@pytest.mark.asyncio
+async def test_a_user_id_header_loses_its_configured_suffix_and_other_headers_keep_theirs(configure_proxy):
+    configure_proxy(
+        mappings={"user_id": "x-user-id", "team_id": "x-team-id"},
+        strip_user_id_affixes=[{"suffix": "_example"}],
+    )
+    request = _request_with_headers({"x-user-id": "a1_example", "x-team-id": "t1_example"})
+
+    auth = await handle_oauth2_proxy_request(request)
+
+    assert (auth.user_id, auth.team_id) == ("a1", "t1_example")
 
 
 @pytest.mark.asyncio

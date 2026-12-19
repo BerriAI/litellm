@@ -1,3 +1,4 @@
+use litellm_config::UserIdAffix;
 use litellm_gateway_auth_core::{
     authn::jwt::{self as authn_jwt, Claims, JwtSettings},
     identity::jwt,
@@ -65,19 +66,29 @@ pub(crate) fn jwt_presents_claims(token: &str, claims: &Bound<'_, PyAny>) -> PyR
     ))
 }
 
+/// `strip_user_id_affixes` is `general_settings.strip_user_id_affixes`, which the proxy validated at load.
 #[pyfunction]
+#[pyo3(signature = (claims, litellm_jwtauth, strip_user_id_affixes = None))]
 pub(crate) fn jwt_claims(
     claims: &Bound<'_, PyAny>,
     litellm_jwtauth: &Bound<'_, PyAny>,
+    strip_user_id_affixes: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<MappedClaimsView> {
     let claims = Claims(from_py::<Map<String, Value>>(claims)?);
-    let settings = settings(litellm_jwtauth)?;
+    let settings = JwtSettings {
+        user_id_affixes: strip_user_id_affixes
+            .map(from_py::<Box<[UserIdAffix]>>)
+            .transpose()?
+            .unwrap_or_default(),
+        ..settings(litellm_jwtauth)?
+    };
     let mapped = jwt::claims::claims(&claims, &settings);
     Ok(MappedClaimsView {
         effective_user_id: jwt::claims::rbac_role(&claims, &settings)
             .ok()
             .and_then(|role| {
                 jwt::claims::effective_user_id(
+                    &settings.user_id_affixes,
                     role,
                     mapped.object_id.as_deref(),
                     mapped.user.user_id.clone(),

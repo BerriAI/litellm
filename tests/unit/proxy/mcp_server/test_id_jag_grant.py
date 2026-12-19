@@ -542,6 +542,18 @@ async def test_the_subject_resolver_binds_the_claims_to_a_known_user_and_their_a
     assert unreadable.error == "temporarily_unavailable"
 
 
+@pytest.mark.asyncio
+async def test_the_subject_names_its_user_without_the_configured_suffix(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"strip_user_id_affixes": [{"suffix": "_example"}]})
+    resolve: Final = subject_resolver(_Reader(team_ids=("team-ops",)), _known_user, _two_teams)
+
+    assert await resolve(_claims(sub="okta-user-1_example"), None) == SubjectIdentity(
+        user_id="okta-user-1", team_id="team-ops"
+    )
+
+
 @pytest.mark.parametrize("failure", ["no_active_key", "unresolvable"])
 @pytest.mark.asyncio
 async def test_a_blocked_or_unmapped_user_is_a_bad_grant_not_an_outage_to_retry(failure):

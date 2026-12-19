@@ -313,7 +313,7 @@ def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams:
         token: Final = dict(claims)
         subject: Final = claims.get("sub")
         claimed_user_id: Final = reader.get_user_id(token=token, default_value=None) or (
-            subject if isinstance(subject, str) else None
+            proxy_settings().canonical_user_id(subject) if isinstance(subject, str) else None
         )
         if claimed_user_id is None:
             return None

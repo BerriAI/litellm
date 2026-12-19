@@ -343,6 +343,41 @@ def test_claim_reading_maps_each_configured_claim() -> None:
     assert reading.is_allowed_domain("dev@elsewhere.com") is False
 
 
+@pytest.mark.parametrize(
+    ("token", "user_id", "claim_user_id", "end_user_id"),
+    [
+        ({"sub": "a1_example", "eu": "e1_example"}, "a1", "a1", "e1_example"),
+        ({"sub": "ext-a1", "email": "ext-a1@example.com"}, "a1", "a1", None),
+        ({"email": "ext-a1@example.com"}, "ext-a1@example.com", None, None),
+    ],
+    ids=["suffix", "prefix", "email_fallback_kept"],
+)
+def test_claims_strip_the_configured_user_id_affix_but_not_the_email_or_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    token: dict[str, object],
+    user_id: str,
+    claim_user_id: str | None,
+    end_user_id: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}
+    )
+
+    mapped: Final = proxy_jwt.claims(
+        token,
+        LiteLLM_JWTAuth(user_id_jwt_field="sub", user_email_jwt_field="email", end_user_id_jwt_field="eu"),
+    )
+
+    assert (mapped.user_id, mapped.effective_user_id, mapped.claim_user_id, mapped.end_user_id) == (
+        user_id,
+        user_id,
+        claim_user_id,
+        end_user_id,
+    )
+
+
 def test_a_token_presents_the_claims_it_carries_and_no_others() -> None:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     claims: Final[dict[str, object]] = {"sub": "user-1", "exp": 4102444800}

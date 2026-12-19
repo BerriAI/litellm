@@ -4,5 +4,6 @@
 pub mod jwt;
 pub mod key;
 mod principal;
+pub mod user_id;
 
 pub(crate) use principal::{Caller, CallerKind, Principal};

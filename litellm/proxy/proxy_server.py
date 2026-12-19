@@ -5704,6 +5704,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             CLAUDE_CODE_GATEWAY_SETTING,
             "fail_startup_on_invalid_guardrail",
             "skill_hub_refresh_tokens",
+            "strip_user_id_affixes",
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
@@ -7248,6 +7249,7 @@ class ProxyConfig:
                         "customer_org_alias_header",
                         "customer_member_id_header",
                         "fail_startup_on_invalid_guardrail",
+                        "strip_user_id_affixes",
                     )
                     if name in typed_general_settings
                 }
