@@ -297,6 +297,22 @@ describe("AllModelsTable", () => {
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
   });
 
+  it("renders the input per-second rate for a duration-billed model with no token costs", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[
+          makeModel({
+            input_cost: null,
+            output_cost: null,
+            input_cost_per_second: 0.000075,
+          }),
+        ]}
+      />,
+    );
+    expect(screen.getByText("$0.000075/s")).toBeInTheDocument();
+  });
+
   it("collapses extra access groups behind a +N more badge", async () => {
     const user = userEvent.setup();
     render(
