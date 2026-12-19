@@ -465,6 +465,22 @@ async def test_image_base64_with_wrong_padding_reaches_eevo_for_eevo_to_judge(
 
 
 @pytest.mark.asyncio
+async def test_image_content_type_parameters_with_a_comma_keep_the_base64_intact(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=({"content_type": "image/png;a,b", "base64": "iVBORw=="},),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["assets"] == {"litellm_image_1": {"type": "image", "format": "png", "data_base64": "iVBORw=="}}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("state", "named_state"),
     (

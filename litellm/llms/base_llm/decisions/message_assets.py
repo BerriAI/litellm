@@ -124,7 +124,7 @@ def with_message_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRReq
 
 def _image_data_url(image: DecisionsImage) -> str:
     if isinstance(image, DecisionsBase64Image):
-        return f"data:{image.content_type};base64,{image.base64}"
+        return f"data:{image_media_type(image)};base64,{image.base64}"
     return image
 
 
