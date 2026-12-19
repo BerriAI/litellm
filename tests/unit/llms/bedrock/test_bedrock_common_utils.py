@@ -2873,6 +2873,27 @@ def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
             True,
         ),
         ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "eu-west-2/qwen.qwen9-unlisted",
+            {
+                "bedrock/eu-west-2/qwen.qwen9-unlisted": {"mode": "chat"},
+                "qwen.qwen9-unlisted": {"supports_logit_bias": False},
+            },
+            True,
+        ),
+        (
+            "eu-west-2/qwen.qwen9-unlisted",
+            {
+                "bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": True},
+                "qwen.qwen9-unlisted": {"supports_logit_bias": False},
+            },
+            False,
+        ),
+        (
+            "chat_completions/qwen.qwen9-unlisted",
+            {"qwen.qwen9-unlisted": {"supports_logit_bias": "false"}},
+            False,
+        ),
         ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
         ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
         ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),
