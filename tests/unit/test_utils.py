@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
 )
+from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -372,6 +373,26 @@ def test_an_openai_compatible_servers_openai_prefixed_id_reads_the_openai_models
     assert litellm.cost_per_token(
         model=f"openai/openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000
     ) == litellm.cost_per_token(model=f"openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000)
+
+
+@pytest.mark.parametrize("provider", ["openai", "hosted_vllm"])
+def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_model_info(
+    local_model_cost_map: None, provider: str
+) -> None:
+    other_providers_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "anthropic"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is not None
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"{provider}/{provider}/{other_providers_model}")
+
+    assert served_id_info["litellm_provider"] == provider
+    assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
 
 
 @pytest.mark.parametrize("capability", [True, False, None])

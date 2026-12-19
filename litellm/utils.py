@@ -7786,7 +7786,7 @@ def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | 
     )
 
 
-def _model_cost_lookup_order(
+def _own_model_cost_names(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
     return (
@@ -7797,6 +7797,14 @@ def _model_cost_lookup_order(
         potential_model_names["combined_stripped_model_name"],
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
+    )
+
+
+def _model_cost_lookup_order(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
+) -> tuple[str, ...]:
+    return (
+        *_own_model_cost_names(model, potential_model_names),
         *_provider_catalog_name_of_a_served_id(potential_model_names),
     )
 
@@ -7822,10 +7830,11 @@ def _get_model_info_from_generalization(
 ) -> tuple[str, dict[str, object]] | None:
     """Resolve an unmapped model via the declarative capability generalization rules.
 
-    Tries the same name candidates as the exact lookups, in the same order, and
+    Tries the model's own name candidates, in the exact lookups' order, and
     returns ``(matched_name, model_info)`` for the first candidate matched by at
     least one capability rule, with ``litellm_provider`` backfilled from the
-    provider the caller requested. Rules lose to exact entries: if ANY candidate is
+    provider the caller requested. A served id's catalog name is left out, since it
+    names another model. Rules lose to exact entries: if ANY candidate is
     an exact ``litellm.model_cost`` key (necessarily provider-mismatched, or the
     exact lookups would have returned it), the model is known rather than unmapped,
     and resolving it from rules would hand an unpriced rule-derived entry to
@@ -7833,7 +7842,7 @@ def _get_model_info_from_generalization(
     still had a priced exact name to try. O(number of rules); only call after the
     exact lookups have missed.
     """
-    candidates: Final = _model_cost_lookup_order(model, potential_model_names)
+    candidates: Final = _own_model_cost_names(model, potential_model_names)
     if any(get_model_cost_key(candidate) is not None for candidate in candidates):
         return None
     for candidate in candidates:
