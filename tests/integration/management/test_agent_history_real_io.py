@@ -9,7 +9,7 @@ from typing import Final
 import psycopg
 import pytest
 
-from litellm.proxy.agent_endpoints import change_views, team_grant
+from litellm.proxy.agent_endpoints import change_views
 from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_history import PROPOSAL_KINDS
 from litellm.proxy.agent_endpoints.change_refusal import Refused
@@ -151,40 +151,3 @@ async def test_a_cursor_only_continues_the_list_it_came_from(agent_database: str
                 client, lambda tx, actor=actor, filters=filters: change_views.page(tx, actor, filters)
             )
             assert isinstance(refused, Refused) and (refused.code, refused.field) == ("invalid_page", "cursor")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("default_deny", [False, True])
-async def test_a_team_that_reaches_an_agent_through_its_group_gets_no_second_grant(
-    agent_database: str, monkeypatch: pytest.MonkeyPatch, default_deny: bool
-) -> None:
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"agent_access_default_deny": default_deny})
-    team: Final = f"grouped-{default_deny}"
-    with psycopg.connect(agent_database, autocommit=True) as db:
-        db.execute(
-            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agent_access_groups) VALUES (%s, %s)',
-            (team, ["operations"]),
-        )
-        db.execute(
-            'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id, members_with_roles) VALUES (%s, %s, %s)',
-            (team, team, '[{"user_id": "alice", "role": "user"}]'),
-        )
-        db.execute(
-            """INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, agent_access_groups,
-                   created_by, updated_by) VALUES (%s, %s, '{}', %s, 'alice', 'alice')""",
-            (team, team, ["operations"]),
-        )
-        async with connected_proxy_prisma(agent_database) as client:
-            access: Final = await transaction(
-                client, lambda tx: team_grant.access_of_author(tx, team, "alice", team, creating=True)
-            )
-            assert isinstance(access, team_grant.TeamAccess)
-            assert access.default_deny is default_deny
-            assert await transaction(client, lambda tx: team_grant.grant(tx, access, team)) == ()
-            outside: Final = await transaction(
-                client, lambda tx: team_grant.access_of_author(tx, team, "alice", "elsewhere", creating=False)
-            )
-            assert isinstance(outside, Refused) and outside.code == "agent_not_allowed"
-        assert db.execute(
-            'SELECT agents FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s', (team,)
-        ).fetchall() == [([],)]

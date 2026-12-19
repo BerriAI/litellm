@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import psycopg
@@ -11,9 +12,11 @@ from fastapi import HTTPException
 from prisma.errors import DataError
 
 from litellm.proxy import proxy_server
-from litellm.proxy.agent_endpoints.agent_commit import transaction
+from litellm.proxy.agent_endpoints import agent_commit, agent_history
+from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, transaction
+from litellm.proxy.agent_endpoints.agent_history import Revision
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-from litellm.proxy.agent_endpoints.agent_snapshot import unseal
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.db.master_key_migration import reencrypt_stored_values
 from litellm.types.agents import AgentResponse
@@ -379,3 +382,51 @@ async def test_a_worker_serves_what_it_saved_even_when_it_cannot_read_it_back(
     assert [(agent.agent_id, agent.rpm_limit) for agent in registry.get_agent_list()] == [(saved.agent_id, 2)]
     await registry.apply_committed_agent(client, saved.agent_id, None)
     assert registry.get_agent_list() == ()
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_configuration_is_saved_exactly_or_not_at_all(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    undecided: Final = Refused("already_decided", "Someone else decided.")
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "reviewed", "rpm_limit": 9}, client, "alice")
+        approved: Final = AgentSnapshot(
+            "reviewed", agent_card_params={"description": "new"}, litellm_params={"api_key": "marker"}, rpm_limit=9
+        )
+
+        async def deploy(made_from: int, snapshot: AgentSnapshot, refusing: bool = False) -> tuple[Saved, Revision] | Refused:
+            async def record(tx: PrismaTransaction, version: int) -> Revision | Refused:
+                if refusing:
+                    return undecided
+                return await agent_history.record(
+                    tx,
+                    agent_id=saved.agent_id,
+                    kind="rollback",
+                    version=version,
+                    actor="reviewer",
+                    snapshot=snapshot,
+                    restored_from=1,
+                )
+
+            reviewed: Final = Reviewed(saved.agent_id, made_from, snapshot)
+            return await transaction(client, lambda tx: agent_commit.deploy(tx, registry, reviewed, "reviewer", record))
+
+        assert await deploy(1, approved, refusing=True) == undecided
+        outdated: Final = await deploy(0, approved)
+        assert isinstance(outdated, Refused) and (outdated.code, outdated.current_version) == ("stale_version", 1)
+        # The database keeps the limits an administrator set, so this would not save what was reviewed.
+        differing: Final = await deploy(1, replace(approved, rpm_limit=10))
+        assert isinstance(differing, Refused) and differing.code == "review_required"
+        deployed: Final = await deploy(1, approved)
+        assert not isinstance(deployed, Refused)
+        assert (deployed[0].version, deployed[1].version, deployed[1].snapshot()) == (2, 2, approved)
+    with psycopg.connect(agent_database) as observer:
+        assert observer.execute(
+            """SELECT version, agent_card_params, litellm_params, rpm_limit, updated_by
+               FROM "LiteLLM_AgentsTable" WHERE agent_id=%s""",
+            (saved.agent_id,),
+        ).fetchall() == [(2, {"description": "new"}, {"api_key": "marker"}, 9, "reviewer")]
+        assert observer.execute(_HISTORY, (saved.agent_id,)).fetchall() == [(1, "admin_create"), (2, "rollback")]
