@@ -5318,9 +5318,14 @@ def _deduplicate_bedrock_content_blocks(
     be unique.  When merging consecutive messages, duplicates can occur if the
     same tool_call_id appears multiple times in conversation history.
 
-    When duplicates exist, the first occurrence is retained and subsequent ones
-    are discarded.  A warning is logged for every dropped block so that
-    upstream duplication bugs remain visible.
+    Duplicate ``toolResult`` blocks are merged into the first occurrence so
+    distinct outputs for one tool call (for example a progress update and a
+    final result) are preserved in order under a single ID, which Bedrock
+    accepts as multiple content blocks.  An ``error`` status on any merged
+    result wins over ``success``.  Duplicate blocks of other kinds (for
+    example ``toolUse``) keep the first occurrence and discard later ones.
+    A warning is logged for every duplicate so that upstream duplication
+    bugs remain visible.  Input blocks are not mutated.
 
     Blocks that do not contain ``block_key`` (e.g., cachePoint, text) are
     always preserved.
@@ -5330,24 +5335,47 @@ def _deduplicate_bedrock_content_blocks(
         block_key: The dict key to inspect (e.g. ``"toolResult"`` or ``"toolUse"``).
         id_key: The nested key that holds the unique ID (default ``"toolUseId"``).
     """
-    seen_ids: Final[set[str]] = set()
+    seen_at: Final[dict[str, int]] = {}
     deduplicated: Final[list[BedrockContentBlock]] = []
     for block in blocks:
         keyed = block.get(block_key)
         if keyed is not None and isinstance(keyed, dict):
             block_id = keyed.get(id_key)
             if block_id:
-                if block_id in seen_ids:
-                    verbose_logger.warning(
-                        "Bedrock Converse: dropping duplicate %s block with "
-                        "%s=%s. This may indicate duplicate tool messages in "
-                        "conversation history.",
-                        block_key,
-                        id_key,
-                        block_id,
-                    )
+                first_index = seen_at.get(block_id)
+                if first_index is not None:
+                    if block_key == "toolResult":
+                        verbose_logger.warning(
+                            "Bedrock Converse: merging duplicate %s block with "
+                            "%s=%s into the first occurrence. This may indicate "
+                            "duplicate tool messages in conversation history.",
+                            block_key,
+                            id_key,
+                            block_id,
+                        )
+                        first_keyed = deduplicated[first_index][block_key]
+                        merged_content = [
+                            *(first_keyed.get("content") or []),
+                            *(keyed.get("content") or []),
+                        ]
+                        merged_keyed = {**first_keyed, "content": merged_content}
+                        if "error" in (first_keyed.get("status"), keyed.get("status")):
+                            merged_keyed["status"] = "error"
+                        deduplicated[first_index] = {
+                            **deduplicated[first_index],
+                            block_key: merged_keyed,
+                        }
+                    else:
+                        verbose_logger.warning(
+                            "Bedrock Converse: dropping duplicate %s block with "
+                            "%s=%s. This may indicate duplicate tool messages in "
+                            "conversation history.",
+                            block_key,
+                            id_key,
+                            block_id,
+                        )
                     continue
-                seen_ids.add(block_id)
+                seen_at[block_id] = len(deduplicated)
         deduplicated.append(block)
     return deduplicated
 
@@ -6069,6 +6097,13 @@ class BedrockConverseMessagesProcessor:
                             "Potential consecutive user/tool blocks. Trying to merge. If error occurs, please set a 'assistant_continue_message' or set 'modify_params=True' to insert a dummy assistant message for bedrock calls."
                         )
                         contents[-1]["content"].extend(tool_content)
+                        # A result for the same tool call may already sit in
+                        # this message ahead of intervening user text, so
+                        # merge duplicates across the whole message, not
+                        # only within this run of tool messages.
+                        contents[-1]["content"] = _deduplicate_bedrock_tool_content(
+                            contents[-1]["content"]
+                        )
                 else:
                     contents.append(BedrockMessageBlock(role="user", content=tool_content))
             assistant_content: list[BedrockContentBlock] = []
@@ -6555,6 +6590,13 @@ def _bedrock_converse_messages_pt(
                         "Potential consecutive user/tool blocks. Trying to merge. If error occurs, please set a 'assistant_continue_message' or set 'modify_params=True' to insert a dummy assistant message for bedrock calls."
                     )
                     contents[-1]["content"].extend(tool_content)
+                    # A result for the same tool call may already sit in
+                    # this message ahead of intervening user text, so
+                    # merge duplicates across the whole message, not
+                    # only within this run of tool messages.
+                    contents[-1]["content"] = _deduplicate_bedrock_tool_content(
+                        contents[-1]["content"]
+                    )
             else:
                 contents.append(BedrockMessageBlock(role="user", content=tool_content))
         assistant_content: list[BedrockContentBlock] = []
