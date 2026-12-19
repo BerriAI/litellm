@@ -16390,6 +16390,8 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "opencode_go":
         return "with_provider_config"
+    if custom_llm_provider == "routerhub":
+        return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
         return "with_provider_config"
     if custom_llm_provider == "a2a":
