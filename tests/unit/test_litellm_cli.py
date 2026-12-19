@@ -2,7 +2,8 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
@@ -44,29 +45,58 @@ def _hold_upgrade_lock(lock_path: Path, stop: threading.Event) -> tuple[threadin
     return holder, finished
 
 
+class _ActOnceLiteWaits(logging.Handler):
+    def __init__(self, waiter: int, act: Callable[[], None]):
+        super().__init__(logging.DEBUG)
+        self.waiter: Final = waiter
+        self.act: Final = act
+        self.acted: Final = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # filelock 4.3.2 logs "Lock ... not acquired ..., waiting N seconds" from the waiting thread before each
+        # sleep of a blocking acquire, never from a timeout=0 try (filelock/_core/_acquire.py, 2026-12-18)
+        if record.thread != self.waiter or "waiting" not in record.getMessage() or self.acted.is_set():
+            return
+        self.act()
+        self.acted.set()
+
+
+@contextmanager
+def _once_lite_waits(caplog: pytest.LogCaptureFixture, act: Callable[[], None]) -> Iterator[threading.Event]:
+    caplog.set_level(logging.DEBUG, logger="filelock")
+    handler: Final = _ActOnceLiteWaits(threading.get_ident(), act)
+    logging.getLogger("filelock").addHandler(handler)
+    try:
+        yield handler.acted
+    finally:
+        logging.getLogger("filelock").removeHandler(handler)
+
+
 @pytest.mark.parametrize("load", [_lite_missing_a_module, _lite_whose_module_file_was_just_removed])
 def test_lite_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(
-    tmp_path: Path, load: Callable[[], Callable[[], None]]
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, load: Callable[[], Callable[[], None]]
 ):
     lock_path: Final = tmp_path / "upgrade.lock"
     stop: Final = threading.Event()
     holder, finished = _hold_upgrade_lock(lock_path, stop)
-    threading.Timer(0.5, stop.set).start()
     reruns: Final[list[bool]] = []
 
     def rerun() -> int:
         reruns.append(finished.is_set())
         return 3
 
-    with pytest.raises(SystemExit) as exited:
-        run_lite(load, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
-    holder.join()
+    try:
+        with _once_lite_waits(caplog, stop.set), pytest.raises(SystemExit) as exited:
+            run_lite(load, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+    finally:
+        stop.set()
+        holder.join()
     assert exited.value.code == 3
     assert reruns == [True]
 
 
 def test_lite_started_while_an_upgrade_replaces_the_update_check_waits_and_runs_once_more(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     monkeypatch.delitem(sys.modules, "litellm.proxy.client.cli.main", raising=False)
     monkeypatch.setitem(sys.modules, "litellm.proxy.client.cli.commands.update", None)
@@ -75,19 +105,16 @@ def test_lite_started_while_an_upgrade_replaces_the_update_check_waits_and_runs_
     holder, finished = _hold_upgrade_lock(lock_path, stop)
     reruns: Final[list[bool]] = []
 
-    def load_while_the_upgrade_runs() -> Callable[[], None]:
-        try:
-            return _entry_points()[0]
-        finally:
-            threading.Timer(0.5, stop.set).start()
-
     def rerun() -> int:
         reruns.append(finished.is_set())
         return 3
 
-    with pytest.raises(SystemExit) as exited:
-        run_lite(load_while_the_upgrade_runs, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
-    holder.join()
+    try:
+        with _once_lite_waits(caplog, stop.set), pytest.raises(SystemExit) as exited:
+            run_lite(lambda: _entry_points()[0], lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+    finally:
+        stop.set()
+        holder.join()
     assert exited.value.code == 3
     assert reruns == [True]
 
@@ -108,23 +135,6 @@ def test_an_upgrade_lock_lite_cannot_open_leaves_the_original_import_error(tmp_p
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
 
 
-class _BreakLockOnceLiteWaits(logging.Handler):
-    def __init__(self, unusable_lock: Path, lock_path: Path, waiter: int):
-        super().__init__(logging.DEBUG)
-        self.unusable_lock: Final = unusable_lock
-        self.lock_path: Final = lock_path
-        self.waiter: Final = waiter
-        self.broke: Final = threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        # filelock 4.3.2 logs "Lock ... not acquired ..., waiting N seconds" from the waiting thread before each
-        # sleep of a blocking acquire, never from a timeout=0 try (filelock/_core/_acquire.py, 2026-12-18)
-        if record.thread != self.waiter or "waiting" not in record.getMessage() or self.broke.is_set():
-            return
-        os.replace(self.unusable_lock, self.lock_path)
-        self.broke.set()
-
-
 def test_an_upgrade_lock_that_turns_unusable_while_lite_waits_leaves_the_original_import_error(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ):
@@ -133,24 +143,20 @@ def test_an_upgrade_lock_that_turns_unusable_while_lite_waits_leaves_the_origina
     unusable_lock.symlink_to(tmp_path)
     stop: Final = threading.Event()
     holder, _ = _hold_upgrade_lock(lock_path, stop)
-    caplog.set_level(logging.DEBUG, logger="filelock")
-    break_lock: Final = _BreakLockOnceLiteWaits(unusable_lock, lock_path, threading.get_ident())
-    logging.getLogger("filelock").addHandler(break_lock)
     try:
-        with pytest.raises(ModuleNotFoundError):
-            run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+        with _once_lite_waits(caplog, lambda: os.replace(unusable_lock, lock_path)) as broke:
+            with pytest.raises(ModuleNotFoundError):
+                run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
     finally:
-        logging.getLogger("filelock").removeHandler(break_lock)
         stop.set()
         holder.join()
-    assert break_lock.broke.is_set()
+    assert broke.is_set()
 
 
 def test_a_command_that_fails_on_an_import_after_it_started_is_never_run_again(tmp_path: Path):
     lock_path: Final = tmp_path / "upgrade.lock"
     stop: Final = threading.Event()
     holder, _ = _hold_upgrade_lock(lock_path, stop)
-    threading.Timer(0.5, stop.set).start()
     reruns: Final[list[bool]] = []
 
     def rerun() -> int:
