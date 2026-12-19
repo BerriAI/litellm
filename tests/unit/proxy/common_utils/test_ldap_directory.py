@@ -185,7 +185,8 @@ class Connection:
     `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
     for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
     requested attributes. An attribute named by one of its `aliases` is filtered and returned under its primary name,
-    and attributes in `case_exact` compare case-sensitively."""
+    attributes in `case_exact` compare case-sensitively, and attributes in `unreadable` match filters but are never
+    returned."""
 
     def __init__(
         self,
@@ -200,11 +201,13 @@ class Connection:
         references: Sequence[str] = (),
         aliases: Mapping[str, str] = MappingProxyType({}),
         case_exact: frozenset[str] = frozenset(),
+        unreadable: frozenset[str] = frozenset(),
     ) -> None:
         self.selected = selected
         self.references = references
         self.aliases = aliases
         self.case_exact = case_exact
+        self.unreadable = unreadable
         self.directory = directory
         self.schema = _schema(directory)
         self.failing = failing
@@ -292,7 +295,8 @@ class Connection:
             self.aliases.items(),
             search_filter,
         )
-        returned: Final = tuple(self.aliases.get(name.lower(), name) for name in attributes)
+        primary_names: Final = (self.aliases.get(name.lower(), name) for name in attributes)
+        returned: Final = tuple(name for name in primary_names if name.lower() not in self.unreadable)
         matches: Final = _parse(primary_filter, self.schema, self.case_exact)[0]
         found: Final = tuple(
             _project(item, returned)
@@ -1008,6 +1012,14 @@ def test_member_uid_listed_with_and_without_padding_is_still_looked_up_in_one_se
     connection: Final = Connection([group(memberUid=["alice ", "alice", "bob"])], [person("alice"), person("bob")])
     assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
     assert len(member_searches(connection)) == 1
+
+
+def test_member_uid_lookup_attribute_the_bind_can_filter_on_but_not_read_still_resolves_members():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob"])], [person("alice"), person("bob")], unreadable=frozenset({"uid"})
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
 
 
 def test_member_uid_matched_only_by_a_contact_never_resolves_to_an_account_spelled_in_another_case():
