@@ -1115,7 +1115,6 @@
 {"path": "/videos/{video_id}/remix", "methods": ["POST"], "category": "inference"},
 {"path": "/vllm/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/watsonx/{endpoint:path}", "methods": ["DELETE", "GET", "PATCH", "POST", "PUT"], "category": "inference"},
-{"path": "/wrapped/summary", "methods": ["GET"], "category": "management"},
 {"path": "/{mcp_server_name}/authorize", "methods": ["GET"], "category": "auth"},
 {"path": "/{mcp_server_name}/mcp", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/{mcp_server_name}/register", "methods": ["POST"], "category": "auth"},
