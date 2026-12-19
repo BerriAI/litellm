@@ -68,6 +68,14 @@ export function DrawerHeader({
         {showToggleWithRequestId && <SidebarToggle isCollapsed onToggle={onToggleSidebar} />}
         <div className="min-w-0 flex-1">
           <CopyableId value={log.request_id} label={t("logs.detail.header.requestId")} />
+          {log.provider_response_id && (
+            <div className="flex items-center gap-1">
+              <span className="text-[13px] whitespace-nowrap text-muted-foreground [font-family:monospace]">
+                provider_response_id:
+              </span>
+              <CopyableId value={log.provider_response_id} label="provider_response_id" muted />
+            </div>
+          )}
           {callId && (
             <div className="flex items-center gap-1">
               <span className="text-[13px] whitespace-nowrap text-muted-foreground [font-family:monospace]">

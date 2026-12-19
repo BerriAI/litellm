@@ -44,6 +44,7 @@ _COLUMNS: Final[tuple[LiteralString, ...]] = (
     "agent_id",
     "proxy_server_request",
     "litellm_call_id",
+    "provider_response_id",
     "created_at",
     "updated_at",
 )

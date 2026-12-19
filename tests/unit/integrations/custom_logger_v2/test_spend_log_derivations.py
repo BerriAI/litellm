@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import threading
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final, TypedDict, cast
@@ -81,13 +82,28 @@ def _request(raw: object) -> dict[str, object]:
     return request
 
 
-@pytest.mark.parametrize("scenario", _named(_SUCCESS))
-def test_the_spend_log_id_is_the_recorded_request_id(scenario: dict[str, object]) -> None:
-    derived: Final = derivations.spend_log_id(
-        HookArgs(request=_request(scenario["request"]), result=scenario["response"])
-    )
+_JOB_COST_ROW_SUFFIXES: Final = ("_batch_cost", "_background_cost", "_video_cost", "_guardrail_cost")
 
-    assert derived == SpendLogId(id=cast(str, scenario["id"]))
+
+def _is_a_row_id_of_its_own(row_id: object) -> bool:
+    return isinstance(row_id, str) and uuid.UUID(row_id).version == 4
+
+
+@pytest.mark.parametrize("scenario", _named(_SUCCESS))
+def test_a_job_cost_row_keeps_the_recorded_id_and_every_other_row_gets_its_own_beside_the_providers(
+    scenario: dict[str, object],
+) -> None:
+    request: Final = _request(scenario["request"])
+    recorded: Final = cast(str, scenario["id"])
+
+    derived: Final = derivations.spend_log_id(HookArgs(request=request, result=scenario["response"]))
+
+    assert derived is not None
+    if recorded.endswith(_JOB_COST_ROW_SUFFIXES):
+        assert derived == SpendLogId(id=recorded)
+    else:
+        assert _is_a_row_id_of_its_own(derived.id)
+        assert derived.provider_response_id == (None if recorded == request.get("litellm_call_id") else recorded)
 
 
 @pytest.mark.parametrize("scenario", _named(_FAILURE))
@@ -100,9 +116,11 @@ def test_failure_ids_costs_and_billed_attempts_are_the_recorded_rows(scenario: d
     attempts: Final = derivations.billed_retry_attempts(args) or ()
 
     assert final_id is not None and cost is not None
-    assert [str(final_id.id), *(attempt.spend_log_id.id for attempt in attempts if attempt.spend_log_id)] == [
-        row["id"] for row in rows
-    ]
+    derived_ids: Final = [final_id, *(attempt.spend_log_id for attempt in attempts if attempt.spend_log_id)]
+    assert [derived.id is None or _is_a_row_id_of_its_own(derived.id) for derived in derived_ids] == [True] * len(rows)
+    assert [derived.id is None for derived in derived_ids] == [row["id"] == "None" for row in rows]
+    assert len({derived.id for derived in derived_ids}) == len(rows)
+    assert [derived.provider_response_id for derived in derived_ids][1:] == [None] * (len(rows) - 1)
     assert [cost.failure_row_response_cost, *(attempt.response_cost for attempt in attempts)] == [
         row["response_cost"] for row in rows
     ]
@@ -217,7 +235,8 @@ async def test_attempt_ended_names_the_row_after_the_response_it_logs(
     ids, spend_log_id, _ = await _attempt_ended(monkeypatch, stream=stream)
 
     assert isinstance(spend_log_id, SpendLogId)
-    assert ids == {spend_log_id.id}
+    assert ids == {spend_log_id.provider_response_id}
+    assert _is_a_row_id_of_its_own(spend_log_id.id)
 
 
 @pytest.mark.parametrize(
@@ -284,7 +303,8 @@ async def test_post_call_failure_reads_the_spend_facts_and_settles_the_auth_rese
     (reservation,) = settler.settled
     spend_log_id, cost = settler.failure_reads
     assert isinstance(reservation, BudgetReservation) and reservation.reserved_cost == 0.75
-    assert spend_log_id == SpendLogId(id="call-7")
+    assert isinstance(spend_log_id, SpendLogId) and _is_a_row_id_of_its_own(spend_log_id.id)
+    assert spend_log_id.provider_response_id is None
     assert isinstance(cost, Cost) and cost.failure_row_response_cost == 0.0
     assert held["finalized"] is True
     (entry,) = cast("list[dict[str, object]]", held["entries"])

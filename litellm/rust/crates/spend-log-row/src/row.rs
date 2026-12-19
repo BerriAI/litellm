@@ -87,6 +87,10 @@ pub struct SpendLogRow {
     pub request_duration_ms: Option<i64>,
     pub status: SpendLogStatus,
     pub litellm_call_id: Option<String>,
+    /// The id the provider gave its response. `request_id` is the proxy's own id for the row, so
+    /// a provider that repeats an id never makes two requests share one row.
+    #[serde(default)]
+    pub provider_response_id: Option<String>,
 }
 
 static SHA256_HEX: LazyLock<Regex> =
@@ -738,7 +742,14 @@ pub(crate) fn build(
     } else {
         litellm_params.proxy_server_request.as_ref()
     };
-    let session_id = session_id(builder, input, request_id.as_deref());
+    let session_id = session_id(
+        builder,
+        input,
+        input
+            .provider_response_id
+            .as_deref()
+            .or(request_id.as_deref()),
+    );
     let cache_hit = match input.cache_hit {
         Some(true) => "True",
         Some(false) => "False",
@@ -793,6 +804,7 @@ pub(crate) fn build(
             SpendLogStatus::Success
         },
         litellm_call_id,
+        provider_response_id: input.provider_response_id.clone(),
     })
 }
 

@@ -123,15 +123,16 @@ def _install() -> None:
         record: dict = {}
         try:
             config = rust_spend_log_rows.spend_log_row_config()
-            row_input = rust_spend_log_rows.spend_log_row_input(
-                copy.copy(kwargs) if kwargs is not None else {},
-                response_obj,
-                start_time,
-                end_time,
-                llm_router,
-                FIXED_NOW,
-                FIXED_SESSION,
-            )
+            with mock.patch.object(spend_tracking_utils_uuid(), "uuid4", mock.Mock(return_value=FIXED_SESSION)):
+                row_input = rust_spend_log_rows.spend_log_row_input(
+                    copy.copy(kwargs) if kwargs is not None else {},
+                    response_obj,
+                    start_time,
+                    end_time,
+                    llm_router,
+                    FIXED_NOW,
+                    FIXED_SESSION,
+                )
             record = {"config": config._asdict(), "input": json.loads(rust_spend_log_rows.encode_row_input(row_input))}
         except Exception as error:  # noqa: BLE001
             record = {"input_error": f"{type(error).__name__}: {error}"}

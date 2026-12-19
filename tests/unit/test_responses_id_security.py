@@ -1452,11 +1452,14 @@ class _SpendRowRecorder(CustomLogger):
     def __init__(self):
         super().__init__()
         self.spend_row_ids = []
+        self.spend_row_keys = []
         self.standard_logging_ids = []
         self.callback_response_ids = []
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        self.spend_row_ids.append(get_logging_payload(kwargs, response_obj, start_time, end_time)["request_id"])
+        spend_row = get_logging_payload(kwargs, response_obj, start_time, end_time)
+        self.spend_row_ids.append(spend_row["provider_response_id"])
+        self.spend_row_keys.append(spend_row["request_id"])
         self.callback_response_ids.append(response_obj.id)
         if "standard_logging_object" in kwargs:
             self.standard_logging_ids.append(kwargs["standard_logging_object"]["id"])
@@ -1653,7 +1656,10 @@ class TestEveryReadLogsAnIdOfItsOwn:
 
         assert [client_id for client_id, _ in reads] == [issued_id, issued_id]
         logged_ids = [id_ for _, recorder in reads for id_ in recorder.standard_logging_ids]
-        assert [recorder.spend_row_ids for _, recorder in reads] == [[logged_id] for logged_id in logged_ids]
+        assert [recorder.spend_row_ids for _, recorder in reads] == [[None], [None]]
+        spend_row_keys = [key for _, recorder in reads for key in recorder.spend_row_keys]
+        assert len(set(spend_row_keys)) == 2
+        assert issued_id not in spend_row_keys
         assert len(set(logged_ids)) == 2
         assert issued_id not in logged_ids
         assert {hook._decrypt_response_id(logged_id) for logged_id in logged_ids} == {
@@ -1716,7 +1722,9 @@ class TestDeleteAnswersWithTheIdTheClientHolds:
         )
 
         assert client_id == issued_id
-        assert recorder.spend_row_ids == recorder.callback_response_ids
+        assert recorder.spend_row_ids == [None]
+        assert len(recorder.spend_row_keys) == 1
+        assert recorder.spend_row_keys[0] != issued_id
         assert len(recorder.callback_response_ids) == 1
         assert recorder.callback_response_ids[0] != issued_id
         assert hook._decrypt_response_id(recorder.callback_response_ids[0]) == (

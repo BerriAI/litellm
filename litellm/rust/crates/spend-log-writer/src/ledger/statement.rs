@@ -169,6 +169,7 @@ fn record(
             None,
         )?),
         litellm_call_id: optional_text(row.litellm_call_id.as_deref()),
+        provider_response_id: optional_text(row.provider_response_id.as_deref()),
         created_at: now,
         updated_at: now,
     })

@@ -172,7 +172,7 @@ def _turn_chains_through_the_db(payload: Mapping[str, object], llm_router: "Rout
     from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
     from litellm.responses.main import answered_by_the_chat_bridge, provider_stores_the_conversation
 
-    if answered_by_the_chat_bridge(payload.get("request_id")):
+    if answered_by_the_chat_bridge(payload.get("provider_response_id") or payload.get("request_id")):
         return True
     model_id: Final = payload.get("model_id")
     deployment: Final = (

@@ -151,6 +151,7 @@ def _row(request_id: str, **fields: object) -> Mapping[str, object]:
         "request_duration_ms": 1000,
         "status": "success",
         "litellm_call_id": "call",
+        "provider_response_id": None,
         **fields,
     }
 
