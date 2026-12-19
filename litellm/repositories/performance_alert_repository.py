@@ -9,11 +9,14 @@ from typing import TYPE_CHECKING, Final, Protocol, cast  # noqa: TID251  # Prism
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import LiteralString
 
+from litellm.models.alert import METRIC_ALERT_TYPES
 from litellm.models.performance_alert import (
     BASELINE_DAYS,
+    DEFAULT_THRESHOLDS,
     FREE_ALERT_LIMIT,
     AlertMonitoring,
     Claim,
+    PerformanceAlertThresholds,
     PerformanceScope,
     ResourceUnreadableError,
     ResourceWindow,
@@ -156,12 +159,20 @@ _INDEX_READY: Final = """SELECT 1 AS resource_id FROM pg_index WHERE indexrelid 
 
 
 class PerformanceAlertRepository:
-    def __init__(self, prisma_client: "PrismaClient", *, enterprise: bool = False, configured: bool = True) -> None:
+    def __init__(
+        self,
+        prisma_client: "PrismaClient",
+        *,
+        enterprise: bool = False,
+        configured: bool = True,
+        prompt_cache_configured: bool = False,
+    ) -> None:
         self._database: Final = cast(  # cast-ok: generated Prisma transactions expose the bounded SQL surface
             _Database, prisma_client.writer_db
         )
         self._enterprise: Final = enterprise
         self._configured: Final = configured
+        self._prompt_cache_configured: Final = prompt_cache_configured
         self._config: Final = ConfigRepository(prisma_client, use_writer=True)
 
     async def _monitoring(self, transaction: _Transaction, *, lock: bool = False) -> AlertMonitoring:
@@ -178,9 +189,10 @@ class PerformanceAlertRepository:
             await transaction.execute_raw(
                 """UPDATE "LiteLLM_PerformanceAlertState" SET alerts_used = (
                     SELECT COUNT(*) FROM (SELECT 1 FROM "LiteLLM_Alert"
-                    WHERE type != 'model_deprecation' LIMIT $1) existing
+                    WHERE type = ANY($2::text[]) LIMIT $1) existing
                 ) WHERE id = 1 AND alerts_used IS NULL""",
                 FREE_ALERT_LIMIT,
+                list(METRIC_ALERT_TYPES),
             )
             return await self._monitoring(transaction, lock=lock)
         return AlertMonitoring(
@@ -193,12 +205,33 @@ class PerformanceAlertRepository:
     async def monitoring(self) -> AlertMonitoring:
         async with self._transaction() as transaction:
             monitoring: Final = await self._monitoring(transaction)
+        prompt_cache: Final = await self._config.prompt_cache_alerts_enabled()
         return monitoring.model_copy(
-            update={"model_deprecations_enabled": await self._config.model_deprecations_enabled()}
+            update={
+                "model_deprecations_enabled": await self._config.model_deprecations_enabled(),
+                "prompt_cache_alerts_enabled": self._prompt_cache_configured if prompt_cache is None else prompt_cache,
+                "thresholds": await self._thresholds(),
+            }
         )
+
+    async def _thresholds(self) -> PerformanceAlertThresholds:
+        if not self._enterprise:
+            return DEFAULT_THRESHOLDS
+        saved: Final = await self._config.get_param("performance_alert_thresholds")
+        return DEFAULT_THRESHOLDS if saved is None else PerformanceAlertThresholds.model_validate(saved.param_value)
+
+    async def set_thresholds(self, thresholds: PerformanceAlertThresholds) -> AlertMonitoring:
+        if not self._enterprise:
+            raise PermissionError("Custom alert thresholds require Enterprise")
+        await self._config.set_param("performance_alert_thresholds", thresholds.model_dump(mode="json"))
+        return await self.monitoring()
 
     async def set_model_deprecations_enabled(self, enabled: bool) -> AlertMonitoring:
         await self._config.set_model_deprecations_enabled(enabled)
+        return await self.monitoring()
+
+    async def set_prompt_cache_alerts_enabled(self, enabled: bool) -> AlertMonitoring:
+        await self._config.set_prompt_cache_alerts_enabled(enabled)
         return await self.monitoring()
 
     async def set_enabled(self, enabled: bool) -> AlertMonitoring:
@@ -224,13 +257,20 @@ class PerformanceAlertRepository:
         """Take this deployment's next run, at most one per `interval` across every worker and pod. A worker whose
         timer fires up to 30 seconds early still takes it, so the claim's own delay never pushes a run back a whole
         interval."""
+        from prisma.errors import RawQueryError
+
         owner: Final = uuid.uuid4().hex
-        async with self._transaction() as transaction:
-            if not (await self._monitoring(transaction)).active:
+        try:
+            async with self._transaction() as transaction:
+                if not (await self._monitoring(transaction)).active:
+                    return None
+                rows: Final = _STATE_ROWS.validate_python(
+                    await transaction.query_raw(_CLAIM, owner, f"{int(interval.total_seconds())} seconds")
+                )
+        except RawQueryError as exc:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(exc):
                 return None
-            rows: Final = _STATE_ROWS.validate_python(
-                await transaction.query_raw(_CLAIM, owner, f"{int(interval.total_seconds())} seconds")
-            )
+            raise
         if not rows:
             return None
         row: Final = rows[0]
@@ -256,6 +296,7 @@ class PerformanceAlertRepository:
             raise
 
     async def _evaluate_page(self, owner: str, state: SweepState, limit: int) -> SweepState | None:
+        thresholds: Final = await self._thresholds()
         async with self._transaction() as transaction:
             monitoring: Final = await self._monitoring(transaction, lock=True)
             if not monitoring.active:
@@ -265,7 +306,7 @@ class PerformanceAlertRepository:
             )
             saved: Final = await record_alerts(
                 transaction,
-                tuple(chain.from_iterable(detect(state.scope, window, state.day) for window in windows)),
+                tuple(chain.from_iterable(detect(state.scope, window, state.day, thresholds) for window in windows)),
                 None if self._enterprise else FREE_ALERT_LIMIT - monitoring.alerts_used,
             )
             if saved:

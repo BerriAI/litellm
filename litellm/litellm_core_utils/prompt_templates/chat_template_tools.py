@@ -2,7 +2,11 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
+
+import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +28,8 @@ class ChatTemplateToolSection:
     render_tool_schemas: Callable[[Sequence[Mapping[str, object]]], str]
     renders_strict_only_when_true: bool = False
     xai_tool_choice_tokens: ToolChoiceTokens | None = None
+    off_xai_renders_function_call_markup: bool = False
+    off_xai_omits_tools_on_tool_choice_none: bool = False
 
 
 def _json_line_tool_schemas(functions: Sequence[Mapping[str, object]]) -> str:
@@ -40,6 +46,24 @@ def _qwen3_5_tool_schemas(functions: Sequence[Mapping[str, object]]) -> str:
     )
 
 
+_GROK_4_1_TOOLS: Final = ChatTemplateToolSection(
+    0,
+    0,
+    _compact_json_line_tool_schemas,
+    renders_strict_only_when_true=True,
+    xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
+    off_xai_renders_function_call_markup=True,
+    off_xai_omits_tools_on_tool_choice_none=True,
+)
+_GROK_4_3_TOOLS: Final = ChatTemplateToolSection(
+    0,
+    0,
+    _json_line_tool_schemas,
+    renders_strict_only_when_true=True,
+    xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
+)
+_COST_MAP_TOOL_TEMPLATES: Final = MappingProxyType({"grok-4.1": _GROK_4_1_TOOLS, "grok-4.3": _GROK_4_3_TOOLS})
+
 _TOOL_SECTIONS: Final = (
     (
         re.compile(r"deepseek-v4(?:[-._]|p)1(?!\d)", re.IGNORECASE),
@@ -52,34 +76,40 @@ _TOOL_SECTIONS: Final = (
         ChatTemplateToolSection(222, 0, _json_line_tool_schemas),
     ),
     (re.compile(r"qwen3[._]?5(?!\d)", re.IGNORECASE), ChatTemplateToolSection(196, 5, _qwen3_5_tool_schemas)),
-    (
-        re.compile(r"grok-4[-.]1(?![.\d])", re.IGNORECASE),
-        ChatTemplateToolSection(
-            0,
-            0,
-            _compact_json_line_tool_schemas,
-            renders_strict_only_when_true=True,
-            xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
-        ),
-    ),
-    (
-        re.compile(r"grok-4[-.]3(?![.\d])", re.IGNORECASE),
-        ChatTemplateToolSection(
-            0,
-            0,
-            _json_line_tool_schemas,
-            renders_strict_only_when_true=True,
-            xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
-        ),
-    ),
+    (re.compile(r"grok-4[-.]1(?![.\d])", re.IGNORECASE), _GROK_4_1_TOOLS),
+    (re.compile(r"grok-4[-.](?:[3567]|20)(?![.\d])|grok-build", re.IGNORECASE), _GROK_4_3_TOOLS),
 )
+
+
+def _untyped_cost_map() -> object:
+    return litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # loaded untyped
+
+
+def _cost_map_tool_template(entry: object) -> object:
+    row: Final = as_str_mapping(entry)
+    return None if row is None else row.get("token_count_tool_template")
+
+
+def _cost_map_tool_section(model: str) -> ChatTemplateToolSection | None:
+    cost_map: Final = as_str_mapping(_untyped_cost_map()) or {}
+    template: Final = _cost_map_tool_template(cost_map.get(model)) or _cost_map_tool_template(
+        cost_map.get(f"xai/{model}")
+    )
+    return _COST_MAP_TOOL_TEMPLATES.get(template) if isinstance(template, str) else None
 
 
 def chat_template_tool_section(model: str | None) -> ChatTemplateToolSection | None:
     if not model:
         return None
+    from_cost_map: Final = _cost_map_tool_section(model)
+    if from_cost_map is not None:
+        return from_cost_map
     return next((section for pattern, section in _TOOL_SECTIONS if pattern.search(model)), None)
 
 
+def served_by_xai(model: str) -> bool:
+    return _SERVED_BY_XAI.match(model) is not None
+
+
 def chat_template_tool_choice_tokens(model: str, section: ChatTemplateToolSection) -> ToolChoiceTokens | None:
-    return section.xai_tool_choice_tokens if _SERVED_BY_XAI.match(model) else None
+    return section.xai_tool_choice_tokens if served_by_xai(model) else None

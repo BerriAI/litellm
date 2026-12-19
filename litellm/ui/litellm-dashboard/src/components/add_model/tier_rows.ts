@@ -30,7 +30,7 @@ export interface CustomTierSet {
 
 // Mirrors TierDefinition in litellm/router_strategy/complexity_router/config.py
 export const MIN_TIER_COUNT = 2;
-export const MAX_TIER_COUNT = 8;
+export const MAX_TIER_COUNT = 32;
 export const MAX_TIER_NAME_CHARS = 64;
 export const MAX_TIER_DEFINITION_CHARS = 500;
 
@@ -145,7 +145,12 @@ export const CUSTOM_TIER_RESTRICTIONS = {
     reason: "addModel.tierRows.restrictions.sessionAffinity",
   },
   heuristicClassifier: {
-    omit: ["heuristic_first_max_tier", "hybrid_boundary_margin", "local_heuristic"],
+    omit: [
+      "heuristic_first_max_tier",
+      "heuristic_first_max_context_tokens",
+      "hybrid_boundary_margin",
+      "local_heuristic",
+    ],
     reason: "addModel.tierRows.restrictions.heuristicClassifier",
   },
   heuristicScoring: {

@@ -19,6 +19,7 @@ VIDEO_ID_DEPLOYMENT_PREFIX: Final = "deployment_id:"
 VIDEO_ID_REQUESTED_MODEL_PREFIX: Final = "requested_model:"
 VIDEO_STATUS_CALL_TYPES: Final = frozenset({"avideo_status", "video_status"})
 VIDEO_COST_REQUEST_ID_SUFFIX: Final = "_video_cost"
+VIDEO_STATUS_REQUEST_ID_SUFFIX: Final = "_video_status"
 POLLED_VIDEO_STATUS_KWARG: Final = "polled_video_status"
 VIDEO_ID_CALL_TYPES: Final = VIDEO_STATUS_CALL_TYPES | frozenset(
     {
@@ -175,7 +176,7 @@ def extract_original_video_id(encoded_video_id: str) -> str:
     return decoded.get("video_id", encoded_video_id)
 
 
-def encode_character_id_with_provider(character_id: str, provider: str, model_id: str | None = None) -> str:
+def encode_character_id_with_provider(character_id: str, provider: object, model_id: str | None = None) -> str:
     """Encode provider and model_id into character_id using base64."""
     if not provider or not character_id:
         return character_id

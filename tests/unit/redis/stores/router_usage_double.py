@@ -1,4 +1,4 @@
-"""A stand-in for ``NativeRouterUsage`` with the native store's semantics: memory in front of a Redis dict.
+"""A stand-in for ``RustRouterUsage`` with the native store's semantics: memory in front of a Redis dict.
 ``redis`` None is no Redis, ``breaker_open`` refuses every Redis round trip and ``redis_down`` fails it, and every
 call the store makes is logged in ``calls``."""
 
@@ -11,7 +11,7 @@ from typing import Final, TypeVar
 
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_python_host import PythonHost
-from litellm.rust_bridge._native import NativeRedisClient
+from litellm.rust_bridge._rust import RedisClient
 from tests.unit.caching.redis_batch_double import fake_pending
 
 T = TypeVar("T")
@@ -35,7 +35,7 @@ class FakeUsageHandle:
     def has_redis(self) -> bool:
         return self.redis is not None
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         attached: Final = self.redis is None
         self.redis = {} if self.redis is None else self.redis
         return attached
@@ -118,7 +118,7 @@ class FakeUsageHandle:
         return _done(self.get_many_sync(counters))
 
     def usage(self, counters: Sequence[UsageCounter], send: object) -> FakeUsageRead:
-        """Declared on the fake request's batch, or alone for ``NativeSend.Now()``."""
+        """Declared on the fake request's batch, or alone for ``RustSend.Now()``."""
         self.calls.append(("usage", tuple(counters)))
         return FakeUsageRead(
             fake_pending(send, lambda: self._read(counters)),

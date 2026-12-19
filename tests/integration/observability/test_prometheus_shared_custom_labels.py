@@ -270,7 +270,7 @@ def test_a_failed_project_key_call_counts_as_one_failed_request_with_each_shared
             samples: Final = scrape(rig.gateway)
             failed: Final = _series(samples, _FAILED_REQUESTS, hashed_api_key=owner.hashed)
             assert [(_shared_labels(sample), sample.value) for sample in failed] == [
-                (("None", owner.team, _DOWN, "None"), 1.0)
+                ((owner.alias, owner.team, _DOWN, "None"), 1.0)
             ], failed
             requests: Final = _series(samples, _TOTAL_REQUESTS, hashed_api_key=owner.hashed)
             assert [(sample.labels["status_code"], sample.value) for sample in requests] == [(str(status), 1.0)], (

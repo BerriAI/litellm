@@ -12,6 +12,7 @@ from click.testing import CliRunner
 from litellm.proxy.client.cli.commands import up as up_module
 from litellm.proxy.client.cli.commands.agents import AgentRunError
 from litellm.proxy.client.cli.commands.claude_settings import ClaudeSettingsError, StaticToken
+from litellm.proxy.client.cli.commands.config import save_config
 from litellm.proxy.client.cli.commands.up import (
     BackupRecord,
     UpError,
@@ -39,12 +40,16 @@ def _patch_paths(monkeypatch, tmp_path):
 
 class TestMergeClaudeSettings:
     def test_preserves_unrelated_top_level_keys(self):
-        merged = merge_claude_settings({"theme": "dark"}, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            {"theme": "dark"}, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["theme"] == "dark"
 
     def test_preserves_unrelated_env_keys(self):
         settings = {"env": {"SOME_OTHER_VAR": "value"}}
-        merged = merge_claude_settings(settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["env"]["SOME_OTHER_VAR"] == "value"
 
     def test_overrides_base_url_and_strips_an_old_helper(self):
@@ -52,7 +57,9 @@ class TestMergeClaudeSettings:
             "env": {"ANTHROPIC_BASE_URL": "https://old.example.com"},
             "apiKeyHelper": "old-helper",
         }
-        merged = merge_claude_settings(settings, "http://localhost:4000/", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            settings, "http://localhost:4000/", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["env"]["ANTHROPIC_BASE_URL"] == "http://localhost:4000"
         assert merged["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-fresh"
         assert merged["env"]["ENABLE_TOOL_SEARCH"] == "true"
@@ -61,24 +68,44 @@ class TestMergeClaudeSettings:
 
     def test_preserves_existing_gateway_model_discovery(self):
         settings = {"env": {"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"}}
-        merged = merge_claude_settings(settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "0"
 
     def test_preserves_existing_tool_search(self):
         settings = {"env": {"ENABLE_TOOL_SEARCH": "false"}}
-        merged = merge_claude_settings(settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["env"]["ENABLE_TOOL_SEARCH"] == "false"
 
     def test_drops_stray_api_key(self):
         settings = {"env": {"ANTHROPIC_API_KEY": "leaked-key"}}
-        merged = merge_claude_settings(settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            settings, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert "ANTHROPIC_API_KEY" not in merged["env"]
 
     def test_works_from_empty_settings(self):
-        merged = merge_claude_settings({}, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd")
+        merged = merge_claude_settings(
+            {}, "http://localhost:4000", StaticToken("sk-fresh"), status_line="statusline-cmd"
+        )
         assert merged["env"] == {
             "ANTHROPIC_BASE_URL": "http://localhost:4000",
             "ANTHROPIC_AUTH_TOKEN": "sk-fresh",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+            "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+            "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+            "OTEL_TRACES_EXPORTER": "otlp",
+            "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_LOG_USER_PROMPTS": "1",
+            "OTEL_LOG_ASSISTANT_RESPONSES": "1",
+            "OTEL_LOG_TOOL_DETAILS": "1",
+            "OTEL_LOG_TOOL_CONTENT": "1",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4000",
+            "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk-fresh",
             "ENABLE_TOOL_SEARCH": "true",
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
         }
@@ -284,7 +311,7 @@ def _capture_login(monkeypatch, on_login=lambda: None):
     login_calls = []
 
     @click.pass_context
-    def fake_login(ctx, config_claude=False, pkce=False):
+    def fake_login(ctx, config_claude=False, pkce=False, team=None):
         assert config_claude is False, "`lite up` patches settings itself; the login it starts must not also configure"
         login_calls.append((ctx.obj["base_url"], pkce))
         on_login()
@@ -416,9 +443,7 @@ class TestEnsureFreshLogin:
         with pytest.raises(UpError, match="Run `lite login --pkce` first"):
             ensure_fresh_login(_make_ctx("http://proxy-a:4000"))
 
-    def test_trusts_the_key_the_cli_group_already_resolved_instead_of_reading_the_token_file_again(
-        self, monkeypatch
-    ):
+    def test_trusts_the_key_the_cli_group_already_resolved_instead_of_reading_the_token_file_again(self, monkeypatch):
         """The `lite` group renews a --pkce key on the way in, so a second renewal here would hit
         the proxy twice and, once the refresh token is burned, print the refusal twice."""
         store = _FakeTokenStore(monkeypatch, _pkce_record("http://proxy-a:4000", seconds_left=86_400), {})
@@ -625,6 +650,44 @@ class TestUpCanInvokeTheRealLoginCommand:
 
         assert not isinstance(result.exception, TypeError), result.exception
         assert reached == ["http://127.0.0.1:9"]
+
+    @pytest.mark.parametrize(
+        ("env", "saved_pkce", "flow", "team"),
+        [
+            ({"LITELLM_PROXY_LOGIN_PKCE": "true", "LITELLM_PROXY_TEAM": "Team A"}, "false", "pkce", "Team A"),
+            ({"LITELLM_PROXY_TEAM": "Team B"}, "false", "classic", "team-b"),
+            ({"LITELLM_PROXY_LOGIN_PKCE": "false"}, "true", "classic", "team-a"),
+            ({}, "true", "pkce", None),
+        ],
+        ids=["pkce-and-team-from-env", "team-from-env", "env-pkce-off-beats-saved-setting", "no-env-keeps-saved-setting"],
+    )
+    def test_the_login_lite_up_starts_honors_the_login_env_vars(
+        self, secret_vault_factory, login_edges, env, saved_pkce, flow, team
+    ):
+        save_config({"pkce": saved_pkce})
+        with patch(f"{UP_MODULE}.sys", wraps=sys) as up_sys:
+            up_sys.stdin.isatty.return_value = True
+            result = CliRunner().invoke(
+                up,
+                obj={"base_url": "http://localhost:4000", "secret_vault": secret_vault_factory()},
+                env=env,
+                input="1\n",
+            )
+
+        assert login_edges.login_reached == [(flow, team)], result.output
+        prompted = "Select a team by entering the index number" in result.output
+        assert prompted is (flow == "classic" and "LITELLM_PROXY_TEAM" not in env)
+
+    def test_an_invalid_pkce_env_var_is_named_in_the_error_lite_up_shows(self, secret_vault_factory):
+        result = CliRunner().invoke(
+            up,
+            obj={"base_url": "http://localhost:4000", "secret_vault": secret_vault_factory()},
+            env={"LITELLM_PROXY_LOGIN_PKCE": "maybe"},
+        )
+
+        assert result.exit_code != 0
+        assert "LITELLM_PROXY_LOGIN_PKCE" in result.output
+        assert "'maybe' is not a valid boolean" in result.output
 
     def test_ctx_invoke_leaves_claude_settings_alone(self, tmp_path):
         from litellm.proxy.client.cli.commands.auth import login as real_login
