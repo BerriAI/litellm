@@ -33,6 +33,24 @@ AWS_CREDENTIAL_KWARGS_KEYS: Final = frozenset(
     }
 )
 
+
+def with_aws_signing_fallbacks(
+    optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``optional_params`` with each AWS credential kwarg and the caller metadata it leaves unset taken from
+    ``litellm_params``, the view an AWS request is addressed and signed from."""
+    return MappingProxyType(
+        {
+            **optional_params,
+            **{
+                key: litellm_params[key]
+                for key in (*AWS_CREDENTIAL_KWARGS_KEYS, "metadata", "litellm_metadata")
+                if optional_params.get(key) is None and litellm_params.get(key) is not None
+            },
+        }
+    )
+
+
 PROVIDER_AFFINITY_HEADER_KWARG_KEY: Final = "provider_affinity_header"
 AGENTIC_LOOP_TOOL_CHOICE_KEY: Final = "_agentic_loop_tool_choice"
 AGENTIC_LOOP_CONTROL_KWARGS_KEYS: Final = frozenset(
