@@ -21,7 +21,7 @@ _FLAG: Final = TypeAdapter(bool)
 
 
 def change_requests_enabled(settings: Mapping[str, object] | None = None) -> bool:
-    """Whether change requests are on. A setting that is missing, invalid or unreadable means off."""
+    """Whether change requests are on. A setting that is missing, invalid, or unreadable means off."""
     try:
         source: Final = _general_settings() if settings is None else settings
         return _FLAG.validate_python(source.get("enable_change_requests", False))

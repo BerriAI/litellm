@@ -24,7 +24,7 @@ export function ChangeFilters({ history, historyAgent, admin, status, onChange, 
         <label className="grid gap-1">
           {t("status")}
           <select
-            className="h-9 rounded-md border bg-background px-2"
+            className="h-9 rounded-md border bg-background py-1 pr-8 pl-2 text-sm"
             value={status ?? ""}
             onChange={(e) => onChange({ changeStatus: states.find((item) => item === e.target.value) ?? null })}
           >

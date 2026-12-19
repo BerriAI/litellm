@@ -37,7 +37,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
       <label className="grid min-w-0 gap-1">
         {t("team")}
         <select
-          className="h-9 w-full min-w-0 rounded-md border bg-background px-2"
+          className="h-9 w-full min-w-0 rounded-md border bg-background py-1 pr-8 pl-2 text-sm"
           value={team}
           onChange={(e) => setTeam(e.target.value)}
         >
@@ -52,7 +52,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
       <label className="grid min-w-0 gap-1">
         {t("agent")}
         <select
-          className="h-9 w-full min-w-0 rounded-md border bg-background px-2"
+          className="h-9 w-full min-w-0 rounded-md border bg-background py-1 pr-8 pl-2 text-sm"
           disabled={Boolean(earlier)}
           value={target}
           onChange={(e) => setTarget(e.target.value)}

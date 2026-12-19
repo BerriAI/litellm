@@ -656,7 +656,7 @@
       "withdraw": "Withdraw proposal",
       "revise": "Revise and propose again",
       "reviseHint": "Check your changes and re-enter any new protected values. This creates a separate proposal.",
-      "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits and runtime settings stay in place.",
+      "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits, and runtime settings stay in place.",
       "restore": "Restore version",
       "confirmRestore": "Confirm restore",
       "cancel": "Cancel",
@@ -681,7 +681,7 @@
         "headers": "Static header changes (JSON object)",
         "forward": "Forwarded header names (JSON array)"
       },
-      "advanced": "Skills, options and headers",
+      "advanced": "Skills, options, and headers",
       "advancedHint": "Leave fields blank to keep existing values. Objects update by key. Arrays replace the entire list.",
       "emptyChange": "Change at least one field to submit.",
       "invalid": "Check the value for {{field}}.",

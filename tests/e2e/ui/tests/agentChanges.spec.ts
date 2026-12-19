@@ -149,7 +149,7 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await description.fill("ready for review");
     await form.getByLabel("Cost per query").fill("0");
     const items = "[1,0,false,null]";
-    const advanced = form.getByText("Skills, options and headers", { exact: true });
+    const advanced = form.getByText("Skills, options, and headers", { exact: true });
     const enterOptions = async () =>
       form.getByLabel(/Additional LiteLLM options/).fill(`{"extra_body":{"items":${items}}}`);
     await advanced.click();
