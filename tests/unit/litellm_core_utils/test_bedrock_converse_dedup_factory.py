@@ -352,6 +352,19 @@ async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_starts_a_later_text_on_a_new_line_when_an_image_sits_between_the_texts(use_async: bool):
+    pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + pixel}}
+    second_output = [image, {"type": "text", "text": "B"}]
+
+    result = await _converse_messages(_one_call_two_outputs(second_output=second_output), use_async)
+
+    tool_result_content = result[-1]["content"][0]["toolResult"]["content"]
+    assert ["image" if "image" in part else part["text"] for part in tool_result_content] == ["A", "image", "\nB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("between", [(), (USER_CONTINUE,)])
 async def test_bedrock_converse_sends_an_unchanged_resend_of_a_tool_output_once(use_async: bool, between: tuple):
     messages = _one_call_two_outputs(*between)

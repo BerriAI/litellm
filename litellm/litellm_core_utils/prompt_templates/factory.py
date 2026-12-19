@@ -5527,12 +5527,19 @@ class _AnsweredBedrockToolResult:
 def _on_a_new_line(
     sent: Sequence[BedrockToolResultContentBlock], later: Sequence[BedrockToolResultContentBlock]
 ) -> Sequence[BedrockToolResultContentBlock]:
-    """Models read adjacent text parts of one toolResult as one string, so "41" then "7" would arrive as "417"."""
-    match [*sent[-1:], *later[:1]]:
-        case [{"text": _}, {"text": text} as first]:
-            return [{**first, "text": "\n" + text}, *later[1:]]
-        case _:
-            return later
+    """
+    Models read the text parts of one toolResult as one string, so "41" then "7" would arrive as "417". Parts of
+    other kinds do not separate them, some models get those moved out of the toolResult.
+    """
+    if not any("text" in part for part in sent):
+        return later
+    for index, part in enumerate(later):
+        match part:
+            case {"text": text}:
+                return [*later[:index], {**part, "text": "\n" + text}, *later[index + 1 :]]
+            case _:
+                continue
+    return later
 
 
 def _mixes_search_results(content: Sequence[BedrockToolResultContentBlock]) -> bool:
