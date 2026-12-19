@@ -1806,6 +1806,11 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
     return _delta_reasoning_items(_chunk_first_delta(chunk))
 
 
+def _chunk_reasoning_details(chunk: object) -> Sequence[object]:
+    details: Final = _field_of(_chunk_first_delta(chunk), "reasoning_details")
+    return cast(Sequence[object], details) if isinstance(details, list) else ()  # cast-ok: entries forwarded verbatim
+
+
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
     return refusal if isinstance(refusal, str) else ""
@@ -1849,6 +1854,7 @@ _NON_TEXT_DELTA_FIELDS: Final = (
     "function_call",
     "reasoning_content",
     "reasoning_items",
+    "reasoning_details",
     "thinking_blocks",
     "annotations",
     "audio",
@@ -2077,6 +2083,8 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     )
     citation_fields: Final = {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
+    reasoning_details: Final = list(chain.from_iterable(_chunk_reasoning_details(chunk) for chunk in typed_chunks))
+    reasoning_detail_fields: Final = {"reasoning_details": reasoning_details} if reasoning_details else {}
     combined_provider_fields: Final = {
         key: value
         for fields in (
@@ -2086,6 +2094,7 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
             _joined_gemini_replay_fields(
                 provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
             ),
+            reasoning_detail_fields,
         )
         for key, value in fields.items()
         if key != "citation"
