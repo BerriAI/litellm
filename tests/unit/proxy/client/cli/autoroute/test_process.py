@@ -1,6 +1,8 @@
+import locale
 import os
 import signal
 import socket
+import sys
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -163,6 +165,24 @@ class TestLaunchProxy:
         assert (proxy_folder / proxy_environment["VERTEX_CREDENTIALS"]).read_text() == "caller's credentials"
         assert (proxy_folder / proxy_environment["GCS_PATH_SERVICE_ACCOUNT"]).read_text() == "caller's credentials"
 
+    @pytest.mark.parametrize(
+        "setting", ["AZURE_CLIENT_CERTIFICATE_PATH", "CLOUDSDK_CONFIG", "OCI_KEY_FILE", "AICORE_CONFIG", "AICORE_HOME"]
+    )
+    def test_relative_credential_paths_still_point_into_the_callers_folder(self, tmp_path, monkeypatch, setting):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv(setting, "credentials/key")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert os.path.normpath(proxy_folder / proxy_environment[setting]) == os.path.normpath(
+            start_folder / "credentials" / "key"
+        )
+
     def test_settings_that_are_not_relative_paths_in_the_callers_folder_pass_through_unchanged(
         self, tmp_path, monkeypatch
     ):
@@ -255,6 +275,22 @@ class TestLaunchProxy:
 
         proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
         assert "FROM_HOME_DOTENV" not in proxy_settings
+
+    @pytest.mark.skipif(sys.flags.utf8_mode, reason="UTF-8 mode reads every file as UTF-8 whatever the locale says")
+    def test_non_ascii_home_dotenv_reaches_the_proxy_under_a_non_utf8_locale(self, monkeypatch, home):
+        (home / ".env").write_text("# 東京\nCITY=café\n", encoding="utf-8")
+        monkeypatch.delenv("CITY", raising=False)
+        monkeypatch.chdir(home)
+        previous_locale = locale.setlocale(locale.LC_CTYPE)
+        locale.setlocale(locale.LC_CTYPE, "C")
+        try:
+            with patch.object(process_module.subprocess, "Popen") as mock_popen:
+                launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+        finally:
+            locale.setlocale(locale.LC_CTYPE, previous_locale)
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("CITY") == "café"
 
     def test_settings_the_caller_exported_win_over_home_dotenv(self, monkeypatch, home):
         _write_home_dotenv(home, monkeypatch, {"LITELLM_LOG": "DEBUG"})

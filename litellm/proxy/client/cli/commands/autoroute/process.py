@@ -95,6 +95,11 @@ _PATH_SETTINGS: Final = frozenset(
         "AWS_CONFIG_FILE",
         "AZURE_CERTIFICATE_PATH",
         "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "CLOUDSDK_CONFIG",
+        "OCI_KEY_FILE",
+        "AICORE_CONFIG",
+        "AICORE_HOME",
         "HCP_VAULT_CLIENT_CERT",
         "HCP_VAULT_CLIENT_KEY",
         "CYBERARK_CLIENT_CERT",
@@ -172,7 +177,7 @@ def _read_home_dotenv() -> Mapping[str, str | None]:
     )
     notice.start()
     try:
-        return DotEnv(home_dotenv, override=False).dict()
+        return DotEnv(home_dotenv, override=False, encoding="utf-8").dict()
     finally:
         notice.cancel()
 
