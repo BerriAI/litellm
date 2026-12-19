@@ -3858,6 +3858,13 @@ PROXY_ALIAS_CASES: Final = (
     (
         "litellm.proxy.proxy_server",
         "ProxyStartupEvent",
+        "_warn_fail_closed_budgets_without_redis",
+        "warn_fail_closed_budgets_without_redis",
+        False,
+    ),
+    (
+        "litellm.proxy.proxy_server",
+        "ProxyStartupEvent",
         "_warn_if_mock_testing_params_enabled",
         "warn_if_mock_testing_params_enabled",
         False,
