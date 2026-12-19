@@ -209,8 +209,8 @@ async def test_a_key_naming_a_permission_row_that_cannot_be_found_has_unreadable
 @pytest.mark.parametrize(
     "permission_id, custom, virtual, configured",
     [
-        (None, True, False, False),
-        ("other", True, False, False),
+        (None, True, False, True),
+        ("other", True, False, True),
         ("link", False, False, False),
         ("link", True, True, False),
         ("link", True, False, True),
