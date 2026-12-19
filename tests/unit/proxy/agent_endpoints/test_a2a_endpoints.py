@@ -2098,8 +2098,8 @@ async def test_message_stream_echoes_a_null_request_id_in_every_event():
 
 @pytest.mark.skipif(importlib.util.find_spec("a2a") is None, reason="needs the optional a2a-sdk")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_id", [None, "req-7"])
-async def test_invoke_message_stream_echoes_the_caller_request_id_in_every_event(request_id: str | None):
+@pytest.mark.parametrize("request_id", [None, "req-7", 0])
+async def test_invoke_message_stream_echoes_the_caller_request_id_in_every_event(request_id: str | int | None):
     agent: Final = _make_agent_mock(url="")
     agent.litellm_params = {"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"}
 
