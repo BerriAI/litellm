@@ -63,6 +63,11 @@ def _flattened_messages(
     return messages
 
 
+def _catalog_entry(model: str, provider_slug: str) -> Mapping[str, object] | None:
+    name: Final = model.removeprefix(f"{provider_slug}/")
+    return GetModelCostMap.loaded_model_cost_map().get(f"{provider_slug}/{name}")
+
+
 def _catalog_reasoning_efforts(model: str, provider_slug: str) -> tuple[str, ...] | None:
     entry: Final = GetModelCostMap.loaded_model_cost_map().get(f"{provider_slug}/{model}")
     return declared_reasoning_efforts(entry) if entry is not None else None
@@ -129,6 +134,32 @@ def _without_json_object_formats(params: Mapping[str, object]) -> Mapping[str, o
     return MappingProxyType({**without_text, "text": text_without_format} if text_without_format else without_text)
 
 
+def _accepted_values(provider: SimpleProviderConfig, model: str) -> Mapping[str, tuple[AcceptedValue, ...]]:
+    configured: Final = provider.accepted_values_for(model)
+    if not provider.special_handling.get("use_catalog_parameter_constraints"):
+        return configured
+    entry: Final = _catalog_entry(model, provider.slug)
+    if entry is None:
+        return MappingProxyType({})
+    sampling: Final = (
+        {
+            param: values if entry.get("supports_fixed_sampling_params") is True else ()
+            for param, values in configured.items()
+        }
+        if entry.get("supports_sampling_params") is False
+        else {}
+    )
+    return MappingProxyType(
+        {
+            **sampling,
+            **({"tool_choice": ()} if entry.get("supports_tool_choice") is False else {}),
+            **({"web_search_options": ()} if entry.get("supports_web_search") is False else {}),
+            "reasoning_effort": declared_reasoning_efforts(entry) or (),
+            **({"tool_choice": ("auto", "none")} if entry.get("supports_forced_tool_use") is False else {}),
+        }
+    )
+
+
 def _params_the_provider_accepts(
     params: Mapping[str, object],
     provider: SimpleProviderConfig,
@@ -138,15 +169,12 @@ def _params_the_provider_accepts(
     allowed_openai_params: Collection[str] = (),
 ) -> Mapping[str, object]:
     checked_params: Final = {param: value for param, value in params.items() if param not in allowed_openai_params}
-    accepted_values: Final = provider.accepted_values_for(model)
+    accepted_values: Final = _accepted_values(provider, model)
     rejected_values: Final = _values_outside_accepted(checked_params, accepted_values)
     rejected_params: Final = {param: value for param, value in checked_params.items() if param in unsupported_params}
     if (rejected_values or rejected_params) and not drop_params:
-        accepted_note: Final = (
-            f"It only accepts {_describe_accepted({param: accepted_values[param] for param in rejected_values})}. "
-            if rejected_values
-            else ""
-        )
+        valid_values: Final = {param: accepted_values[param] for param in rejected_values if accepted_values[param]}
+        accepted_note: Final = f"It only accepts {_describe_accepted(valid_values)}. " if valid_values else ""
         raise litellm.UnsupportedParamsError(
             message=f"{provider.slug} does not support {_describe({**rejected_params, **rejected_values})}. "
             f"{accepted_note}To drop unsupported openai params from the call, set `litellm.drop_params = True`",
@@ -215,6 +243,9 @@ def create_config_class(provider: SimpleProviderConfig):
         def _flattens_content_lists(self) -> bool:
             return bool(provider.special_handling.get("convert_content_list_to_string"))
 
+        def _preserves_file_ids(self) -> bool:
+            return bool(provider.special_handling.get("preserve_file_ids"))
+
         @overload
         def _transform_messages(
             self, messages: list[AllMessageValues], model: str, is_async: Literal[True]
@@ -242,10 +273,14 @@ def create_config_class(provider: SimpleProviderConfig):
             self,
             custom_llm_provider: str | None,
             api_base: str | None,
+            model: str = "",
         ) -> bool:
+            if provider.special_handling.get("preserve_declared_cache_control"):
+                row: Final = _catalog_entry(model, provider.slug)
+                return row is not None and row.get("supports_prompt_cache_breakpoint") is True
             return provider.special_handling.get(
                 "preserve_cache_control", False
-            ) or super()._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base)
+            ) or super()._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base, model)
 
         def _messages_and_tools_in_cache_mark_dialect(
             self,
@@ -345,6 +380,13 @@ def create_config_class(provider: SimpleProviderConfig):
             if _supports_reasoning and "reasoning_effort" not in supported_params:
                 supported_params.append("reasoning_effort")
 
+            if provider.special_handling.get("use_catalog_parameter_constraints"):
+                if (_catalog_entry(model, provider.slug) or {}).get(
+                    "supports_anthropic_thinking_payload"
+                ) is True and "thinking" not in supported_params:
+                    supported_params.append("thinking")
+                accepted: Final = _accepted_values(provider, model)
+                return [param for param in supported_params if accepted.get(param) != ()]
             return supported_params
 
         def map_openai_params_allowing(
@@ -388,9 +430,19 @@ def create_config_class(provider: SimpleProviderConfig):
                 drop_params or litellm.drop_params is True,
                 allowed_openai_params=allowed_openai_params,
             )
+            mapped_params: Final = (
+                {
+                    "max_tokens": accepted_params["max_completion_tokens"],
+                    **{k: v for k, v in accepted_params.items() if k != "max_completion_tokens"},
+                }
+                if "max_completion_tokens" in accepted_params
+                and provider.special_handling.get("use_catalog_parameter_constraints")
+                and (_catalog_entry(model, provider.slug) or {}).get("supports_max_completion_tokens") is False
+                else accepted_params
+            )
 
             # Apply supported params
-            for param, value in accepted_params.items():
+            for param, value in mapped_params.items():
                 # Check parameter mappings first
                 if param in provider.param_mappings:
                     optional_params[provider.param_mappings[param]] = value
