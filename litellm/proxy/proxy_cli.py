@@ -25,7 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
-from litellm._logging_facilities import configure_logging_facilities
+from litellm._logging_facilities import LoggingSettings, configure_logging_facilities
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -278,6 +278,7 @@ def _apply_config_logging_settings(litellm_settings: StartupOutputSettings | Non
 
 WORKER_APP: Final = "litellm_cli.main:proxy_worker_app"
 WORKER_LOG_CONFIG_ENV: Final = "LITELLM_WORKER_LOG_CONFIG"
+WORKER_LOGGING_SETTINGS_ENV: Final = "LITELLM_WORKER_LOGGING_SETTINGS"
 _LOG_CONFIG: Final = TypeAdapter[str | Mapping[str, object]](str | Mapping[str, object])
 _LOG_CONFIG_FILE: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _GENERAL_SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
@@ -513,6 +514,17 @@ class ProxyInitializationHelpers:
         ProxyInitializationHelpers.apply_log_config(_LOG_CONFIG.validate_python(log_config))
         os.environ[WORKER_LOG_CONFIG_ENV] = json.dumps(log_config)
         return MappingProxyType({"app": WORKER_APP, "factory": True, "log_config": None})
+
+    @staticmethod
+    def configure_logging_facilities_for_workers(raw_settings: object) -> None:
+        settings: Final = configure_logging_facilities(raw_settings)
+        os.environ[WORKER_LOGGING_SETTINGS_ENV] = settings.model_dump_json(exclude_defaults=True)
+
+    @staticmethod
+    def apply_worker_logging_settings(environ: Mapping[str, str]) -> None:
+        logging_settings: Final = environ.get(WORKER_LOGGING_SETTINGS_ENV)
+        if logging_settings is not None:
+            configure_logging_facilities(LoggingSettings.model_validate_json(logging_settings))
 
     @staticmethod
     def apply_worker_log_config(environ: Mapping[str, str]) -> None:
@@ -1777,7 +1789,7 @@ def run_server(
                 asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
             )
             _apply_config_suppress_startup_output(env_config.get("litellm_settings"))
-            configure_logging_facilities(env_config.get("logging_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(env_config.get("logging_settings"))
         if config is not None:
             """
             Allow user to pass in db url via config
@@ -1797,7 +1809,9 @@ def run_server(
             litellm_settings = _config.get("litellm_settings", None)
             startup_settings: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config)
             _apply_config_logging_settings(startup_settings.get("litellm_settings"))
-            configure_logging_facilities(startup_settings.get("logging_settings"))
+            ProxyInitializationHelpers.configure_logging_facilities_for_workers(
+                startup_settings.get("logging_settings")
+            )
             if held_prisma_notice is not None:
                 held_prisma_notice()
             ### GENERAL SETTINGS ###

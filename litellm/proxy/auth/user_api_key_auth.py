@@ -2622,7 +2622,9 @@ async def user_api_key_auth_builder(
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
-            record_request_caller(denied_key)
+            record_request_caller(
+                None if denied_key is None else denied_key.model_copy(update={"via_virtual_key": True})
+            )
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
         _set_iap_authenticated(

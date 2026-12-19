@@ -159,16 +159,36 @@ def _lowest_configured_level(
     return min((level for other, level in reached if other is handler and level is not None), default=None)
 
 
+class _ServerLevelFloor(logging.Filter):
+    def __init__(self, level: int) -> None:
+        super().__init__()
+        self.level: Final = level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= self.level
+
+
+def _hold_server_level(logger: logging.Logger, level: int | None) -> None:
+    installed: Final = next((f for f in logger.filters if isinstance(f, _ServerLevelFloor)), None)
+    if installed is not None:
+        logger.removeFilter(installed)
+    if level is not None:
+        logger.addFilter(_ServerLevelFloor(level))
+
+
 def apply_facility_levels(
     levels: Mapping[LogFacility, int], get_logger: Callable[[str], logging.Logger] = logging.getLogger
 ) -> None:
     """Set each configured facility's loggers to its level. A handler they reach that would drop those records is
     lowered, but keeps its own level for every logger outside the configured facilities, and gets it back once no
-    configured facility needs it lower."""
+    configured facility needs it lower. Server loggers also drop records under the server level, since each server
+    sets its own loggers' levels again when it starts."""
     loggers: Final = tuple((get_logger(name), levels.get(facility)) for name, facility in _facility_loggers())
     for logger, level in loggers:
         if level is not None:
             logger.setLevel(level)
+    for name in FACILITY_LOGGERS[LogFacility.SERVER]:
+        _hold_server_level(get_logger(name), levels.get(LogFacility.SERVER))
     reached: Final = tuple(_handlers_with_level(loggers))
     for handler in frozenset(handler for handler, _ in reached):
         _set_handler_floor(handler, _lowest_configured_level(handler, reached), levels)

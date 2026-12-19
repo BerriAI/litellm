@@ -4,6 +4,7 @@ import importlib
 import inspect
 import json
 import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -4649,6 +4650,33 @@ def test_the_cli_process_applies_logging_settings_to_its_own_lines_before_starti
     assert [r.getMessage() for r in caplog.records if "query engine" in r.getMessage()] == [
         "could not reap a query engine"
     ]
+
+
+def test_a_worker_process_applies_the_cli_logging_settings_before_the_server_logs(tmp_path: Path) -> None:
+    from litellm._logging_facilities import configure_logging_facilities
+    from litellm.proxy.proxy_cli import WORKER_LOGGING_SETTINGS_ENV
+
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump({"model_list": [], "logging_settings": {"facilities": {"server": "ERROR"}}}))
+    env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "JSON_LOGS")}
+    with patch.dict(os.environ, env, clear=True):
+        run_server.main(["--config", str(config_path), "--skip_server_startup"], standalone_mode=False)
+        worker_environ: Final = {WORKER_LOGGING_SETTINGS_ENV: os.environ[WORKER_LOGGING_SETTINGS_ENV]}
+    configure_logging_facilities(None)
+    server: Final = logging.getLogger("uvicorn.error")
+    handler: Final = logging.handlers.BufferingHandler(capacity=100)
+    server.addHandler(handler)
+    try:
+        ProxyInitializationHelpers.apply_worker_logging_settings(worker_environ)
+        server.setLevel(logging.INFO)
+        server.info("Started server process")
+        server.error("worker crashed")
+    finally:
+        server.removeHandler(handler)
+        server.setLevel(logging.NOTSET)
+        configure_logging_facilities(None)
+
+    assert [record.getMessage() for record in handler.buffer] == ["worker crashed"]
 
 
 COUNTING_SECRET_MANAGER_MODULE: Final = """

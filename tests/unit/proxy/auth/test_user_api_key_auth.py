@@ -1098,31 +1098,26 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
     ],
 )
 async def test_a_request_refused_after_authentication_still_names_its_caller_for_the_access_log(
-    monkeypatch, key_limits, body, refusal
+    monkeypatch, rust_auth_stores: RustAuthStores, key_limits, body, refusal
 ):
-    import time
-
     from fastapi import Request
     from starlette.datastructures import URL
 
-    from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-    from litellm.proxy.proxy_server import hash_token, user_api_key_cache
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.proxy_server import hash_token
     from litellm.proxy.request_auth_context import REQUEST_AUTH, RequestAuthSlot, capture_request_auth
 
     route: Final = "/queue/chat/completions"
     key: Final = "sk-refused-caller"
-    user_api_key_cache.set_cache(
-        key=AuthObject.virtual_key(hash_token(key)),
-        value=UserAPIKeyAuth(
-            token=hash_token(key),
-            key_alias="refused-key",
-            last_refreshed_at=time.time(),
-            allowed_routes=[route],
-            **key_limits,
-        ),
-    )
-    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    rust_auth_stores.key.rows[hash_token(key)] = {
+        "token": hash_token(key),
+        "key_alias": "refused-key",
+        "allowed_routes": [route],
+        **key_limits,
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
     request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": []})
@@ -1138,6 +1133,7 @@ async def test_a_request_refused_after_authentication_still_names_its_caller_for
 
     assert exc_info.value.type == ProxyErrorTypes(refusal)
     assert slot.auth is not None and slot.auth.key_alias == "refused-key"
+    assert stored_key_hash(slot.auth) == hash_token(key)
 
 
 @pytest.mark.asyncio

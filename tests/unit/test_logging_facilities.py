@@ -242,10 +242,18 @@ def test_database_records_follow_the_proxy_loggers_filters_and_disabled_flag_unt
 def test_a_server_level_reaches_the_error_logger_of_every_supported_server(server_logger: str):
     manager, _ = _isolated_loggers()
     lines = _Collect(logging.NOTSET)
-    manager.getLogger(server_logger).addHandler(lines)
+    server = manager.getLogger(server_logger)
+    server.addHandler(lines)
 
     configure_logging_facilities({"facilities": {"server": "ERROR"}}, get_logger=manager.getLogger)
-    manager.getLogger(server_logger).warning("worker restarted")
-    manager.getLogger(server_logger).error("worker crashed")
+    server.warning("worker restarted")
+    server.setLevel(logging.INFO)
+    server.info("started server process")
+    server.error("worker crashed")
+    configure_logging_facilities(None, get_logger=manager.getLogger)
+    server.info("started server process without a server level")
 
-    assert lines.messages == [f"{server_logger}:ERROR:worker crashed"]
+    assert lines.messages == [
+        f"{server_logger}:ERROR:worker crashed",
+        f"{server_logger}:INFO:started server process without a server level",
+    ]
