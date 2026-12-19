@@ -12,7 +12,8 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import files, limits, service, uploads
+from litellm.proxy.artifacts import comments, files, limits, service, uploads
+from litellm.proxy.artifacts.comments import ArtifactComment, CommentUpdate, NewComment
 from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.files import MAX_FILES
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
@@ -286,6 +287,72 @@ _Caller: TypeAlias = Annotated[
     UserAPIKeyAuth,
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
+
+
+class ArtifactCommentList(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    comments: tuple[ArtifactComment, ...]
+
+
+_COMMENT_STATUS: Final = {
+    service.NOT_FOUND: 404,
+    comments.COMMENT_NOT_FOUND: 404,
+    comments.NOT_YOURS: 403,
+    comments.NEEDS_USER: 403,
+}
+
+
+def _raise_comment(refused: Refused) -> NoReturn:
+    raise HTTPException(status_code=_COMMENT_STATUS.get(refused, 400), detail=refused.reason)
+
+
+@router.get("/artifact/{artifact_id}/comments", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_artifact_comments(artifact_id: str, user_api_key_dict: _Caller) -> ArtifactCommentList:
+    """Every comment on an artifact the caller can open, oldest first. A reply names its thread in ``parent_id``."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    listed: Final = await comments.list_comments(prisma_client, settings, viewer, artifact_id)
+    if isinstance(listed, Refused):
+        _raise_comment(listed)
+    return ArtifactCommentList(comments=listed)
+
+
+@router.post("/artifact/{artifact_id}/comments", tags=["artifacts"])
+async def add_artifact_comment(artifact_id: str, data: NewComment, user_api_key_dict: _Caller) -> ArtifactComment:
+    """Comment on an artifact the caller can open, or reply to a thread with ``parent_id``."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    added: Final = await comments.add_comment(prisma_client, settings, viewer, artifact_id, data)
+    if isinstance(added, Refused):
+        _raise_comment(added)
+    return added
+
+
+@router.patch("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def update_artifact_comment(
+    artifact_id: str, comment_id: str, data: CommentUpdate, user_api_key_dict: _Caller
+) -> ArtifactComment:
+    """Resolve or reopen the thread a comment starts. Anyone who can open the artifact may."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    updated: Final = await comments.set_resolved(
+        prisma_client, settings, viewer, artifact_id, comment_id, data.resolved
+    )
+    if isinstance(updated, Refused):
+        _raise_comment(updated)
+    return updated
+
+
+@router.delete("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def delete_artifact_comment(artifact_id: str, comment_id: str, user_api_key_dict: _Caller) -> Mapping[str, str]:
+    """Delete a comment, with its replies when it starts a thread. Only its author or the artifact's owner may."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    refused: Final = await comments.delete_comment(prisma_client, settings, viewer, artifact_id, comment_id)
+    if refused is not None:
+        _raise_comment(refused)
+    return {"comment_id": comment_id}
 
 
 async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":

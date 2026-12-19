@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final
+from uuid import uuid4
 
 from prisma.errors import ForeignKeyViolationError
 
@@ -234,6 +235,76 @@ class FakeArtifacts:
         return self.rows.pop(where["artifact_id"])
 
 
+class FakeComments:
+    """Comment rows. As with the real foreign keys, a comment must name an artifact, a user, and a parent comment
+    that exist, and deleting a comment deletes its replies. Each comment is created a second after the last."""
+
+    def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
+        self.rows: dict[str, SimpleNamespace] = {}
+        self.artifacts = artifacts
+        self.users = users
+
+    def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
+        if row is None:
+            return None
+        author = SimpleNamespace(user_email=self.users.get(row.user_id, {}).get("user_email"))
+        return SimpleNamespace(**vars(row), author=author if "author" in (include or {}) else None)
+
+    async def find_unique(
+        self, where: Mapping[str, str], include: Mapping[str, object] | None = None
+    ) -> SimpleNamespace | None:
+        return self._read(self.rows.get(where["comment_id"]), include)
+
+    async def find_many(
+        self,
+        where: Mapping[str, object] | None = None,
+        include: Mapping[str, object] | None = None,
+        order: Sequence[Mapping[str, str]] | None = None,
+        take: int | None = None,
+    ) -> list[SimpleNamespace]:
+        found = [row for row in self.rows.values() if matches(row, where)]
+        for clause in reversed(order or ()):
+            ((field, direction),) = clause.items()
+            found.sort(key=lambda row: getattr(row, field), reverse=direction == "desc")
+        return [self._read(row, include) for row in found[:take]]
+
+    async def count(self, where: Mapping[str, object] | None = None) -> int:
+        return len([row for row in self.rows.values() if matches(row, where)])
+
+    async def create(self, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> SimpleNamespace:
+        parent = data.get("parent_id")
+        if (
+            data["artifact_id"] not in self.artifacts.rows
+            or data["user_id"] not in self.users
+            or (parent is not None and parent not in self.rows)
+        ):
+            raise ForeignKeyViolationError({"user_facing_error": {"message": "comment", "meta": {}}})
+        row = SimpleNamespace(
+            comment_id=str(uuid4()),
+            resolved_at=None,
+            resolved_by=None,
+            created_at=UPDATED_AT + timedelta(seconds=len(self.rows)),
+            **data,
+        )
+        self.rows[row.comment_id] = row
+        return self._read(row, include)
+
+    async def update(
+        self, where: Mapping[str, str], data: Mapping[str, object], include: Mapping[str, object] | None = None
+    ) -> SimpleNamespace | None:
+        current = self.rows.get(where["comment_id"])
+        if current is None:
+            return None
+        self.rows[current.comment_id] = SimpleNamespace(**{**vars(current), **data})
+        return self._read(self.rows[current.comment_id], include)
+
+    async def delete_many(self, where: Mapping[str, object] | None = None) -> int:
+        doomed = {comment_id for comment_id, row in self.rows.items() if matches(row, where)}
+        doomed |= {comment_id for comment_id, row in self.rows.items() if row.parent_id in doomed}
+        self.rows = {comment_id: row for comment_id, row in self.rows.items() if comment_id not in doomed}
+        return len(doomed)
+
+
 class FakeUsers:
     def __init__(self, users: dict[str, dict[str, object]]) -> None:
         self.users = users
@@ -390,8 +461,10 @@ def fake_prisma(
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
     config = FakeConfig()
+    artifacts = FakeArtifacts(people, organizations)
     database = SimpleNamespace(
-        litellm_artifacttable=FakeArtifacts(people, organizations),
+        litellm_artifacttable=artifacts,
+        litellm_artifactcommenttable=FakeComments(artifacts, people),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
         litellm_teamtable=FakeTeams(organizations),

@@ -125,6 +125,8 @@ async def test_tools_keep_the_same_schemas_and_require_activation_to_access_arti
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
 
     published = await _publish()
@@ -202,7 +204,7 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
     assert await artifact_tool_definitions(pinned_to_a_toolset) == ()
     assert (await _call_gateway_tool("litellm_publish_artifact", publish, pinned_to_a_toolset)).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
-    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 5
+    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 7
 
 
 @pytest.mark.asyncio
@@ -1131,6 +1133,8 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to=["github"]) == ()
 
@@ -1138,7 +1142,7 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         user_id="owner",
         mcp_session_resource_server_ids=(ARTIFACTS_MCP_ID,),
     )
-    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 5
+    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 7
 
 
 @pytest.mark.asyncio
@@ -1156,6 +1160,8 @@ async def test_builtin_artifacts_server_in_process_listing_and_health(prisma):
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     ]
 
     no_user_page = await global_mcp_server_manager.get_tools_page(
@@ -1372,7 +1378,7 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
-    assert len(page.tools) == 5
+    assert len(page.tools) == 7
     resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(
         f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
     )
@@ -1703,3 +1709,83 @@ async def test_file_publish_accepts_null_optional_fields_and_rejects_unknown_key
         OWNER_KEY,
     )
     assert unknown.is_error and "bogus" in _text(unknown)
+
+
+@pytest.mark.asyncio
+async def test_the_agent_reads_open_comment_threads_with_their_passage_and_replies_and_resolves_them(prisma):
+    from litellm.proxy.artifacts import comments
+    from litellm.proxy.artifacts.comments import NewComment
+
+    published = await _publish(format="markdown", content="# Plan\n\nShip on Friday.", visibility="team")
+    artifact_id = published["artifact_id"]
+    mate = service.Viewer("mate", team_ids=frozenset({"team-a"}))
+    settings = service.ArtifactSettings()
+    anchor = {"quote": "Ship on Friday.", "start": 5, "end": 20, "content_hash": "b" * 64}
+    thread = await comments.add_comment(
+        prisma, settings, mate, artifact_id, NewComment.model_validate({"body": "Make it Thursday", "anchor": anchor})
+    )
+    done = await comments.add_comment(prisma, settings, mate, artifact_id, NewComment(body="Already fixed"))
+    assert not isinstance(thread, service.Refused) and not isinstance(done, service.Refused)
+    await comments.add_comment(prisma, settings, mate, artifact_id, NewComment(body="+1", parent_id=thread.comment_id))
+    await comments.set_resolved(prisma, settings, mate, artifact_id, done.comment_id, True)
+
+    listed = json.loads(
+        _text(await _call_gateway_tool("litellm_list_artifact_comments", {"artifact_id": artifact_id}, OWNER_KEY))
+    )
+    resolved = await _call_gateway_tool(
+        "litellm_resolve_artifact_comments", {"artifact_id": artifact_id, "comment_ids": [thread.comment_id]}, OWNER_KEY
+    )
+    after = json.loads(
+        _text(await _call_gateway_tool("litellm_list_artifact_comments", {"artifact_id": artifact_id}, OWNER_KEY))
+    )
+    everything = json.loads(
+        _text(
+            await _call_gateway_tool(
+                "litellm_list_artifact_comments", {"artifact_id": artifact_id, "include_resolved": True}, OWNER_KEY
+            )
+        )
+    )
+
+    assert listed["url"] == f"https://gateway.example/ui/artifact?id={artifact_id}"
+    assert [(t["author"], t["body"], t["quote"], [r["body"] for r in t["replies"]]) for t in listed["threads"]] == [
+        ("mate@example.com", "Make it Thursday", "Ship on Friday.", ["+1"])
+    ]
+    assert resolved.is_error is False, _text(resolved)
+    assert after["threads"] == []
+    assert [(t["body"], t["resolved"]) for t in everything["threads"]] == [
+        ("Make it Thursday", True),
+        ("Already fixed", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_comment_tools_refuse_a_page_the_caller_cannot_open_and_a_reply_passed_as_a_thread(prisma):
+    from litellm.proxy.artifacts import comments
+    from litellm.proxy.artifacts.comments import NewComment
+
+    published = await _publish()
+    owner = service.Viewer("owner")
+    thread = await comments.add_comment(
+        prisma, service.ArtifactSettings(), owner, published["artifact_id"], NewComment(body="first")
+    )
+    assert not isinstance(thread, service.Refused)
+    reply = await comments.add_comment(
+        prisma,
+        service.ArtifactSettings(),
+        owner,
+        published["artifact_id"],
+        NewComment(body="second", parent_id=thread.comment_id),
+    )
+    assert not isinstance(reply, service.Refused)
+
+    hidden = await _call_gateway_tool(
+        "litellm_list_artifact_comments", {"artifact_id": published["artifact_id"]}, OTHER_KEY
+    )
+    not_a_thread = await _call_gateway_tool(
+        "litellm_resolve_artifact_comments",
+        {"artifact_id": published["artifact_id"], "comment_ids": [reply.comment_id]},
+        OWNER_KEY,
+    )
+
+    assert hidden.is_error and _text(hidden) == service.ARTIFACT_NOT_FOUND
+    assert not_a_thread.is_error and comments.REPLY_TO_THREAD.reason in _text(not_a_thread)

@@ -940,9 +940,12 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
         # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
-        # sharing or deleting needs the owner or a proxy admin.
+        # sharing or deleting needs the owner or a proxy admin. Comments need the same access as opening, and
+        # deleting one needs its author or the artifact's owner.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",

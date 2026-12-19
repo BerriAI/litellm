@@ -572,3 +572,42 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
         "allowed_image_domains": [],
         "allowed_data_origins": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_comment_routes_let_viewers_discuss_a_page_and_answer_outsiders_with_404(gateway):
+    published = await _publish(gateway.prisma, visibility="team")
+    base = f"/artifact/{published.artifact_id}/comments"
+
+    gateway.sign_in("mate")
+    added = gateway.post(base, json={"body": "Tighten the intro"})
+    gateway.sign_in("owner")
+    reply = gateway.post(base, json={"body": "On it", "parent_id": added.json()["comment_id"]})
+    resolved = gateway.patch(f"{base}/{added.json()['comment_id']}", json={"resolved": True})
+    listed = gateway.get(base)
+    gateway.sign_in("out")
+    outsider = (gateway.get(base), gateway.post(base, json={"body": "hi"}))
+
+    assert (added.status_code, reply.status_code, resolved.status_code) == (200, 200, 200)
+    assert listed.headers["cache-control"] == "private, no-store"
+    assert [(c["author_email"], c["body"], c["resolved"]) for c in listed.json()["comments"]] == [
+        ("mate@example.com", "Tighten the intro", True),
+        ("owner@example.com", "On it", False),
+    ]
+    assert [response.status_code for response in outsider] == [404, 404]
+
+
+@pytest.mark.asyncio
+async def test_deleting_someone_elses_comment_is_forbidden_and_a_missing_one_is_404(gateway):
+    published = await _publish(gateway.prisma, visibility="team")
+    base = f"/artifact/{published.artifact_id}/comments"
+    added = gateway.post(base, json={"body": "Owner note"}).json()
+
+    gateway.sign_in("mate")
+    forbidden = gateway.delete(f"{base}/{added['comment_id']}")
+    missing = gateway.delete(f"{base}/no-such-comment")
+    gateway.sign_in("owner")
+    deleted = gateway.delete(f"{base}/{added['comment_id']}")
+
+    assert (forbidden.status_code, missing.status_code, deleted.status_code) == (403, 404, 200)
+    assert gateway.get(base).json()["comments"] == []
