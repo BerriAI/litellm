@@ -1,6 +1,7 @@
 """Real child pipes and OS limits, without a network or cloud identity."""
 
 import asyncio
+import os
 import signal
 import sys
 from asyncio.subprocess import PIPE
@@ -111,6 +112,43 @@ async def test_largest_normalized_page_fits_the_production_pipe(tmp_path: Path, 
     (tmp_path / "child.py").write_text(f"input()\ninput()\nprint({payload!r})")
     monkeypatch.setattr(supervisor, "__file__", str(tmp_path / "supervisor.py"))
     assert await run(SOURCE, {}) == Outcome(None, agents)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("Throttled('90')", Outcome("throttled", wait=90)),
+        ("Retryable('5')", Outcome("transient", wait=5)),
+        ("PermissionError()", Outcome("denied")),
+        ("ScopeMismatch()", Outcome("scope")),
+        ("ValueError()", Outcome("invalid")),
+        ("KeyError()", Outcome("invalid")),
+        ("TimeoutError()", Outcome("timeout", receipt=False)),
+        ("OSError()", Outcome("transient", receipt=False)),
+    ],
+)
+async def test_real_child_reports_each_provider_failure(
+    error: str, expected: Outcome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.agent_discovery import supervisor
+
+    package: Final = tmp_path / "agent_discovery"
+    package.mkdir()
+    for name in ("__init__", "child", "cloud", "contracts"):
+        source_file: Final = Path(supervisor.__file__).with_name(name + ".py")
+        (package / source_file.name).write_text(source_file.read_text() if source_file.exists() else "")
+    with (package / "cloud.py").open("a") as cloud:
+        cloud.write(f"\n\nclass Reader(Reader):\n    def read_page(self, cursor):\n        raise {error}\n")
+    monkeypatch.setattr(supervisor, "__file__", str(package / "supervisor.py"))
+    assert await run(SOURCE, {}) == expected
+
+
+async def test_real_child_refuses_an_invalid_identity_without_calling_the_provider() -> None:
+    foundry: Final = DiscoverySource(
+        name="Finance", identity_ref="qa", provider="azure_foundry", account="finance", project="billing"
+    )
+    identity: Final = {"AZURE_TENANT_ID": "../tenant", "AZURE_CLIENT_ID": "stub", "AZURE_CLIENT_SECRET": "stub"}
+    assert await run(foundry, identity) == Outcome("denied")
 
 
 async def test_hidden_memory_counters_end_the_scan() -> None:
@@ -392,6 +430,23 @@ async def test_closed_pipe_before_exit_still_counts_towards_pause(exit_code: str
     assert process.returncode is not None
 
 
+async def test_child_memory_and_credentials_stay_private_to_the_kernel() -> None:
+    from litellm.proxy.agent_discovery.supervisor import _launch, _terminate
+
+    process: Final = await _launch({"AWS_SECRET_ACCESS_KEY": "stub"})
+
+    async def private() -> None:
+        # The kernel gives root the /proc entries of a process that refuses crash dumps.
+        while os.stat(f"/proc/{process.pid}/environ").st_uid != 0:
+            await asyncio.sleep(0.01)
+
+    try:
+        await asyncio.wait_for(private(), 5)
+        assert os.access(f"/proc/{process.pid}/statm", os.R_OK)
+    finally:
+        await _terminate(process)
+
+
 async def test_ownership_check_finishing_as_the_scan_stops_cannot_permit_a_provider_call() -> None:
     started: Final = asyncio.Event()
     checked: Final = asyncio.Event()
@@ -471,6 +526,42 @@ sys.stdin.readline()
 print(json.dumps(dict(agents=[agent])))
 """)
     assert await supervise(process, SOURCE) == Outcome("invalid")
+
+
+@pytest.mark.parametrize("probe", [False, True], ids=["scan", "startup"])
+async def test_repeated_cancellation_at_launch_waits_for_reaping(monkeypatch: pytest.MonkeyPatch, probe: bool):
+    process: Final = await child("time.sleep(60)")
+    launched: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed_handle(
+        *args: str, env: object, stdin: int, stdout: int, stderr: int, limit: int, close_fds: bool
+    ):
+        launched.set()
+        await release.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_handle)
+    task: Final = asyncio.create_task(controls_available()) if probe else asyncio.create_task(run(SOURCE, {}))
+    try:
+        await asyncio.wait_for(launched.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert process.returncode is not None
+    finally:
+        release.set()
+        if process.returncode is None:
+            await asyncio.to_thread(kill_stray_process, process.pid)
+        await process.wait()
+
+
+async def test_failed_exec_releases_unused_provider_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing-python"))
+    assert await run(SOURCE, {}) == Outcome("internal", receipt=True)
 
 
 async def test_startup_requires_a_python_executable(monkeypatch: pytest.MonkeyPatch) -> None:
