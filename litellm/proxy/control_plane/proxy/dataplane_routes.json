@@ -471,6 +471,8 @@
 {"path": "/management/v1/customer_teams/{customer_team_id}", "methods": ["PATCH"], "category": "management"},
 {"path": "/management/v1/roles", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/roles", "methods": ["POST"], "category": "management"},
+{"path": "/management/v1/roles/{role_id}", "methods": ["DELETE"], "category": "management"},
+{"path": "/management/v1/roles/{role_id}", "methods": ["PUT"], "category": "management"},
 {"path": "/management/v1/spend_logs/end_users", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/spend_logs/users", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/teams/{team_id}/members", "methods": ["GET"], "category": "management"},

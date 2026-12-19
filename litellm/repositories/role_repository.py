@@ -32,6 +32,18 @@ INSERT INTO "LiteLLM_Role" (role_id, name, description, permissions, created_by,
 VALUES ($1, $2, $3, $4::text[], $5, $5)
 RETURNING role_id, name, description, permissions, version
 """
+_UPDATE: Final = """
+UPDATE "LiteLLM_Role"
+SET name = $3, description = $4, permissions = $5::text[], updated_by = $6,
+    updated_at = CURRENT_TIMESTAMP, version = version + 1
+WHERE role_id = $1 AND version = $2::int
+RETURNING role_id, name, description, permissions, version
+"""
+_DELETE: Final = """
+DELETE FROM "LiteLLM_Role"
+WHERE role_id = $1 AND NOT EXISTS (SELECT 1 FROM "LiteLLM_RoleAssignment" WHERE role_id = $1)
+RETURNING role_id, name, description, permissions, version
+"""
 # An open invitation lets whoever made it set this person's password, so it ends when they gain a role,
 # unless a proxy admin made it. Accepted, not only expired: a claim already past its expiry check still reads that.
 _ASSIGN: Final = """
@@ -65,6 +77,9 @@ _ASSIGNMENT_ROWS: Final = TypeAdapter(tuple[RoleAssignment, ...])
 
 
 class RoleWriteRefusal(str, Enum):
+    NOT_FOUND = "not_found"
+    STALE_VERSION = "stale_version"
+    IN_USE = "in_use"
     NAME_TAKEN = "name_taken"
 
 
@@ -118,6 +133,27 @@ class RoleRepository:
                 return RoleWriteRefusal.NAME_TAKEN
             raise
         return _ROLE_ROWS.validate_python(created)[0]
+
+    async def update(
+        self, role_id: str, version: int, name: str, description: str, permissions: Sequence[str], updated_by: str
+    ) -> RoleWrite:
+        try:
+            updated: Final = await self._db.query_raw(
+                _UPDATE, role_id, version, name, description, list(permissions), updated_by
+            )
+        except Exception as exc:
+            if PrismaDBExceptionHandler.postgres_sqlstate(exc) == _UNIQUE_VIOLATION:
+                return RoleWriteRefusal.NAME_TAKEN
+            raise
+        if updated:
+            return _ROLE_ROWS.validate_python(updated)[0]
+        return RoleWriteRefusal.STALE_VERSION if await self.get(role_id) else RoleWriteRefusal.NOT_FOUND
+
+    async def delete(self, role_id: str) -> RoleWrite:
+        deleted: Final = await self._db.query_raw(_DELETE, role_id)
+        if deleted:
+            return _ROLE_ROWS.validate_python(deleted)[0]
+        return RoleWriteRefusal.IN_USE if await self.get(role_id) else RoleWriteRefusal.NOT_FOUND
 
     async def assign(
         self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]

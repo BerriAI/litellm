@@ -4,6 +4,7 @@ from typing import Annotated, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 RoleName: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+RoleDescription: TypeAlias = Annotated[str, StringConstraints(max_length=500)]
 
 
 class PermissionResponse(BaseModel):
@@ -40,8 +41,17 @@ class CreateRoleRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: RoleName
-    description: Annotated[str, StringConstraints(max_length=500)] = ""
+    description: RoleDescription = ""
     permissions: frozenset[str] = Field(min_length=1)
+
+
+class UpdateRoleRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: RoleName
+    description: RoleDescription = ""
+    permissions: frozenset[str] = Field(min_length=1)
+    version: int
 
 
 class AssignedRoleResponse(BaseModel):

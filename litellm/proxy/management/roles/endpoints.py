@@ -14,10 +14,12 @@ from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.management.roles.administrator import built_in_admin_ids, needs_no_row, refuse_unless_admin_now
 from litellm.proxy.management.roles.dependency import RolesOfCaller
 from litellm.proxy.management.roles.exceptions import (
+    built_in_role,
     license_needed,
     name_taken,
     no_database,
     only_proxy_admins,
+    refused,
     role_not_found,
     roles_unavailable,
     unknown_permissions,
@@ -38,6 +40,7 @@ from litellm.proxy.management.roles.schemas import (
     PermissionResponse,
     RoleResponse,
     RolesResponse,
+    UpdateRoleRequest,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
@@ -177,9 +180,44 @@ async def create_role(body: CreateRoleRequest, admin: Administrator) -> RoleResp
         admin.store.create(body.name, body.description, sorted(body.permissions), admin.name)
     )
     if isinstance(created, RoleWriteRefusal):
-        raise name_taken(body.name)
+        raise refused(created, role_id="", name=body.name)
     await _audit(admin, "created", after=created)
     return _stored_response(created)
+
+
+@router.put("/roles/{role_id}")
+async def update_role(role_id: str, body: UpdateRoleRequest, admin: Administrator) -> RoleResponse:
+    """Replace a custom role's name, description and permissions. Refused if it changed since `version`."""
+    if role_id in BUILT_IN_ROLES:
+        raise built_in_role(role_id)
+    stored: Final = await _stored(admin.store.get(role_id))
+    if stored is None:
+        raise role_not_found(role_id)
+    if stored.version != body.version:
+        raise refused(RoleWriteRefusal.STALE_VERSION, role_id)
+    if not body.permissions <= frozenset(stored.permissions):
+        _require_license()
+    _refuse_unknown(body.permissions, already_stored=stored.permissions)
+    _refuse_built_in_name(body.name)
+    updated: Final = await _stored(
+        admin.store.update(role_id, body.version, body.name, body.description, sorted(body.permissions), admin.name)
+    )
+    if isinstance(updated, RoleWriteRefusal):
+        raise refused(updated, role_id, body.name)
+    await _audit(admin, "updated", before=stored, after=updated)
+    return _stored_response(updated)
+
+
+@router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_role(role_id: str, admin: Administrator) -> Response:
+    """Delete a custom role that nobody holds. Proxy admins only."""
+    if role_id in BUILT_IN_ROLES:
+        raise built_in_role(role_id)
+    deleted: Final = await _stored(admin.store.delete(role_id))
+    if isinstance(deleted, RoleWriteRefusal):
+        raise refused(deleted, role_id)
+    await _audit(admin, "deleted", before=deleted)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/users/me/permissions")

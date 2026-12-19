@@ -1,8 +1,11 @@
 from collections.abc import Iterable
 from typing import Final
 
+from typing_extensions import assert_never
+
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
+from litellm.repositories.role_repository import RoleWriteRefusal
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 
@@ -43,6 +46,15 @@ def role_not_found(role_id: str) -> ManagementProblem:
     return _problem("role-not-found", "Role not found", 404, f"No role has the id '{role_id}'.")
 
 
+def built_in_role(role_id: str) -> ManagementProblem:
+    return _problem(
+        "built-in-role",
+        "Built-in role",
+        400,
+        f"'{role_id}' ships with LiteLLM and cannot be changed. Create a role with the permissions you want.",
+    )
+
+
 def unknown_permissions(names: Iterable[str]) -> ManagementProblem:
     listed: Final = ", ".join(sorted(names))
     return _problem("unknown-permission", "Unknown permission", 400, f"This version does not know: {listed}.")
@@ -50,3 +62,22 @@ def unknown_permissions(names: Iterable[str]) -> ManagementProblem:
 
 def name_taken(name: str) -> ManagementProblem:
     return _problem("role-name-taken", "Role name taken", 409, f"A role named '{name}' already exists.")
+
+
+def refused(refusal: RoleWriteRefusal, role_id: str, name: str = "") -> ManagementProblem:
+    match refusal:
+        case RoleWriteRefusal.NOT_FOUND:
+            return role_not_found(role_id)
+        case RoleWriteRefusal.STALE_VERSION:
+            return _problem(
+                "role-changed",
+                "Role changed",
+                409,
+                "This role changed while you were editing it. Reload it and try again.",
+            )
+        case RoleWriteRefusal.IN_USE:
+            return _problem("role-in-use", "Role in use", 409, "Users still hold this role. Remove it from them first.")
+        case RoleWriteRefusal.NAME_TAKEN:
+            return name_taken(name)
+        case _:
+            assert_never(refusal)
