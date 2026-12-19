@@ -734,6 +734,7 @@ dashscope_models: Set[str] = set()
 qwencloud_models: Set[str] = set()
 qwen_ai_platform_models: Set[str] = set()
 moonshot_models: Set[str] = set()
+qianfan_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
 openinfer_models: Final[Set[str]] = set()
@@ -927,6 +928,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "qwen_ai_platform": qwen_ai_platform_models,
             "modelscope": modelscope_models,
             "moonshot": moonshot_models,
+            "qianfan": qianfan_models,
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
             "openinfer": openinfer_models,
@@ -1273,6 +1275,7 @@ def _known_models() -> frozenset[str]:
         | qwencloud_models
         | qwen_ai_platform_models
         | moonshot_models
+        | qianfan_models
         | publicai_models
         | darkbloom_models
         | openinfer_models
@@ -1424,6 +1427,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "qwen_ai_platform": qwen_ai_platform_models,
         "modelscope": modelscope_models,
         "moonshot": moonshot_models,
+        "qianfan": qianfan_models,
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
         "openinfer": openinfer_models,
@@ -2489,6 +2493,9 @@ if TYPE_CHECKING:
     )
     from .llms.moonshot.chat.transformation import (
         MoonshotChatConfig as MoonshotChatConfig,
+    )
+    from .llms.qianfan.chat.transformation import (
+        QianfanChatConfig as QianfanChatConfig,
     )
     from .llms.docker_model_runner.chat.transformation import (
         DockerModelRunnerChatConfig as DockerModelRunnerChatConfig,
