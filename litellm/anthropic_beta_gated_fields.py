@@ -11,7 +11,7 @@ leg still sends the full request.
 """
 
 from collections.abc import Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final
 
@@ -119,6 +119,81 @@ def active_beta_values(headers: object, body_betas: object = ()) -> frozenset[st
     body_values: Final = _as_sequence(body_betas) or ()
     body_betas_as_strings: Final = frozenset(beta for beta in body_values if isinstance(beta, str))
     return _header_beta_values(_validated_headers(headers)) | body_betas_as_strings
+
+
+def _scoped_extra_headers(provider_specific_header: object) -> tuple[object, ...]:
+    entry: Final = _as_mapping(provider_specific_header)
+    if entry is not None:
+        return (entry.get("extra_headers"),)
+    entries: Final = _as_sequence(provider_specific_header) or ()
+    return tuple((_as_mapping(scoped) or {}).get("extra_headers") for scoped in entries)
+
+
+def _beta_strings(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,)
+    return tuple(entry for entry in _as_sequence(value) or () if isinstance(entry, str))
+
+
+def _caller_header_betas(headers: object) -> frozenset[str]:
+    mapping: Final = _as_mapping(headers) or MappingProxyType({})
+    joined: Final = ",".join(
+        ",".join(_beta_strings(value)) for key, value in mapping.items() if key.lower() == "anthropic-beta"
+    )
+    return frozenset(piece.strip() for piece in joined.split(",") if piece.strip())
+
+
+def request_beta_values(request: Mapping[str, object], client_headers: object = None) -> frozenset[str]:
+    header_sources: Final = (
+        request.get("extra_headers"),
+        request.get("headers"),
+        *_scoped_extra_headers(request.get("provider_specific_header")),
+        client_headers,
+    )
+    return active_beta_values({}, request.get("anthropic_beta") or ()).union(
+        *(_caller_header_betas(headers) for headers in header_sources)
+    )
+
+
+def fallbacks_unlocked(request: Mapping[str, object], client_headers: object = None) -> bool:
+    return not field_is_gated(FALLBACKS, request_beta_values(request, client_headers))
+
+
+SERVER_SIDE_FALLBACKS: Final = "_anthropic_server_side_fallbacks"
+
+
+def split_server_side_fallbacks(request: Mapping[str, object], client_headers: object = None) -> Mapping[str, object]:
+    """Decides once whose list ``fallbacks`` is. With a beta that unlocks it, the request's own list moves to
+    ``SERVER_SIDE_FALLBACKS`` (None when the request has none), so a ``fallbacks`` added later, such as a key's
+    router settings, stays LiteLLM's own. A request already decided is returned as it is."""
+    if SERVER_SIDE_FALLBACKS in request or not fallbacks_unlocked(request, client_headers):
+        return request
+    return {
+        **{key: value for key, value in request.items() if key != FALLBACKS},
+        SERVER_SIDE_FALLBACKS: request.get(FALLBACKS),
+    }
+
+
+def decide_server_side_fallbacks(request: Mapping[str, object], client_headers: object) -> Mapping[str, object]:
+    """The proxy's decision for a client's body, made before a pre-call hook can add a beta: with a beta that
+    unlocks it, the client's ``fallbacks`` is Anthropic's list. Otherwise ``fallbacks`` stays LiteLLM's, and a
+    ``SERVER_SIDE_FALLBACKS`` the client sent is checked as the Anthropic list it asks for."""
+    if fallbacks_unlocked(request, client_headers) and FALLBACKS in request:
+        return {
+            **{key: value for key, value in request.items() if key not in (FALLBACKS, SERVER_SIDE_FALLBACKS)},
+            SERVER_SIDE_FALLBACKS: request[FALLBACKS],
+        }
+    return {**request, SERVER_SIDE_FALLBACKS: request.get(SERVER_SIDE_FALLBACKS)}
+
+
+def server_side_fallbacks(request: Mapping[str, object]) -> object:
+    return request.get(SERVER_SIDE_FALLBACKS)
+
+
+def without_server_side_fallbacks(request: Mapping[str, object]) -> Mapping[str, object]:
+    if request.get(SERVER_SIDE_FALLBACKS) is None:
+        return request
+    return {**request, SERVER_SIDE_FALLBACKS: None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +359,7 @@ class StrippedNativeRequest:
     thinking_stripped: bool
     messages: Sequence[object]
     messages_stripped: bool
+    fallbacks_stripped: bool
     stripped: tuple[str, ...]
 
 
@@ -296,8 +372,24 @@ def unstripped_native_request(optional_params: object, messages: object) -> Stri
         thinking_stripped=False,
         messages=message_sequence if message_sequence is not None else (),
         messages_stripped=False,
+        fallbacks_stripped=False,
         stripped=(),
     )
+
+
+def strip_beta_gated_fallbacks(
+    headers: object, optional_params: object, messages: object, *, drop_params: object
+) -> StrippedNativeRequest:
+    """The seam on legs with no row in ``anthropic_beta_headers_config.json``. Their filter drops every beta, so
+    which thinking or system fields fail is unknown, but ``fallbacks``, which only its beta unlocks, does."""
+    unstripped: Final = unstripped_native_request(optional_params, messages)
+    params: Final = _as_mapping(optional_params) or MappingProxyType({})
+    gated: Final = (
+        drops_unsupported_params(drop_params)
+        and FALLBACKS in params
+        and field_is_gated(FALLBACKS, active_beta_values(headers))
+    )
+    return replace(unstripped, fallbacks_stripped=True, stripped=(FALLBACKS,)) if gated else unstripped
 
 
 def strip_beta_gated_native_request(
@@ -324,12 +416,14 @@ def strip_beta_gated_native_request(
         if message_sequence is not None
         else StrippedMessages(messages=(), stripped=())
     )
+    fallbacks_gated: Final = FALLBACKS in params and field_is_gated(FALLBACKS, active_betas)
     return StrippedNativeRequest(
         thinking=thinking.thinking,
         thinking_stripped=bool(thinking.stripped),
         messages=system_messages.messages,
         messages_stripped=bool(system_messages.stripped),
-        stripped=(*thinking.stripped, *system_messages.stripped),
+        fallbacks_stripped=fallbacks_gated,
+        stripped=(*thinking.stripped, *system_messages.stripped, *((FALLBACKS,) if fallbacks_gated else ())),
     )
 
 

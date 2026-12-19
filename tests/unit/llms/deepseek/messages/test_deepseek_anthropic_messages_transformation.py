@@ -287,6 +287,15 @@ def test_deepseek_anthropic_messages_drops_unknown_effort_under_drop_params(
     assert "reasoning_effort" not in request
 
 
+@pytest.mark.parametrize(("drop_params", "sent_fallbacks"), [(True, None), (False, "default")])
+def test_deepseek_anthropic_messages_drops_server_side_fallbacks_its_headers_do_not_unlock_only_under_drop_params(
+    drop_params: bool, sent_fallbacks: object
+) -> None:
+    request: Final = _deepseek_messages_request({"fallbacks": "default"}, drop_params=drop_params)
+
+    assert request.get("fallbacks") == sent_fallbacks
+
+
 def test_deepseek_anthropic_messages_keeps_other_output_config_fields_when_dropping_effort() -> None:
     output_format: Final = {"type": "json_schema", "schema": {"type": "object"}}
     request: Final = _deepseek_messages_request(

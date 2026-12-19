@@ -53,6 +53,7 @@ from typing_extensions import Never
 import litellm
 from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.anthropic_beta_gated_fields import without_server_side_fallbacks
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
 from litellm.constants import (
     CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -4298,7 +4299,9 @@ class ProxyBaseLLMRequestProcessing:
                         proxy_logging_obj=proxy_logging_obj,
                     ):
                         continue
-                    self.data = independent_snapshot({**fallback_data, "model": fallback_model})
+                    self.data = independent_snapshot(
+                        {**without_server_side_fallbacks(fallback_data), "model": fallback_model}
+                    )
                     self.dashboard_fallback_model = fallback_model
                     try:
                         if endpoint_unsupported_by_model(

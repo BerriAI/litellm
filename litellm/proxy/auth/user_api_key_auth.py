@@ -31,6 +31,7 @@ import litellm
 from litellm._internal_context import service_target, set_request_parent_otel_span
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
+from litellm.anthropic_beta_gated_fields import decide_server_side_fallbacks, without_server_side_fallbacks
 from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CALLER_SESSION_ID_METADATA_KEY,
@@ -195,6 +196,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     resolve_realtime_route_model,
     rewrite_request_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
@@ -377,6 +379,21 @@ def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm
 
 
 _PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
+
+
+_MESSAGES_ROUTE: Final = "/v1/messages"
+
+
+def _is_messages_call(route: str) -> bool:
+    return route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX) == _MESSAGES_ROUTE
+
+
+def _forwarded_beta_header(request: Request) -> Mapping[str, str]:
+    """The ``anthropic-beta`` line the proxy forwards upstream: ``clean_headers`` keeps the last one."""
+    lines: Final = tuple(value for name, value in request.headers.items() if name.lower() == "anthropic-beta")
+    return {"anthropic-beta": lines[-1]} if lines else {}
+
+
 _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
@@ -1406,7 +1423,7 @@ async def _try_team_member_model_budget_fallback(
                 exc_info=True,
             )
             continue
-        rewrite_request_model(request_data=request_data, request=request, model=fallback_model)
+        _rewrite_request_to_another_model(request_data, request, fallback_model)
         if "path_params" in request.scope:
             request.scope["path_params"]["model"] = fallback_model  # rebind-ok: route handlers use the fallback model
         return True
@@ -1466,9 +1483,21 @@ async def check_key_model_budget_with_fallback(
             llm_router=llm_router,
         ):
             raise
-        rewrite_request_model(request_data=request_data, request=request, model=fallback_model)
+        _rewrite_request_to_another_model(request_data, request, fallback_model)
         if "path_params" in request.scope:
             request.scope["path_params"]["model"] = fallback_model  # rebind-ok: route handlers use the fallback model
+
+
+def _rewrite_request_to_another_model(
+    request_data: dict[str, object],  # mutable-ok: rewritten in place like rewrite_request_model
+    request: Request,
+    model: str,
+) -> None:
+    request_data.update(without_server_side_fallbacks(request_data))
+    cached: Final = safe_get_request_parsed_body(request)
+    if cached is not None:
+        safe_set_request_parsed_body(request, dict(without_server_side_fallbacks(cached)))
+    rewrite_request_model(request_data=request_data, request=request, model=model)
 
 
 def _is_master_key(api_key: str) -> bool:
@@ -2055,7 +2084,12 @@ async def _read_request_body_deferring_parse_failure(
         auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
         safe_set_request_parsed_body(request, auth_body)
         return auth_body, None
-    return populate_request_with_path_params(request_data=parsed_body, request=request), None
+    request_data: Final = populate_request_with_path_params(request_data=parsed_body, request=request)
+    if not _is_messages_call(get_request_route(request)):
+        return request_data, None
+    decided: Final = dict(decide_server_side_fallbacks(request_data, _forwarded_beta_header(request)))
+    safe_set_request_parsed_body(request, decided)
+    return decided, None
 
 
 PREFLIGHT_FAILURE_JSON_BODY_MAX_BYTES: Final = 64 * 1024

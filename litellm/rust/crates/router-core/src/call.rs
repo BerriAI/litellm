@@ -1478,6 +1478,7 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 candidates.model_group.clone()
             },
+            defaulted,
             routed: routed_name(target, &candidates),
             target_order: target.order,
             candidate_ids: candidates.all.iter().map(|d| d.id.clone()).collect(),
@@ -1761,6 +1762,7 @@ impl<H: RouterHost> Call<'_, H> {
             deployment,
             name: target.group.clone(),
             model_group: target.group.clone(),
+            defaulted: false,
             routed: None,
             target_order: target.order,
             candidate_ids: Vec::new(),

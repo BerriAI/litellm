@@ -29,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_gated_fields import SERVER_SIDE_FALLBACKS
 from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
     CACHED_STREAMING_CHUNK_DELAY,
@@ -76,6 +77,7 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "responseFormat",
         "generationConfig",
         "generation_config",
+        SERVER_SIDE_FALLBACKS,
     }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)

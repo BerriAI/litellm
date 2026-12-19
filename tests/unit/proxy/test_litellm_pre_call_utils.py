@@ -1323,6 +1323,28 @@ def test_body_snapshot_excludes_team_callback_credentials() -> None:
 
 
 @pytest.mark.parametrize(
+    ("decided", "logged"),
+    [
+        pytest.param({"_anthropic_server_side_fallbacks": None}, {}, id="no_anthropic_list"),
+        pytest.param(
+            {"_anthropic_server_side_fallbacks": "default"}, {"fallbacks": "default"}, id="anthropic_list"
+        ),
+    ],
+)
+def test_body_snapshot_logs_the_clients_server_side_fallbacks_as_it_sent_them(
+    decided: Mapping[str, object], logged: Mapping[str, object]
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    proxy_request: Final = {"body": None}
+    data: Final = {"messages": [{"role": "user", "content": "hi"}], "proxy_server_request": proxy_request, **decided}
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": {"messages": [{"role": "user", "content": "hi"}], **logged}}
+
+
+@pytest.mark.parametrize(
     ("route_type", "request_input"),
     [
         ("acompletion", {"messages": [{"role": "user", "content": "hi"}]}),

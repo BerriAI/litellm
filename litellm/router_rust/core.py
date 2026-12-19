@@ -5454,6 +5454,7 @@ class _Driver:
             group=requested,
             requested=requested,
             fallback_model_group=shape.fallback_model_group,
+            other_group=self._serves_another_group(shape),
             authenticated=self._request,
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
@@ -5468,6 +5469,13 @@ class _Driver:
         if call.refused is None:
             self._core._endpoints.counters.started(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         return deployment, call, request
+
+    def _serves_another_group(self, shape: "AttemptShape") -> bool:
+        return (
+            shape.is_default_fallback
+            or shape.is_rerouted
+            or shape.fallback_model_group not in (None, str(self._request.get("model")))
+        )
 
     def _configured_cache_lock(self) -> Mapping[str, object] | None:
         """The lock of the deployment a failed stream ran on, for its recovery call, else of every

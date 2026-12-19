@@ -421,6 +421,75 @@ async def test_server_side_fallback_beta_reaches_the_workspace_unless_drop_param
     assert request.headers.get("anthropic-beta") == expected_beta
 
 
+_OPUS_FALLBACK: Final = [{"model": "databricks-claude-opus-4-8"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "drop_params", "extra_headers", "fallbacks", "sent_fallbacks"),
+    [
+        pytest.param(
+            "databricks-claude-haiku-4-5",
+            True,
+            {"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+            _OPUS_FALLBACK,
+            _OPUS_FALLBACK,
+            id="list",
+        ),
+        pytest.param(
+            "databricks-claude-haiku-4-5",
+            True,
+            {"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+            "default",
+            "default",
+            id="default",
+        ),
+        pytest.param(
+            "databricks-claude-haiku-4-5",
+            True,
+            {"anthropic-beta": [SERVER_SIDE_FALLBACK_BETA]},
+            _OPUS_FALLBACK,
+            _OPUS_FALLBACK,
+            id="beta_as_a_list",
+        ),
+        pytest.param("databricks-claude-haiku-4-5", True, {}, _OPUS_FALLBACK, None, id="without_the_beta"),
+        pytest.param(
+            "databricks-claude-opus-4-1",
+            True,
+            {"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+            _OPUS_FALLBACK,
+            None,
+            id="drop_params_drops_the_beta_the_model_lacks",
+        ),
+        pytest.param(
+            "databricks-claude-opus-4-1",
+            False,
+            {"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+            _OPUS_FALLBACK,
+            _OPUS_FALLBACK,
+            id="without_drop_params",
+        ),
+    ],
+)
+async def test_server_side_fallbacks_reach_the_workspace_only_with_the_beta_that_unlocks_them(
+    model: str,
+    drop_params: bool,
+    extra_headers: Mapping[str, object],
+    fallbacks: object,
+    sent_fallbacks: object,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    body: Final = await _workspace_request_body(
+        model=model, drop_params=drop_params, extra_headers=extra_headers, fallbacks=fallbacks
+    )
+
+    assert body.get("fallbacks") == sent_fallbacks
+
+
 EFFORT_CHANGE_TURN: Final = [
     {"role": "user", "content": "Reply ok."},
     {"role": "assistant", "content": "ok"},

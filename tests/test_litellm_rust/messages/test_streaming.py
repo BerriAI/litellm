@@ -213,3 +213,23 @@ async def test_stream_logs_the_request_body_as_input_in_the_python_handler_key_o
             '"metadata":{"user_id":"user-1"},"stop_sequences":["END"],"stream":true,"system":"Be brief"}',
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_stream_sends_anthropic_server_side_fallbacks_under_their_beta(server: RecordingServer) -> None:
+    server.enqueue(STREAM)
+    fallbacks: Final = [{"model": "claude-opus-5"}]
+
+    stream: Final = await call(
+        server,
+        stream=True,
+        fallbacks=fallbacks,
+        extra_headers={"anthropic-beta": "server-side-fallback-2026-07-01"},
+    )
+    assert isinstance(stream, AsyncIterator)
+    _ = [chunk async for chunk in stream]
+
+    assert_served_natively(server)
+    body: Final = server.requests[0].body
+    assert isinstance(body, dict)
+    assert (body.get("stream"), body.get("fallbacks")) == (True, fallbacks)
