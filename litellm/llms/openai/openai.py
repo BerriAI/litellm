@@ -26,6 +26,7 @@ from typing_extensions import overload
 
 import litellm
 from litellm import LlmProviders
+from litellm._internal_context import agentic_loop_outside_a_parent_round
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.files.types import FileContentStreamingResult
@@ -637,6 +638,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             else:
                 raise e
 
+    @agentic_loop_outside_a_parent_round
     async def _call_agentic_completion_hooks_openai(
         self,
         response: object,

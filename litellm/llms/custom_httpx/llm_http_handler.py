@@ -36,6 +36,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._internal_context import a_round_of_its_parent_row, agentic_loop_outside_a_parent_round
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
@@ -699,6 +700,7 @@ class BaseLLMHTTPHandler:
             stream=False,
             custom_llm_provider=custom_llm_provider,
             kwargs=litellm_params,
+            may_fake_stream=not a_round_of_its_parent_row(logging_obj.litellm_call_id),
         )
 
         return final_response if final_response is not None else initial_response
@@ -6016,6 +6018,7 @@ class BaseLLMHTTPHandler:
             return FakeAnthropicMessagesStreamIterator(response=cast(AnthropicMessagesResponse, response))
         return response
 
+    @agentic_loop_outside_a_parent_round
     async def _call_agentic_completion_hooks(
         self,
         response: object,
@@ -6217,6 +6220,7 @@ class BaseLLMHTTPHandler:
 
         return None
 
+    @agentic_loop_outside_a_parent_round
     async def _call_agentic_chat_completion_hooks(
         self,
         response: ModelResponse,
@@ -6227,6 +6231,7 @@ class BaseLLMHTTPHandler:
         stream: bool,
         custom_llm_provider: str,
         kwargs: dict,
+        may_fake_stream: bool,
     ) -> Any | None:
         """
         Call agentic chat completion hooks for all custom loggers (Chat Completions API).
@@ -6349,7 +6354,7 @@ class BaseLLMHTTPHandler:
         # 2. No agentic loop ran (LLM didn't use the tool)
         # 3. We have a non-streaming response that needs to be converted to streaming
         websearch_converted_stream: Final = (
-            logging_obj.model_call_details.get("websearch_interception_converted_stream", False)
+            may_fake_stream and logging_obj.model_call_details.get("websearch_interception_converted_stream", False)
             if logging_obj is not None
             else False
         )
