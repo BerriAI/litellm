@@ -7200,6 +7200,106 @@ def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_
     assert "4111" not in json.dumps(logged), logged
 
 
+@pytest.mark.parametrize(
+    ("response_object", "chat_counts", "responses_counts", "expected"),
+    [
+        pytest.param("chat.completion", (16, 28, 44), (16, 0), (16, 28, 44), id="zero-output-placeholder"),
+        pytest.param("chat.completion", (16, 28, 44), (0, 28), (16, 28, 44), id="zero-input-placeholder"),
+        pytest.param("chat.completion", (16, 28, 44), (16, 30), (16, 30, 46), id="nonzero-disagreement-unchanged"),
+        pytest.param(
+            "chat.completion", (16, 28, 44), (0, 30), (0, 30, 30), id="output-disagreement-next-to-zero-input-unchanged"
+        ),
+        pytest.param(
+            "chat.completion", (16, 28, 44), (20, 0), (20, 0, 20), id="input-disagreement-next-to-zero-output-unchanged"
+        ),
+        pytest.param("chat.completion", (16, 28, 44), (0, 0), (16, 28, 44), id="both-zero-placeholders"),
+        pytest.param("chat.completion", (16, 0, 16), (16, 8), (16, 8, 24), id="zero-chat-completion-unchanged"),
+        pytest.param("chat.completion", (0, 0, 0), (16, 8), (16, 8, 24), id="zero-filled-chat-counts-unchanged"),
+        pytest.param("chat.completion", (16, 28, 16), (16, 0), (16, 0, 16), id="chat-counts-not-adding-up-unchanged"),
+        pytest.param("response", (16, 28, 44), (16, 0), (16, 0, 16), id="responses-object-unchanged"),
+    ],
+)
+def test_get_usage_as_dict_keeps_chat_counts_of_a_chat_completion_with_both_usage_shapes(
+    response_object: str,
+    chat_counts: tuple[int, int, int],
+    responses_counts: tuple[int, int],
+    expected: tuple[int, int, int],
+) -> None:
+    usage: Final = {
+        "prompt_tokens": chat_counts[0],
+        "completion_tokens": chat_counts[1],
+        "total_tokens": chat_counts[2],
+        "input_tokens": responses_counts[0],
+        "output_tokens": responses_counts[1],
+    }
+
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict({"object": response_object, "usage": usage})
+
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == expected, logged
+
+
+@pytest.mark.parametrize(
+    ("details", "expected_cached", "expected_reasoning"),
+    [
+        pytest.param(
+            {"input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 5}},
+            4,
+            5,
+            id="responses-details",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": {"cached_tokens": 4}, "completion_tokens_details": {"reasoning_tokens": 5}},
+            4,
+            5,
+            id="chat-details",
+        ),
+        pytest.param(
+            {
+                "input_tokens_details": {"cached_tokens": 9},
+                "prompt_tokens_details": {"cached_tokens": 4},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+            4,
+            5,
+            id="chat-details-win-over-responses-details",
+        ),
+    ],
+)
+def test_get_usage_as_dict_keeps_token_details_of_a_chat_completion_with_zero_output_tokens_placeholder(
+    details: dict[str, dict[str, int]], expected_cached: int, expected_reasoning: int
+) -> None:
+    response: Final = ModelResponse(
+        model="test-model",
+        usage=Usage(prompt_tokens=16, completion_tokens=28, total_tokens=44, input_tokens=16, output_tokens=0, **details),
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict(response.model_dump())
+
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (16, 28, 44), logged
+    assert logged["prompt_tokens_details"]["cached_tokens"] == expected_cached, logged
+    assert logged["completion_tokens_details"]["reasoning_tokens"] == expected_reasoning, logged
+
+
+def test_get_usage_as_dict_derives_text_tokens_from_the_chat_completion_count_not_the_zero_placeholder() -> None:
+    response: Final = ModelResponse(
+        model="test-model",
+        usage=Usage(
+            prompt_tokens=16,
+            completion_tokens=28,
+            total_tokens=44,
+            input_tokens=16,
+            output_tokens=0,
+            output_tokens_details={"reasoning_tokens": 5, "text_tokens": 23},
+        ),
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_usage_as_dict(response.model_dump())
+
+    assert logged["completion_tokens"] == 28, logged
+    assert logged["completion_tokens_details"]["text_tokens"] == 23, logged
+    assert logged["completion_tokens_details"]["reasoning_tokens"] == 5, logged
+
+
 def test_get_usage_as_dict():
     """
     Test get_usage_as_dict returns usage as plain dict from response_obj or combined_usage_object.

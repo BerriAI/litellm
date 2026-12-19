@@ -9083,6 +9083,23 @@ def request_model_access_groups_from_litellm_params(litellm_params: Mapping[str,
     return ()
 
 
+_RESPONSES_USAGE_FIELDS: Final = frozenset(
+    {"input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details"}
+)
+
+
+def _responses_counts_are_zero_placeholders(usage: Mapping[str, object]) -> bool:
+    prompt: Final = usage.get("prompt_tokens")
+    completion: Final = usage.get("completion_tokens")
+    total: Final = usage.get("total_tokens")
+    if not (type(prompt) is int and type(completion) is int and type(total) is int):
+        return False
+    if prompt < 0 or completion < 0 or prompt + completion != total:
+        return False
+    reported: Final = (usage.get("input_tokens"), usage.get("output_tokens"))
+    return reported != (prompt, completion) and reported[0] in (0, prompt) and reported[1] in (0, completion)
+
+
 class StandardLoggingPayloadSetup:
     @staticmethod
     def cleanup_timestamps(
@@ -9364,6 +9381,23 @@ class StandardLoggingPayloadSetup:
         raw_fields: Final = as_str_mapping(_raw)
         if isinstance(raw_fields, dict):
             if ResponseAPILoggingUtils.is_response_api_usage(raw_fields):
+                if response_obj.get("object") == "chat.completion" and _responses_counts_are_zero_placeholders(
+                    raw_fields
+                ):
+                    return {
+                        **ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+                            {
+                                **raw_fields,
+                                "input_tokens": raw_fields["prompt_tokens"],
+                                "output_tokens": raw_fields["completion_tokens"],
+                            }
+                        ).model_dump(),
+                        **{
+                            key: value
+                            for key, value in raw_fields.items()
+                            if key not in _RESPONSES_USAGE_FIELDS and value is not None
+                        },
+                    }
                 return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_fields).model_dump()
             if InteractionsUsageObjectTransformation.is_interactions_usage_object(raw_fields):
                 return InteractionsUsageObjectTransformation.transform_interactions_usage_object(
