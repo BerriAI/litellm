@@ -489,6 +489,7 @@ _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+COMPLETED_PROVIDER_RESPONSE_OBSERVED: Final = "_completed_provider_response_observed"
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -3950,9 +3951,9 @@ class Logging(LiteLLMLoggingBaseClass):
             publish_logging_payload=False,
         )
         payload: Final = prepared[3]
-        raw_cost: Final[object] = self.model_call_details.get("response_cost")
-        if payload is None or not isinstance(raw_cost, (int, float)):
+        if payload is None:
             return None
+        raw_cost: Final[object] = self.model_call_details.get("response_cost")
         recorded_usage: Final[object] = self.model_call_details.get("combined_usage_object")
         response_usage: Final[object] = getattr(prepared[2], "usage", None)
         normalized_usage: Final = (
@@ -3966,6 +3967,11 @@ class Logging(LiteLLMLoggingBaseClass):
             _extract_response_obj_and_hidden_params(prepared[2], None)[0],
             combined_usage_object=normalized_usage,
         ).model_copy(deep=True)
+        if not isinstance(raw_cost, (int, float)) or isinstance(raw_cost, bool) or not math.isfinite(raw_cost):
+            if self.model_call_details["_accounting_usage_observed"] is UsageObservation.KNOWN:
+                self.model_call_details["combined_usage_object"] = usage
+                self.model_call_details[COMPLETED_PROVIDER_RESPONSE_OBSERVED] = True
+            return None
         self.prepared_cost = PreparedCost(
             raw_cost,
             {
@@ -6433,6 +6439,31 @@ class Logging(LiteLLMLoggingBaseClass):
         except Exception as e:
             verbose_logger.debug("Error in _handle_callback_failure: %s", e)
 
+    def _adopt_observed_success_for_failure(self) -> None:
+        if (
+            self.finalized_cost is not None
+            or self._model_call_details_view.get("combined_usage_object") is not None
+            or self.async_success_log_enqueued
+        ):
+            return
+        previous: Final[object] = self._model_call_details_view.get("standard_logging_object")
+        if not is_str_keyed_dict(previous) or previous.get("status") != "success":
+            return
+        metadata: Final[object] = previous.get("metadata")
+        usage_object: Final[object] = metadata.get("usage_object") if is_str_keyed_dict(metadata) else None
+        if not is_str_keyed_dict(usage_object) or not usage_object:
+            return
+        try:
+            usage: Final[Usage] = Usage.model_validate(usage_object)
+        except ValidationError:
+            return
+        stored_cost: Final[object] = self._model_call_details_view.get("response_cost")
+        self.model_call_details[COMPLETED_PROVIDER_RESPONSE_OBSERVED] = True
+        if isinstance(stored_cost, (int, float)) and not isinstance(stored_cost, bool) and math.isfinite(stored_cost):
+            self.record_partial_usage_for_failure(usage, float(stored_cost))
+        else:
+            self.model_call_details["combined_usage_object"] = usage
+
     def _failure_handler_helper_fn(
         self,
         exception: Exception,
@@ -6473,6 +6504,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         self.model_call_details["end_time"] = end_time
         self.model_call_details.setdefault("original_response", None)
+        self._adopt_observed_success_for_failure()
         # A stream interrupted mid-flight still billed the provider for the
         # chunks already delivered; the router stashes that recovered usage as
         # ``combined_usage_object`` and pre-computes its cost, so preserve it

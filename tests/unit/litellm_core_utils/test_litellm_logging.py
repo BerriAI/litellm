@@ -10879,6 +10879,64 @@ def test_failure_handler_zeroes_spend_without_recovered_usage(logging_obj):
     assert payload["total_tokens"] == 0
 
 
+_UNPRICED_REJECTION_MODEL: Final = "unpriced-rejection-logging-model-52517"
+_UNPRICED_REJECTION_NOW: Final = datetime.datetime(2026, 12, 19, 12, 0, 1, tzinfo=datetime.timezone.utc)
+
+
+def _unpriced_rejection_logging() -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model=_UNPRICED_REJECTION_MODEL,
+        messages=[{"role": "user", "content": "summarize the quarterly report in three sentences"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=_UNPRICED_REJECTION_NOW,
+        litellm_call_id="unpriced-rejection",
+        function_id="unpriced-rejection",
+    )
+    logging_obj.update_environment_variables(
+        model=_UNPRICED_REJECTION_MODEL,
+        user="",
+        optional_params={},
+        litellm_params={"metadata": {}},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+def test_a_post_call_rejection_of_an_unpriced_model_logs_the_provider_usage_without_charging_it() -> None:
+    logging_obj: Final = _unpriced_rejection_logging()
+    served: Final = ModelResponse(
+        id="served",
+        model=_UNPRICED_REJECTION_MODEL,
+        usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+    )
+    rejected_at: Final = _UNPRICED_REJECTION_NOW.replace(tzinfo=None)
+
+    prepared: Final = logging_obj.prepare_response_cost(served, _UNPRICED_REJECTION_NOW)
+    logging_obj._failure_handler_helper_fn(RuntimeError("post-call guardrail blocked"), "", rejected_at, rejected_at)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert prepared is None
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (100, 50, 150)
+    assert payload["response_cost"] == pytest.approx(0.0)
+    assert logging_obj.model_call_details["response_cost"] is None
+
+
+def test_a_post_call_rejection_of_an_unpriced_response_without_usage_keeps_the_prompt_estimate() -> None:
+    from litellm.proxy.utils import _estimated_prompt_usage, _failure_usage_to_lift
+
+    logging_obj: Final = _unpriced_rejection_logging()
+    prompt_estimate: Final = _estimated_prompt_usage(logging_obj.model_call_details, {}, None)
+
+    logging_obj.prepare_response_cost(
+        ModelResponse(id="served", model=_UNPRICED_REJECTION_MODEL), _UNPRICED_REJECTION_NOW
+    )
+
+    assert prompt_estimate is not None and prompt_estimate.prompt_tokens > 0
+    assert _failure_usage_to_lift(logging_obj.model_call_details, {}, dispatched=True) == (prompt_estimate, 0.0)
+    assert logging_obj.model_call_details.get("combined_usage_object") is None
+
+
 def test_failure_after_earlier_rounds_bills_only_the_failed_round_when_it_priced_no_breakdown(
     logging_obj: LitellmLogging,
 ) -> None:
