@@ -1594,26 +1594,39 @@ async def test_a_refused_bridge_listing_gives_every_other_caller_the_gateway_lin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("accepted_audiences", "suffix"),
+    ("bridge", "accepted_audiences", "authorization", "suffix"),
     [
-        pytest.param(["api://billing"], ', error="invalid_token"', id="refused-by-the-gateway"),
-        pytest.param(None, "", id="refused-by-the-upstream"),
+        pytest.param(
+            True, ["api://billing"], "Bearer rejected", ', error="invalid_token"', id="bridge-refused-by-the-gateway"
+        ),
+        pytest.param(True, None, "Bearer rejected", "", id="bridge-refused-by-the-upstream"),
+        pytest.param(True, ["api://billing"], None, "", id="bridge-no-token"),
+        pytest.param(
+            False, ["api://billing"], "Bearer rejected", ', error="invalid_token"', id="refused-by-the-gateway"
+        ),
+        pytest.param(False, ["api://billing"], "Basic dTpw", ', error="invalid_token"', id="not-a-bearer-token"),
+        pytest.param(False, ["api://billing"], None, "", id="no-token"),
     ],
 )
-async def test_mcp_listing_of_a_bridge_links_the_gateway_metadata(
-    monkeypatch: pytest.MonkeyPatch, accepted_audiences: list[str] | None, suffix: str
+async def test_a_refused_mcp_listing_says_invalid_token_only_when_the_gateway_refused_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge: bool,
+    accepted_audiences: list[str] | None,
+    authorization: str | None,
+    suffix: str,
 ) -> None:
     from pydantic import TypeAdapter
 
     manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(_upstream_rejecting_the_token))
     monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
     server: Final = _server(MCPAuth.true_passthrough).model_copy(
-        update={"dcr_bridge": True, "accepted_audiences": accepted_audiences}
+        update={"dcr_bridge": bridge, "accepted_audiences": accepted_audiences}
     )
     send: Final = AsyncMock()
     gate: Final = OAuthScopeResponse(send, _GATEWAY, "/mcp/docs", reauthorize_as="docs")
     context: Final = mcp_operations.prepare_context(
-        UserAPIKeyAuth(token="h", user_id="u1"), oauth2_headers={"Authorization": "Bearer rejected"}
+        UserAPIKeyAuth(token="h", user_id="u1"),
+        oauth2_headers={"Authorization": authorization} if authorization else None,
     )
     token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
     try:

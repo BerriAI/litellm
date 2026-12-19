@@ -230,6 +230,7 @@ async def _forwarded_token_refusal(server: MCPServer, credential: str | None) ->
             server.name,
             server_id=server.server_id,
             local_challenge=True,
+            credential_missing=not credential,
         )
     missing: Final = _missing_scopes(server, _granted_scopes(verified, server.scopes_jwt_field))
     if not missing:
