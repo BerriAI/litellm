@@ -98,8 +98,7 @@ class MCPUpstreamAuthError(Exception):
         ``get_passthrough_resource_metadata_url`` in ``oauth_utils.py``.
         """
         use_aggregate_metadata: Final = (
-            not self.local_challenge
-            and (self.required_scope is not None or self.managed_reauth)
+            (self.managed_reauth or (self.required_scope is not None and not self.local_challenge))
             and request_path is not None
             and (
                 request_path.rstrip("/") == "/mcp"
