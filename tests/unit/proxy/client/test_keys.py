@@ -377,7 +377,7 @@ def test_info_request_minimal(client, base_url, api_key):
 
 @pytest.mark.parametrize(
     "key",
-    ["sk-custom-key-a+b", "sk-custom-key-a&b", "sk-custom-key-a#b", "sk-custom-key-a%2Fb"],
+    ["a+b", "a&b", "a#b", "a%2Fb"],
 )
 def test_info_preserves_reserved_characters_in_key(client: KeysManagementClient, key: str) -> None:
     request: Final = client.info(key=key, return_request=True)
