@@ -122,6 +122,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.utils import ProxyLogging
 from tests.unit.proxy.rust_auth_stores import FakeBudgetStore, FakeEndUserStore, FakeUserStore
 from litellm.redis.stores.connection import connect
@@ -2304,6 +2305,51 @@ async def test_an_upserted_team_that_cannot_be_created_and_is_not_on_the_writer_
             await _get_team_db_check(team_id="new-team", prisma_client=MagicMock(), team_id_upsert=True)
 
     assert raised.value is refused
+
+
+def _prisma_client_with_a_read_replica() -> MagicMock:
+    return MagicMock(db=RoutingPrismaWrapper(writer=MagicMock(), reader=MagicMock()))
+
+
+@pytest.mark.asyncio
+async def test_a_team_the_lagging_read_replica_has_not_received_yet_is_found_on_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=_team_json(team_id="fresh-team")),
+    )
+
+    team: Final = await auth_checks.get_team_object(
+        team_id="fresh-team",
+        prisma_client=_prisma_client_with_a_read_replica(),
+        user_api_key_cache=UserApiKeyCache(),
+        for_auth=True,
+        auth_user_id="member",
+    )
+
+    assert team.team_id == "fresh-team"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("read_replica", "reads"), [(False, (1, 0)), (True, (1, 1))], ids=["one-database", "replica"])
+async def test_a_team_no_database_has_is_not_found_after_one_read_of_each_database(
+    monkeypatch: pytest.MonkeyPatch, read_replica: bool, reads: tuple[int, int]
+):
+    reader: Final = AsyncMock(return_value=None)
+    writer: Final = AsyncMock(return_value=None)
+    _install_store(monkeypatch, RustTeamRepository, reader, writer)
+
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await auth_checks.get_team_object(
+            team_id="no-such-team",
+            prisma_client=_prisma_client_with_a_read_replica() if read_replica else MagicMock(),
+            user_api_key_cache=UserApiKeyCache(),
+        )
+
+    assert (reader.await_count, writer.await_count) == reads
 
 
 @pytest.mark.asyncio

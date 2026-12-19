@@ -139,6 +139,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
@@ -3793,11 +3794,28 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
+async def _find_team(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    return await bounded_db_lookup(
+        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    )
+
+
+async def _find_team_on_the_writer_when_the_replica_misses(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    stored: Final = await _find_team(team_id, prisma_client, use_writer=use_writer)
+    if stored is not None or use_writer or not isinstance(prisma_client.db, RoutingPrismaWrapper):
+        return stored
+    return await _find_team(team_id, prisma_client, use_writer=True)
+
+
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    stored: Final = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    stored: Final = await _find_team_on_the_writer_when_the_replica_misses(
+        team_id, prisma_client, use_writer=use_writer
     )
     if stored is not None or not team_id_upsert:
         return stored
@@ -3816,9 +3834,7 @@ async def _create_team_or_read_it_from_the_writer(
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
     except Exception:
-        on_writer: Final = await bounded_db_lookup(
-            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
-        )
+        on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
         if on_writer is None:
             raise
         return on_writer
