@@ -1,31 +1,32 @@
 import asyncio
 import json
-from typing import Final
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.caching.affinity_cache import claim_affinity_pin
-from litellm.redis.stores.router_session_pins import (
-    DeploymentPin,
-    DeploymentSessionPin,
-    RouterSessionPinStore,
-    TierModelPin,
-)
 from litellm.constants import (
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
+from litellm.redis.stores.router_session_pins import (
+    DeploymentPin,
+    DeploymentSessionPin,
+    RouterSessionPinStore,
+    TierModelPin,
+)
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     DeploymentAffinityCheck,
 )
 from tests.unit.redis.stores.router_session_pins_memory import memory_pins
-
 
 
 def _repinning_router(enabled: bool | None = True) -> litellm.Router:
@@ -941,3 +942,148 @@ def test_complexity_router_with_deployment_affinity_registers_affinity_callback(
         _cleanup_router_callbacks(enabled)
         _cleanup_router_callbacks(session_only)
         _cleanup_router_callbacks(disabled)
+
+
+def _team_members(team: str = "blue", public: str = "chat", *, ordered: bool = True) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": name,
+            "litellm_params": {
+                "model": "openai/local",
+                "api_key": "local",
+                "api_base": f"https://{name}.test/v1",
+                "max_retries": 0,
+            },
+            "model_info": {
+                "id": name,
+                "team_id": team,
+                "team_public_model_name": public,
+                **({"order": order} if ordered else {}),
+            },
+        }
+        for order, name in enumerate(("primary", "backup", "other"), start=1)
+    ]
+
+
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_session_follows_the_team_public_model_across_internal_names(bucket: str) -> None:
+    check = DeploymentAffinityCheck(
+        pins=memory_pins(),
+        ttl_seconds=3600,
+        enable_session_id_affinity=True,
+        enable_user_key_affinity=False,
+        enable_responses_api_affinity=False,
+    )
+    members = _team_members()
+    caller = {"user_api_key_team_id": "blue", "user_api_key_hash": "caller", "session_id": "s"}
+    await check.async_pre_call_deployment_hook(
+        {bucket: {**caller, "deployment_model_name": "backup"}, "model_info": members[1]["model_info"]}, None
+    )
+    assert await check.async_filter_deployments("chat", members, [], {bucket: caller}) == [members[1]]
+    assert await check.async_filter_deployments("chat", members, [], {bucket: caller, "_target_order": 3}) == members
+    for field in ("session_id", "user_api_key_hash"):
+        request = {bucket: {**caller, field: "another"}}
+        assert await check.async_filter_deployments("chat", members, [], request) == members
+    unordered = _team_members(ordered=False)
+    assert await check.async_filter_deployments("chat", unordered, [], {bucket: caller}) == unordered
+    red = _team_members(team="red")
+    request = {bucket: {**caller, "user_api_key_team_id": "red"}}
+    assert await check.async_filter_deployments("chat", red, [], request) == red
+    separate = _team_members(public="other")
+    assert await check.async_filter_deployments("other", separate, [], {bucket: caller}) == separate
+
+
+@pytest.mark.parametrize(
+    ("stored", "status", "enabled", "expected"),
+    [
+        ("primary", "completed", True, "backup"),
+        ("primary", "incomplete", True, "primary"),
+        ("other", "completed", True, "other"),
+        ("primary", "completed", False, "primary"),
+    ],
+)
+async def test_ordered_team_repin_after_throttling(stored: str, status: str, enabled: bool, expected: str) -> None:
+    members = _team_members()
+    router = litellm.Router(
+        model_list=members, optional_pre_call_checks=["session_affinity"], session_affinity_repin_on_failover=enabled
+    )
+    try:
+        check = next(cb for cb in router.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck))
+        caller = {"user_api_key_team_id": "blue", "user_api_key_hash": "caller", "session_id": "s"}
+        current = next(m for m in members if m["model_name"] == stored)
+        await check.async_pre_call_deployment_hook(
+            {"metadata": {**caller, "deployment_model_name": stored}, "model_info": current["model_info"]}, None
+        )
+        params = {
+            "metadata": {
+                **caller,
+                "deployment_model_name": "backup",
+                "model_group": "chat",
+                SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: "primary",
+            },
+            "model_info": members[1]["model_info"],
+        }
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        await router.deployment_callback_on_success(
+            {"litellm_params": params, "standard_logging_object": {"total_tokens": 0}},
+            {"status": status},
+            now,
+            now,
+        )
+        selected = await check.async_filter_deployments("chat", members, [], {"metadata": caller})
+        assert [m["model_name"] for m in selected] == [expected]
+    finally:
+        router.retire()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_next_turn_after_one_ordered_team_429(
+    enabled: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def reply(name: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "local",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": name}, "finish_reason": "stop"}],
+            },
+        )
+
+    primary = respx_mock.post("https://primary.test/v1/chat/completions").mock(
+        side_effect=[
+            reply("primary"),
+            httpx.Response(429, json={"error": {"message": "limited", "type": "rate_limit_error"}}),
+            reply("primary"),
+            reply("primary"),
+        ]
+    )
+    respx_mock.post("https://backup.test/v1/chat/completions").mock(return_value=reply("backup"))
+    router = litellm.Router(
+        model_list=_team_members()[:2],
+        optional_pre_call_checks=["session_affinity"],
+        session_affinity_repin_on_failover=enabled,
+        num_retries=0,
+        allowed_fails=5,
+    )
+
+    async def turn(session: str) -> str:
+        result = await router.acompletion(
+            model="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_team_id": "blue", "user_api_key_hash": "caller", "session_id": session},
+        )
+        return result.choices[0].message.content
+
+    try:
+        assert await turn("s") == "primary"
+        assert await turn("s") == "backup"
+        assert await turn("fresh") == "primary"
+        assert await turn("s") == ("backup" if enabled else "primary")
+        assert primary.call_count == (3 if enabled else 4)
+    finally:
+        router.retire()
