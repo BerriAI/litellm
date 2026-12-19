@@ -34,9 +34,9 @@ from litellm.proxy._types import (
     RegenerateKeyRequest,
     UpdateKeyRequest,
 )
+from litellm.proxy.auth import auth_checks as _auth_checks
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    delete_cache_access_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -46,6 +46,8 @@ from litellm.types.llms.base import LiteLLMBaseModel
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaWrapper
     from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+
+delete_cache_access_object: Final = _auth_checks.delete_cache_access_object
 
 
 class _MovedGroupRow(LiteLLMBaseModel):
