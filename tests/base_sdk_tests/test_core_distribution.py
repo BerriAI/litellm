@@ -296,7 +296,8 @@ def test_staging_preserves_gitignore_rules(tmp_path: Path, source_repository: Pa
     (source / "litellm/.gitignore").write_text(".env\n")
     (source / ".git/info/exclude").write_text("litellm/private-local.json\n")
     (source / "litellm/private-local.json").write_text("synthetic packaging canary")
-    for name in ("tracked.cfg", "local secret.cfg", "keep.cfg", ".env"):
+    local_config: Final = "한글.cfg" if sys.platform == "win32" else "한글\r.cfg"
+    for name in ("tracked.cfg", "local secret.cfg", local_config, "keep.cfg", ".env"):
         (source / "litellm" / name).write_text("synthetic packaging canary")
     (source / "litellm/build-artifacts").mkdir()
     (source / "litellm/build-artifacts/local.txt").write_text("generated artifact")
@@ -307,6 +308,7 @@ def test_staging_preserves_gitignore_rules(tmp_path: Path, source_repository: Pa
     assert (stage / "litellm/shared.txt").read_text() == "shared payload"
     assert not (stage / "litellm/tracked.cfg").exists()
     assert not (stage / "litellm/local secret.cfg").exists()
+    assert not (stage / "litellm" / local_config).exists()
     assert not (stage / "litellm/.env").exists()
     assert not (stage / "litellm/private-local.json").exists()
     assert not (stage / "litellm/build-artifacts").exists()
