@@ -46,7 +46,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -108,6 +108,7 @@ from litellm.proxy.auth.model_access_denied import (
     model_access_denied_client_message,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_id, blocked_ai_tools
 from litellm.proxy.common_utils.budget_alerts import MAX_BUDGET_ALERT_EMAILS, parse_threshold_emails
 from litellm.proxy.common_utils.budget_alerts import parse_budget_alert_recipients as _parse_email_list
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -1322,6 +1323,29 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+def _blocked_ai_tool_refusal(
+    request: Request, user_object: LiteLLM_UserTable | None, team_object: LiteLLM_TeamTable | None
+) -> ProxyException | None:
+    tool: Final = ai_tool_id(safe_get_request_headers(request).get("user-agent"))
+    if tool is None:
+        return None
+    blocked_by: Final = (
+        f"user {user_object.user_id}"
+        if user_object is not None and tool in blocked_ai_tools(attribute_or_none(user_object, "metadata"))
+        else f"team {team_object.team_id}"
+        if team_object is not None and tool in blocked_ai_tools(attribute_or_none(team_object, "metadata"))
+        else None
+    )
+    if blocked_by is None:
+        return None
+    return ProxyException(
+        message=f"AI tool '{tool}' is blocked for {blocked_by}",
+        type=ProxyErrorTypes.auth_error,
+        param="user-agent",
+        code=status.HTTP_403_FORBIDDEN,
+    )
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1341,6 +1365,7 @@ async def common_checks(
     Common checks across jwt + key-based auth.
 
     1. If team is blocked
+    1.0.1. If the user or team blocks the AI tool named by the User-Agent
     1.1. If project is blocked
     2. If team can call model
     2.2 If project can call model
@@ -1480,6 +1505,10 @@ async def common_checks(
     # 1. If team is blocked
     if team_object is not None and team_object.blocked is True:
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
+
+    blocked_ai_tool: Final = _blocked_ai_tool_refusal(request, user_object, team_object)
+    if blocked_ai_tool is not None:
+        raise blocked_ai_tool
 
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:

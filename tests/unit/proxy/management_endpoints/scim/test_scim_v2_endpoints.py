@@ -1505,6 +1505,53 @@ async def test_update_user_success(mocker):
 
 
 @pytest.mark.asyncio
+async def test_scim_resync_keeps_the_users_blocked_ai_tools(mocker: MockerFixture) -> None:
+    existing_user: Final = LiteLLM_UserTable(
+        user_id="test-user",
+        user_email="test@example.com",
+        teams=[],
+        metadata={"old": "data", "blocked_ai_tools": ["copilot"]},
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    prisma_client.db.litellm_usertable.update = AsyncMock(return_value=existing_user)
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
+        AsyncMock(return_value=prisma_client),
+    )
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._check_user_exists", AsyncMock(return_value=existing_user)
+    )
+    mocker.patch("litellm.proxy.management_endpoints.scim.scim_v2._handle_team_membership_changes", AsyncMock())
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
+        AsyncMock(return_value=None),
+    )
+
+    await update_user(
+        user_id="test-user",
+        user=SCIMUser(
+            schemas=["urn:ietf:params:scim:schemas:core:2.0:User"],
+            userName="test-user",
+            name=SCIMUserName(familyName="User", givenName="Updated"),
+            emails=[SCIMUserEmail(value="test@example.com")],
+        ),
+    )
+    await UserProvisionerHelpers.handle_existing_user_by_email(
+        prisma_client=prisma_client,
+        new_user_request=NewUserRequest(user_email="test@example.com", metadata={"new": "data"}, auto_create_key=False),
+    )
+
+    put_metadata, upsert_metadata = (
+        json.loads(update.kwargs["data"]["metadata"])
+        for update in prisma_client.db.litellm_usertable.update.call_args_list
+    )
+    assert put_metadata["blocked_ai_tools"] == ["copilot"]
+    assert "old" not in put_metadata
+    assert upsert_metadata == {"new": "data", "blocked_ai_tools": ["copilot"]}
+
+
+@pytest.mark.asyncio
 async def test_update_user_put_with_valueless_entitlements_deactivates_user(scim_test_client, mocker):
     existing_user = mocker.MagicMock()
     existing_user.teams = []

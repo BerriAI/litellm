@@ -53,6 +53,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
@@ -76,10 +77,12 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
+    validate_blocked_ai_tools,
     validate_budget_duration,
     validate_finite_spend,
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -627,6 +630,7 @@ async def new_user(
     - sso_user_id: Optional[str] - The id of the user in the SSO provider.
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
     - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
     - organizations: List[str] - List of organization id's the user is a member of
     - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
     - password: Optional[str] - Not supported; any value is rejected with a 422. Users set their own password through an invitation link (POST /invitation/new).
@@ -653,6 +657,7 @@ async def new_user(
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
+        validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         from litellm.proxy.proxy_server import _license_check, prisma_client
 
         if prisma_client is None:
@@ -730,7 +735,9 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
-        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
+        key_params: Final = {
+            name: value for name, value in data_json.items() if name not in ("allowed_ips", "blocked_ai_tools")
+        }
         response: Final = await generate_key_helper_fn(
             request_type="user",
             **key_params,
@@ -738,6 +745,7 @@ async def new_user(
             llm_router=None,
             actor=actor,
             key_writer=None,
+            blocked_ai_tools=data.blocked_ai_tools or (),
         )
         created_user_id: Final = cast(str | None, response.get("user_id", None))
         if created_user_id is not None:
@@ -1798,6 +1806,24 @@ async def _write_user_update(
     return {"user_id": user_id, "data": row}
 
 
+def _metadata_with_blocked_ai_tools(
+    user_request: UpdateUserRequest, metadata: object, stored_metadata: object, caller: UserAPIKeyAuth
+) -> object:
+    updated: Final = (
+        metadata
+        if user_request.blocked_ai_tools is None
+        else with_blocked_ai_tools(metadata, user_request.blocked_ai_tools)
+    )
+    if caller.user_role != LitellmUserRoles.PROXY_ADMIN.value and frozenset(blocked_ai_tools(updated)) != frozenset(
+        blocked_ai_tools(stored_metadata)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can change blocked_ai_tools on a user."},
+        )
+    return updated
+
+
 async def _update_single_user_helper(
     user_request: UpdateUserRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1823,8 +1849,9 @@ async def _update_single_user_helper(
         data=user_request,
         user_api_key_dict=user_api_key_dict,
     )
+    validate_blocked_ai_tools(user_request.blocked_ai_tools, attribute_or_none(user_request, "metadata"))
 
-    data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
+    data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True, exclude={"blocked_ai_tools"})
     requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
         requested_values,
@@ -1919,6 +1946,12 @@ async def _update_single_user_helper(
         data=user_request,
         non_default_values=non_default_values,
         existing_metadata=existing_metadata or {},
+    )
+    non_default_values["metadata"] = _metadata_with_blocked_ai_tools(
+        user_request,
+        _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values).get("metadata"),
+        attribute_or_none(existing_user_row, "metadata"),
+        user_api_key_dict,
     )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
@@ -2119,6 +2152,7 @@ async def user_update(
         - key_alias: Optional[str] - [NOT IMPLEMENTED].
         - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
         - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+        - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block. Only proxy admins can change it.
         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
 
     """
@@ -2376,6 +2410,11 @@ async def bulk_user_update(
             raise HTTPException(
                 status_code=403,
                 detail="Only proxy admins can update all users at once.",
+            )
+        if data.user_updates.blocked_ai_tools is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "blocked_ai_tools cannot be set for all users at once. Use the 'users' list instead."},
             )
         if data.user_updates.password is not None:
             bulk_password_error: Final[HTTPExceptionErrorDetail] = {

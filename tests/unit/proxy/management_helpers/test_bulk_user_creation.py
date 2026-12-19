@@ -600,6 +600,32 @@ async def test_only_proxy_admin_sets_semantic_cache_policy_on_bulk_user_creation
 
 
 @pytest.mark.asyncio
+async def test_bulk_create_puts_blocked_ai_tools_on_the_user_and_rejects_unknown_ids_per_row() -> None:
+    keys: Final[list[dict[str, object]]] = []  # mutable-ok: records each key the batch asks for
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        keys.append(kwargs)
+        return {"token": f"sk-{kwargs['user_id']}"}
+
+    rows: Final = (
+        {"user_id": "blocked", "metadata": {"region": "us"}, "blocked_ai_tools": ["copilot"], "auto_create_key": True},
+        {"user_id": "misspelled", "blocked_ai_tools": ["Copilot"]},
+    )
+    prisma: Final = _FakePrisma()
+
+    response: Final = await _run(prisma, rows, generate_key=generate_key)
+
+    assert [row.success for row in response.data] == [True, False]
+    assert "'Copilot'" in (response.data[1].error or "")
+    assert set(prisma.db.litellm_usertable.rows) == {"blocked"}
+    assert json.loads(prisma.db.litellm_usertable.rows["blocked"].metadata) == {
+        "region": "us",
+        "blocked_ai_tools": ["copilot"],
+    }
+    assert [key.get("metadata") for key in keys] == [{"region": "us"}]
+
+
+@pytest.mark.asyncio
 async def test_only_proxy_admin_creates_a_key_whose_logging_references_a_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
