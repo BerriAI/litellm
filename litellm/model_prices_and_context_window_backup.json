@@ -350,6 +350,268 @@
             "max"
         ]
     },
+    "commentllm/comment-deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 2.4e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5.8e-07,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-deepseek-v4.1-flash-fast": {
+        "cache_read_input_token_cost": 3.2e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5.8e-07,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-ergo-1.0-cyber": {
+        "cache_read_input_token_cost": 4.644e-08,
+        "input_cost_per_token": 1.548e-06,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.644e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "commentllm/comment-glm-5.3": {
+        "cache_read_input_token_cost": 1.95e-07,
+        "input_cost_per_token": 1.3e-06,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.6e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "commentllm/comment-glm-5.3-flash": {
+        "cache_read_input_token_cost": 3.2e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 6.4e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-hy4": {
+        "cache_read_input_token_cost": 3.87e-07,
+        "input_cost_per_token": 2.064e-06,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 4.128e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 1.91e-07,
+        "input_cost_per_token": 1.91e-06,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 3.81e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-qwen3.8-27b": {
+        "cache_read_input_token_cost": 2.3e-08,
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.74e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "commentllm/comment-qwen4-35b": {
+        "cache_read_input_token_cost": 1e-08,
+        "input_cost_per_token": 7e-08,
+        "litellm_provider": "commentllm",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://commentllm.com/pricing",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "ai21.j2-mid-v1": {
         "input_cost_per_token": 1.25e-05,
         "litellm_provider": "bedrock",
