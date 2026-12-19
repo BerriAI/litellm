@@ -29,7 +29,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, Optional
 
 from fastapi.exceptions import HTTPException
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
@@ -378,7 +378,7 @@ class XecGuardGuardrail(CustomGuardrail):
                 timeout=self.timeout if self.timeout is not None else 10.0,
             )
             response.raise_for_status()
-            return _RESPONSE_BODY.validate_python(response.json(), strict=True)
+            raw_body: Final[object] = response.json()
         except Exception as exc:
             verbose_proxy_logger.error("XecGuard API error: %s", str(exc))
             if suppress_errors:
@@ -392,6 +392,21 @@ class XecGuardGuardrail(CustomGuardrail):
                     },
                 ) from exc
             return None
+        try:
+            return _RESPONSE_BODY.validate_python(raw_body, strict=True)
+        except ValidationError as exc:
+            verbose_proxy_logger.error("XecGuard API error: %s", str(exc))
+            if suppress_errors:
+                return None
+            if self.block_on_error:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": (f"XecGuard API unreachable (block_on_error=True): {exc}"),
+                        "guardrail_name": self.guardrail_name or "xecguard",
+                    },
+                ) from exc
+            raise
 
     # ------------------------------------------------------------------
     # Message-assembly helpers (respect the full-history requirement)

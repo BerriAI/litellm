@@ -296,6 +296,18 @@ class TestTransformResponse:
         assert "status=incomplete" in str(excinfo.value)
         assert "sensitive transcript text" not in str(excinfo.value)
 
+    def test_failed_status_maps_structured_error_code_and_omits_transcript(self, config):
+        payload = json.loads(json.dumps(COMPLETED_RESPONSE))
+        payload["status"] = "failed"
+        payload["error"] = {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}
+        payload["steps"][0]["content"][0]["text"] = "sensitive transcript text"
+        with pytest.raises(GeminiError) as excinfo:
+            config.transform_audio_transcription_response(make_response(payload))
+        assert excinfo.value.status_code == 429
+        assert "RESOURCE_EXHAUSTED" in str(excinfo.value)
+        assert "Quota exceeded" in str(excinfo.value)
+        assert "sensitive transcript text" not in str(excinfo.value)
+
     def test_non_json_error_omits_response_body(self, config):
         raw = httpx.Response(200, text="sensitive body", request=httpx.Request("POST", "https://example.test"))
         with pytest.raises(GeminiError) as excinfo:
