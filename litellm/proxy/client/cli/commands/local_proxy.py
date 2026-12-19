@@ -237,12 +237,13 @@ def ensure_local_proxy(
         if explicit_api_key and explicit_api_key.strip()
         else os.environ.get("LITELLM_MASTER_KEY", "").strip() or None
     )
+    state_dir: Final = local_proxy_rendezvous_path(port).parent.resolve()
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     spawn_env: Final[Mapping[str, str]] = {
         **{key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONSTARTUP")},
+        **({LOCAL_STATE_DIR_ENV_VAR: str(state_dir)} if os.environ.get(LOCAL_STATE_DIR_ENV_VAR, "").strip() else {}),
         **({"LITELLM_MASTER_KEY": configured_token} if configured_token is not None else {}),
     }
-    state_dir: Final = local_proxy_rendezvous_path(port).parent
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     python_flags: Final[tuple[str, ...]] = ("-P",) if sys.version_info >= (3, 11) else ()
     cmd: Final = [sys.executable, *python_flags, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
     with tempfile.TemporaryFile() as stderr_log:
