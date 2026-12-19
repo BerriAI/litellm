@@ -27,9 +27,6 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def runs_hosted_mcp(self) -> bool:
         return True
 
