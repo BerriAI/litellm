@@ -32,6 +32,9 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    REQUEST_LOG_INDEXES,
+    RequestLogIndex,
+    drop_redundant_indexes,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
 )
@@ -1107,10 +1110,7 @@ class ProxyExtrasDBManager:
         migrations_dir = ProxyExtrasDBManager._get_prisma_dir()
 
         if not use_migrate:
-            ProxyExtrasDBManager.raise_if_lens_rename_pending()
-            ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-            if ProxyExtrasDBManager.spend_logs_is_partitioned():
-                raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
+            ProxyExtrasDBManager._prepare_for_db_push()
             original_dir = os.getcwd()
             os.chdir(migrations_dir)
             try:
@@ -1583,19 +1583,58 @@ class ProxyExtrasDBManager:
         return (result.ok, dry_run_report(result))
 
     @staticmethod
-    def build_request_log_indexes(build: Callable[[str, str], bool] = ensure_request_log_indexes) -> bool:
-        """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
-        migrations target. Idempotent and never raises; False when an index is still
-        missing or invalid, so the migration job reports it and gets rerun instead of
-        leaving the table unindexed until the next deploy."""
+    def _writer_target() -> "tuple[str, str] | None":
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
-            return True
+            return None
         direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(
             os.environ.get("DIRECT_URL") or database_url
         )
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        return build(direct_url, schema)
+        return (direct_url, schema)
+
+    @staticmethod
+    def build_request_log_indexes(
+        build: Callable[[str, str], bool] = ensure_request_log_indexes,
+        drop_redundant: Callable[[str, str], bool] | None = None,
+    ) -> bool:
+        """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
+        migrations target. Idempotent and never raises; False when an index is still
+        missing or invalid, so the migration job reports it and gets rerun instead of
+        leaving the table unindexed until the next deploy."""
+        target: Final = ProxyExtrasDBManager._writer_target()
+        if target is None:
+            return True
+        direct_url, schema = target
+        if not build(direct_url, schema):
+            return False
+        if drop_redundant is not None:
+            return drop_redundant(direct_url, schema)
+        if build is ensure_request_log_indexes:
+            return drop_redundant_indexes(direct_url, schema)
+        return True
+
+    @staticmethod
+    def _prepare_for_db_push(
+        build: Callable[[str, str, tuple[RequestLogIndex, ...]], bool] = ensure_request_log_indexes,
+        drop_redundant: Callable[[str, str], bool] = drop_redundant_indexes,
+    ) -> None:
+        """Prepare existing tables for `prisma db push` without blocking index drops."""
+        if ProxyExtrasDBManager.spend_logs_is_partitioned():
+            raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
+        ProxyExtrasDBManager.raise_if_lens_rename_pending()
+        ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+        target: Final = ProxyExtrasDBManager._writer_target()
+        if target is None:
+            return
+        direct_url, schema = target
+        covering: Final = tuple(
+            index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_DailyUserSpend"
+        )
+        if not (build(direct_url, schema, covering) and drop_redundant(direct_url, schema)):
+            raise RuntimeError(
+                "Could not build covering indexes or drop redundant indexes concurrently before prisma db push."
+            )
 
     @staticmethod
     def run_migration_job(
@@ -1804,11 +1843,8 @@ class ProxyExtrasDBManager:
                                 f"{_redact_credentials(stderr)}"
                             )
                 else:
-                    if ProxyExtrasDBManager.spend_logs_is_partitioned():
-                        raise RuntimeError(PARTITIONED_SPEND_LOGS_PUSH_ERROR)
                     # Use prisma db push with increased timeout
-                    ProxyExtrasDBManager.raise_if_lens_rename_pending()
-                    ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
+                    ProxyExtrasDBManager._prepare_for_db_push()
                     prisma_toolchain.run_prisma(
                         [_get_prisma_command(), "db", "push", "--accept-data-loss"],
                         timeout=prisma_command_timeout(),
