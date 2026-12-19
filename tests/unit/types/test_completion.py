@@ -173,7 +173,6 @@ def _build_dispatch_context() -> CompletionDispatchContext:
         logger_fn=None,
         logging=None,  # type: ignore[arg-type]
         max_retries=None,
-        max_tokens=None,
         messages=[],
         metadata=None,
         model="gpt-4o",
@@ -185,11 +184,9 @@ def _build_dispatch_context() -> CompletionDispatchContext:
         request_params={},
         shared_session=None,
         stream=None,
-        temperature=None,
         text_completion=False,
         timeout=None,
         timeout_for_optional_params=lambda optional_params: 600.0,
-        top_p=None,
         unnarrowed_optional_params={},
     )
 
