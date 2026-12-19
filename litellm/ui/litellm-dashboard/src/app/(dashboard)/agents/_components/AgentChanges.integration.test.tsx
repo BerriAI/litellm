@@ -1,8 +1,9 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { registerAuthTokenGetter, registerBaseUrlGetter } from "@/lib/http/runtime";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
 import { renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
 import AgentChanges from "./AgentChanges";
 import type { ChangeDetail, ManagedAgent } from "./changeRequests";
@@ -77,6 +78,7 @@ const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
 const onRefresh = vi.fn();
 const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] as Team[] | null };
+const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
 const ui = <AgentChanges onRefresh={onRefresh} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
 
@@ -150,6 +152,49 @@ describe("agent change requests", () => {
     expect(screen.getByText("null")).toBeInTheDocument();
   });
 
+  it("opens a review without a live list, and blocks a stale decision until refreshed", async () => {
+    const user = userEvent.setup();
+    server.agents = null;
+    renderWithProviders(ui, detail);
+    expect(await screen.findByText("agent_card_params.description")).toBeInTheDocument();
+    expect(screen.getByText('"before"')).toBeInTheDocument();
+    expect(screen.getByText('"after"')).toBeInTheDocument();
+    expect(screen.getByText("litellm_params.api_key")).toBeInTheDocument();
+    expect(screen.getByText(/X-Project/)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Header names/)).toHaveLength(1);
+    expect(screen.getByText(/\/new/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    requested.mockImplementationOnce(() =>
+      Response.json(
+        {
+          detail: { code: "stale_version", message: "Reload the agent.", current_version: 4 },
+        },
+        { status: 409 },
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Deploy" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+    expect(onRefresh).not.toHaveBeenCalled();
+    respond({ current_version: 4, actions: ["reject"] });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+  });
+
+  it("prevents self review even for a full admin and withdraws without a body", async () => {
+    const user = userEvent.setup();
+    respond({ actions: ["withdraw"] });
+    session.userId = "member";
+    renderWithProviders(ui, detail);
+    const withdraw = await screen.findByRole("button", { name: "Withdraw proposal" });
+    expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    requested.mockImplementationOnce(() => Response.json({ ...row, status: "withdrawn", actions: [] }));
+    await user.click(withdraw);
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
+  });
+
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
     const user = userEvent.setup();
     requested
@@ -165,5 +210,29 @@ describe("agent change requests", () => {
     expect(await screen.findByText(/other · t/)).toBeInTheDocument();
     expect(requested).toHaveBeenLastCalledWith("GET", `${root}?status=proposed&cursor=next`, null);
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+  });
+
+  it("routes the request and rejection note through the selected dataplane", async () => {
+    const user = userEvent.setup();
+    const plane = {
+      prefix: window.location.origin + "/control",
+      dataplane: "east",
+      token: "test-token",
+      canRead: true,
+      canWrite: true,
+      expire: vi.fn(),
+    };
+    const restore = registerControlPlaneProxy(plane);
+    try {
+      renderWithProviders(ui, detail);
+      fireEvent.change(await screen.findByLabelText(/Reviewer note/), { target: { value: "Please revise" } });
+      await user.click(screen.getByRole("button", { name: "Reject" }));
+      const path = `/control/dataplanes/east/proxy${root}/p/decide`;
+      await waitFor(() =>
+        expect(requested).toHaveBeenCalledWith("POST", path, { deploy: false, note: "Please revise" }),
+      );
+    } finally {
+      restore();
+    }
   });
 });

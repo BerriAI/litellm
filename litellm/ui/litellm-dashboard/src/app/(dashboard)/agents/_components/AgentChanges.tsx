@@ -1,16 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Inbox } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { toast } from "@/lib/toast";
 import { isProxyAdminRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
 import { ChangeList } from "./ChangeList";
 import { ChangeReview } from "./ChangeReview";
+import type { ChangeDetail } from "./changeRequests";
 
 const params = {
   changes: parseAsStringLiteral(["queue"] as const),
@@ -30,6 +32,7 @@ export default function AgentChanges({ onRefresh }: Pick<Props, "onRefresh">) {
 function Changes(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [{ changes, changeId, changeStatus }, update] = useQueryStates(params);
+  const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const queryClient = useQueryClient();
   const title = props.admin ? t("queue") : t("mine");
@@ -45,8 +48,13 @@ function Changes(props: Props) {
     void update(selection);
   }
   function close(value: boolean) {
-    if (value) return;
+    if (value || busy) return;
     void update(null);
+  }
+  function complete(row: ChangeDetail) {
+    toast.success(t(`state.${row.status}`));
+    refresh();
+    void update({ changeId: row.id, changeStatus: row.status });
   }
   return (
     <>
@@ -55,18 +63,29 @@ function Changes(props: Props) {
         {title}
       </Button>
       <Dialog open={changes === "queue"} onOpenChange={close}>
-        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6" finalFocus={trigger}>
+        <DialogContent
+          className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6"
+          finalFocus={trigger}
+          showCloseButton={!busy}
+        >
           <DialogHeader className="min-w-0 pr-6">
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>{t("queueHint")}</DialogDescription>
           </DialogHeader>
-          <fieldset className="grid min-w-0 grid-cols-1 gap-4">
+          <fieldset className="grid min-w-0 grid-cols-1 gap-4" disabled={busy}>
             {changeId ? (
               <>
                 <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
                   {t("back")}
                 </Button>
-                <ChangeReview key={changeId} id={changeId} />
+                <ChangeReview
+                  key={changeId}
+                  id={changeId}
+                  admin={props.admin}
+                  onBusy={setBusy}
+                  onSuccess={complete}
+                  onRefresh={refresh}
+                />
               </>
             ) : (
               <>
