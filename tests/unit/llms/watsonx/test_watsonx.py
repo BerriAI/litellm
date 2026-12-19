@@ -855,3 +855,68 @@ async def test_watsonx_async_chat_returns_a_tool_call_without_running_agentic_lo
     assert hook_calls == []
     assert response.choices[0].message.content is None
     assert [call.id for call in response.choices[0].message.tool_calls] == ["call_1"]
+
+
+def test_the_old_watsonx_chat_handler_still_sends_a_project_id_given_only_as_a_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.main import watsonx_chat_completion
+
+    for name in ("WATSONX_PROJECT_ID", "WX_PROJECT_ID", "PROJECT_ID", "WATSONX_API_KEY", "WATSONX_APIKEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_URL", "https://us-south.ml.cloud.ibm.com")
+    sent: Final[list[httpx.Request]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    model: Final = "ibm/granite-3-8b-instruct"
+    messages: Final = [{"role": "user", "content": "hi"}]
+    watsonx_chat_completion.completion(
+        model=model,
+        messages=messages,
+        api_base=None,
+        custom_llm_provider="watsonx",
+        custom_prompt_dict={},
+        model_response=litellm.ModelResponse(),
+        print_verbose=print,
+        encoding=None,
+        api_key=None,
+        logging_obj=Logging(
+            model=model,
+            messages=messages,
+            stream=False,
+            call_type="completion",
+            start_time=None,
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+        optional_params={"project_id": "param-project"},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+    )
+
+    assert [(str(request.url), json.loads(request.content)) for request in sent] == [
+        (
+            "https://us-south.ml.cloud.ibm.com/ml/v1/text/chat?version=2024-03-13",
+            {
+                "model": model,
+                "messages": messages,
+                "model_id": model,
+                "project_id": "param-project",
+                "stream": False,
+            },
+        )
+    ]
