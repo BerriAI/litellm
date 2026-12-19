@@ -18,6 +18,7 @@ import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
 from litellm.exceptions import MidStreamFallbackError
+from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -4617,6 +4618,26 @@ def test_stream_error_frame_raises_what_the_same_error_raises_as_an_http_answer(
     assert type(from_frame) is type(from_http_answer)
     assert getattr(from_frame, "status_code", None) == getattr(from_http_answer, "status_code", None)
     assert "refused by upstream" in str(from_frame)
+
+
+def _mapped_frame_error(error_type: str, provider: str) -> Exception:
+    frame: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # the mapped class is what the caller compares
+        ModelResponseIterator(streaming_response=iter(()), sync_stream=True).chunk_parser(frame)
+    with pytest.raises(Exception) as mapped:  # noqa: PT011  # the mapped class is what the caller compares
+        exception_type(model="claude", original_exception=exc_info.value, custom_llm_provider=provider)
+    return mapped.value
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "bedrock", "vertex_ai", "azure_ai"])
+def test_overloaded_stream_error_frame_stays_a_server_error_on_every_route_that_shares_the_parser(
+    provider: str,
+) -> None:
+    overloaded: Final = _mapped_frame_error("overloaded_error", provider)
+    server_error: Final = _mapped_frame_error("api_error", provider)
+
+    assert type(overloaded) is type(server_error)
+    assert getattr(overloaded, "status_code", None) == getattr(server_error, "status_code", None)
 
 
 def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_without_resending() -> None:

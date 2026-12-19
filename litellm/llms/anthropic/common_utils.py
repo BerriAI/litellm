@@ -154,7 +154,7 @@ def anthropic_stream_error(frame: Mapping[str, object]) -> "AnthropicError":
     error_type: Final = fields.get("type")
     return AnthropicError(
         message=str(fields.get("message") or frame),
-        status_code=529
+        status_code=500
         if error_type == "overloaded_error"
         else ANTHROPIC_ERROR_STATUS_CODE_MAP.get(str(error_type), 500),
     )
