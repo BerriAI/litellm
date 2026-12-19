@@ -1,6 +1,7 @@
 import React from "react";
 import type { MCPServer } from "@/components/mcp_tools/types";
 import { serversMissingClient } from "./saveVendorClient";
+import { useGitHubAppReturn } from "./useGitHubAppReturn";
 import { VendorClientDialog } from "./VendorClientDialog";
 
 interface VendorClientSetupProps {
@@ -18,15 +19,23 @@ export const VendorClientSetup: React.FC<VendorClientSetupProps> = ({
   onSaved,
   onClose,
 }) => {
-  if (!vendor) return null;
+  const [isReturnClosed, setIsReturnClosed] = React.useState(false);
+  const returnedApp = useGitHubAppReturn();
+  const openVendor = vendor ?? (returnedApp && !isReturnClosed ? "github" : null);
+  if (!openVendor) return null;
+  const createdApp = openVendor === "github" ? returnedApp : null;
   return (
     <VendorClientDialog
-      key={vendor}
+      key={`${openVendor} ${createdApp?.client_id ?? ""}`}
       accessToken={accessToken}
-      vendor={vendor}
-      servers={serversMissingClient(servers, vendor)}
+      vendor={openVendor}
+      servers={serversMissingClient(servers, openVendor)}
+      createdApp={createdApp}
       onSaved={onSaved}
-      onClose={onClose}
+      onClose={() => {
+        setIsReturnClosed(true);
+        onClose();
+      }}
     />
   );
 };

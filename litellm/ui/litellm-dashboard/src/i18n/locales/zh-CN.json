@@ -15264,6 +15264,15 @@
       "saving": "正在保存...",
       "saved": "{{vendor}} 客户端 ID 已保存",
       "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。",
+      "github": {
+        "description": "从这里创建 GitHub App。请输入拥有仓库的组织，未填写组织时创建的应用只能用于您的个人账户。GitHub 会请您确认，然后带着填好的客户端 ID 返回。",
+        "organization": "组织（可选）",
+        "create": "创建 GitHub App",
+        "stateMismatch": "此 GitHub App 不是从当前标签页发起的。请从“添加客户端 ID”重新创建。",
+        "exchangeFailed": "GitHub 未返回客户端 ID。请重新创建应用，或粘贴其客户端 ID 和密钥。",
+        "installDescription": "最后一步：将应用安装到拥有它的账户，使其可以访问该账户的仓库。您也可以稍后在 GitHub 上该应用设置的 Install App 中安装。",
+        "install": "在 GitHub 上安装"
+      },
       "slack": {
         "description": "打开已填好应用信息的 Slack 页面。创建应用后，将客户端 ID 和密钥粘贴到这里。",
         "create": "创建 Slack 应用",
