@@ -14,6 +14,8 @@ from typing import Final
 from litellm._internal_context import (
     current_request_parent_otel_span,
     current_service_target,
+    during_call_scan,
+    in_during_call_scan,
     request_parent_otel_span,
     service_target,
     set_request_parent_otel_span,
@@ -211,6 +213,23 @@ def test_a_targeted_coroutine_closed_from_another_context_does_not_raise() -> No
     contextvars.copy_context().run(suspended.send, None)
     contextvars.copy_context().run(suspended.close)
     assert current_service_target() is None
+
+
+def test_a_during_call_scan_closed_from_another_context_neither_raises_nor_ends_the_scan_there() -> None:
+    async def scan_until_closed() -> None:
+        with during_call_scan():
+            await _Suspend()
+
+    stray: Final = scan_until_closed()
+    contextvars.copy_context().run(stray.send, None)
+
+    def close_the_stray_scan_inside_a_scan() -> tuple[bool, bool]:
+        with during_call_scan():
+            stray.close()
+            inside: Final = in_during_call_scan()
+        return inside, in_during_call_scan()
+
+    assert contextvars.Context().run(close_the_stray_scan_inside_a_scan) == (True, False)
 
 
 _DIRECT_REDIS_CALL: Final = re.compile(r"\b_?redis_cache\.(?!async_register_script\b)(?:async_)?\w+\(")

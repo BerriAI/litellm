@@ -27,12 +27,17 @@ class PanwPrismaAirsGuardrailConfigModel(GuardrailConfigModel):
 
     mask_on_block: bool = Field(
         default=False,
-        description="Backwards compatible flag that enables both request and response masking. When True, enables both mask_request_content and mask_response_content.",
+        description="Backwards compatible flag that enables both request and response masking. When True, enables "
+        "both mask_request_content and mask_response_content, so its prompt masking works only in mode pre_call or "
+        "pre_mcp_call.",
     )
 
     mask_request_content: bool = Field(
         default=False,
-        description="Apply masking to prompts that would be blocked. When True, masked content is sent to the LLM instead of blocking the request.",
+        description="Apply masking to prompts that would be blocked. When True, masked content is sent to the LLM "
+        "instead of blocking the request. This works only in mode pre_call or pre_mcp_call. In mode during_call or "
+        "during_mcp_call the scan runs beside the LLM or MCP tool call, which gets the original prompt either way, so "
+        "a block is still a block and an allowed prompt is not masked.",
     )
 
     mask_response_content: bool = Field(
