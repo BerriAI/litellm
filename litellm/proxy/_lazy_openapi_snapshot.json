@@ -50230,6 +50230,68 @@
           ]
         }
       },
+      "/v1/mcp/server/{server_id}/tools": {
+        "get": {
+          "description": "The tools a registered server serves, for callers who manage MCP rather than call it",
+          "operationId": "fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "server_id",
+              "required": true,
+              "schema": {
+                "title": "Server Id",
+                "type": "string"
+              }
+            },
+            {
+              "description": "Also return the tools the server's allowlist turns off.",
+              "in": "query",
+              "name": "include_disabled_tools",
+              "required": false,
+              "schema": {
+                "default": false,
+                "description": "Also return the tools the server's allowlist turns off.",
+                "title": "Include Disabled Tools",
+                "type": "boolean"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Fetch Mcp Server Tools V1 Mcp Server  Server Id  Tools Get",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Fetch Mcp Server Tools",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
       "/v1/mcp/server/{server_id}/user-credential": {
         "delete": {
           "description": "Delete the calling user's stored API key for a BYOK MCP server. A proxy admin may pass user_id to revoke another user's stored key.",

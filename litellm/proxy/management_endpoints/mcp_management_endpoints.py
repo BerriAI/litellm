@@ -196,6 +196,7 @@ if MCP_AVAILABLE:
         populate_request_with_path_params,
         read_request_body,
     )
+    from litellm.proxy.management.roles.authorize import NeedsPermissions, require
     from litellm.proxy.management.roles.dependency import NO_ROLES, RolesOfCaller
     from litellm.proxy.management.roles.permissions import Permission
     from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -274,6 +275,7 @@ if MCP_AVAILABLE:
         strip_admin_oauth_url_trust,
     )
     from litellm.proxy.mcp_server.role_view import (
+        hide_upstream_details,
         server_for_role,
         union_of_views,
     )
@@ -1591,6 +1593,7 @@ if MCP_AVAILABLE:
             description="Server IDs to check. If not provided, checks all accessible servers.",
         ),
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         include_reachability: Annotated[
             bool,
             Query(description="Allow the 'reachable' status for responding servers whose authentication is unchecked."),
@@ -1640,9 +1643,24 @@ if MCP_AVAILABLE:
                 if server.server_id not in server_status_map:
                     server_status_map[server.server_id] = server.status
 
+        checks_all: Final = not _is_restricted_virtual_key_request(user_api_key_dict) and await roles.holds(
+            Permission.MCP_SERVER_HEALTH_RUN
+        )
+        unchecked: Final = [
+            server_id
+            for server_id in (global_mcp_server_manager.get_registry() if checks_all else ())
+            if server_id not in server_status_map and (not server_ids or server_id in server_ids)
+        ]
+        checked: Final = (
+            await global_mcp_server_manager.get_all_mcp_servers_with_health_unfiltered(server_ids=unchecked)
+            if unchecked
+            else []
+        )
+        statuses: Final = {**server_status_map, **{server.server_id: server.status for server in checked}}
+
         return [
             {"server_id": server_id, "status": _mcp_health_status_for_response(status, include_reachability)}
-            for server_id, status in server_status_map.items()
+            for server_id, status in statuses.items()
         ]
 
     @router.post(
@@ -1992,6 +2010,74 @@ if MCP_AVAILABLE:
             await global_mcp_server_manager.reload_servers_from_database()
         return _redact_mcp_credentials(rejected)
 
+    async def _measured_health(
+        server_id: str,
+    ) -> tuple[Literal["healthy", "reachable", "unhealthy", "unknown"] | None, str | None]:
+        try:
+            checked: Final = await global_mcp_server_manager.health_check_server(server_id)
+        except Exception as e:  # noqa: BLE001  # a failed check is the answer, not a failed request
+            return "unknown", str(e)
+        return checked.status, checked.health_check_error
+
+    async def _health_for_role(
+        server: LiteLLM_MCPServerTable, held: frozenset[Permission], include_reachability: bool
+    ) -> LiteLLM_MCPServerTable:
+        """Opening a server only a role shows calls its upstream only when the caller may run health checks."""
+        running: Final = global_mcp_server_manager.get_mcp_server_by_id(server.server_id)
+        if running is None or Permission.MCP_SERVER_HEALTH_RUN not in held:
+            return server.model_copy(
+                update={"status": "unknown", "last_health_check": None, "health_check_error": None}
+            )
+        status_shown, error = await _measured_health(server.server_id)
+        return server.model_copy(
+            update={
+                "status": _mcp_health_status_for_response(status_shown, include_reachability) or "unknown",
+                "last_health_check": datetime.now(timezone.utc),
+                "health_check_error": hide_upstream_details(error, running),
+            }
+        )
+
+    @router.get(
+        "/server/{server_id}/tools",
+        description="The tools a registered server serves, for callers who manage MCP rather than call it",
+        dependencies=[Depends(user_api_key_auth)],
+    )
+    @catalog_operation(lambda: global_mcp_server_manager)
+    @management_endpoint_wrapper
+    async def fetch_mcp_server_tools(
+        request: Request,
+        server_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        roles: RolesOfCaller = NO_ROLES,
+        include_disabled_tools: Annotated[
+            bool, Query(description="Also return the tools the server's allowlist turns off.")
+        ] = False,
+    ) -> Mapping[str, object]:
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY:
+            await require(
+                user_api_key_dict,
+                NO_ROLES if _is_restricted_virtual_key_request(user_api_key_dict) else roles,
+                NeedsPermissions(frozenset({Permission.MCP_SERVER_READ})),
+                HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "You do not have permission to view this MCP server's tools."},
+                ),
+            )
+        from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+
+        server: Final = global_mcp_server_manager.get_mcp_server_by_id(
+            server_id, client_ip=IPAddressUtils.get_mcp_client_ip(request)
+        )
+        if server is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"MCP server '{server_id}' not found."}
+            )
+        from litellm.proxy.mcp_server.rest_endpoints import list_server_tools_for_management
+
+        return {
+            "tools": await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
+        }
+
     @router.get(
         "/server/{server_id}",
         description="Returns the mcp server info",
@@ -2066,7 +2152,7 @@ if MCP_AVAILABLE:
         except HTTPException:
             if resolved is None or not shown_by_role:
                 raise
-            return _role_view(resolved.table, held)
+            return _role_view(await _health_for_role(resolved.table, held, include_reachability), held)
         mcp_server: Final = authorized.table
         from_db: Final = authorized.source == "db"
 

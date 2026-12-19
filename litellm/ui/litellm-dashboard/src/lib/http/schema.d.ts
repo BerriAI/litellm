@@ -23678,6 +23678,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/server/{server_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch Mcp Server Tools
+         * @description The tools a registered server serves, for callers who manage MCP rather than call it
+         */
+        get: operations["fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/server/{server_id}/user-credential": {
         parameters: {
             query?: never;
@@ -94267,6 +94287,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteLLM_MCPServerTable"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get: {
+        parameters: {
+            query?: {
+                /** @description Also return the tools the server's allowlist turns off. */
+                include_disabled_tools?: boolean;
+            };
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */

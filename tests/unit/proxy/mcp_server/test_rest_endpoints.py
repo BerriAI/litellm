@@ -12,6 +12,7 @@ if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
 import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
@@ -37,6 +38,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.mcp_auth_profiles import (
+    BOTS_TOKEN,
     DEFAULT_CREDENTIAL,
     MINTED_PROFILE_TOKEN,
     ProfileUpstream,
@@ -5320,3 +5322,108 @@ async def test_the_rest_inventory_leaves_out_an_unusable_server_and_lists_the_re
         "tickets": {"status": "internal", "http_status": 500},
     }
     assert {authorization for _, authorization in upstream.requests} == {None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_management_listing_uses_the_callers_profile_and_scans_descriptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream)
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    listing: Final = AsyncMock(side_effect=manager.get_tools_from_server)
+    monkeypatch.setattr(manager, "get_tools_from_server", listing)
+
+    async with manager.catalog.operation():
+        tools: Final = await rest_endpoints.list_server_tools_for_management(
+            tickets_server(), _build_request(), stored_caller_granted("bots"), include_disabled_tools=True
+        )
+
+    assert [tool.name for tool in tools] == ["tool_bots_token"]
+    assert upstream.credentials_seen() == {f"Bearer {BOTS_TOKEN}"}
+    assert listing.await_args.kwargs["proxy_logging_obj"] is proxy_server.proxy_logging_obj
+
+
+class _RefusingUpstream(ProfileUpstream):
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401)
+
+
+@pytest.mark.asyncio
+async def test_a_management_listing_keeps_the_upstreams_status_and_hides_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = tickets_server(profiles=())
+    manager: Final = profile_manager(server, _RefusingUpstream())
+    install_profile_manager(monkeypatch, manager)
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await rest_endpoints.list_server_tools_for_management(
+                server, _build_request(), UserAPIKeyAuth(), include_disabled_tools=True
+            )
+
+    said: Final = str(refused.value.detail)
+    assert refused.value.status_code == 401
+    assert "tickets.example.com" not in said and DEFAULT_CREDENTIAL not in said
+
+
+@pytest.mark.asyncio
+async def test_an_internal_servers_tools_are_not_listed_for_an_outside_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(tickets_server(overrides={"available_on_public_internet": False}), upstream)
+    outside: Final = Request({**_build_request().scope, "client": ("203.0.113.7", 50000)})
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(mcp_management_endpoints, "global_mcp_server_manager", manager)
+
+    with pytest.raises(HTTPException) as refused:
+        await mcp_management_endpoints.fetch_mcp_server_tools(
+            request=outside,
+            server_id="tickets",
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role="proxy_admin"),
+        )
+
+    assert (refused.value.status_code, upstream.request_count()) == (404, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_management_listing_shows_the_server_info_a_role_shows(monkeypatch: pytest.MonkeyPatch) -> None:
+    server: Final = tickets_server(overrides={"mcp_info": {"description": "Tickets", "internal_note": "payments"}})
+    manager: Final = profile_manager(server, ProfileUpstream())
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    async with manager.catalog.operation():
+        tools: Final = await rest_endpoints.list_server_tools_for_management(
+            server, _build_request(), stored_caller_granted("bots"), include_disabled_tools=True
+        )
+
+    assert [tool.mcp_info.get("description") for tool in tools] == ["Tickets"]
+    assert ["internal_note" in tool.mcp_info for tool in tools] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_management_listing_shows_every_built_in_tool_whatever_the_callers_key_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import artifact_tools
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(artifact_tools, "caller_may_use_artifacts", AsyncMock(return_value=False))
+    server: Final = artifact_tools.configured_artifacts_server()
+    assert server is not None
+    manager: Final = profile_manager(server, ProfileUpstream())
+    install_profile_manager(monkeypatch, manager)
+
+    async with manager.catalog.operation():
+        tools: Final = await rest_endpoints.list_server_tools_for_management(
+            server, _build_request(), UserAPIKeyAuth(user_id="viewer"), include_disabled_tools=True
+        )
+
+    everything: Final = await artifact_tools.builtin_artifact_tools_for_caller(None)
+    assert [tool.name for tool in tools] == [tool.name for tool in everything] != []

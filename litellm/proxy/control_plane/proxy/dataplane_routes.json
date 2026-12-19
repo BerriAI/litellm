@@ -956,6 +956,7 @@
 {"path": "/v1/mcp/server/{server_id}/pin", "methods": ["DELETE"], "category": "management"},
 {"path": "/v1/mcp/server/{server_id}/pin", "methods": ["POST"], "category": "management"},
 {"path": "/v1/mcp/server/{server_id}/reject", "methods": ["PUT"], "category": "management"},
+{"path": "/v1/mcp/server/{server_id}/tools", "methods": ["GET"], "category": "management"},
 {"path": "/v1/mcp/server/{server_id}/user-credential", "methods": ["DELETE"], "category": "user_credentials"},
 {"path": "/v1/mcp/server/{server_id}/user-credential", "methods": ["POST"], "category": "user_credentials"},
 {"path": "/v1/mcp/server/{server_id}/user-credentials", "methods": ["GET"], "category": "management"},

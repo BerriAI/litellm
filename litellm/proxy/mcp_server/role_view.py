@@ -14,13 +14,8 @@ from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management.roles.untyped import is_list, is_mapping
 
 HIDDEN: Final = "[hidden]"
-
-
 _MIN_SECRET_LENGTH: Final = 4
-
-
 _ADDRESS: Final = re.compile(r"(?:http|ws)s?://[^\s\"'<>\\]+|\b(?:\d{1,3}\.){3}\d{1,3}\b", re.IGNORECASE)
-
 
 DISCOVERY: Final = frozenset(
     {
@@ -75,8 +70,6 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
-
-
 _SECRETS: Final = (
     "credentials",
     "static_headers",
@@ -91,8 +84,6 @@ _SECRETS: Final = (
     "aws_secret_access_key",
     "aws_session_token",
 )
-
-
 NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
 _SHOWN_INFO: Final = frozenset(
     {

@@ -13,13 +13,26 @@ from integration._support.mcp import (
     mcp_peer,
     register_mcp,
 )
-from integration._support.roles import assign, custom_role, person, unique, waiting_on
+from integration._support.roles import assign, custom_role, holder, person, unique, waiting_on
+
+HEALTH: Final = "/v1/mcp/server/health"
 
 
 def _ids(scenario: Scenario, path: str, key: str) -> set[str]:
     response: Final = scenario.gateway.request("GET", path, key=key)
     assert response.status_code == 200, response.text
     return {server["server_id"] for server in response.json()}
+
+
+def test_seeing_every_server_is_not_permission_to_probe_them(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+        viewer: Final = person(scenario, "mcp-viewer")
+        assert server_id in _ids(scenario, "/v1/mcp/server", viewer.key)
+        peer.drain()
+        assert server_id not in _ids(scenario, HEALTH, viewer.key)
+        assert peer.drain() == ()
+        assert server_id in _ids(scenario, HEALTH, holder(scenario, "mcp.server.health.run").key)
 
 
 def test_a_role_adds_to_what_a_grant_already_shows(scenario: Scenario) -> None:
