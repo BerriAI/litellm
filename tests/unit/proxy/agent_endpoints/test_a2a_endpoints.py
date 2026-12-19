@@ -361,17 +361,7 @@ def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
     }
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/a2a/agent-1",
-        "/a2a/agent-1/message/send",
-        "/v1/a2a/agent-1/message/send",
-        "/a2a/agent-1/message/stream",
-        "/v1/a2a/agent-1/message/stream",
-    ],
-)
-def test_a_form_labelled_jsonrpc_body_auth_already_read_answers_a_415_naming_the_json_header(path: str) -> None:
+def _a2a_app_reading_the_body_in_auth() -> TestClient:
     from fastapi import FastAPI, Request
 
     from litellm.proxy.agent_endpoints.a2a_endpoints import router
@@ -385,8 +375,21 @@ def test_a_form_labelled_jsonrpc_body_auth_already_read_answers_a_415_naming_the
     app: Final = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+    return TestClient(app, raise_server_exceptions=False)
 
-    response: Final = TestClient(app, raise_server_exceptions=False).post(
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a2a/agent-1",
+        "/a2a/agent-1/message/send",
+        "/v1/a2a/agent-1/message/send",
+        "/a2a/agent-1/message/stream",
+        "/v1/a2a/agent-1/message/stream",
+    ],
+)
+def test_a_form_labelled_jsonrpc_body_auth_already_read_answers_a_415_naming_the_json_header(path: str) -> None:
+    response: Final = _a2a_app_reading_the_body_in_auth().post(
         path,
         content=json.dumps({"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}),
         headers={"content-type": "application/x-www-form-urlencoded"},
@@ -3758,6 +3761,73 @@ def test_a2a_http_refusals_answer_as_jsonrpc_errors_with_a_null_id_for_unparseab
     assert body["error"]["code"] == -32000
     assert body["error"]["message"] == "Agent 'agent-1' is not allowed"
     assert body["error"]["data"]["code"] == "403"
+
+
+_PARSE_ERROR: Final = MappingProxyType(
+    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+)
+_NOT_AN_OBJECT: Final = MappingProxyType(
+    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: body must be a JSON object"}}
+)
+
+
+@pytest.mark.parametrize("path", ["/a2a/agent-1", "/a2a/agent-1/message/send", "/v1/a2a/agent-1/message/send"])
+@pytest.mark.parametrize(
+    ("raw_body", "expected"),
+    [
+        pytest.param(b"", _PARSE_ERROR, id="empty"),
+        pytest.param(b"{", _PARSE_ERROR, id="malformed"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": "req-7", "method": "message/send"', _PARSE_ERROR, id="truncated"),
+        pytest.param(b'{"jsonrpc": "2.0", "id": "\\ud800"}', _PARSE_ERROR, id="lone-surrogate"),
+        pytest.param(b"[]", _NOT_AN_OBJECT, id="array"),
+        pytest.param(b'"x"', _NOT_AN_OBJECT, id="string"),
+        pytest.param(b"null", _NOT_AN_OBJECT, id="null"),
+    ],
+)
+def test_a2a_body_that_is_not_a_json_object_answers_a_jsonrpc_parse_or_invalid_request_error(
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    raw_body: bytes,
+    expected: Mapping[str, object],
+) -> None:
+    response: Final = _a2a_app_reading_the_body_in_auth().post(
+        path, content=raw_body, headers={"content-type": "application/json"}
+    )
+
+    assert (response.status_code, response.json()) == (400, expected), response.text
+    assert [record.getMessage() for record in caplog.records if record.exc_info] == []
+
+
+@pytest.mark.parametrize("prefix", [pytest.param(b"[" * 2000, id="nested"), pytest.param(b"1" * 5000, id="integer")])
+def test_a2a_body_rejected_by_auth_beyond_the_repair_limit_returns_a_parse_error(prefix: bytes) -> None:
+    client: Final = _a2a_app_refusing_with(
+        ProxyException(message="Invalid JSON payload", type="invalid_request_error", param="request_body", code=400)
+    )
+    limit_bytes: Final = 1024 * 1024
+
+    response: Final = client.post("/a2a/agent-1", content=prefix + b" " * (limit_bytes + 1))
+
+    assert (response.status_code, response.json()) == (400, _PARSE_ERROR), response.text
+
+
+def test_a2a_empty_body_is_logged_once_as_a_rejected_call_to_the_target_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    recorder: Final = _RejectionRecorder()
+    for name in ("callbacks", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [recorder])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+
+    response: Final = _a2a_app_reading_the_body_in_auth().post("/a2a/agent-1", content=b"")
+
+    assert response.status_code == 400, response.text
+    assert len(recorder.hook_calls) == 1
+    hook_data, hook_exception = recorder.hook_calls[0]
+    assert (hook_data["agent_id"], hook_data["model"]) == ("agent-1", "a2a_agent/agent-1")
+    assert isinstance(hook_exception, HTTPException)
+    assert (hook_exception.status_code, hook_exception.detail) == (400, "Parse error")
 
 
 @pytest.mark.asyncio
