@@ -2274,6 +2274,59 @@ class TestWebSocketProjectQuotaEnforcement:
         ]
 
     @pytest.mark.asyncio
+    async def test_native_handler_relays_an_audio_buffer_first_frame_unguarded_and_opens_no_turn(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWebSocketStreaming
+
+        guarded_types = []
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            guarded_types.append(json.loads(frame)["type"])
+            return GuardedResponsesWsFrame(frame=frame)
+
+        create_buffer = json.dumps(
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            }
+        )
+        turn = json.dumps(
+            {
+                "type": "response.create",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "content_part_buffer_reference", "buffer_id": "buf_1"}],
+                    }
+                ],
+            }
+        )
+        mock_backend_ws = MagicMock()
+        mock_backend_ws.send = AsyncMock()
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+        mock_websocket.receive_text = AsyncMock(side_effect=[turn, RuntimeError("client closed")])
+        logging_obj = MagicMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=mock_websocket,
+            backend_ws=mock_backend_ws,
+            logging_obj=logging_obj,
+            first_message=create_buffer,
+            frame_guard=guard,
+        )
+        await handler.client_to_backend()
+
+        assert [call.args[0] for call in mock_backend_ws.send.call_args_list] == [create_buffer, turn]
+        assert guarded_types == ["response.create"]
+        assert len(handler._open_turns) == 1
+        mock_websocket.send_text.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_native_handler_drops_a_frame_the_guard_rejects_and_keeps_the_socket_open(self):
         from unittest.mock import AsyncMock, MagicMock
 
