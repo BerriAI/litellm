@@ -1080,6 +1080,7 @@ async def test_refused_gemini_upload_reaches_the_failure_hook(
         def __init__(self) -> None:
             super().__init__()
             self.failures: tuple[tuple[int, Mapping[str, object]], ...] = ()
+            self.logged_call_types: tuple[object, ...] = ()
 
         async def async_post_call_failure_hook(
             self,
@@ -1089,6 +1090,9 @@ async def test_refused_gemini_upload_reaches_the_failure_hook(
             traceback_str: str | None = None,
         ) -> None:
             self.failures = (*self.failures, (error_status_code(original_exception, 0), dict(request_data)))
+
+        async def async_log_failure_event(self, kwargs, response_obj: object, start_time, end_time) -> None:
+            self.logged_call_types = (*self.logged_call_types, kwargs.get("call_type"))
 
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
     monkeypatch.delenv("GEMINI_API_BASE", raising=False)
@@ -1105,6 +1109,7 @@ async def test_refused_gemini_upload_reaches_the_failure_hook(
 
     assert error_status_code(refused.value, 0) == status
     assert [(code, data["custom_llm_provider"]) for code, data in recorder.failures] == [(status, "gemini")]
+    assert recorder.logged_call_types == ("/gemini/upload/v1beta/files",)
     assert upstream.call_count == 0
 
 

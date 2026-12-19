@@ -955,7 +955,9 @@ async def gemini_proxy_route(
         try:
             await _prepare_gemini_upload(request, base_url, updated_url, merged_params)
         except Exception as e:
-            await log_refused_builtin_provider_request(e, user_api_key_dict, updated_url, "gemini")
+            await log_refused_builtin_provider_request(
+                e, user_api_key_dict, get_request_route(request), updated_url, "gemini"
+            )
             raise
 
     ## CREATE PASS-THROUGH

@@ -1515,7 +1515,7 @@ def refuse_opaque_content_under_content_checks() -> None:
 
 
 async def log_refused_builtin_provider_request(
-    error: Exception, user_api_key_dict: UserAPIKeyAuth, url: httpx.URL, custom_llm_provider: str
+    error: Exception, user_api_key_dict: UserAPIKeyAuth, route: str, url: httpx.URL, custom_llm_provider: str
 ) -> None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -1530,6 +1530,7 @@ async def log_refused_builtin_provider_request(
             url=url,
             builtin_provider_route=True,
         ),
+        route=route,
         traceback_str=traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG),
     )
 
