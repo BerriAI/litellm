@@ -2957,7 +2957,15 @@ class CustomStreamWrapper:
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
                     )
-                    response: ModelResponseStream | None = self.chunk_creator(chunk=chunk)
+                    try:
+                        response: ModelResponseStream | None = self.chunk_creator(chunk=chunk)
+                    except StopIteration:
+                        # A creator StopIteration ends only this chunk. More upstream
+                        # chunks, including trailing usage after a finish chunk, may
+                        # still follow, so keep consuming until the upstream ends.
+                        if isinstance(chunk, (str, bytes, ModelResponse)):
+                            raise
+                        continue
                     print_verbose(f"PROCESSED CHUNK POST CHUNK CREATOR: {response}")
 
                     if response is None:
