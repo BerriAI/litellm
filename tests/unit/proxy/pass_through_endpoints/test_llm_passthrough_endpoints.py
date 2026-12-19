@@ -934,7 +934,13 @@ _PROXY_ONLY_FIELD_VALUE: Final = "https://elsewhere.example"
         ((), "&uploadType=multipart"),
     ],
 )
+@pytest.mark.parametrize(
+    "metadata",
+    [json.dumps({"file": {"display_name": "batch.jsonl"}}), "1" * 5000, "[" * 50000 + "]" * 50000],
+    ids=["file-metadata", "integer-past-the-digit-limit", "arrays-past-the-recursion-limit"],
+)
 async def test_gemini_form_upload_google_reads_as_multipart_reaches_google_byte_for_byte(
+    metadata: str,
     protocol_headers: Sequence[tuple[bytes, bytes]],
     extra_query: str,
     respx_mock: "respx.MockRouter",
@@ -948,7 +954,7 @@ async def test_gemini_form_upload_google_reads_as_multipart_reaches_google_byte_
     upstream: Final = respx_mock.post(url__startswith=f"{_GOOGLE_AI_STUDIO_BASE}/upload/v1beta/files").mock(
         return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
     )
-    body: Final = _form_upload_body({"metadata": json.dumps({"file": {"display_name": "batch.jsonl"}})})
+    body: Final = _form_upload_body({"metadata": metadata})
 
     response: Final = await _call_gemini_pass_through(
         "POST",
@@ -1013,8 +1019,9 @@ async def test_gemini_upload_refuses_proxy_only_fields_google_would_apply(
         (b"multipart/form-data", _form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE})),
         (b"multipart/form-data; boundary=part", _form_upload_body({}).replace(b"--part", b"--other")),
         (b"multipart/form-data; boundary=part", b"not a form at all"),
+        (b"multipart/form-data; boundary=" + b"b" * 300, _form_upload_body({}).replace(b"--part", b"--" + b"b" * 300)),
     ],
-    ids=["no-boundary", "mismatched-boundary", "no-parts"],
+    ids=["no-boundary", "mismatched-boundary", "no-parts", "over-long-boundary"],
 )
 async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
     content_type: bytes,
@@ -1040,6 +1047,64 @@ async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
 
     assert refused.value.code == "400"
     assert refused.value.message.startswith("Invalid form payload")
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "body", "status"),
+    [
+        (b"multipart/form-data; boundary=part", b"not a form at all", 400),
+        (b"multipart/form-data; boundary=part", _form_upload_body({"api_base": _PROXY_ONLY_FIELD_VALUE}), 401),
+        (b"multipart/related; boundary=part", _form_upload_body({}), 400),
+    ],
+    ids=["malformed-form", "proxy-only-field", "unsupported-multipart"],
+)
+async def test_refused_gemini_upload_reaches_the_failure_hook(
+    content_type: bytes,
+    body: bytes,
+    status: int,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from fastapi import HTTPException
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.core_helpers import error_status_code
+    from litellm.proxy._types import ProxyException
+
+    class _FailureRecorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failures: tuple[tuple[int, Mapping[str, object]], ...] = ()
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict,
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.failures = (*self.failures, (error_status_code(original_exception, 0), dict(request_data)))
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await _call_gemini_pass_through(
+            "POST", "upload/v1beta/files", body=body, headers=((b"content-type", content_type),)
+        )
+
+    assert error_status_code(refused.value, 0) == status
+    assert [(code, data["custom_llm_provider"]) for code, data in recorder.failures] == [(status, "gemini")]
     assert upstream.call_count == 0
 
 

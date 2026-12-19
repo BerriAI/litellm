@@ -1514,6 +1514,26 @@ def refuse_opaque_content_under_content_checks() -> None:
         raise HTTPException(status_code=403, detail="Opaque passthrough cannot inspect content for guardrails")
 
 
+async def log_refused_builtin_provider_request(
+    error: Exception, user_api_key_dict: UserAPIKeyAuth, url: httpx.URL, custom_llm_provider: str
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
+        user_api_key_dict=user_api_key_dict,
+        original_exception=error,
+        request_data=_build_passthrough_failure_request_payload(
+            parsed_body=None,
+            kwargs=None,
+            logging_obj=None,
+            custom_llm_provider=custom_llm_provider,
+            url=url,
+            builtin_provider_route=True,
+        ),
+        traceback_str=traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG),
+    )
+
+
 def _caller_query_source(
     keep_target_query: bool, query_params: Mapping[str, object] | None, request: Request
 ) -> Mapping[str, object]:

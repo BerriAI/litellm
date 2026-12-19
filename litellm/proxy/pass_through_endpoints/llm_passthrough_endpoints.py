@@ -198,6 +198,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
     create_websocket_passthrough_route,
+    log_refused_builtin_provider_request,
     refuse_opaque_content_under_content_checks,
     refuse_websocket,
     truncated_close_reason,
@@ -825,6 +826,27 @@ def _is_gemini_file_list(decoded_path: str) -> bool:
     return _GEMINI_FILE_LIST_PATH.search(normalized) is not None
 
 
+async def _prepare_gemini_upload(
+    request: Request, base_url: httpx.URL, updated_url: httpx.URL, query_params: Mapping[str, str]
+) -> None:
+    if not updated_url.path.startswith(
+        HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, "/upload/")
+    ):
+        raise HTTPException(status_code=400, detail="A /gemini/upload/ request must stay under the upload path")
+    refuse_opaque_content_under_content_checks()
+    forwarded_upload_headers: Final = _gemini_forwarded_upload_headers(request.headers)
+    if _is_unsupported_gemini_multipart_upload(forwarded_upload_headers, query_params):
+        raise HTTPException(status_code=400, detail=_GEMINI_MULTIPART_UPLOAD_DETAIL)
+    upload_body: Final = await request.body()
+    start_metadata: Final = _gemini_resumable_start_metadata(forwarded_upload_headers, query_params, upload_body)
+    _refuse_proxy_only_upload_fields(request, start_metadata)
+    _refuse_proxy_only_upload_fields(
+        request, await _gemini_form_fields_google_applies(forwarded_upload_headers, query_params, upload_body)
+    )
+    setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, upload_body)
+    safe_set_request_parsed_body(request, start_metadata)
+
+
 async def _enforce_gemini_passthrough_file_ownership(
     request: Request, path: str, user_api_key_dict: UserAPIKeyAuth
 ) -> _ProviderFileListGuard | None:
@@ -907,10 +929,6 @@ async def gemini_proxy_route(
     is_upload: Final = is_opaque_pass_through_request(
         get_request_route(request), request.headers.get("content-type", "")
     )
-    if is_upload and not updated_url.path.startswith(
-        HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, "/upload/")
-    ):
-        raise HTTPException(status_code=400, detail="A /gemini/upload/ request must stay under the upload path")
     file_list_guard: Final = await _enforce_gemini_passthrough_file_ownership(
         request, updated_url.path, user_api_key_dict
     )
@@ -934,18 +952,11 @@ async def gemini_proxy_route(
         is_streaming_request = True
 
     if is_upload:
-        refuse_opaque_content_under_content_checks()
-        forwarded_upload_headers: Final = _gemini_forwarded_upload_headers(request.headers)
-        if _is_unsupported_gemini_multipart_upload(forwarded_upload_headers, merged_params):
-            raise HTTPException(status_code=400, detail=_GEMINI_MULTIPART_UPLOAD_DETAIL)
-        upload_body: Final = await request.body()
-        start_metadata: Final = _gemini_resumable_start_metadata(forwarded_upload_headers, merged_params, upload_body)
-        _refuse_proxy_only_upload_fields(request, start_metadata)
-        _refuse_proxy_only_upload_fields(
-            request, await _gemini_form_fields_google_applies(forwarded_upload_headers, merged_params, upload_body)
-        )
-        setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, upload_body)
-        safe_set_request_parsed_body(request, start_metadata)
+        try:
+            await _prepare_gemini_upload(request, base_url, updated_url, merged_params)
+        except Exception as e:
+            await log_refused_builtin_provider_request(e, user_api_key_dict, updated_url, "gemini")
+            raise
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
