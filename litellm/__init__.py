@@ -776,6 +776,7 @@ llamagate_models: Set[str] = set()
 coralbricks_models: Set[str] = set()
 perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 aiand_models: Set[str] = set()
+tokenlane_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 typesafe_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
@@ -967,6 +968,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "coralbricks": coralbricks_models,
             "perplexity_orchestrator": perplexity_orchestrator_models,
             "aiand": aiand_models,
+            "tokenlane": tokenlane_models,
             "reducto": reducto_models,
             "nace": nace_models,
             "typesafe": typesafe_models,
@@ -1315,6 +1317,7 @@ def _known_models() -> frozenset[str]:
         | coralbricks_models
         | perplexity_orchestrator_models
         | aiand_models
+        | tokenlane_models
         | set(clarifai_models)
     )
 
@@ -1463,6 +1466,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "coralbricks": coralbricks_models,
         "perplexity_orchestrator": perplexity_orchestrator_models,
         "aiand": aiand_models,
+        "tokenlane": tokenlane_models,
         "reducto": reducto_models,
         "nace": nace_models,
         "typesafe": typesafe_models,
