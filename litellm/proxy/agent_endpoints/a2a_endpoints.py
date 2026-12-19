@@ -202,7 +202,12 @@ async def _upstream_version(
     litellm_params: Mapping[str, object],
     extra_headers: Mapping[str, str] | None,
 ) -> A2AVersion:
-    """The version the upstream agent speaks, picked from its card the way message/send's a2a-sdk client picks it."""
+    """The version the upstream agent is spoken to in.
+
+    An ``A2A-Version`` header the agent is already sent decides it, so the method names always match that header.
+    Otherwise ``a2a_protocol_version`` does, and otherwise the agent's card, read the way message/send's a2a-sdk
+    client reads it.
+    """
     from litellm.a2a_protocol.card_resolver import (
         A2A_PROTOCOL_VERSION_PARAM,
         AGENT_CARD_PATH_PARAM,
@@ -210,6 +215,11 @@ async def _upstream_version(
         resolve_a2a_protocol_version,
     )
 
+    sent_version: Final = next(
+        (value for name, value in (extra_headers or {}).items() if name.lower() == "a2a-version"), None
+    )
+    if sent_version is not None:
+        return "1.0" if sent_version.strip().startswith("1.") else "0.3"
     pinned: Final = resolve_a2a_protocol_version(litellm_params.get(A2A_PROTOCOL_VERSION_PARAM))
     if pinned in ("0.3", "1.0"):
         return pinned
