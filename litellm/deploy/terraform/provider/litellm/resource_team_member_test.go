@@ -6,11 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
 
 	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/go-cty/cty/convert"
+	"github.com/hashicorp/go-cty/cty/msgpack"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -208,16 +212,13 @@ func teamMemberCreateData(t *testing.T, maxBudget *float64) *schema.ResourceData
 	t.Helper()
 	res := resourceLiteLLMTeamMember()
 	config := map[string]interface{}{"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user"}
-	rawBudget := cty.NullVal(cty.Number)
 	if maxBudget != nil {
-		config["max_budget_in_team"] = *maxBudget
-		rawBudget = cty.NumberFloatVal(*maxBudget)
+		config["max_budget_in_team"] = strconv.FormatFloat(*maxBudget, 'f', -1, 64)
 	}
 	diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(config), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{"max_budget_in_team": rawBudget})
 	d, err := schema.InternalMap(res.Schema).Data(nil, diff)
 	if err != nil {
 		t.Fatal(err)
@@ -267,20 +268,17 @@ func teamMemberUpdateData(t *testing.T, priorBudget, maxBudget *float64) *schema
 	base := map[string]interface{}{"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user"}
 	prior := schema.TestResourceDataRaw(t, res.Schema, base)
 	if priorBudget != nil {
-		prior.Set("max_budget_in_team", *priorBudget)
+		prior.Set("max_budget_in_team", strconv.FormatFloat(*priorBudget, 'f', -1, 64))
 	}
 	prior.SetId("team-1:user-1")
 	config := map[string]interface{}{"team_id": "team-1", "user_id": "user-1", "user_email": "renamed@example.com", "role": "user"}
-	rawBudget := cty.NullVal(cty.Number)
 	if maxBudget != nil {
-		config["max_budget_in_team"] = *maxBudget
-		rawBudget = cty.NumberFloatVal(*maxBudget)
+		config["max_budget_in_team"] = strconv.FormatFloat(*maxBudget, 'f', -1, 64)
 	}
 	diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(config), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{"max_budget_in_team": rawBudget})
 	d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
 	if err != nil {
 		t.Fatal(err)
@@ -337,5 +335,110 @@ func TestTeamMemberUpdateKeepsUnsetBudgetUnset(t *testing.T) {
 				t.Fatalf("budget = %v (set=%v), want %v", got, set, *tc.want)
 			}
 		})
+	}
+}
+
+func planTeamMemberBudget(t *testing.T, priorBudgetJSON string, configBudget cty.Value) (cty.Value, cty.Value) {
+	t.Helper()
+	ctx := context.Background()
+	server := schema.NewGRPCProviderServer(Provider())
+	ty := resourceLiteLLMTeamMember().CoreConfigSchema().ImpliedType()
+	encode := func(v cty.Value) *tfprotov5.DynamicValue {
+		b, err := msgpack.Marshal(v, ty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tfprotov5.DynamicValue{MsgPack: b}
+	}
+
+	upgraded, err := server.UpgradeResourceState(ctx, &tfprotov5.UpgradeResourceStateRequest{
+		TypeName: "litellm_team_member",
+		RawState: &tfprotov5.RawState{JSON: []byte(`{"id":"team-1:user-1","team_id":"team-1","user_id":"user-1","user_email":"user@example.com","role":"user","max_budget_in_team":` + priorBudgetJSON + `}`)},
+	})
+	if err != nil || len(upgraded.Diagnostics) > 0 {
+		t.Fatalf("upgrading state: %v %v", err, upgraded.Diagnostics)
+	}
+	prior, err := msgpack.Unmarshal(upgraded.UpgradedState.MsgPack, ty)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	budget, err := convert.Convert(configBudget, ty.AttributeType("max_budget_in_team"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs := func(id cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"id":                 id,
+			"team_id":            cty.StringVal("team-1"),
+			"user_id":            cty.StringVal("user-1"),
+			"user_email":         cty.StringVal("user@example.com"),
+			"role":               cty.StringVal("user"),
+			"max_budget_in_team": budget,
+		})
+	}
+	resp, err := server.PlanResourceChange(ctx, &tfprotov5.PlanResourceChangeRequest{
+		TypeName:         "litellm_team_member",
+		PriorState:       encode(prior),
+		ProposedNewState: encode(attrs(prior.GetAttr("id"))),
+		Config:           encode(attrs(cty.NullVal(cty.String))),
+	})
+	if err != nil || len(resp.Diagnostics) > 0 {
+		t.Fatalf("planning: %v %v", err, resp.Diagnostics)
+	}
+	planned, err := msgpack.Unmarshal(resp.PlannedState.MsgPack, ty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prior, planned
+}
+
+func TestTeamMemberPlanShowsBudgetChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		priorBudgetJSON string
+		configBudget    cty.Value
+		wantChange      bool
+	}{
+		{"unset to zero", `null`, cty.NumberIntVal(0), true},
+		{"zero to unset", `"0"`, cty.NullVal(cty.Number), true},
+		{"budget changed", `"2"`, cty.NumberIntVal(5), true},
+		{"budget unchanged", `"2"`, cty.NumberIntVal(2), false},
+		{"still unset", `null`, cty.NullVal(cty.Number), false},
+		{"budget from an older provider", `2`, cty.NumberIntVal(2), false},
+		{"zero from an older provider", `0`, cty.NumberIntVal(0), false},
+		{"same budget spelled differently", `2`, cty.StringVal("2.00"), false},
+		{"unset to zero spelled as a decimal", `null`, cty.StringVal("0.0"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior, planned := planTeamMemberBudget(t, tc.priorBudgetJSON, tc.configBudget)
+			if changed := !planned.RawEquals(prior); changed != tc.wantChange {
+				t.Fatalf("plan changed = %v, want %v (prior %#v, planned %#v)", changed, tc.wantChange, prior.GetAttr("max_budget_in_team"), planned.GetAttr("max_budget_in_team"))
+			}
+		})
+	}
+}
+
+func TestTeamMemberRejectsNonNumericBudget(t *testing.T) {
+	for budget, wantErr := range map[string]bool{"2.5": false, "0": false, "lots": true, "NaN": true, "Inf": true} {
+		diags := resourceLiteLLMTeamMember().Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": budget,
+		}))
+		if diags.HasError() != wantErr {
+			t.Errorf("max_budget_in_team = %q: validation error = %v, want %v", budget, diags.HasError(), wantErr)
+		}
+	}
+}
+
+func TestTeamMemberCreateFailsOnNonNumericBudget(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s", r.URL.Path)
+	}))
+	defer srv.Close()
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+		"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": "lots",
+	})
+	if err := resourceLiteLLMTeamMemberCreate(d, NewClient(srv.URL, "test-key", true)); err == nil {
+		t.Fatal("create with a non-numeric budget must fail instead of adding the member without one")
 	}
 }
