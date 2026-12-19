@@ -1,6 +1,20 @@
+import { AUTH_TYPE, TRANSPORT } from "@/components/mcp_tools/types";
 export type EditGroup = "limits" | "metadata" | "connection" | "proxy_admin";
 
 export const EVERY_GROUP: ReadonlySet<EditGroup> = new Set(["limits", "metadata", "connection", "proxy_admin"]);
+
+/** Transports that run a program or read a file on the gateway, which no role may choose. */
+export const PROXY_ADMIN_TRANSPORTS: ReadonlySet<string> = new Set([TRANSPORT.STDIO, TRANSPORT.OPENAPI]);
+
+/** Sign-in methods that act with the gateway's own identity or trade a caller's, which no role may set. */
+const PROXY_ADMIN_AUTH_TYPES: ReadonlySet<string> = new Set([
+  AUTH_TYPE.OAUTH2_TOKEN_EXCHANGE,
+  AUTH_TYPE.OAUTH2_ID_JAG,
+  AUTH_TYPE.AWS_SIGV4,
+]);
+
+export const canChooseAuthType = (authType: string, editable: ReadonlySet<EditGroup>): boolean =>
+  editable.has("proxy_admin") || !PROXY_ADMIN_AUTH_TYPES.has(authType);
 
 const GROUP_FIELDS: Readonly<Record<Exclude<EditGroup, "connection">, readonly string[]>> = {
   limits: ["rpm", "max_concurrent_requests"],

@@ -3,6 +3,8 @@ import { FormProvider, type UseFormReturn } from "react-hook-form";
 
 import { MountedFormField, type MountedFormValues } from "@/components/common_components/MountedFormField";
 
+import { LockableSection } from "./LockableSection";
+import { groupOfField } from "./mcpAccess";
 import { McpValidationContext } from "./schema";
 
 export const McpFormField = (props: ComponentProps<typeof MountedFormField>) => {
@@ -10,7 +12,11 @@ export const McpFormField = (props: ComponentProps<typeof MountedFormField>) => 
   const name = typeof props.name === "string" ? props.name : props.name.join(".");
   const { validate, ...rules } = props.rules ?? {};
   useEffect(() => (validate ? registerValidation?.(name, validate) : undefined), [name, registerValidation, validate]);
-  return <MountedFormField {...props} rules={registerValidation ? rules : props.rules} />;
+  return (
+    <LockableSection group={groupOfField(name)}>
+      <MountedFormField {...props} rules={registerValidation ? rules : props.rules} />
+    </LockableSection>
+  );
 };
 
 export const McpFormProvider = ({

@@ -15,6 +15,7 @@ import {
   type MountedFieldControlProps,
   type MountedFormValues,
 } from "@/components/common_components/MountedFormField";
+import { LockableSection } from "./LockableSection";
 import { McpFormField as MountedFormField } from "./McpFormField";
 import { requiredRule } from "@/components/common_components/formRules";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -208,7 +209,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
         <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-panel-open:rotate-90" />
       </CollapsibleTrigger>
       <CollapsibleContent keepMounted className="px-4 pb-4">
-        <div className="space-y-6 pt-4">
+        <LockableSection group="connection" className="space-y-6 pt-4">
           <div className="flex items-start justify-between gap-4">
             <div>
               <span className="text-sm font-medium text-foreground flex items-center">
@@ -385,7 +386,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
             </FieldLabel>
             <StaticHeadersFieldArray />
           </Field>
-        </div>
+        </LockableSection>
       </CollapsibleContent>
     </Collapsible>
   );
