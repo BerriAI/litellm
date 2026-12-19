@@ -114,6 +114,11 @@ _DATA_URI_BASE64_RE: Final = re.compile(r"(data:[^;,\s]{1,255};base64,)([A-Za-z0
 _UNCLOSED_PEM_HEADER_RE: Final = re.compile(r"-----BEGIN[A-Z \-]*PRIVATE KEY-----")
 _UNCLOSED_PEM_FOOTER_RE: Final = re.compile(r"-----END[A-Z \-]*PRIVATE KEY-----")
 _UNCLOSED_SERVICE_ACCOUNT_RE: Final = re.compile(r'\{[^{}]*"type"\s*:\s*"service_account"')
+_SERVICE_ACCOUNT_MARKER_RE: Final = re.compile(r'"type"\s*:\s*"service_account"')
+_TOKEN_DELIMS: Final[tuple[str, ...]] = (" ", "\n", "\r", "\t", ",", '"', "'", "}", ")", "]", "{", ">")
+_TAIL_TOKEN_END_RE: Final = re.compile(r"[\s,'\"})\]{}>&]")
+_TAIL_OPENER_LOOKBEHIND: Final = 128
+_TAIL_OPENER_LOOKAHEAD: Final = 64
 
 
 def _collapse_data_uri_match(match: re.Match[str]) -> str:
@@ -237,6 +242,116 @@ def _guard_tail_boundary(tail_out: str) -> str:
     return f"{REDACTED}{tail_out[pem_end.end() :]}"
 
 
+def _find_unclosed_multiline_tail_end(prepared: str, tail_scan_start: int, scan_floor: int) -> int | None:
+    pem_start: Final = prepared.rfind("-----BEGIN", scan_floor, tail_scan_start)
+    pem_end: Final[int | None] = (
+        (
+            pem_match.end()
+            if (pem_match := _UNCLOSED_PEM_FOOTER_RE.search(prepared, tail_scan_start)) is not None
+            else len(prepared)
+        )
+        if pem_start != -1
+        and prepared.find("-----END", pem_start, tail_scan_start) == -1
+        and _UNCLOSED_PEM_HEADER_RE.match(prepared, pem_start) is not None
+        else None
+    )
+
+    sa_val_pos: Final = prepared.rfind('"service_account"', scan_floor, tail_scan_start)
+    sa_ctx_start: Final = max(0, sa_val_pos - 64) if sa_val_pos != -1 else 0
+    sa_end: Final[int | None] = (
+        (close_brace + 1 if (close_brace := prepared.find("}", tail_scan_start)) != -1 else len(prepared))
+        if sa_val_pos != -1
+        and prepared.find("}", sa_val_pos, tail_scan_start) == -1
+        and _SERVICE_ACCOUNT_MARKER_RE.search(prepared, sa_ctx_start, sa_val_pos + len('"service_account"')) is not None
+        else None
+    )
+    candidates: Final[tuple[int, ...]] = tuple(end for end in (pem_end, sa_end) if end is not None)
+    return max(candidates, default=None)
+
+
+def _find_head_unclosed_secret_start(head_window: str) -> int | None:
+    if not hasattr(_SECRET_RE, "finditer"):
+        return None
+    window_len: Final = len(head_window)
+    starts: Final[tuple[int, ...]] = tuple(
+        match.start() for match in _SECRET_RE.finditer(head_window) if match.end() == window_len
+    )
+    return min(starts, default=None)
+
+
+def _find_tail_crossing_token_end(
+    prepared: str,
+    tail_scan_start: int,
+    scan_floor: int,
+    head_unclosed_start: int | None,
+) -> int | None:
+    if prepared[tail_scan_start] in _TOKEN_DELIMS:
+        return None
+    last_delim: Final = max(prepared.rfind(delim, scan_floor, tail_scan_start) for delim in _TOKEN_DELIMS)
+    token_end_match: Final = _TAIL_TOKEN_END_RE.search(prepared, tail_scan_start)
+    token_end: Final = token_end_match.start() if token_end_match is not None else len(prepared)
+    if head_unclosed_start is not None and last_delim < head_unclosed_start:
+        return token_end
+    if last_delim == -1 and scan_floor > 0:
+        return None
+    token_start: Final = last_delim + 1 if last_delim != -1 else 0
+    opener_start: Final = max(0, token_start - _TAIL_OPENER_LOOKBEHIND)
+    opener_end: Final = min(len(prepared), token_start + _TAIL_OPENER_LOOKAHEAD)
+    opener_sample: Final = prepared[opener_start:opener_end]
+
+    if hasattr(_SECRET_RE, "finditer") and any(
+        match.end() == len(opener_sample) for match in _SECRET_RE.finditer(opener_sample)
+    ):
+        return token_end
+    if prepared.startswith("eyJ", token_start) and prepared.find(".", token_start, token_end) != -1:
+        return token_end
+    if "://" in prepared[token_start:opener_end]:
+        at_pos: Final = prepared.find("@", tail_scan_start, token_end)
+        if at_pos != -1:
+            return at_pos
+    return None
+
+
+def _find_tail_crossing_secret_end(
+    prepared: str,
+    tail_scan_start: int,
+    head_unclosed_start: int | None,
+) -> int | None:
+    scan_floor: Final = max(0, tail_scan_start - _MAX_BASE64_PREPASS_CHARS)
+    multiline_end: Final = _find_unclosed_multiline_tail_end(prepared, tail_scan_start, scan_floor)
+    token_end: Final = _find_tail_crossing_token_end(prepared, tail_scan_start, scan_floor, head_unclosed_start)
+    candidates: Final[tuple[int, ...]] = tuple(end for end in (multiline_end, token_end) if end is not None)
+    return max(candidates, default=None)
+
+
+def _scrub_tail_for_prepared(
+    prepared: str,
+    tail_start: int,
+    tail_scan_start: int,
+    head_unclosed_start: int | None,
+    scrub_fn: Callable[[str], str],
+    *,
+    use_pattern_scan: bool,
+) -> str:
+    crossing_end: Final = _find_tail_crossing_secret_end(prepared, tail_scan_start, head_unclosed_start)
+    if crossing_end is not None and crossing_end > tail_start:
+        if crossing_end >= len(prepared):
+            return REDACTED
+        remainder: Final = prepared[crossing_end:]
+        scrubbed_remainder: Final = (
+            _redact_tail_with_pattern(remainder, 0, _SECRET_RE) if use_pattern_scan else scrub_fn(remainder)
+        )
+        return f"{REDACTED}{_guard_tail_boundary(scrubbed_remainder)}"
+
+    tail_window: Final = prepared[tail_scan_start:]
+    raw_tail: Final = (
+        _redact_tail_with_pattern(tail_window, tail_start - tail_scan_start, _SECRET_RE)
+        if use_pattern_scan
+        else _safe_tail_slice(_guard_tail_boundary(scrub_fn(tail_window)), _REDACT_BOUNDARY_CHARS)
+    )
+    return _guard_tail_boundary(raw_tail)
+
+
 def _scrub_prepared_text(
     prepared: str,
     scrub_fn: Callable[[str], str],
@@ -252,7 +367,6 @@ def _scrub_prepared_text(
     omitted_chars: Final = tail_start - head_end
     head_window: Final = prepared[: min(len(prepared), head_end + _REDACT_SCAN_MARGIN)]
     tail_scan_start: Final = max(0, tail_start - _REDACT_SCAN_MARGIN)
-    tail_window: Final = prepared[tail_scan_start:]
 
     use_pattern_scan: Final = use_secret_re and hasattr(_SECRET_RE, "finditer")
     raw_head: Final = (
@@ -260,14 +374,11 @@ def _scrub_prepared_text(
         if use_pattern_scan
         else _safe_head_slice(_guard_head_boundary(scrub_fn(head_window)), head_end)
     )
-    raw_tail: Final = (
-        _redact_tail_with_pattern(tail_window, tail_start - tail_scan_start, _SECRET_RE)
-        if use_pattern_scan
-        else _safe_tail_slice(_guard_tail_boundary(scrub_fn(tail_window)), _REDACT_BOUNDARY_CHARS)
-    )
-
     head_out: Final = _guard_head_boundary(raw_head)
-    tail_out: Final = _guard_tail_boundary(raw_tail)
+    head_unclosed_start: Final = _find_head_unclosed_secret_start(head_window)
+    tail_out: Final = _scrub_tail_for_prepared(
+        prepared, tail_start, tail_scan_start, head_unclosed_start, scrub_fn, use_pattern_scan=use_pattern_scan
+    )
     changed: Final = head_out != prepared[:head_end] or tail_out != prepared[tail_start:]
     return f"{head_out}...[truncated {omitted_chars} chars]...{tail_out}", changed
 

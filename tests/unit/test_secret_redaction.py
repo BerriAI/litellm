@@ -1087,3 +1087,31 @@ def test_redact_string_scans_bounded_chars_under_counting_wrapper() -> None:
 
     assert scanned_chars <= 66_000
     assert len(bounded) <= 34_000
+
+
+def test_redact_string_redacts_oversized_single_secrets_spanning_tail_margin() -> None:
+    bearer_payload: Final = f"{'h' * 16_380}Bearer {'A' * 40_000} end_ok"
+    bearer_result: Final = redact_string(bearer_payload)
+    assert "A" * 16 not in bearer_result
+    assert bearer_result.endswith("REDACTED end_ok")
+
+    api_key_payload: Final = f"{'h' * 100}api_key={'S' * 40_000} end_ok"
+    api_key_result: Final = redact_string(api_key_payload)
+    assert "S" * 16 not in api_key_result
+    assert api_key_result.endswith("REDACTED end_ok")
+
+    sa_payload: Final = f'{"h" * 16_300}{{"type": "service_account", "private_key": "' + ("K" * 40_000) + '"} tail_ok'
+    sa_result: Final = redact_string(sa_payload)
+    assert "K" * 16 not in sa_result
+    assert sa_result.endswith("REDACTED tail_ok")
+
+    unclosed_pem: Final = f"-----BEGIN RSA PRIVATE KEY-----\n{'M' * 40_000}"
+    pem_result: Final = redact_string(unclosed_pem)
+    assert "M" * 16 not in pem_result
+    assert pem_result.endswith("REDACTED")
+
+    short_then_benign: Final = f"ok sk-short1234567890 {'z' * 40_000} end_ok"
+    benign_result: Final = redact_string(short_then_benign)
+    assert "sk-short1234567890" not in benign_result
+    assert "z" * 16 in benign_result
+    assert benign_result.endswith(" end_ok")
