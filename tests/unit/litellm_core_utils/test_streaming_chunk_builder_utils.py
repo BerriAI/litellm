@@ -2550,6 +2550,65 @@ def test_stream_chunk_builder_multiple_tool_calls() -> None:
     ]
 
 
+def test_stream_chunk_builder_rebuilds_a_tool_call_whose_upstream_id_is_a_number() -> None:
+    response: Final = stream_chunk_builder(
+        chunks=[
+            {
+                "id": "chatcmpl-numeric-tool-call-id",
+                "created": 1,
+                "model": "openai/gpt-4o",
+                "object": "chat.completion.chunk",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": 12345,
+                                    "index": 0,
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+
+    assert response is not None
+    rebuilt_call: Final = response.choices[0].message.tool_calls[0]
+    assert (rebuilt_call.id, rebuilt_call.function.name) == (12345, "get_weather")
+    assert response.usage.completion_tokens > 0
+
+
+def test_stream_chunk_builder_counts_the_whole_tool_call_when_the_provider_sent_no_usage() -> None:
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="toolu_weather_lookup_for_paris",
+        index=0,
+        type="function",
+        function=Function(name="get_weather", arguments='{"city": "Paris"}'),
+        provider_specific_fields={"caller": {"type": "direct"}},
+    )
+
+    response: Final = stream_chunk_builder(
+        chunks=[_legacy_stream_chunk("openai/gpt-4o", tool_calls=(tool_call,), finish_reason="tool_calls")]
+    )
+
+    assert response is not None
+    rebuilt_call: Final = response.choices[0].message.tool_calls[0]
+    assert (rebuilt_call.id, rebuilt_call.provider_specific_fields) == (
+        "toolu_weather_lookup_for_paris",
+        {"caller": {"type": "direct"}},
+    )
+    assert response.usage.completion_tokens == litellm.token_counter(
+        model="openai/gpt-4o", text=rebuilt_call.model_dump_json(), count_response_tokens=True
+    ), "only a Gemini thought signature is left out of the local estimate, the id and other provider fields are counted"
+
+
 def test_grok_bug() -> None:
     chunks: Final = (
         _legacy_stream_chunk(

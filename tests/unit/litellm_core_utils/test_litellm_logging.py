@@ -10604,6 +10604,35 @@ def test_handle_anthropic_messages_response_logging_passes_model_response_throug
     assert logging_obj._handle_anthropic_messages_response_logging(result=model_response) is model_response
 
 
+def test_handle_anthropic_messages_response_logging_logs_the_response_inside_a_replayed_stream():
+    """A web-search-only Messages stream is served as a replay of a finished response, and success
+    logging is handed that replay, so it must log the response inside it and leave the caller's
+    stream unread."""
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+
+    logging_obj = _anthropic_messages_logging_obj()
+    logging_obj.optional_params = {}
+    stream = FakeAnthropicMessagesStreamIterator(
+        response={
+            "id": "msg_replayed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "fake search result"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 12, "output_tokens": 7},
+        }
+    )
+
+    logged = logging_obj._handle_anthropic_messages_response_logging(result=stream)
+
+    assert logged.id == "msg_replayed"
+    assert logged.choices[0].message.content == "fake search result"
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 7)
+    assert b"fake search result" in b"".join(stream)
+
+
 def test_anthropic_messages_logged_response_tolerates_a_stream_that_assembled_nothing():
     """A /v1/messages stream whose upstream yielded no chunks assembles to None; the spend
     row must still land under the message id the caller was served instead of crashing."""
