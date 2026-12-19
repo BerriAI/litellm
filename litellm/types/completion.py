@@ -233,6 +233,7 @@ class CompletionDispatchContext:
     optional_params_for_model_info: Callable[[Mapping[str, object] | None], dict[str, object]]
     organization: str | None
     provider_config: BaseConfig | None
+    raw_config_defaults: Mapping[str, object]
     request_params: Mapping[str, object]
     shared_session: ClientSession | None
     stream: bool | None
