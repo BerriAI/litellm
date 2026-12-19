@@ -5085,3 +5085,115 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+_STRICT_TOOL_REPLY: Final = {
+    "id": "msg_strict",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5",
+    "content": [{"type": "tool_use", "id": "toolu_save", "name": "save", "input": {"code": "foo"}}],
+    "stop_reason": "tool_use",
+    "usage": {"input_tokens": 5, "output_tokens": 3},
+}
+
+
+def _strict_tool_with_pattern(pattern: str) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "save",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string", "pattern": pattern}},
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _claude_rejecting_strict_tools(
+    rejection: str, strict_flags_sent: list[tuple[object, ...]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        flags: Final = tuple(tool.get("strict") for tool in json.loads(request.content)["tools"])
+        strict_flags_sent.append(flags)
+        if True in flags:
+            return httpx.Response(
+                400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+            )
+        return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+
+    return reply
+
+
+_CLAUDE_STRICT_TOOL_REJECTIONS: Final = (
+    "tools.0.custom: Unsupported regex feature in pattern field: \\b is not supported.",
+    "Schema is too complex.",
+    "Grammar compilation timed out",
+)
+
+
+@pytest.mark.parametrize("rejection", _CLAUDE_STRICT_TOOL_REJECTIONS)
+def test_a_strict_tool_claude_rejects_is_sent_again_without_strict(rejection: str):
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(_claude_rejecting_strict_tools(rejection, strict_flags_sent))
+    )
+
+    response: Final = litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_async_path():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejection_that_is_not_about_strict_tools_is_raised_without_a_second_request():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools("max_tokens: must be greater than 0", strict_flags_sent)
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[_strict_tool_with_pattern("^foo$")],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]

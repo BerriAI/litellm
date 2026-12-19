@@ -81,11 +81,13 @@ from ...base import BaseLLM
 from ..common_utils import (
     AnthropicError,
     is_anthropic_tool_use_id_pattern_error,
+    is_claude_strict_tools_rejection,
     messages_with_renamed_tool_use_ids,
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
     supports_per_turn_effort,
+    tools_without_strict,
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
@@ -102,6 +104,7 @@ if TYPE_CHECKING:
 
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _DECODED_JSON: Final = TypeAdapter(object)
+_CLAUDE_SCHEMA_TOO_COMPLEX: Final = "Schema is too complex"
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -384,16 +387,43 @@ def _request_with_renamed_tool_use_ids(
     return None if renamed is None else {**request, "messages": list(renamed)}
 
 
+def _request_without_rejected_strict_tools(
+    request: Mapping[str, object], error: AnthropicError
+) -> Mapping[str, object] | None:
+    """
+    Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
+    a request it rejects for its strict tools goes out once more without ``strict`` instead of failing.
+    """
+    error_text: Final = str(error)
+    without_strict: Final = (
+        tools_without_strict(request.get("tools"))
+        if is_claude_strict_tools_rejection(error.status_code, error_text)
+        or (error.status_code == 400 and _CLAUDE_SCHEMA_TOO_COMPLEX in error_text)
+        else None
+    )
+    if without_strict is None:
+        return None
+    verbose_logger.warning(
+        "Claude rejected the request's strict tools, so litellm sent it again without `strict` on any tool (%d had "
+        "strict true) and the provider does not enforce their schemas. Claude said: %s",
+        without_strict.dropped_count,
+        error_text,
+    )
+    return {**request, "tools": list(without_strict.tools)}
+
+
 def _send_renaming_rejected_tool_use_ids(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"], request: Mapping[str, object]
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        recovered_request: Final = _request_with_renamed_tool_use_ids(
+            request, error
+        ) or _request_without_rejected_strict_tools(request, error)
+        if recovered_request is None:
             raise
-        return send(renamed_request)
+        return send(recovered_request)
 
 
 async def _asend_renaming_rejected_tool_use_ids(
@@ -403,10 +433,12 @@ async def _asend_renaming_rejected_tool_use_ids(
     try:
         return await send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        recovered_request: Final = _request_with_renamed_tool_use_ids(
+            request, error
+        ) or _request_without_rejected_strict_tools(request, error)
+        if recovered_request is None:
             raise
-        return await send(renamed_request)
+        return await send(recovered_request)
 
 
 class AnthropicChatCompletion(BaseLLM):
