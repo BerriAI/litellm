@@ -23,10 +23,12 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.image_endpoints import endpoints
 from litellm.proxy.proxy_server import PrismaClient, ProxyConfig
 from litellm.proxy.utils import ProxyLogging
@@ -1717,3 +1719,43 @@ def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
     assert response.status_code == 200, response.text
     sent_to_provider: Final = meteorjson.loads(upstream.calls.last.request.content)
     assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider
+
+
+class _TextPartsPromptHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        parts: Final = [{"type": "input_text", "text": "card for "}, {"text": "jane@example.com"}]
+        return {**data, "messages": [{"role": "user", "content": parts}]}
+
+
+def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in meteorjson.loads(request.content)["content"]]
+    outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+    return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+
+def test_image_prompt_a_hook_splits_into_parts_reaches_the_provider_masked_by_a_latest_user_message_guardrail(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    bedrock: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+        default_on=True,
+        event_hook=GuardrailEventHooks.pre_call,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_TextPartsPromptHook(), bedrock])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post("/v1/images/generations", json={"model": "image-model", "prompt": "card"})
+
+    assert response.status_code == 200, response.text
+    assert meteorjson.loads(upstream.calls.last.request.content)["prompt"] == "card for {EMAIL}"
