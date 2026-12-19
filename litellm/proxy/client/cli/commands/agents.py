@@ -1244,6 +1244,9 @@ def _windows_command(path: str, args: Sequence[str]) -> str | tuple[str, ...]:
     return f'cmd.exe /d /e:on /v:off /s /c "{inner}"'
 
 
+windows_command: Final = _windows_command
+
+
 def _spawn_and_wait(command: str | Sequence[str], env: Mapping[str, str]) -> int:
     return subprocess.run(command, env=dict(env), check=False).returncode
 

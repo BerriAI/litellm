@@ -219,7 +219,7 @@ def ensure_local_proxy(
     spawn_env: Final[Mapping[str, str] | None] = (
         {**os.environ, "LITELLM_MASTER_KEY": configured_token} if configured_token is not None else None
     )
-    cmd: Final = [sys.executable, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
+    cmd: Final = [sys.executable, "-I", "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
     with tempfile.TemporaryFile() as stderr_log:
         proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env)
 
@@ -374,12 +374,21 @@ def local_model_launch_overrides(binary: str, model: str) -> tuple[Mapping[str, 
 
 
 def _run_subprocess_exit_code(binary: str, argv: Sequence[str], env: Mapping[str, str]) -> int:
+    command: Final[str | tuple[str, ...]] = _managed_command(binary, argv)
     try:
-        completed: Final = subprocess.run([binary, *argv[1:]], env=dict(env), check=False)
+        completed: Final = subprocess.run(command, env=dict(env), check=False)
     except KeyboardInterrupt:
         return 130
     else:
         return completed.returncode
+
+
+def _managed_command(binary: str, argv: Sequence[str]) -> str | tuple[str, ...]:
+    if sys.platform == "win32":
+        from .agents import windows_command
+
+        return windows_command(binary, argv[1:])
+    return (binary, *argv[1:])
 
 
 def run_managed_subprocess(
