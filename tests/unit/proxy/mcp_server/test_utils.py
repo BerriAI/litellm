@@ -283,3 +283,150 @@ def test_structured_content_redaction_updates_shared_dictionary(field):
     assert set_mcp_tool_result_structured_content(result, {"secret": "[REDACTED]"}) is True
     assert mcp_tool_result_structured_content(logging_reference) == {"secret": "[REDACTED]"}
     assert set(result) == {field, "content"}
+
+
+class TestToolNamingControls:
+    @pytest.mark.parametrize(
+        ("tool_name", "server_prefix", "expected"),
+        [
+            ("statsig_Get_Gate_Details_by_ID", "statsig", "Get_Gate_Details_by_ID"),
+            ("planetscale_list_queries", "planetscale_insights", "list_queries"),
+            ("planetscale_insights_list_queries", "planetscale_insights", "list_queries"),
+            ("Datadog-list_dashboards", "datadog", "list_dashboards"),
+            ("github.create_issue", "github", "create_issue"),
+            ("list_branches", "planetscale_insights", "list_branches"),
+            ("statsig", "statsig", "statsig"),
+        ],
+    )
+    def test_strip_redundant_server_prefix_removes_matching_server_or_product_token(
+        self, tool_name: str, server_prefix: str, expected: str
+    ) -> None:
+        from litellm.proxy.mcp_server.utils import strip_redundant_server_prefix
+
+        assert strip_redundant_server_prefix(tool_name, server_prefix) == expected
+
+    def test_compute_exposed_tool_names_deduplicate_falls_back_on_collision(self) -> None:
+        from litellm.proxy.mcp_server.utils import compute_exposed_tool_names
+
+        server = MCPServer(
+            server_id="ps-1",
+            name="planetscale_insights",
+            alias="planetscale_insights",
+            transport="http",
+            url="https://example.invalid/mcp",
+            mcp_info={"tool_name_prefix_mode": "deduplicate"},
+        )
+        exposed = compute_exposed_tool_names(
+            ["planetscale_list_queries", "list_queries", "planetscale_list_branches"],
+            server,
+        )
+
+        assert dict(exposed) == {
+            "planetscale_list_queries": "planetscale_insights-planetscale_list_queries",
+            "list_queries": "planetscale_insights-list_queries",
+            "planetscale_list_branches": "planetscale_insights-list_branches",
+        }
+
+    def test_compute_exposed_tool_names_respects_none_mode_and_display_name_override(self) -> None:
+        from litellm.proxy.mcp_server.utils import compute_exposed_tool_names
+
+        server = MCPServer(
+            server_id="st-1",
+            name="statsig",
+            alias="statsig",
+            transport="http",
+            url="https://example.invalid/mcp",
+            tool_name_to_display_name={"statsig_Get_Gate_Details_by_ID": "get_gate"},
+            mcp_info={"tool_name_prefix_mode": "none"},
+        )
+        exposed = compute_exposed_tool_names(
+            ["statsig_Get_Gate_Details_by_ID", "list_experiments"],
+            server,
+        )
+
+        assert dict(exposed) == {
+            "statsig_Get_Gate_Details_by_ID": "get_gate",
+            "list_experiments": "list_experiments",
+        }
+
+    def test_compute_exposed_tool_names_uses_env_default_and_allows_per_server_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.mcp_server.utils import compute_exposed_tool_names
+
+        monkeypatch.setenv("LITELLM_MCP_TOOL_NAME_PREFIX_MODE", "deduplicate")
+        inherited = MCPServer(
+            server_id="ps-env",
+            name="planetscale_insights",
+            alias="planetscale_insights",
+            transport="http",
+            url="https://example.invalid/mcp",
+        )
+        pinned = MCPServer(
+            server_id="ps-always",
+            name="planetscale_insights",
+            alias="planetscale_insights",
+            transport="http",
+            url="https://example.invalid/mcp",
+            mcp_info={"tool_name_prefix_mode": "always"},
+        )
+
+        assert dict(compute_exposed_tool_names(["planetscale_list_queries"], inherited)) == {
+            "planetscale_list_queries": "planetscale_insights-list_queries"
+        }
+        assert dict(compute_exposed_tool_names(["planetscale_list_queries"], pinned)) == {
+            "planetscale_list_queries": "planetscale_insights-planetscale_list_queries"
+        }
+
+    def test_validate_tool_display_names_rejects_duplicate_aliases(self) -> None:
+        from fastapi import HTTPException
+
+        from litellm.proxy.mcp_server.utils import validate_tool_display_names
+
+        with pytest.raises(HTTPException) as exc:
+            validate_tool_display_names(
+                {
+                    "planetscale_list_queries": "list_queries",
+                    "planetscale_list_slow_queries": "list_queries",
+                }
+            )
+        assert exc.value.status_code == 400
+        assert "unique" in str(exc.value.detail).lower()
+
+    def test_mcp_server_rejects_invalid_tool_name_prefix_mode(self) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            MCPServer(
+                server_id="bad-mode",
+                name="statsig",
+                transport="http",
+                url="https://example.invalid/mcp",
+                mcp_info={"tool_name_prefix_mode": "invalid_mode"},  # type: ignore[typeddict-item]
+            )
+
+    @pytest.mark.asyncio
+    async def test_load_servers_from_config_reads_prefix_mode_and_drops_duplicate_display_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+        manager = MCPServerManager()
+        monkeypatch.setattr(manager, "initialize_tool_name_to_mcp_server_name_mapping", lambda: None)
+        await manager.load_servers_from_config(
+            {
+                "planetscale_insights": {
+                    "url": "http://127.0.0.1:1/mcp",
+                    "transport": "http",
+                    "auth_type": "none",
+                    "tool_name_prefix_mode": "deduplicate",
+                    "tool_name_to_display_name": {
+                        "planetscale_list_queries": "list_queries",
+                        "planetscale_list_slow_queries": "list_queries",
+                    },
+                }
+            }
+        )
+        server = next(iter(manager.config_mcp_servers.values()))
+        assert server.tool_name_prefix_mode == "deduplicate"
+        assert server.tool_name_to_display_name == {"planetscale_list_queries": "list_queries"}

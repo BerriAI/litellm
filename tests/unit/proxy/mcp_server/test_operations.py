@@ -2739,6 +2739,7 @@ async def test_tool_continuation_failure_requires_a_fresh_listing(monkeypatch: p
 @pytest.mark.asyncio
 async def test_disabled_artifacts_preserve_the_schema_of_an_upstream_tool_with_the_same_name(monkeypatch):
     from mcp.types import ListToolsRequest, Tool
+
     from litellm.proxy import proxy_server
 
     upstream = Tool(
@@ -3615,3 +3616,165 @@ async def test_a_rate_limited_tool_listing_does_not_mint_an_oauth_profile_token(
 
     assert token_requests == []
     assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_deduplicate_prefix_mode_lists_deduped_names_and_routes_calls_to_upstream_bare_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, TextContent
+    from mcp.types import Tool as MCPTool
+
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    manager: Final = MCPServerManager()
+    server: Final = MCPServer(
+        server_id="ps-dedup",
+        name="planetscale_insights",
+        server_name="planetscale_insights",
+        alias="planetscale_insights",
+        transport=MCPTransport.http,
+        url="https://planetscale.example.invalid/mcp",
+        auth_type=MCPAuth.none,
+        mcp_info={"tool_name_prefix_mode": "deduplicate"},
+    )
+    manager.config_mcp_servers = {server.server_id: server}
+    upstream_tools: Final = [
+        MCPTool(name="planetscale_list_queries", inputSchema={"type": "object"}),
+        MCPTool(name="planetscale_get_branch", inputSchema={"type": "object"}),
+    ]
+    called_upstream_names: Final[list[str]] = []
+
+    class _FakeMCPClient:
+        server_instructions: str | None = None
+
+        async def __aenter__(self) -> "_FakeMCPClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def connect(self) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+        async def list_tools(self, params: object = None) -> list[MCPTool]:
+            return upstream_tools
+
+        async def list_tools_result(self, *, raise_on_error: bool = False) -> ListToolsResult:
+            return ListToolsResult(tools=upstream_tools)
+
+        async def call_tool(self, call_tool_request_params: CallToolRequestParams, **kwargs: object) -> CallToolResult:
+            called_upstream_names.append(call_tool_request_params.name)
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"ran:{call_tool_request_params.name}")],
+                isError=False,
+            )
+
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeMCPClient()))
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[server.server_id]))
+    caller: Final = UserAPIKeyAuth(user_id="naming-dedup")
+
+    listing: Final = await operations._get_tools_from_mcp_servers(caller, None, None)
+    assert [tool.name for tool in listing.tools] == [
+        "planetscale_insights-list_queries",
+        "planetscale_insights-get_branch",
+    ]
+
+    result: Final = await operations.call_mcp_tool(
+        name="planetscale_insights-list_queries",
+        arguments={},
+        user_api_key_auth=caller,
+    )
+    assert called_upstream_names == ["planetscale_list_queries"]
+    assert result.is_error is False
+    assert result.content == [TextContent(type="text", text="ran:planetscale_list_queries")]
+
+
+@pytest.mark.asyncio
+async def test_none_prefix_mode_lists_bare_names_and_routes_cold_start_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, TextContent
+    from mcp.types import Tool as MCPTool
+
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    manager: Final = MCPServerManager()
+    server: Final = MCPServer(
+        server_id="statsig-none",
+        name="statsig",
+        server_name="statsig",
+        alias="statsig",
+        transport=MCPTransport.http,
+        url="https://statsig.example.invalid/mcp",
+        auth_type=MCPAuth.none,
+        tool_name_to_display_name={"statsig_Get_Gate_Details_by_ID": "get_gate"},
+        mcp_info={"tool_name_prefix_mode": "none"},
+    )
+    manager.config_mcp_servers = {server.server_id: server}
+    upstream_tools: Final = [
+        MCPTool(name="statsig_Get_Gate_Details_by_ID", inputSchema={"type": "object"}),
+        MCPTool(name="list_experiments", inputSchema={"type": "object"}),
+    ]
+    called_upstream_names: Final[list[str]] = []
+
+    class _FakeMCPClient:
+        server_instructions: str | None = None
+
+        async def __aenter__(self) -> "_FakeMCPClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def connect(self) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+        async def list_tools(self, params: object = None) -> list[MCPTool]:
+            return upstream_tools
+
+        async def list_tools_result(self, *, raise_on_error: bool = False) -> ListToolsResult:
+            return ListToolsResult(tools=upstream_tools)
+
+        async def call_tool(self, call_tool_request_params: CallToolRequestParams, **kwargs: object) -> CallToolResult:
+            called_upstream_names.append(call_tool_request_params.name)
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"ran:{call_tool_request_params.name}")],
+                isError=False,
+            )
+
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeMCPClient()))
+    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[server.server_id]))
+    caller: Final = UserAPIKeyAuth(user_id="naming-none")
+
+    cold_result: Final = await operations.call_mcp_tool(
+        name="list_experiments",
+        arguments={},
+        user_api_key_auth=caller,
+    )
+    assert called_upstream_names == ["list_experiments"]
+    assert cold_result.is_error is False
+    assert cold_result.content == [TextContent(type="text", text="ran:list_experiments")]
+
+    listing: Final = await operations._get_tools_from_mcp_servers(caller, None, None)
+    assert [tool.name for tool in listing.tools] == ["get_gate", "list_experiments"]
+
+    alias_result: Final = await operations.call_mcp_tool(
+        name="get_gate",
+        arguments={},
+        user_api_key_auth=caller,
+    )
+    assert called_upstream_names == [
+        "list_experiments",
+        "statsig_Get_Gate_Details_by_ID",
+    ]
+    assert alias_result.is_error is False
+    assert alias_result.content == [TextContent(type="text", text="ran:statsig_Get_Gate_Details_by_ID")]
