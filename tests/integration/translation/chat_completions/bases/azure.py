@@ -1259,3 +1259,151 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "tool_usage": AZURE_RESPONSES_RESPONSE["tool_usage"],
     },
 )
+
+GPT_6_2_SOL_CONTENT_FILTERS: Final = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "jailbreak": {"detected": False, "filtered": False},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 575, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_code": {"detected": False, "filtered": False},
+            "protected_material_text": {"detected": False, "filtered": False},
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 160, "check_offset": 0},
+    },
+]
+
+GPT_6_2_SOL_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure/gpt-6.2-sol"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={**AZURE_RESPONSES_BRIDGE_REQUEST, "model": "gpt-6.2-sol", "stream": False},
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_0f6a9c446ff1e352006b1d618ff1b08193acb38c0628dda79b",
+        "created_at": 1797087631,
+        "access_programs": None,
+        "completed_at": 1797087634,
+        "content_filters": GPT_6_2_SOL_CONTENT_FILTERS,
+        "input_transformations": [],
+        "instructions": None,
+        "model": "gpt-6.2-sol",
+        "output": [
+            {
+                "id": "msg_0f6a9c446ff1e352006b1d61914b888193881ad850c09600c8",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative, "
+                        "and non-integer quantities.",
+                    }
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_0f6a9c446ff1e352006b1d61916c3881938fa4cf4016e5ac1c",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":50}',
+                "call_id": "call_n8xbmDrOFPvm4fzO0pb2xCRD",
+                "name": "read_file",
+            },
+        ],
+        "usage": {
+            "input_tokens": 312,
+            "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
+            "output_tokens": 63,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 375,
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        "model": "azure/gpt-6.2-sol",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "content": "I’ll read `shop/validation.py` first to see how it handles zero, "
+                    "negative, and non-integer quantities.",
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {
+                                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":50}',
+                                "name": "read_file",
+                            },
+                            "id": "call_n8xbmDrOFPvm4fzO0pb2xCRD",
+                            "type": "function",
+                        }
+                    ],
+                    "provider_specific_fields": {"phase": "commentary", "openai_responses_replay": ANY},
+                },
+            }
+        ],
+        "usage": {
+            "completion_tokens": 63,
+            "prompt_tokens": 312,
+            "total_tokens": 375,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0, "cache_creation_tokens": 0},
+        },
+        "content_filters": GPT_6_2_SOL_CONTENT_FILTERS,
+        "frequency_penalty": 0.0,
+        "input_transformations": [],
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "total_tokens": 0,
+            },
+            "web_search": {"num_requests": 0},
+        },
+    },
+)
