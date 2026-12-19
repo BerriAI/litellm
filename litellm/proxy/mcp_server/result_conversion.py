@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Awaitable, Sequence
-from typing import Final, Protocol, TypeAlias, TypeVar
+from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from mcp import MCPError
 from mcp.types import (
@@ -44,6 +44,7 @@ __all__ = (
     "WireCompat",
     "complete_call_tool_result",
     "error_text_result",
+    "extract_mcp_error",
     "handler_outcome",
     "is_url_elicitation_required",
     "parse_http_body",
@@ -69,9 +70,39 @@ INPUT_REQUIRED_UNSUPPORTED_MESSAGE: Final = (
 )
 
 
+@runtime_checkable
+class _ExceptionGroupLike(Protocol):
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]: ...
+
+
+def extract_mcp_error(exc: BaseException) -> MCPError | None:
+    current: BaseException = exc  # rebind-ok: iterative unwrap of single-child exception groups
+    while True:
+        if isinstance(current, MCPError):
+            return current
+        if not isinstance(current, _ExceptionGroupLike):
+            return None
+        children = current.exceptions
+        if len(children) != 1:
+            return None
+        current = children[0]
+
+
+def _format_mcp_error(exc: MCPError) -> str:
+    base: Final = f"MCPError (code {exc.error.code}): {exc.error.message}"
+    data: Final[object] = exc.error.data
+    if data is None:
+        return base
+    rendered: Final = data if isinstance(data, str) else json.dumps(data, default=str)
+    return f"{base} | data: {rendered}"
+
+
 def error_text_result(exc: Exception) -> CallToolResult:
+    mcp_error: Final = extract_mcp_error(exc)
+    text: Final = _format_mcp_error(mcp_error) if mcp_error is not None else f"{type(exc).__name__}: {exc}"
     return CallToolResult(
-        content=[TextContent(type="text", text=f"{type(exc).__name__}: {exc}")],
+        content=[TextContent(type="text", text=text)],
         is_error=True,
     )
 

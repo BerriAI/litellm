@@ -1785,7 +1785,7 @@ async def test_tool_operation_keeps_other_upstream_error_codes_as_error_results(
             CallToolRequest(params=CallToolRequestParams(name="catalog-tool", arguments={})), prepare_context()
         )
     assert result.is_error is True
-    assert result.content[0].text == "Error: bad arguments"
+    assert result.content[0].text == f"MCPError (code {INVALID_PARAMS}): bad arguments"
 
 
 @pytest.mark.asyncio
