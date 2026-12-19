@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import AwareDatetime, Field, StrictInt, StrictStr, TypeAdapter, ValidationError
@@ -43,6 +44,14 @@ class Revision(AgentChangeSummary):
     team_created_at: AwareDatetime | None
     note: StrictStr | None = field(repr=False)
     config: StrictStr | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class TeamIdentity:
+    """A team's ID can be reused after a deletion. Its creation time tells the two teams apart."""
+
+    team_id: str
+    created_at: datetime
 
 
 _REVISION: Final = TypeAdapter(Revision)
