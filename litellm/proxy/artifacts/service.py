@@ -1177,16 +1177,26 @@ async def list_visible(
         return refreshed
 
 
-async def _visible_page(
+async def visible_artifact(
     prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, gateway: Sharing
 ) -> "tuple[prisma_models.LiteLLM_ArtifactTable, Sharing] | None":
-    """The artifact with its page and what may be shared for it, when the viewer may open it."""
+    """Check the current audience without fetching the document or its stored files."""
     row: Final = await _found(prisma_client, artifact_id)
     if row is None:
         return None
     (sharing,) = await _within_limits(prisma_client, gateway, ((row.artifact_id, row.user_id, row.team_id),))
     if not can_view(row, viewer, sharing):
         return None
+    return row, sharing
+
+
+async def _visible_page(
+    prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, gateway: Sharing
+) -> "tuple[prisma_models.LiteLLM_ArtifactTable, Sharing] | None":
+    visible: Final = await visible_artifact(prisma_client, artifact_id, viewer, gateway)
+    if visible is None:
+        return None
+    _, sharing = visible
     current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 

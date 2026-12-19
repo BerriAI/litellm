@@ -332,6 +332,44 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1"]);
   });
 
+  it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: { ...ARTIFACT, source: { format: "markdown", content: "Check the sample size." } },
+    };
+    const path = "/artifact/art-1/comments";
+    const root = {
+      comment_id: "first",
+      parent_id: null,
+      body: "How many?",
+      author: "Sam",
+      passage: `#passage-${ARTIFACT.content_hash}-10-21`,
+      created_at: ARTIFACT.updated_at,
+      can_resolve: true,
+      resolved: false,
+    };
+    const reply = {
+      ...root,
+      comment_id: "second",
+      parent_id: "first",
+      body: "One hundred.",
+      author: "Maya",
+      passage: null,
+    };
+    answers[path] = { status: 200, body: [root, reply] };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Comments" }));
+    expect(await screen.findByRole("button", { name: "sample size" })).toBeVisible();
+    expect(screen.getByText("One hundred.")).toBeVisible();
+    answers[path + "/first"] = { status: 200, body: { resolved: true } };
+    answers[path] = { status: 200, body: [{ ...root, resolved: true }, reply] };
+    await user.click(screen.getByRole("button", { name: "Resolve" }));
+    expect(await screen.findByRole("button", { name: "Reopen" })).toBeVisible();
+    expect(patched).toEqual([{ path: path + "/first", body: { resolved: true } }]);
+    expect(screen.getByRole("button", { name: "Resolved 1" })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("opens a public artifact for a visitor who is not signed in, through the public route", async () => {
     session.signedIn = false;
     answers["/public/artifact"] = { status: 200, body: { ...ARTIFACT, visibility: "public" } };
@@ -339,6 +377,7 @@ describe("Artifact viewer page", () => {
     renderWithProviders(<ArtifactPage />);
 
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Comments" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/public/artifact?artifact_id=art-1"]);
     expect(redirectToLoginMock).not.toHaveBeenCalled();
   });

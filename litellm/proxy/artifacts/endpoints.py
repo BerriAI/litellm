@@ -2,7 +2,9 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +30,7 @@ from litellm.proxy.artifacts.service import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories.table_repositories import ArtifactCommentRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -286,6 +289,132 @@ _Caller: TypeAlias = Annotated[
     UserAPIKeyAuth,
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
+
+
+class ArtifactCommentInput(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
+    parent_id: UUID | None = None
+    passage: str | None = Field(default=None, pattern=r"^#passage-[a-f0-9]{64}-[0-9]{1,9}-[0-9]{1,9}$")
+
+
+class ArtifactComment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    comment_id: str
+    parent_id: str | None
+    author: str | None
+    body: str
+    created_at: datetime
+    passage: str | None
+    resolved: bool
+    can_resolve: bool
+
+
+class ArtifactResolution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    resolved: bool
+
+
+async def _discussion(
+    artifact_id: str, key: UserAPIKeyAuth, passage: str | None = None
+) -> tuple[ArtifactCommentRepository, Viewer, bool]:
+    client, settings = await _enabled()
+    viewer: Final = await _viewer(client, key)
+    if not viewer.has_user_row:
+        _raise_public(service.NOT_FOUND)
+    comments: Final = ArtifactCommentRepository(client, use_writer=True)
+    if passage:
+        page: Final = await _opened(client, settings, viewer, artifact_id)
+        _, fingerprint, start, end = passage.split("-")
+        if page.source.format != "markdown" or page.content_hash != fingerprint or int(start) >= int(end):
+            raise HTTPException(409, "Select a passage in the current document")
+        return comments, viewer, page.can_edit
+    artifact: Final = await service.visible_artifact(
+        client, artifact_id, viewer, await service.sharing_for(client, settings)
+    )
+    if artifact is None:
+        _raise_public(service.NOT_FOUND)
+    return comments, viewer, service.can_edit(artifact[0], viewer)
+
+
+@router.get("/artifact/{artifact_id}/comments", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_artifact_comments(
+    artifact_id: str, user_api_key_dict: _Caller, offset: Annotated[int, Query(ge=0)] = 0
+) -> tuple[ArtifactComment, ...]:
+    """Return up to 100 comments in posting order for a signed-in reader."""
+    comments, viewer, editor = await _discussion(artifact_id, user_api_key_dict)
+    rows: Final = await comments.table.find_many(
+        where={"artifact_id": artifact_id},
+        include={"author": True},
+        order=({"created_at": "asc"}, {"comment_id": "asc"}),
+        skip=offset,
+        take=100,
+    )
+    return tuple(
+        ArtifactComment(
+            comment_id=row.comment_id,
+            parent_id=row.parent_id,
+            author=(row.author.user_alias or row.user_id) if row.author else None,
+            body=row.body,
+            created_at=row.created_at,
+            passage=row.passage,
+            resolved=row.resolved,
+            can_resolve=row.parent_id is None and (editor or row.user_id == viewer.user_id),
+        )
+        for row in rows
+    )
+
+
+@router.post("/artifact/{artifact_id}/comments", tags=["artifacts"], status_code=201)
+async def add_artifact_comment(
+    artifact_id: str, data: ArtifactCommentInput, user_api_key_dict: _Caller
+) -> Mapping[str, str]:
+    """Comment on the document, a Markdown passage, or an open thread."""
+    comments, viewer, _ = await _discussion(artifact_id, user_api_key_dict, data.passage)
+    parent_id: Final = str(data.parent_id) if data.parent_id else None
+    if parent_id:
+        if data.passage:
+            raise HTTPException(400, "A reply inherits its thread's passage")
+        parent: Final = await comments.table.find_first(
+            where={"artifact_id": artifact_id, "comment_id": parent_id, "parent_id": None}
+        )
+        if parent is None:
+            raise HTTPException(404, "Thread not found")
+        if parent.resolved:
+            raise HTTPException(409, "Reopen the thread before replying")
+    row: Final = await comments.table.create(
+        data={
+            "artifact_id": artifact_id,
+            "user_id": viewer.user_id,
+            "parent_id": parent_id,
+            "body": data.body,
+            "passage": data.passage,
+        }
+    )
+    return {"comment_id": row.comment_id}
+
+
+@router.patch("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def resolve_artifact_comment(
+    artifact_id: str, comment_id: UUID, data: ArtifactResolution, user_api_key_dict: _Caller
+) -> Mapping[str, bool]:
+    """Allow the thread starter, artifact owner, or administrator to resolve or reopen a discussion."""
+    comments, viewer, editor = await _discussion(artifact_id, user_api_key_dict)
+    changed: Final = await comments.table.update_many(
+        where={
+            "artifact_id": artifact_id,
+            "comment_id": str(comment_id),
+            "parent_id": None,
+            **({} if editor else {"user_id": viewer.user_id}),
+        },
+        data={"resolved": data.resolved},
+    )
+    if not changed:
+        raise HTTPException(404, "Thread not found")
+    return {"resolved": data.resolved}
 
 
 async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":

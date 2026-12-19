@@ -2296,6 +2296,25 @@
         "actions": "Actions"
       }
     },
+    "comments": {
+      "title": "Comments",
+      "comment": "Comment",
+      "reply": "Reply",
+      "resolve": "Resolve",
+      "reopen": "Reopen",
+      "open": "Open",
+      "resolved": "Resolved",
+      "write": "Add a comment…",
+      "writeReply": "Write a reply…",
+      "close": "Close comments",
+      "deleted": "Deleted user",
+      "stale": "Passage from an earlier version",
+      "loading": "Loading comments…",
+      "error": "Couldn’t load comments. Try again.",
+      "empty": "No open comments",
+      "unavailable": "This thread is closed. Copy your reply or cancel.",
+      "noResolved": "No resolved comments"
+    },
     "reader": {
       "outline": "Outline",
       "linkSelection": "Link to selection",

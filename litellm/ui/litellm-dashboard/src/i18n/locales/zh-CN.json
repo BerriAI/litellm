@@ -2045,6 +2045,25 @@
         "actions": "操作"
       }
     },
+    "comments": {
+      "title": "评论",
+      "comment": "评论",
+      "reply": "回复",
+      "resolve": "解决",
+      "reopen": "重新打开",
+      "open": "未解决",
+      "resolved": "已解决",
+      "write": "添加评论…",
+      "writeReply": "撰写回复…",
+      "close": "关闭评论",
+      "deleted": "已删除的用户",
+      "stale": "旧版本中的段落",
+      "loading": "正在加载评论…",
+      "error": "无法加载评论。请重试。",
+      "empty": "没有未解决的评论",
+      "unavailable": "此讨论已关闭。请复制回复或取消。",
+      "noResolved": "没有已解决的评论"
+    },
     "reader": {
       "outline": "大纲",
       "linkSelection": "链接到所选文本",

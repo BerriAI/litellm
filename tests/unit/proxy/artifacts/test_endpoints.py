@@ -572,3 +572,58 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
         "allowed_image_domains": [],
         "allowed_data_origins": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_artifact_discussion_follows_access_and_only_thread_authors_or_editors_can_resolve(gateway):
+    from uuid import uuid4
+
+    from tests.unit.proxy.artifacts.fakes import UPDATED_AT, matches
+
+    class Comments:
+        def __init__(self):
+            self.rows = []
+
+        async def create(self, data):
+            row = SimpleNamespace(**data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None)
+            self.rows.append(row)
+            return row
+
+        async def find_many(self, where, **kwargs):
+            return [row for row in self.rows if matches(row, where)]
+
+        async def find_first(self, where):
+            return next(iter(await self.find_many(where)), None)
+
+        async def update_many(self, where, data):
+            found = await self.find_many(where)
+            for row in found:
+                row.resolved = data["resolved"]
+            return len(found)
+
+    gateway.prisma.db.litellm_artifactcommenttable = Comments()
+    artifact: Final = await _publish(gateway.prisma, visibility="team", format="markdown", content="Review")
+    path: Final = f"/artifact/{artifact.artifact_id}"
+    comments: Final = f"{path}/comments"
+    passage: Final = f"#passage-{gateway.get(path).json()['content_hash']}-0-6"
+    assert gateway.post(comments, json={"body": "  "}).status_code == 422
+    assert gateway.post(comments, json={"body": "Check", "passage": passage[:-3] + "6-0"}).status_code == 409
+    stale: Final = f"#passage-{'0' * 64}-0-6"
+    assert gateway.post(comments, json={"body": "Stale", "passage": stale}).status_code == 409
+    thread: Final = gateway.post(comments, json={"body": "Check", "passage": passage}).json()["comment_id"]
+    gateway.sign_in("mate")
+    listed: Final = gateway.get(comments)
+    assert listed.headers["cache-control"] == "private, no-store"
+    assert [(row["passage"], row["can_resolve"]) for row in listed.json()] == [(passage, False)]
+    resolve: Final = f"{comments}/{thread}"
+    assert gateway.patch(resolve, json={"resolved": True}).status_code == 404
+    reply: Final = gateway.post(comments, json={"body": "Done", "parent_id": thread}).json()["comment_id"]
+    assert gateway.post(comments, json={"body": "Nested", "parent_id": reply}).status_code == 404
+    gateway.sign_in("owner")
+    assert gateway.patch(resolve, json={"resolved": True}).status_code == 200
+    assert gateway.post(comments, json={"body": "Late", "parent_id": thread}).status_code == 409
+    assert gateway.patch(resolve, json={"resolved": False}).status_code == 200
+    assert gateway.patch(path, json={"visibility": "private"}).status_code == 200
+    gateway.sign_in("mate")
+    assert gateway.get(comments).status_code == 404
+    assert gateway.post(comments, json={"body": "Denied"}).status_code == 404

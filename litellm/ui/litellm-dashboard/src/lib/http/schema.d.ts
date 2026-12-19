@@ -1403,6 +1403,50 @@ export interface paths {
         patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
     };
+    "/artifact/{artifact_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifact Comments
+         * @description Return up to 100 comments in posting order for a signed-in reader.
+         */
+        get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
+        put?: never;
+        /**
+         * Add Artifact Comment
+         * @description Comment on the document, a Markdown passage, or an open thread.
+         */
+        post: operations["add_artifact_comment_artifact__artifact_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}/comments/{comment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Resolve Artifact Comment
+         * @description Allow the thread starter, artifact owner, or administrator to resolve or reopen a discussion.
+         */
+        patch: operations["resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch"];
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -29850,6 +29894,37 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactComment */
+        ArtifactComment: {
+            /** Author */
+            author: string | null;
+            /** Body */
+            body: string;
+            /** Can Resolve */
+            can_resolve: boolean;
+            /** Comment Id */
+            comment_id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Parent Id */
+            parent_id: string | null;
+            /** Passage */
+            passage: string | null;
+            /** Resolved */
+            resolved: boolean;
+        };
+        /** ArtifactCommentInput */
+        ArtifactCommentInput: {
+            /** Body */
+            body: string;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Passage */
+            passage?: string | null;
+        };
         /** ArtifactDomains */
         ArtifactDomains: {
             /**
@@ -29898,6 +29973,11 @@ export interface components {
             user_email: string | null;
             /** User Id */
             user_id: string;
+        };
+        /** ArtifactResolution */
+        ArtifactResolution: {
+            /** Resolved */
+            resolved: boolean;
         };
         /** ArtifactSharingUpdate */
         ArtifactSharingUpdate: {
@@ -61041,6 +61121,114 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Artifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifact_comments_artifact__artifact_id__comments_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactComment"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_artifact_comment_artifact__artifact_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactCommentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
                 };
             };
             /** @description Validation Error */

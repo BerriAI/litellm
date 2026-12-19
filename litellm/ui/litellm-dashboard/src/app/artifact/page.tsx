@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Share2 } from "lucide-react";
+import { MessageSquare, Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -32,6 +32,7 @@ import { getRequestBaseUrl } from "@/lib/http/runtime";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
+import { Comments } from "./Comments";
 import { MarkdownReader } from "./MarkdownReader";
 
 function Message({ title, body }: { title: string; body?: string }) {
@@ -110,11 +111,31 @@ function ArtifactFrameView({
     return () => window.removeEventListener("message", receive);
   }, [artifact.source.format, policy, requestLink]);
 
-  const share = artifact.can_edit && (
-    <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
-      <Share2 />
-      {t("artifacts.table.actions.share")}
-    </Button>
+  const article = useRef<HTMLElement>(null);
+  const [discussion, setDiscussion] = useState<{ selection: string; article: HTMLElement | null }>();
+  const openDiscussion = useCallback((selection: string) => setDiscussion({ selection, article: article.current }), []);
+  const showComments = signedIn && discussion !== undefined;
+  const share = (
+    <>
+      {signedIn && (
+        <Button
+          variant="outline"
+          size="xs"
+          aria-expanded={showComments}
+          aria-label={t("artifacts.comments.title")}
+          onClick={() => (showComments ? setDiscussion(undefined) : openDiscussion(""))}
+        >
+          <MessageSquare />
+          <span className="hidden sm:inline">{t("artifacts.comments.title")}</span>
+        </Button>
+      )}
+      {artifact.can_edit && (
+        <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
+          <Share2 />
+          {t("artifacts.table.actions.share")}
+        </Button>
+      )}
+    </>
   );
   const owner = artifact.owner_user_email || artifact.owner_user_id;
   const viewers: Record<OpenedArtifact["source"]["format"], (content: string) => ReactNode> = {
@@ -125,6 +146,8 @@ function ArtifactFrameView({
         fingerprint={artifact.content_hash}
         title={artifact.title}
         notice={t("artifacts.reader.author", { owner })}
+        article={article}
+        onComment={signedIn ? openDiscussion : undefined}
         share={share}
         policy={policy}
         requestLink={requestLink}
@@ -136,7 +159,7 @@ function ArtifactFrameView({
           role="note"
           className="flex flex-none items-center justify-between gap-3 border-b bg-muted px-3 py-1.5 text-xs text-foreground"
         >
-          <span>{t("artifacts.viewer.notice", { owner })}</span>
+          <span className="me-auto">{t("artifacts.viewer.notice", { owner })}</span>
           {share}
         </div>
         <iframe
@@ -152,7 +175,18 @@ function ArtifactFrameView({
   };
   return (
     <>
-      {viewers[artifact.source.format](artifact.source.content)}
+      <div className={showComments ? "md:me-96" : undefined}>
+        {viewers[artifact.source.format](artifact.source.content)}
+      </div>
+      {showComments && (
+        <Comments
+          id={artifact.artifact_id}
+          fingerprint={artifact.content_hash}
+          scope={scope}
+          discussion={discussion}
+          close={() => setDiscussion(undefined)}
+        />
+      )}
       {destination && (
         <Dialog
           open
