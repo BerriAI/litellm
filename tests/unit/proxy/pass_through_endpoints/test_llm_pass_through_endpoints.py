@@ -3005,75 +3005,89 @@ class TestVLLMProxyRoute:
         assert result == "factory_success"
         mock_factory_route.assert_awaited_once()
 
-    @staticmethod
-    async def _call_router_model_that_raises(error: httpx.HTTPStatusError, stream: bool) -> Response:
-        body: Final = {"model": "router-model", "messages": [{"role": "user", "content": "Hi"}], "stream": stream}
-        mock_request: Final = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.query_params = {}
-        mock_llm_router: Final = MagicMock()
-        mock_llm_router.resolved_litellm_models = MagicMock(return_value=("hosted_vllm/Qwen/Qwen2.5-0.5B-Instruct",))
-        mock_llm_router.allm_passthrough_route = AsyncMock(side_effect=error)
-        with (
-            patch(  # test-quality-ok: patching litellm internal for unit test isolation
-                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_passthrough_request_using_router_model",
-                return_value=True,
-            ),
-            patch(  # test-quality-ok: the proxy config surface for always_include_stream_usage
-                "litellm.proxy.proxy_server.general_settings", {}
-            ),
-            patch(  # test-quality-ok: patching litellm internal for unit test isolation
-                "litellm.proxy.proxy_server.llm_router", mock_llm_router
-            ),
-            patch(  # test-quality-ok: patching litellm internal for unit test isolation
-                "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.get_request_body",
-                return_value=body,
-            ),
-        ):
-            return await vllm_proxy_route(
-                endpoint="/chat/completions",
-                request=mock_request,
-                fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+
+def _serve_proxy_with_a_vllm_router_model(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "router-model",
+                    "litellm_params": {
+                        "model": "hosted_vllm/Qwen/Qwen3-0.6B",
+                        "api_base": "http://vllm-upstream.test:8090/v1",
+                        "api_key": "synthetic",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    )
+    return TestClient(proxy_server.app)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_vllm_router_model_route_relays_the_error_status_the_deployment_answered_with(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, stream: bool
+) -> None:
+    upstream_body: Final = b'{"error":{"message":"unavailable","type":"service_unavailable"}}'
+    client: Final = _serve_proxy_with_a_vllm_router_model(monkeypatch)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post("http://vllm-upstream.test:8090/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                status_code, content=upstream_body, headers={"content-type": "application/json", "retry-after": "7"}
             )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("status_code", [429, 503])
-    async def test_vllm_proxy_route_relays_the_error_status_the_deployment_answered_with(
-        self, status_code: int, stream: bool
-    ) -> None:
-        upstream_body: Final = b'{"error":{"message":"unavailable","type":"service_unavailable"}}'
-        error: Final = _status_error(
-            status_code,
-            upstream_body,
-            {"content-type": "application/json", "retry-after": "7"},
-            "http://vllm-upstream.test:8090/v1/chat/completions",
-            raise_for_provider_status,
+        )
+        response: Final = client.post(
+            "/vllm/chat/completions",
+            json={"model": "router-model", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
         )
 
-        result: Final = await self._call_router_model_that_raises(error, stream)
+    assert (response.status_code, response.content) == (status_code, upstream_body)
+    assert response.headers["retry-after"] == "7"
+    assert response.headers["content-type"] == "application/json"
 
-        assert result.status_code == status_code
-        assert result.body == upstream_body
-        assert result.headers["retry-after"] == "7"
-        assert result.headers["content-type"] == "application/json"
 
-    @pytest.mark.asyncio
-    async def test_vllm_proxy_route_does_not_relay_an_error_status_the_deployment_did_not_answer_with(self) -> None:
-        error: Final = _status_error(
-            401,
-            b'{"detail":"guardrail service rejected its own credential"}',
-            {"content-type": "application/json"},
-            "https://guardrail-service.test/v1/scan",
-            httpx.Response.raise_for_status,
+class _DeploymentHookThatRaises(CustomLogger):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error: Final = error
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        raise self.error
+
+
+def test_vllm_router_model_route_does_not_relay_an_error_status_the_deployment_did_not_answer_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error: Final = _status_error(
+        401,
+        b'{"detail":"guardrail service rejected its own credential"}',
+        {"content-type": "application/json"},
+        "https://guardrail-service.test/v1/scan",
+        httpx.Response.raise_for_status,
+    )
+    client: Final = _serve_proxy_with_a_vllm_router_model(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_DeploymentHookThatRaises(error)])
+
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        client.post(
+            "/vllm/chat/completions", json={"model": "router-model", "messages": [{"role": "user", "content": "hi"}]}
         )
 
-        with pytest.raises(httpx.HTTPStatusError) as raised:
-            await self._call_router_model_that_raises(error, stream=False)
-
-        assert raised.value is error
+    assert raised.value is error
 
 
 @pytest.mark.parametrize(
@@ -13614,3 +13628,4 @@ class TestOpenSearchProxyRoute:
         policy: Final = json.loads(sts.assume_role_with_web_identity.call_args.kwargs["Policy"])
         granted: Final = frozenset(action for statement in policy["Statement"] for action in statement["Action"])
         assert (response.status_code, action in granted) == (200, True)
+
