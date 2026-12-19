@@ -13,6 +13,9 @@ pub enum Error {
     /// A transaction did not commit within the deadline its caller gave it, so it was rolled back.
     #[error("transaction timed out")]
     TransactionTimedOut,
+    /// No backend came back twice, so nothing shows whether the pooler keeps session settings. Nothing is cached.
+    #[error("could not tell whether the pooler keeps session settings")]
+    SessionProbeInconclusive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
@@ -71,7 +74,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::SessionProbeInconclusive => false,
         }
     }
 
@@ -81,7 +85,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::SessionProbeInconclusive => false,
         }
     }
 
@@ -89,7 +94,8 @@ impl Error {
         match self {
             Self::ConnectProbe(_)
             | Self::Query(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed)
-            | Self::TransactionTimedOut => true,
+            | Self::TransactionTimedOut
+            | Self::SessionProbeInconclusive => true,
             Self::Query(sqlx::Error::Database(_)) => self.kind() != ErrorKind::DataRejected,
             _ => false,
         }

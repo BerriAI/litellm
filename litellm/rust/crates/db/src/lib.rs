@@ -9,7 +9,7 @@ mod statements;
 #[cfg(test)]
 mod test_support;
 
-pub use connect_options::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+pub use connect_options::{ClientIdentity, ConnectOptions, PoolLimits, Schema, SslMode};
 pub use deadline::within;
 pub use error::{Error, ErrorKind};
 pub use failure::DbFailure;
