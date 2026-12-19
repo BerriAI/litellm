@@ -55,6 +55,18 @@ func dataSourceLiteLLMBudget() *schema.Resource {
 				Computed:    true,
 				Description: "JSON string of per-model budget config",
 			},
+			"model_tpm_limit": {
+				Type:        schema.TypeMap,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeInt},
+				Description: "Maximum tokens per minute per model for this budget",
+			},
+			"model_rpm_limit": {
+				Type:        schema.TypeMap,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeInt},
+				Description: "Maximum requests per minute per model for this budget",
+			},
 			"budget_reset_at": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -117,6 +129,8 @@ func dataSourceLiteLLMBudgets() *schema.Resource {
 						"rpm_limit":             {Type: schema.TypeInt, Computed: true},
 						"budget_duration":       {Type: schema.TypeString, Computed: true},
 						"model_max_budget":      {Type: schema.TypeString, Computed: true},
+						"model_tpm_limit":       {Type: schema.TypeMap, Computed: true, Elem: &schema.Schema{Type: schema.TypeInt}},
+						"model_rpm_limit":       {Type: schema.TypeMap, Computed: true, Elem: &schema.Schema{Type: schema.TypeInt}},
 						"budget_reset_at":       {Type: schema.TypeString, Computed: true},
 					},
 				},
@@ -155,6 +169,12 @@ func budgetListEntry(budgetResp budgetResponse) map[string]interface{} {
 	}
 	if encoded, ok := budgetModelMaxBudgetString(budgetResp.ModelMaxBudget); ok {
 		entry["model_max_budget"] = encoded
+	}
+	if len(budgetResp.ModelTPMLimit) > 0 {
+		entry["model_tpm_limit"] = budgetResp.ModelTPMLimit
+	}
+	if len(budgetResp.ModelRPMLimit) > 0 {
+		entry["model_rpm_limit"] = budgetResp.ModelRPMLimit
 	}
 	if budgetResp.BudgetResetAt != nil {
 		entry["budget_reset_at"] = *budgetResp.BudgetResetAt

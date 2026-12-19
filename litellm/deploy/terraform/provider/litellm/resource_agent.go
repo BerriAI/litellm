@@ -20,6 +20,7 @@ type agentAPIResponse struct {
 	AgentName        string                 `json:"agent_name"`
 	AgentCardParams  map[string]interface{} `json:"agent_card_params"`
 	ObjectPermission map[string]interface{} `json:"object_permission"`
+	Identity         map[string]interface{} `json:"identity"`
 	ExtraHeaders     []string               `json:"extra_headers"`
 	TPMLimit         *int                   `json:"tpm_limit"`
 	RPMLimit         *int                   `json:"rpm_limit"`
@@ -88,6 +89,13 @@ func resourceLiteLLMAgent() *schema.Resource {
 				DiffSuppressFunc: agentSuppressEquivalentJSON,
 				Description: "Access control permissions as a JSON object string " +
 					"(mcp_servers, mcp_access_groups, mcp_tool_permissions, models, agents).",
+			},
+			"identity": {
+				Type:             schema.TypeString,
+				Optional:         true,
+				Computed:         true,
+				DiffSuppressFunc: agentIdentityEquivalent,
+				Description:      "Managed Okta or Microsoft Entra identity as a JSON object. Use jsonencode(null) to unbind.",
 			},
 			"static_headers": {
 				Type:        schema.TypeMap,
@@ -159,6 +167,14 @@ func buildAgentData(d *schema.ResourceData) (map[string]interface{}, error) {
 			return nil, err
 		}
 		agentData[key] = obj
+	}
+
+	if raw, ok := d.GetOk("identity"); ok && (d.Id() == "" || d.HasChange("identity")) {
+		binding, err := agentParseJSONObject(raw.(string), "identity")
+		if err != nil {
+			return nil, err
+		}
+		agentData["identity"] = binding
 	}
 
 	for _, key := range []string{"static_headers", "extra_headers", "tpm_limit", "rpm_limit", "session_tpm_limit", "session_rpm_limit"} {
@@ -249,6 +265,19 @@ func resourceLiteLLMAgentRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("object_permission", string(permJSON))
 	}
 
+	identity, err := agentIdentityJSON(agentResp.Identity)
+	if err != nil {
+		return err
+	}
+	if identity != "" || d.Get("identity").(string) != "" {
+		if identity == "" {
+			identity = "null"
+		}
+		if err := d.Set("identity", identity); err != nil {
+			return err
+		}
+	}
+
 	if agentResp.ExtraHeaders != nil {
 		d.Set("extra_headers", agentResp.ExtraHeaders)
 	}
@@ -271,6 +300,54 @@ func resourceLiteLLMAgentRead(d *schema.ResourceData, m interface{}) error {
 
 	log.Printf("[INFO] Successfully read agent with ID: %s", d.Id())
 	return nil
+}
+
+func agentIdentityJSON(identity map[string]interface{}) (string, error) {
+	if identity == nil || identity["active"] == false {
+		return "", nil
+	}
+	fields := []string{"provider", "client_id", "required_scopes"}
+	if identity["provider"] == "okta" {
+		fields = append(fields, "issuer", "workload_principal_id")
+	} else {
+		fields = append(fields, "tenant_id", "service_principal_id", "required_roles")
+	}
+	config := make(map[string]interface{}, len(fields))
+	for _, field := range fields {
+		if v := identity[field]; v != nil {
+			config[field] = v
+		}
+	}
+	encoded, err := json.Marshal(config)
+	return string(encoded), err
+}
+
+func agentIdentityEquivalent(_ string, oldValue, newValue string, _ *schema.ResourceData) bool {
+	normalize := func(raw string) (map[string]interface{}, error) {
+		config, err := agentParseJSONObject(raw, "identity")
+		if err != nil || config == nil {
+			return config, err
+		}
+		if config["provider"] == "microsoft_entra" {
+			if _, ok := config["required_scopes"]; !ok {
+				config["required_scopes"] = []interface{}{"user_impersonation"}
+			}
+			if _, ok := config["required_roles"]; !ok {
+				config["required_roles"] = []interface{}{}
+			}
+		} else if _, ok := config["required_scopes"]; !ok {
+			config["required_scopes"] = []interface{}{}
+		}
+		for _, field := range []string{"workload_principal_id", "service_principal_id"} {
+			if config[field] == nil {
+				delete(config, field)
+			}
+		}
+		return config, nil
+	}
+	oldConfig, oldErr := normalize(oldValue)
+	newConfig, newErr := normalize(newValue)
+	return oldErr == nil && newErr == nil && reflect.DeepEqual(oldConfig, newConfig)
 }
 
 func resourceLiteLLMAgentUpdate(d *schema.ResourceData, m interface{}) error {

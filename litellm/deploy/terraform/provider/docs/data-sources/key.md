@@ -36,6 +36,7 @@ In addition to all arguments above, the following attributes are exported:
 * `key_name` - Redacted display name of the key.
 * `key_alias` - User-friendly alias for the key.
 * `models` - List of models this key can access.
+* `allowed_ips` - List of client IP addresses and CIDR ranges allowed to use this key.
 * `spend` - Amount spent by this key.
 * `max_budget` - Maximum budget for this key.
 * `user_id` - User ID associated with this key.
