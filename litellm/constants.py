@@ -1236,6 +1236,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.moonshot.ai/v1",
     "https://api.publicai.co/v1",
     "https://api.aiand.com/v1",
+    "https://api.koicompute.co/v1",
     "https://api.synthetic.new/openai/v1",
     "https://serverless.tensormesh.ai/v1",
     "https://api.stima.tech/v1",
@@ -1311,6 +1312,7 @@ openai_compatible_providers: Final[list[str]] = [
     "meta_llama",
     "publicai",  # PublicAI - JSON-configured provider
     "aiand",  # ai& - JSON-configured provider
+    "koi",  # Koi - JSON-configured provider
     "synthetic",  # Synthetic - JSON-configured provider
     "tensormesh",  # Tensormesh - JSON-configured provider
     "apertis",  # Apertis - JSON-configured provider

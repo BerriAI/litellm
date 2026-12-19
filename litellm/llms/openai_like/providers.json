@@ -128,6 +128,12 @@
     "api_base_env": "AIAND_API_BASE",
     "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
   },
+  "koi": {
+    "base_url": "https://api.koicompute.co/v1",
+    "api_key_env": "KOI_API_KEY",
+    "api_base_env": "KOI_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+  },
   "crusoe": {
     "base_url": "https://api.inference.crusoecloud.com/v1",
     "api_key_env": "CRUSOE_API_KEY",
