@@ -10,13 +10,21 @@ from typing import Final
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, gateway_from_environment, object_value, string_value
+from integration._support.client import (
+    Gateway,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    object_value,
+    string_value,
+)
 from integration._support.database import scratch_database, write_rows
 from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
 from integration._support.mcp_grants import create_toolset
-from integration._support.process import owned_proxy_process
+from integration._support.process import graceful_stop_seconds, owned_proxy_process
 from integration._support.redis_process import owned_redis
 from integration._support.wire import wire_server
+from integration.database.test_migration_entrypoint import deploy_pending_migrations
 from integration.mcp.test_mcp_llm_endpoints import AUTO, _fixed_turn, _model_double, _tool_names
 
 CONFIG_A: Final = "cfgts_a"
@@ -369,6 +377,73 @@ def test_a_database_fault_denies_a_team_mixing_config_and_database_toolsets_unti
         assert recovered == (200, (f"{CONFIG_A}-add", f"{CONFIG_B}-multiply", f"{DB_SERVER_ALIAS}-add")), recovered
         assert served.ok and served.text == "9", served.raw
         assert len(tool_calls(rig.database_peer.drain())) == 1
+
+
+def _boot_fault_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
+    caller: Final = McpCaller(gateway, key, "mcp")
+    initialized: Final = caller.initialize()
+    if not initialized.ok:
+        return initialized
+    return caller.list_tools() if name is None else caller.call(name, ADD)
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the_database_recovers(
+    tmp_path: Path,
+) -> None:
+    base: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+    toolset_id: Final = str(uuid.uuid4())
+    with ExitStack() as stack:
+        first: Final = stack.enter_context(mcp_peer())
+        second: Final = stack.enter_context(mcp_peer())
+        cache: Final = stack.enter_context(owned_redis(tmp_path / "redis"))
+        database: Final = stack.enter_context(scratch_database("config_toolsets_boot_fault"))
+        shared: Final = stack.enter_context(gateway_from_environment())
+        deploy_pending_migrations(database)
+        write_rows(
+            'INSERT INTO "LiteLLM_MCPToolsetTable" (toolset_id, toolset_name, tools) VALUES (%s, %s, %s::jsonb)',
+            (toolset_id, "cfgts_pinned_db", json.dumps([{"server_id": CONFIG_B_ID, "tool_name": "multiply"}])),
+            database_url=database,
+        )
+        general_settings: Final = object_value(object_value(yaml.safe_load(base.read_text()))["general_settings"])
+        config: Final = tmp_path / "boot_fault.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    **_config(base, first, second, toolset_id),
+                    "general_settings": {**general_settings, "proxy_config_reload_interval_seconds": 3},
+                },
+                sort_keys=False,
+            )
+        )
+        overrides: Final = {
+            "DATABASE_URL": database,
+            "REDIS_HOST": cache.host,
+            "REDIS_PORT": str(cache.port),
+            "DISABLE_SCHEMA_UPDATE": "true",
+        }
+        with _toolset_table_offline(database):
+            owned: Final = stack.enter_context(
+                owned_proxy_process(shared, tmp_path / "proxy", overrides, config=config, database_setup=())
+            )
+        with owned.gateway.scenario() as scenario:
+            key: Final = scenario.key(object_permission={"mcp_toolsets": [toolset_id]})
+            first.drain()
+            second.drain()
+
+            eventually(
+                lambda: _seen(_boot_fault_call(owned.gateway, key, None)),
+                lambda seen: seen == (200, (f"{CONFIG_B}-multiply",)),
+                seconds=60,
+            )
+            served: Final = _boot_fault_call(owned.gateway, key, f"{CONFIG_B}-multiply")
+            refused: Final = _boot_fault_call(owned.gateway, key, f"{CONFIG_A}-add")
+
+        assert served.ok and served.text == "20", served.raw
+        assert not refused.ok, refused.raw
+        assert len(tool_calls(second.drain())) == 1
+        assert tool_calls(first.drain()) == ()
+        assert "Could not check the config.yaml MCP toolset_id(s)" in owned.log.read_text()
 
 
 def test_the_llm_gateway_offers_a_config_toolset_by_name_and_never_runs_a_tool_outside_it(rig: Rig) -> None:
