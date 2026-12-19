@@ -2313,6 +2313,31 @@ async def test_an_upserted_team_that_cannot_be_created_and_is_not_on_the_writer_
     ] == ["WARNING"]
 
 
+@pytest.mark.asyncio
+async def test_an_upserted_team_that_cannot_be_created_keeps_its_create_error_while_the_writer_is_down(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    writer_down: Final = native_database_failure("unreachable")
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(side_effect=writer_down))
+    refused: Final = _create_refused("Team max_budget exceeds the organization's max_budget")
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=refused)):
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(type(refused)) as raised:
+            await _get_team_db_check(
+                team_id="team-refused-while-the-writer-is-down", prisma_client=MagicMock(), team_id_upsert=True
+            )
+
+    assert raised.value is refused
+    assert [
+        record.levelname
+        for record in caplog.records
+        if all(
+            part in record.getMessage()
+            for part in ("team-refused-while-the-writer-is-down", "exceeds the organization", str(writer_down))
+        )
+    ] == ["WARNING"]
+
+
 def _prisma_client_with_a_read_replica() -> MagicMock:
     return MagicMock(db=RoutingPrismaWrapper(writer=MagicMock(), reader=MagicMock()))
 

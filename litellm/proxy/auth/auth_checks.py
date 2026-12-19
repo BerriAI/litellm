@@ -3853,13 +3853,30 @@ async def _create_team_or_read_it_from_the_writer(
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
     except Exception as error:
-        on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
+        on_writer: Final = await _find_team_on_the_writer_after_a_failed_create(team_id, prisma_client, error)
         if on_writer is None:
-            verbose_proxy_logger.warning("Could not create claimed team %s: %s", team_id, error)
             raise
         return on_writer
     _remember_whether_the_writer_has_team(team_id, True)
     return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+
+
+async def _find_team_on_the_writer_after_a_failed_create(
+    team_id: str, prisma_client: PrismaClient, create_error: Exception
+) -> LiteLLM_TeamTableCachedObj | None:
+    try:
+        on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
+    except Exception as read_error:  # noqa: BLE001  # best-effort read: its failure must not hide the create error
+        verbose_proxy_logger.warning(
+            "Could not create claimed team %s: %s, and could not read it on the writer: %s",
+            team_id,
+            create_error,
+            read_error,
+        )
+        return None
+    if on_writer is None:
+        verbose_proxy_logger.warning("Could not create claimed team %s: %s", team_id, create_error)
+    return on_writer
 
 
 async def _get_team_object_from_user_api_key_cache(
