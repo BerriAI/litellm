@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import Final
 
+from fastapi import HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.routing import BaseRoute, Match
 from starlette.types import Scope
+
+from litellm.proxy._types import ProxyException
+from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 
 _FLAG: Final = TypeAdapter(bool)
 
@@ -26,6 +30,10 @@ def _general_settings() -> Mapping[str, object]:
     return general_settings_view()
 
 
+def generic_not_found_exception() -> HTTPException:
+    return HTTPException(status_code=404, detail="Not Found")
+
+
 class ChangeRequestGatedRoute(APIRoute):
     """A route that does not exist while change requests are off."""
 
@@ -34,6 +42,24 @@ class ChangeRequestGatedRoute(APIRoute):
         if match is not Match.NONE and not change_requests_enabled():
             return Match.NONE, {}
         return match, child
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[object, object, Response]]:
+        handler: Final = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            # Auth parses a form straight from the stream, and the handler still needs the bytes that were sent.
+            if request.method == "POST" and is_form_content_type(request.headers.get("content-type", "")):
+                await request.body()
+            try:
+                return await handler(request)
+            except ProxyException as exc:
+                if exc.code != "400" or exc.param != "request_body" or exc.type != "invalid_request_error":
+                    raise
+                raise HTTPException(
+                    400, detail={"code": "invalid_body", "message": "Send a JSON object.", "field": "body"}
+                ) from exc
+
+        return handle
 
 
 def documented_routes(routes: Iterable[BaseRoute]) -> tuple[BaseRoute, ...]:

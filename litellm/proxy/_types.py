@@ -573,6 +573,8 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
         "/v1/agents/identity/providers/okta",
+        "/v1/change_requests",
+        "/v1/change_requests/{id}",
     )
 
     # Backwards-compat union — virtual keys may be configured with

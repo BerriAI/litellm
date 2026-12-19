@@ -21,6 +21,7 @@ from tests.integration._support.database import write_rows
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+_ROOT: Final = "/v1/change_requests"
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +51,25 @@ class Review:
     peer: str = field(repr=False)
     admin: str = field(repr=False)
     marker: str = field(repr=False)
+
+    def propose(self, author: str, description: str, version: int = 3) -> str:
+        response = self.proxy.request(
+            "POST",
+            _ROOT,
+            {
+                "team_id": self.team,
+                "resource_type": "agent",
+                "resource_id": self.agent,
+                "made_from": version,
+                "change": {"agent_card_params": {"description": description}},
+            },
+            key=author,
+        )
+        assert response.status_code == 201, response.status_code
+        assert self.marker not in response.text
+        body = JSON_OBJECT.validate_json(response.content)
+        assert body["actions"] == ["withdraw"]
+        return f"{_ROOT}/{string_value(body['id'])}"
 
     def live(self) -> list[dict[str, JsonValue]]:
         return self.proxy.rows(
@@ -107,6 +127,30 @@ def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
 def review(proxy: Gateway) -> Iterator[Review]:
     with _reviewed_agent(proxy) as case:
         yield case
+
+
+def test_delegated_proposals_require_membership_in_the_selected_team(proxy: Gateway) -> None:
+    with proxy.scenario() as scenario:
+        team = scenario.team()
+        member = scenario.member(team)
+        outsider = scenario.user(user_role="internal_user")
+        change: Final[dict[str, JsonValue]] = {
+            "resource_type": "agent",
+            "team_id": team,
+            "change": {"agent_name": f"delegated-{uuid4()}"},
+        }
+        unbound = proxy.request("POST", _ROOT, change, key=scenario.key(user_id=member))
+        assert unbound.status_code == 403
+        denied = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": outsider})
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["code"] == "membership_required"
+
+        response = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": member})
+        assert response.status_code == 201, response.status_code
+        proposal = JSON_OBJECT.validate_json(response.content)
+        assert (proposal["created_by"], proposal["team_id"], proposal["status"]) == (member, team, "proposed")
+        agent = string_value(proposal["resource_id"])
+        assert proxy.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (agent,)) == []
 
 
 def test_management_reads_return_the_config_and_version_together(review: Review) -> None:
