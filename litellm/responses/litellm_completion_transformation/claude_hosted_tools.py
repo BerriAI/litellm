@@ -182,14 +182,25 @@ def requests_openai_computer_use(tools: object) -> bool:
 def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -> frozenset[ClaudeHostedToolCall]:
     if not builds_anthropic_request:
         return frozenset()
-    if not _declares_claude_computer_tool(tools):
-        return frozenset({"code_interpreter_call"})
-    return frozenset({"computer_call", "code_interpreter_call"})
+    replayed_computer_calls: Final[frozenset[ClaudeHostedToolCall]] = (
+        frozenset({"computer_call"}) if _declares_claude_computer_tool(tools) else frozenset()
+    )
+    replayed_code_calls: Final[frozenset[ClaudeHostedToolCall]] = (
+        frozenset({"code_interpreter_call"}) if _declares_claude_code_execution(tools) else frozenset()
+    )
+    return replayed_computer_calls | replayed_code_calls
 
 
 def _declares_claude_computer_tool(tools: object) -> bool:
     return any(
         message_field(tool, "type") == CLAUDE_COMPUTER_TOOLSET_TYPE or _is_native_computer_tool(tool)
+        for tool in parts_of(tools)
+    )
+
+
+def _declares_claude_code_execution(tools: object) -> bool:
+    return any(
+        isinstance(tool_type := message_field(tool, "type"), str) and tool_type.startswith("code_execution_")
         for tool in parts_of(tools)
     )
 
@@ -222,16 +233,18 @@ def openai_computer_call_for(
     )
 
 
-def stored_claude_reply_for_other_models(message: Message, computer_use_requested: bool) -> Message | None:
+def stored_claude_reply_to_replay(
+    message: Message, computer_use_requested: bool, replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall]
+) -> Message | None:
     tool_calls: Final = message.tool_calls or []
-    if not tool_calls:
+    if "computer_call" in replayed_claude_tool_calls or not tool_calls:
         return message
     kept: Final = [
         kept_call
         for tool_call in tool_calls
         if (kept_call := _tool_call_for_other_models(tool_call, computer_use_requested)) is not None
     ]
-    if not kept and not message.content:
+    if not kept and not message.content and "code_interpreter_call" not in replayed_claude_tool_calls:
         return None
     return message.model_copy(update={"tool_calls": kept or None})
 

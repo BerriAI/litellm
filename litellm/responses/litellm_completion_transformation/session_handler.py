@@ -39,7 +39,7 @@ from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     ClaudeHostedToolCall,
     requests_openai_computer_use,
-    stored_claude_reply_for_other_models,
+    stored_claude_reply_to_replay,
 )
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -1044,12 +1044,11 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        if "computer_call" in replayed_claude_tool_calls:
-            return chat_completion_messages
         return tuple(
             kept
             for message in chat_completion_messages
-            if (kept := stored_claude_reply_for_other_models(message, computer_use_requested)) is not None
+            if (kept := stored_claude_reply_to_replay(message, computer_use_requested, replayed_claude_tool_calls))
+            is not None
         )
 
     @staticmethod

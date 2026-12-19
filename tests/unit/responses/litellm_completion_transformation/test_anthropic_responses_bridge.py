@@ -43,7 +43,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamEvents
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import Message, ModelResponse
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 from tests.unit.proxy.conftest import httpx_transport
@@ -1730,19 +1730,38 @@ _REPLAYED_HOSTED_TOOL_STEPS: Final = (
     },
 )
 _HOSTED_TOOL_ROUTES: Final = pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "computer_use", "replays_click", "replays_code"),
+    ("model", "custom_llm_provider", "computer_use", "code_interpreter", "replays_click", "replays_code"),
     [
-        ("gemini-3.8-flash", "gemini", False, False, False),
-        ("mistral/mistral-large-latest", "mistral", False, False, False),
-        (_MODEL, "anthropic", False, False, True),
-        (_MODEL, "anthropic", True, True, True),
+        ("gemini-3.8-flash", "gemini", False, False, False, False),
+        ("mistral/mistral-large-latest", "mistral", False, False, False, False),
+        (_MODEL, "anthropic", False, False, False, False),
+        (_MODEL, "anthropic", False, True, False, True),
+        (_MODEL, "anthropic", True, False, True, False),
+        (_MODEL, "anthropic", True, True, True, True),
     ],
-    ids=["gemini", "mistral", "claude_without_computer_use", "claude_with_computer_use"],
+    ids=[
+        "gemini",
+        "mistral",
+        "claude_without_hosted_tools",
+        "claude_with_code_interpreter",
+        "claude_with_computer_use",
+        "claude_with_both",
+    ],
 )
 
 
-def _claude_computer_tools(computer_use: bool) -> tuple[Mapping[str, object], ...]:
-    return ({"type": CLAUDE_COMPUTER_TOOLSET_TYPE},) if computer_use else ()
+def _claude_hosted_tools(computer_use: bool, code_interpreter: bool) -> tuple[Mapping[str, object], ...]:
+    return (
+        *(({"type": CLAUDE_COMPUTER_TOOLSET_TYPE},) if computer_use else ()),
+        *((_CLAUDE_CODE_EXECUTION_TOOL,) if code_interpreter else ()),
+    )
+
+
+def _openai_hosted_tools(computer_use: bool, code_interpreter: bool) -> list[Mapping[str, object]]:
+    return [
+        *([_COMPUTER_USE_PREVIEW] if computer_use else []),
+        *([_CODE_INTERPRETER] if code_interpreter else []),
+    ]
 
 
 def _claude_answers_a_computer_call(respx_mock: respx.MockRouter) -> None:
@@ -1767,6 +1786,7 @@ def test_replayed_computer_and_code_interpreter_steps_reach_only_claude(
     model: str,
     custom_llm_provider: str,
     computer_use: bool,
+    code_interpreter: bool,
     replays_click: bool,
     replays_code: bool,
 ) -> None:
@@ -1774,7 +1794,7 @@ def test_replayed_computer_and_code_interpreter_steps_reach_only_claude(
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model=model,
         input=[*_REPLAYED_HOSTED_TOOL_STEPS, {"role": "user", "content": "What did you find?"}],
-        responses_api_request={"tools": [_COMPUTER_USE_PREVIEW]} if computer_use else {},
+        responses_api_request={"tools": _openai_hosted_tools(computer_use, code_interpreter)},
         custom_llm_provider=custom_llm_provider,
     )
 
@@ -1788,6 +1808,7 @@ async def test_previous_response_id_replays_computer_and_code_interpreter_steps_
     model: str,
     custom_llm_provider: str,
     computer_use: bool,
+    code_interpreter: bool,
     replays_click: bool,
     replays_code: bool,
 ) -> None:
@@ -1798,7 +1819,7 @@ async def test_previous_response_id_replays_computer_and_code_interpreter_steps_
     }
 
     messages: Final = await _follow_up_messages_after(
-        hosted_tool_turn, model, custom_llm_provider, tools=_claude_computer_tools(computer_use)
+        hosted_tool_turn, model, custom_llm_provider, tools=_claude_hosted_tools(computer_use, code_interpreter)
     )
 
     _assert_replays_hosted_tool_steps(messages, replays_click, replays_code)
@@ -2131,6 +2152,7 @@ async def test_previous_response_id_sends_claude_computer_calls_only_to_claude_w
     model: str,
     custom_llm_provider: str,
     computer_use: bool,
+    code_interpreter: bool,
     replays_click: bool,
     replays_code: bool,
 ) -> None:
@@ -2140,7 +2162,7 @@ async def test_previous_response_id_sends_claude_computer_calls_only_to_claude_w
         claude_turn,
         model,
         custom_llm_provider,
-        tools=_claude_computer_tools(computer_use),
+        tools=_claude_hosted_tools(computer_use, code_interpreter),
         messages=_ANSWERS_AFTER_CLAUDE_TURN,
     )
 
@@ -2206,6 +2228,36 @@ async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_conta
     )
 
     assert request.get("container") == container
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_back_to_claude_keeps_a_reply_that_only_ran_code_and_a_computer_action(
+    respx_mock: respx.MockRouter,
+) -> None:
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER],
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CTRL_CLICK_MEMBER_CALL),
+    )
+    request: Final = await _follow_up_request_after(
+        claude_turn, _MODEL, "anthropic", tools=(_CLAUDE_CODE_EXECUTION_TOOL,), messages=_ANSWERS_AFTER_CLAUDE_TURN[1:]
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(False, _LOOKUP_USE))
+
+    litellm.completion(
+        model=_MODEL,
+        messages=cast(list[AllMessageValues], request["messages"]),
+        tools=[_CLAUDE_CODE_EXECUTION_TOOL],
+        container=request["container"],
+        api_key="mock_api_key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["container"] == _CODE_EXECUTION_CONTAINER["id"]
+    assert [block["type"] for block in sent["messages"][1]["content"]] == [
+        "server_tool_use",
+        "bash_code_execution_tool_result",
+    ]
 
 
 _OPENAI_SDK_BASE_URL: Final = "http://openai-sdk.test/v1"

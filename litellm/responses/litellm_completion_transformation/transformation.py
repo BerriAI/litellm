@@ -2175,9 +2175,10 @@ class LiteLLMCompletionResponsesConfig:
         else drops both items.
 
         ``replayed_claude_tool_calls`` belongs to the same callers and names the
-        hosted tool items Claude gets back: a ``computer_call`` as Claude's
-        computer tool call, only when the request declares that tool, and a
-        ``code_interpreter_call`` as text Claude reads. Other such items are dropped.
+        hosted tool items Claude gets back, each only when the request declares
+        the matching Claude tool: a ``computer_call`` as Claude's computer tool
+        call, and a ``code_interpreter_call`` as text Claude reads. Other such
+        items are dropped.
         """
         messages: list[
             AllMessageValues
