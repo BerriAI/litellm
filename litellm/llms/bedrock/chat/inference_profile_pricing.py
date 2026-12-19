@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextvars
 import math
 import re
 import threading
@@ -123,6 +124,10 @@ def _model_id_of(lookup: ProfileLookup) -> str | None:
             return None
 
 
+def _spawn_daemon(run: Callable[[], None]) -> None:
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+
+
 class InferenceProfileModels:
     def __init__(
         self,
@@ -131,7 +136,9 @@ class InferenceProfileModels:
         pending_seconds: float,
         wait_seconds: float,
         clock: Callable[[], float],
+        spawn: Callable[[Callable[[], None]], None] = _spawn_daemon,
     ) -> None:
+        self._spawn: Final = spawn
         self._retry_seconds: Final = retry_seconds
         self._pending_seconds: Final = pending_seconds
         self._wait_seconds: Final = wait_seconds
@@ -185,8 +192,12 @@ class InferenceProfileModels:
 
     def _start(self, arn: str, lookup: Callable[[], ProfileLookup]) -> concurrent.futures.Future[ProfileLookup]:
         pending, owner = self._claim(arn)
-        if owner:
-            threading.Thread(target=self._run, args=(arn, pending, lookup), daemon=True).start()
+        if not owner:
+            return pending
+        try:
+            self._spawn(partial(self._run, arn, pending, lookup))
+        except RuntimeError as error:
+            self._settle(arn, pending, ProfileLookupFailure(repr(error)))
         return pending
 
     def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:

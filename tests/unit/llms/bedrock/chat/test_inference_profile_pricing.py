@@ -1,7 +1,8 @@
 import asyncio
+import contextvars
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Final
 
 import pytest
@@ -17,6 +18,7 @@ from litellm.llms.bedrock.chat.inference_profile_pricing import (
 _ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
 _MODEL: Final = "anthropic.claude-sonnet-5-5"
 _RETRY_SECONDS: Final = 600.0
+_TRACE: Final = contextvars.ContextVar[str]("trace")
 
 
 class _Clock:
@@ -72,6 +74,32 @@ async def test_concurrent_calls_for_one_profile_share_one_lookup() -> None:
     assert await waiting == [_MODEL, _MODEL, _MODEL]
     assert calls == [_ARN]
 
+
+
+def _refuse_to_start(_run: Callable[[], None]) -> None:
+    raise RuntimeError("can't start new thread")
+
+
+def test_a_lookup_that_cannot_start_its_thread_leaves_the_call_unpriced_instead_of_failing_it() -> None:
+    lookup: Final = _ScriptedLookup(iter(()))
+    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 1.0, time.monotonic, _refuse_to_start)
+
+    assert models.model_id(_ARN, lookup) is None
+    assert asyncio.run(models.amodel_id(_ARN, lookup)) is None
+    assert lookup.calls == 0
+
+
+def test_the_lookup_runs_in_the_context_of_the_call_that_started_it() -> None:
+    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 10.0, time.monotonic)
+
+    def priced_by_trace() -> ProfileLookup:
+        return PricedModel(_TRACE.get("no trace"))
+
+    def call() -> str | None:
+        _TRACE.set("trace of the call")
+        return models.model_id(_ARN, priced_by_trace)
+
+    assert contextvars.copy_context().run(call) == "trace of the call"
 
 @pytest.mark.parametrize(
     ("model", "provider", "priced"),
