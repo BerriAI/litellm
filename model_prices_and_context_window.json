@@ -148619,7 +148619,6 @@
         "cache_creation_input_token_cost": 1.8684625e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148635,7 +148634,6 @@
         "cache_creation_input_token_cost": 7.47385e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148651,7 +148649,6 @@
         "cache_creation_input_token_cost": 1.8684625e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148667,7 +148664,6 @@
         "cache_creation_input_token_cost": 9.3423125e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148683,7 +148679,6 @@
         "cache_creation_input_token_cost": 9e-08,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148699,7 +148694,6 @@
         "cache_creation_input_token_cost": 4.6711625e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148715,7 +148709,6 @@
         "cache_creation_input_token_cost": 1.8684625e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148731,7 +148724,6 @@
         "cache_creation_input_token_cost": 1.793722e-06,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148747,7 +148739,6 @@
         "cache_creation_input_token_cost": 2.2421525e-06,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148763,7 +148754,6 @@
         "cache_creation_input_token_cost": 8.9686125e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148779,7 +148769,6 @@
         "cache_creation_input_token_cost": 4.48430625e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148795,7 +148784,6 @@
         "cache_creation_input_token_cost": 2.2421875e-08,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148811,7 +148799,6 @@
         "cache_creation_input_token_cost": 1.12107625e-06,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148827,7 +148814,6 @@
         "cache_creation_input_token_cost": 4.48430625e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148842,7 +148828,6 @@
         "cache_read_input_token_cost": 2.5e-08,
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "max_tokens": 65536,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148857,7 +148842,6 @@
         "cache_read_input_token_cost": 2.5e-08,
         "max_input_tokens": 1048575,
         "max_output_tokens": 65536,
-        "max_tokens": 65536,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148872,7 +148856,6 @@
         "cache_read_input_token_cost": 3.75e-08,
         "max_input_tokens": 1048575,
         "max_output_tokens": 65536,
-        "max_tokens": 65536,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148887,7 +148870,6 @@
         "cache_read_input_token_cost": 1.875e-08,
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "max_tokens": 65536,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148941,7 +148923,6 @@
         "cache_read_input_token_cost": 1.6e-09,
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
-        "max_tokens": 384000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/deepseek-v4-pro-uncensored": {
@@ -148968,7 +148949,6 @@
         "cache_creation_input_token_cost": 4e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -148983,7 +148963,6 @@
         "cache_read_input_token_cost": 2.6906e-09,
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
-        "max_tokens": 384000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149039,7 +149018,6 @@
         "cache_creation_input_token_cost": 3e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149055,7 +149033,6 @@
         "cache_creation_input_token_cost": 3e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149070,7 +149047,6 @@
         "cache_read_input_token_cost": 5.57142857143e-08,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/glm-5.4-uncensored": {
@@ -149085,7 +149061,6 @@
         "cache_creation_input_token_cost": 4e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/glm-5.3": {
@@ -149099,7 +149074,6 @@
         "cache_read_input_token_cost": 1.16591985714e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/glm-5.3-uncensored": {
@@ -149125,7 +149099,6 @@
         "cache_read_input_token_cost": 1.6e-07,
         "max_input_tokens": 917504,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149140,7 +149113,6 @@
         "cache_read_input_token_cost": 1.3453e-08,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149180,7 +149152,6 @@
         "cache_read_input_token_cost": 1.2e-07,
         "max_input_tokens": 917504,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149196,7 +149167,6 @@
         "cache_creation_input_token_cost": 5e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149212,7 +149182,6 @@
         "cache_creation_input_token_cost": 3.75e-07,
         "max_input_tokens": 983000,
         "max_output_tokens": 131000,
-        "max_tokens": 131000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149228,7 +149197,6 @@
         "cache_creation_input_token_cost": 5e-07,
         "max_input_tokens": 983000,
         "max_output_tokens": 131000,
-        "max_tokens": 131000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149243,7 +149211,6 @@
         "cache_read_input_token_cost": 4e-08,
         "max_input_tokens": 1048575,
         "max_output_tokens": 1048576,
-        "max_tokens": 1048576,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149281,7 +149248,6 @@
         "cache_creation_input_token_cost": 9e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149297,7 +149263,6 @@
         "cache_creation_input_token_cost": 2.7e-06,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/gemma-4-31b": {
@@ -149311,7 +149276,6 @@
         "cache_read_input_token_cost": 6e-08,
         "max_input_tokens": 256000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149326,7 +149290,6 @@
         "cache_read_input_token_cost": 5e-08,
         "max_input_tokens": 262144,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149341,7 +149304,6 @@
         "cache_read_input_token_cost": 1.9e-07,
         "max_input_tokens": 262144,
         "max_output_tokens": 65536,
-        "max_tokens": 65536,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/mimo-v2.6-pro": {
@@ -149403,7 +149365,6 @@
         "cache_read_input_token_cost": 2.5e-08,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/muse-spark-1.3": {
@@ -149418,7 +149379,6 @@
         "cache_creation_input_token_cost": 6.25e-07,
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "source": "https://routerhub.si/models.json"
     },
     "routerhub/gpt-6.3-astra": {
@@ -149433,7 +149393,6 @@
         "cache_creation_input_token_cost": 7.47385e-07,
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "max_tokens": 128000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149448,7 +149407,6 @@
         "cache_read_input_token_cost": 3e-09,
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
-        "max_tokens": 384000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149464,7 +149422,6 @@
         "cache_creation_input_token_cost": 1.5e-07,
         "max_input_tokens": 1000000,
         "max_output_tokens": 384000,
-        "max_tokens": 384000,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     },
@@ -149480,7 +149437,6 @@
         "cache_creation_input_token_cost": 3e-07,
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
-        "max_tokens": 131072,
         "supports_vision": true,
         "source": "https://routerhub.si/models.json"
     }
