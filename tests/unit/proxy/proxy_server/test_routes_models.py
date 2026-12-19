@@ -820,3 +820,53 @@ async def test_accessible_model_names_lists_the_registered_models_a_key_can_call
     key: Final = UserAPIKeyAuth(api_key="sk-test", user_id="u", models=["ticket-router"])
 
     assert await proxy_server.accessible_model_names(key) == ("ticket-router",)
+
+
+@pytest.mark.parametrize("path", ["/v1/models", "/models"])
+def test_openai_models_routes_expose_reasoning_fields_and_resolve_aliases(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, path: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "house-reasoner",
+                "litellm_params": {"model": "hosted_vllm/unmapped-reasoner", "api_base": "https://vllm.example/v1"},
+                "model_info": {
+                    "mode": "chat",
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["low", "medium", "high"],
+                    "default_reasoning_effort": "medium",
+                },
+            },
+            {
+                "model_name": "plain-chat",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-fake"},
+            },
+        ],
+        model_group_alias={"team-reasoner": "house-reasoner"},
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    with auth_as():
+        listing_resp = client.get(path)
+        retrieve_resp = client.get("/v1/models/team-reasoner")
+
+    assert listing_resp.status_code == 200
+    assert retrieve_resp.status_code == 200
+    by_id: Final = {entry["id"]: entry for entry in listing_resp.json()["data"]}
+    for model_id in ("house-reasoner", "team-reasoner"):
+        assert by_id[model_id]["supports_reasoning"] is True
+        assert by_id[model_id]["reasoning_effort_levels"] == ["low", "medium", "high"]
+        assert by_id[model_id]["default_reasoning_effort"] == "medium"
+    assert "supports_reasoning" not in by_id["plain-chat"]
+    assert "reasoning_effort_levels" not in by_id["plain-chat"]
+    assert "default_reasoning_effort" not in by_id["plain-chat"]
+    retrieved: Final = retrieve_resp.json()
+    assert retrieved["id"] == "team-reasoner"
+    assert retrieved["supports_reasoning"] is True
+    assert retrieved["reasoning_effort_levels"] == ["low", "medium", "high"]
+    assert retrieved["default_reasoning_effort"] == "medium"
