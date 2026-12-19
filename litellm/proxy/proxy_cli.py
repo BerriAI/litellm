@@ -1665,11 +1665,15 @@ def run_server(
             raise click.ClickException(f"Port {port} is already in use.")
 
         os.environ[LOCAL_MODE_ENV_VAR] = "true"
-        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
-        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
+        explicit_master_key: Final = master_key_env.strip() if master_key_env and master_key_env.strip() else None
+        local_banner_api_key: Final[str | None] = (
+            None if explicit_master_key is not None else generate_ephemeral_local_token()
+        )
+        effective_local_key: Final = explicit_master_key or local_banner_api_key
         if local_banner_api_key is not None and is_loopback_host(host):
             os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
-            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+        if effective_local_key is not None and is_loopback_host(host):
+            write_local_proxy_rendezvous(host=host, port=port, token=effective_local_key)
         if config is None:
             for db_env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
                 os.environ.pop(db_env_var, None)
