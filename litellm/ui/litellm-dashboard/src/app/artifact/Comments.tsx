@@ -202,13 +202,15 @@ function usePassages(article: HTMLElement | null, fingerprint: string, rows: Thr
     return result;
   }, [article, fingerprint, rows, draft]);
   useEffect(() => {
+    if (!article) return;
     const passages = draft ? [...rows, { anchor: draft, resolved: false }] : rows;
     return markPassages(passages, (anchor) => ranges.get(anchor)?.range);
-  }, [ranges, rows, draft]);
+  }, [article, ranges, rows, draft]);
   return ranges;
 }
 
 export function Comments({
+  open,
   id,
   fingerprint,
   discussion,
@@ -217,6 +219,7 @@ export function Comments({
 }: {
   id: string;
   fingerprint: string;
+  open: boolean;
   discussion: { selection: string; article: HTMLElement | null };
   scope: string;
   close: () => void;
@@ -231,7 +234,7 @@ export function Comments({
   const query = useComments(scope, id);
   const [deleting, setDeleting] = useState<string>();
   const rows = query.isSuccess ? query.data : empty;
-  const quotes = usePassages(discussion.article, fingerprint, rows, draft.anchor);
+  const quotes = usePassages(open ? discussion.article : null, fingerprint, rows, draft.anchor);
   const { mutate, isPending } = useMutation({
     mutationFn: async (change: Change) => {
       if ("comment_id" in change) {
@@ -257,6 +260,7 @@ export function Comments({
     setResolved(false);
     setDraft({ body: draft.body, anchor: selectionAnchor(discussion.article, discussion.selection) });
   }
+  if (!open) return null;
   const threads = rows.filter((row) => row.resolved === resolved).reverse();
   function quote(anchor: Anchor) {
     const fragment = quotes.get(anchor)?.fragment;

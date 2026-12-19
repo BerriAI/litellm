@@ -333,12 +333,11 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
   });
 
-  it("keeps an unsent comment when returning to the page, then accepts the keyboard shortcut", async () => {
+  it("keeps a draft across close and reopens with working controls after a pending save", async () => {
     const user = userEvent.setup();
     localStorage.removeItem("artifact-comments-tip-dismissed");
     answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
     answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
-    answers["POST /artifact/art-1/comments"] = { status: 201, body: { comment_id: "first" } };
     renderWithProviders(<ArtifactPage />);
     await user.click(await screen.findByRole("button", { name: "Add a comment" }));
     await user.type(await screen.findByRole("textbox"), "Check the numbers");
@@ -347,8 +346,15 @@ describe("Artifact viewer page", () => {
     await user.click(screen.getByRole("button", { name: "Comments" }));
     expect(await screen.findByRole("textbox")).toHaveValue("Check the numbers");
     await user.click(screen.getByRole("textbox"));
+    const save = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(save.promise);
     await user.keyboard("{Control>}{Enter}{/Control}");
-    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    save.resolve(new Response(JSON.stringify({ comment_id: "first" }), { status: 201 }));
+    await user.click(screen.getByRole("button", { name: "Comments" }));
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
+    expect(screen.getByRole("textbox")).toHaveValue("");
     await user.click(screen.getByRole("button", { name: "Close comments" }));
     expect(screen.queryByText("Discuss this artifact")).not.toBeInTheDocument();
     expect(localStorage.getItem("artifact-comments-tip-dismissed")).toBe("1");
@@ -360,6 +366,7 @@ describe("Artifact viewer page", () => {
     article.textContent = "First Second";
     const panel = (offsets: string) => (
       <Comments
+        open
         id="art-1"
         scope="reader"
         fingerprint={ARTIFACT.content_hash}

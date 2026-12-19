@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { Activity, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ArtifactShareDialog } from "@/app/(dashboard)/artifacts/_components/ArtifactShareDialog";
@@ -182,15 +182,14 @@ function ArtifactFrameView({
         {viewers[artifact.source.format](artifact.source.content)}
       </div>
       {signedIn && discussion && (
-        <Activity mode={showComments ? "visible" : "hidden"}>
-          <Comments
-            id={artifact.artifact_id}
-            fingerprint={artifact.content_hash}
-            scope={scope}
-            discussion={discussion}
-            close={() => setCommentsOpen(false)}
-          />
-        </Activity>
+        <Comments
+          open={showComments}
+          id={artifact.artifact_id}
+          fingerprint={artifact.content_hash}
+          scope={scope}
+          discussion={discussion}
+          close={() => setCommentsOpen(false)}
+        />
       )}
       {destination && (
         <Dialog
