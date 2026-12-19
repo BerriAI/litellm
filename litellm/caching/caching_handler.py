@@ -28,7 +28,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
-from litellm.caching import InMemoryCache
+from litellm.caching import DualCache, InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
@@ -309,6 +309,17 @@ def _cached_entry_does_not_fit(call_type: str, kwargs: Mapping[str, object], cac
     return _is_messages_entry(cached)
 
 
+@dataclass(frozen=True, slots=True)
+class _UnservedEntry:
+    cache_key: object
+    entry: object
+
+
+def _entry_the_calling_handler_left(request_kwargs: Mapping[str, object]) -> _UnservedEntry | None:
+    calling_handler: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
+    return calling_handler.unserved_entry if isinstance(calling_handler, LLMCachingHandler) else None
+
+
 def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
     cached: Final = as_str_mapping(cached_result)
     streamed: Final = kwargs.get("stream") is True
@@ -554,13 +565,15 @@ class LLMCachingHandler:
         request_kwargs: dict[str, object],
         start_time: datetime.datetime,
     ):
-        from litellm.caching import DualCache, RedisCache
+        from litellm.caching import RedisCache
 
         self.async_streaming_chunks: list[object] = []
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
         self.bridged_call_stores_entry = False
+        self.unserved_entry: _UnservedEntry | None = None
+        self.entry_from_calling_handler = _entry_the_calling_handler_left(request_kwargs)
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -1309,34 +1322,50 @@ class LLMCachingHandler:
             request_cache_key: Final = _request_cache_key(request_kwargs)
             request_kwargs.pop("cache_key", None)
             self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-            worker_entry: Final = await self._read_cache_entry(request_kwargs)
-            if self.dual_cache is not None and _cached_entry_does_not_fit(call_type, new_kwargs, worker_entry):
-                self._forget_worker_copy()
-                cached_result = await self._read_cache_entry(request_kwargs)
-            else:
-                cached_result = worker_entry
+            cached_result = await self._read_entry_that_fits(call_type, new_kwargs, request_kwargs)
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
         if _cached_entry_does_not_fit(call_type, new_kwargs, cached_result):
             verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
-            self._forget_worker_copy()
+            self._leave_unserved_entry(call_type, cached_result)
             return None
         return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
 
-    async def _read_cache_entry(self, request_kwargs: Mapping[str, object]) -> object:
+    async def _read_entry_that_fits(
+        self, call_type: str, kwargs: Mapping[str, object], request_kwargs: Mapping[str, object]
+    ) -> object:
+        handed_over: Final = self.entry_from_calling_handler
+        worker_entry: Final = (
+            handed_over.entry
+            if handed_over is not None and handed_over.cache_key == self.preset_cache_key
+            else await self._read_cache_entry(request_kwargs, self.dual_cache)
+        )
+        if self.dual_cache is None or not _cached_entry_does_not_fit(call_type, kwargs, worker_entry):
+            return worker_entry
+        shared_entry: Final = await self._read_cache_entry(request_kwargs, None)
+        if shared_entry is None or _cached_entry_does_not_fit(call_type, kwargs, shared_entry):
+            return worker_entry
+        self._forget_worker_copy()
+        return shared_entry
+
+    def _leave_unserved_entry(self, call_type: str, entry: object) -> None:
+        if call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+            self.unserved_entry = _UnservedEntry(cache_key=self.preset_cache_key, entry=entry)
+            return
+        self._forget_worker_copy()
+
+    async def _read_cache_entry(self, request_kwargs: Mapping[str, object], through: DualCache | None) -> object:
         cache: Final = litellm.cache
         if cache is None:
             return None
         with response_cache_phase("get"):
             if cache.supports_async() is True:
                 return await cache.async_get_cache(
-                    dynamic_cache_object=self.dual_cache, cache_key=self.preset_cache_key, **request_kwargs
+                    dynamic_cache_object=through, cache_key=self.preset_cache_key, **request_kwargs
                 )
-            return cache.get_cache(
-                dynamic_cache_object=self.dual_cache, cache_key=self.preset_cache_key, **request_kwargs
-            )
+            return cache.get_cache(dynamic_cache_object=through, cache_key=self.preset_cache_key, **request_kwargs)
 
     def _forget_worker_copy(self) -> None:
         """Drop this worker's memory copy of a stored response it cannot serve, so the next read reaches Redis,

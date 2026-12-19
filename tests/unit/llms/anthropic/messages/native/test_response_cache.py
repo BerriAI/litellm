@@ -18,7 +18,9 @@ from litellm._internal_context import in_post_response_phase
 from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.native import handler
@@ -582,6 +584,109 @@ async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_mess
     assert cached["content"] == fresh["content"]
 
 
+@pytest.mark.usefixtures("router_redis")
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_a_repeat_on_a_bridged_model_is_served_from_the_worker_copy_while_redis_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    redis_backed: Final = Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0")
+    monkeypatch.setattr(litellm, "cache", redis_backed)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    assert isinstance(redis_backed.cache, RedisCache)
+    redis_backed.cache.async_redis_conn_pool.connection_kwargs["server"].connected = False
+    repeats: Final = [await _bridged_messages_call(model_params, caller_cache_key) for _ in range(2)]
+
+    assert upstream.call_count == 1
+    assert [repeat["type"] for repeat in repeats] == ["message", "message"]
+    assert [repeat["content"] for repeat in repeats] == [fresh["content"], fresh["content"]]
+
+
+class _RecordsReads(InMemoryCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.keys_read: List[str] = []
+
+    async def async_get_cache(self, key: str, **kwargs: object) -> object:
+        self.keys_read.append(key)
+        return await super().async_get_cache(key, **kwargs)
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_a_cached_repeat_on_a_bridged_model_reads_the_cache_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    backend: Final = _RecordsReads()
+    recorded_cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    recorded_cache.cache = backend
+    monkeypatch.setattr(litellm, "cache", recorded_cache)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    reads_before_repeat: Final = len(backend.keys_read)
+    repeat: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert repeat["content"] == fresh["content"]
+    assert len(backend.keys_read) - reads_before_repeat == 1
+
+
+async def _bridged_stream_hidden_params(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
+    stream: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+        stream=True,
+    )
+    await _collect(stream)
+    await _await_cache_writes()
+    return get_hidden_params(stream) or {}
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_on_a_bridged_model_reports_the_hit_and_its_cache_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    await _bridged_messages_call(model_params, caller_cache_key)
+    hidden_params: Final = await _bridged_stream_hidden_params(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert hidden_params.get("cache_hit") is True
+    assert hidden_params.get("cache_key") == caller_cache_key
+
+
 class _WritesLandOnTheNextRead(InMemoryCache):
     def __init__(self) -> None:
         super().__init__()
@@ -970,6 +1075,32 @@ async def test_a_streamed_messages_entry_under_the_caller_cache_key_is_replayed_
     assert response["type"] == "message"
     assert response["content"] == [{"type": "text", "text": "ALPHA"}]
     assert upstream.call_count == 1
+
+
+@pytest.mark.usefixtures("router_redis")
+@pytest.mark.asyncio
+async def test_a_messages_entry_stored_over_a_chat_entry_keeps_hitting_after_redis_goes_down(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    redis_backed: Final = Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0")
+    monkeypatch.setattr(litellm, "cache", redis_backed)
+    respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=dict(_CHAT_BODY)))
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await _cache_a_chat_completion_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    while_redis_is_up: Final = [await _native_json_call(cache_key=caller_cache_key) for _ in range(3)]
+    assert isinstance(redis_backed.cache, RedisCache)
+    redis_backed.cache.async_redis_conn_pool.connection_kwargs["server"].connected = False
+    after_redis_went_down: Final = await _native_json_call(cache_key=caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert [response["content"] for response in (*while_redis_is_up, after_redis_went_down)] == [
+        [{"type": "text", "text": "BRAVO"}]
+    ] * 4
 
 
 def _sse(event: Mapping[str, Any]) -> bytes:
