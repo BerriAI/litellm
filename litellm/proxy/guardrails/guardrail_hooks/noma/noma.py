@@ -40,6 +40,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     MCP_GUARDRAIL_CALL_TYPES,
+    CallTypes,
     CallTypesLiteral,
     GuardrailStatus,
     ModelResponseStream,
@@ -171,6 +172,7 @@ class NomaGuardrail(CustomGuardrail):
         request_data: dict,
         user_auth: UserAPIKeyAuth | None,
         event_type: GuardrailEventHooks | None = None,
+        call_type: CallTypesLiteral | None = None,
     ) -> str | None:
         """Shared logic for processing user message checks"""
         start_time: Final = datetime.now()
@@ -229,8 +231,8 @@ class NomaGuardrail(CustomGuardrail):
             return json.dumps(input_items)
 
         verdict: Final = require_get(response_json)
-        # Check if we should anonymize content
-        if event_type != GuardrailEventHooks.pre_mcp_call and self._should_anonymize(verdict, USER_ROLE):
+        # tools/list serves the original description, so masking messages would not hide it
+        if call_type != CallTypes.list_mcp_tools.value and self._should_anonymize(verdict, USER_ROLE):
             anonymized_content: Final = self._extract_anonymized_content(
                 verdict,  # pyright: ignore[reportArgumentType]  # main passed the raw JSON
                 USER_ROLE,
@@ -593,7 +595,7 @@ class NomaGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, event_type)
+            return await self._check_user_message(data, user_api_key_dict, event_type, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -641,7 +643,7 @@ class NomaGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, event_type)
+            return await self._check_user_message(data, user_api_key_dict, event_type, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -718,9 +720,10 @@ class NomaGuardrail(CustomGuardrail):
         request_data: dict[str, object],
         user_auth: UserAPIKeyAuth | None,
         event_type: GuardrailEventHooks | None = None,
+        call_type: CallTypesLiteral | None = None,
     ) -> Exception | str | dict[str, object] | None:
         """Check user message for policy violations"""
-        user_message: Final = await self._process_user_message_check(request_data, user_auth, event_type)
+        user_message: Final = await self._process_user_message_check(request_data, user_auth, event_type, call_type)
         if not user_message:
             return request_data
 

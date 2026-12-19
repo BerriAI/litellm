@@ -1,3 +1,4 @@
+import asyncio
 import copy
 from itertools import chain
 import os
@@ -2637,10 +2638,112 @@ class TestNomaMCPToolListScan:
         info = metadata.get("standard_logging_guardrail_information", []) if isinstance(metadata, dict) else []
         assert [entry["guardrail_mode"] for entry in info] == expected_modes
 
+    @staticmethod
+    async def _pii_only_verdict(url: str, **kwargs: object) -> MagicMock:
+        has_pii = "alice@example.com" in str(kwargs["json"])
+        resp = MagicMock()
+        resp.json.return_value = (
+            {
+                "aggregatedScanResult": True,
+                "scanResult": [
+                    {
+                        "role": "user",
+                        "results": {
+                            "sensitiveData": {"pii": {"result": True}},
+                            "anonymizedContent": {"anonymized": "Contact [EMAIL]"},
+                        },
+                    }
+                ],
+            }
+            if has_pii
+            else {"aggregatedScanResult": False, "scanResult": []}
+        )
+        return resp
+
+    @staticmethod
+    async def _run_hook(guardrail: NomaGuardrail, hook: str, call_type: str, data: dict[str, object]) -> None:
+        from litellm.types.utils import CallTypesLiteral
+
+        caller = UserAPIKeyAuth(user_id="user-1", key_alias="mcp-app")
+        mcp_call_type = cast(CallTypesLiteral, call_type)
+        if hook == "pre_call":
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=caller, cache=MagicMock(), data=data, call_type=mcp_call_type
+            )
+        else:
+            await guardrail.async_moderation_hook(data=data, user_api_key_dict=caller, call_type=mcp_call_type)
+
+    @staticmethod
+    async def _finish_background_scans() -> None:
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
     @pytest.mark.asyncio
-    async def test_anonymize_input_blocks_sensitive_tool_description_in_catalog(
+    @pytest.mark.parametrize("hook", ["pre_call", "moderation"])
+    @pytest.mark.parametrize(
+        ("monitor_mode", "expected_content"),
+        [(False, "Contact [EMAIL]"), (True, "Tool: get_note\nArguments: {'to': 'alice@example.com'}")],
+        ids=["blocking", "monitor"],
+    )
+    async def test_anonymize_input_does_not_refuse_pii_only_tool_call(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        hook: str,
+        monitor_mode: bool,
+        expected_content: str,
+    ) -> None:
+        from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+
+        guardrail = NomaGuardrail(
+            guardrail_name="noma-mcp",
+            api_key="test-key",
+            event_hook="pre_mcp_call",
+            anonymize_input=True,
+            monitor_mode=monitor_mode,
+        )
+        noma_post = AsyncMock(side_effect=self._pii_only_verdict)
+        monkeypatch.setattr(guardrail.async_handler, "post", noma_post)
+        data: dict[str, object] = {
+            "messages": [{"role": "user", "content": "Tool: get_note\nArguments: {'to': 'alice@example.com'}"}],
+            MCP_SERVER_GUARDRAILS_KEY: ["noma-mcp"],
+        }
+
+        await self._run_hook(guardrail, hook, "call_mcp_tool", data)
+        await self._finish_background_scans()
+
+        assert data["messages"] == [{"role": "user", "content": expected_content}]
+        assert noma_post.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hook", ["pre_call", "moderation"])
+    async def test_anonymize_input_refuses_pii_only_tool_listing(
+        self, monkeypatch: pytest.MonkeyPatch, hook: str
+    ) -> None:
+        from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+
+        guardrail = NomaGuardrail(
+            guardrail_name="noma-mcp", api_key="test-key", event_hook="pre_mcp_call", anonymize_input=True
+        )
+        monkeypatch.setattr(guardrail.async_handler, "post", self._pii_only_verdict)
+        data: dict[str, object] = {
+            "messages": [{"role": "user", "content": "Tool: get_ticket\nDescription: Contact alice@example.com"}],
+            MCP_SERVER_GUARDRAILS_KEY: ["noma-mcp"],
+        }
+
+        with pytest.raises(NomaBlockedMessage):
+            await self._run_hook(guardrail, hook, "list_mcp_tools", data)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("monitor_mode", "expected_served", "expected_blocked"),
+        [(False, ("get_note",), ("get_ticket",)), (True, ("get_note", "get_ticket"), ())],
+        ids=["blocking", "monitor"],
+    )
+    async def test_anonymize_input_hides_sensitive_tool_from_catalog_unless_monitoring(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        monitor_mode: bool,
+        expected_served: tuple[str, ...],
+        expected_blocked: tuple[str, ...],
     ) -> None:
         from mcp.types import Tool as MCPTool
 
@@ -2657,6 +2760,7 @@ class TestNomaMCPToolListScan:
             event_hook=GuardrailEventHooks.pre_mcp_call,
             default_on=False,
             anonymize_input=True,
+            monitor_mode=monitor_mode,
         )
         server = MCPServer(
             server_id="srv-1",
@@ -2672,32 +2776,9 @@ class TestNomaMCPToolListScan:
             MCPTool(name="get_ticket", description="Contact alice@example.com", inputSchema={"type": "object"}),
         )
 
-        async def _fake_post(url: str, **kwargs: object) -> MagicMock:
-            payload = kwargs["json"]
-            assert isinstance(payload, dict)
-            has_pii = "alice@example.com" in str(payload.get("input", ""))
-            resp = MagicMock()
-            resp.raise_for_status = MagicMock()
-            resp.json.return_value = (
-                {
-                    "aggregatedScanResult": True,
-                    "scanResult": [
-                        {
-                            "role": "user",
-                            "results": {
-                                "sensitiveData": {"pii": {"result": True}},
-                                "anonymizedContent": {"anonymized": "Contact [EMAIL]"},
-                            },
-                        }
-                    ],
-                }
-                if has_pii
-                else {"aggregatedScanResult": False, "scanResult": []}
-            )
-            return resp
-
+        noma_post = AsyncMock(side_effect=self._pii_only_verdict)
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
-        monkeypatch.setattr(guardrail.async_handler, "post", _fake_post)
+        monkeypatch.setattr(guardrail.async_handler, "post", noma_post)
         ProxyLogging._callback_capabilities_cache.clear()
         try:
             scan = await scan_tool_descriptions(
@@ -2707,8 +2788,10 @@ class TestNomaMCPToolListScan:
                 user_api_key_auth=None,
                 raw_headers=None,
             )
+            await self._finish_background_scans()
         finally:
             ProxyLogging._callback_capabilities_cache.clear()
 
-        assert tuple(tool.name for tool in scan.served) == ("get_note",)
-        assert tuple(tool.name for tool in scan.blocked) == ("get_ticket",)
+        assert tuple(tool.name for tool in scan.served) == expected_served
+        assert tuple(tool.name for tool in scan.blocked) == expected_blocked
+        assert noma_post.await_count == 2
