@@ -36,6 +36,7 @@ class _ModelsResponsePayload(BaseModel, frozen=True):
 
 
 class _LocalRendezvousPayload(BaseModel, frozen=True):
+    pid: int = 0
     port: int
     token: str = ""
 
@@ -111,6 +112,18 @@ def local_proxy_rendezvous_path(port: int, environ: Mapping[str, str] | None = N
     return state_dir / f"local-proxy-{port}.json"
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return True
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
 def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = None) -> str | None:
     path: Final = local_proxy_rendezvous_path(port, environ)
     try:
@@ -128,8 +141,16 @@ def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = N
         payload: Final = _RENDEZVOUS_ADAPTER.validate_json(path.read_bytes())
     except (OSError, ValidationError, ValueError):
         return None
+    if payload.port != port:
+        return None
+    if not _is_pid_alive(payload.pid):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
     token: Final = payload.token.strip()
-    return token if payload.port == port and token else None
+    return token or None
 
 
 def explicit_cli_api_key(ctx: click.Context) -> str | None:
@@ -216,12 +237,16 @@ def ensure_local_proxy(
         if explicit_api_key and explicit_api_key.strip()
         else os.environ.get("LITELLM_MASTER_KEY", "").strip() or None
     )
-    spawn_env: Final[Mapping[str, str] | None] = (
-        {**os.environ, "LITELLM_MASTER_KEY": configured_token} if configured_token is not None else None
-    )
-    cmd: Final = [sys.executable, "-I", "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
+    spawn_env: Final[Mapping[str, str]] = {
+        **{key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONSTARTUP")},
+        **({"LITELLM_MASTER_KEY": configured_token} if configured_token is not None else {}),
+    }
+    state_dir: Final = local_proxy_rendezvous_path(port).parent
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    python_flags: Final[tuple[str, ...]] = ("-P",) if sys.version_info >= (3, 11) else ()
+    cmd: Final = [sys.executable, *python_flags, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
     with tempfile.TemporaryFile() as stderr_log:
-        proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env)
+        proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env, cwd=str(state_dir))
 
         def _cleanup() -> None:
             stop_local_proxy(proc)
@@ -387,7 +412,7 @@ def _managed_command(binary: str, argv: Sequence[str]) -> str | tuple[str, ...]:
     if sys.platform == "win32":
         from .agents import windows_command
 
-        return windows_command(binary, argv[1:])
+        return windows_command(binary, argv)
     return (binary, *argv[1:])
 
 

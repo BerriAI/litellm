@@ -93,18 +93,27 @@ def test_ensure_local_proxy_fails_with_uvx_hint_when_cli_only() -> None:
         )
 
 
-def test_ensure_local_proxy_spawns_and_waits_for_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_local_proxy_spawns_and_waits_for_readiness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    from pathlib import Path
+
+    assert isinstance(tmp_path, Path)
     monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    monkeypatch.setenv("PYTHONPATH", "/untrusted/workspace")
+    monkeypatch.setenv("LITELLM_LOCAL_STATE_DIR", str(tmp_path))
     checks = iter([False, False, True])
     rendezvous_tokens = iter([None, None, "rendezvous-token-from-child"])
     fake_proc = MagicMock()
     fake_proc.poll.return_value = None
     captured_cmd: list[list[str]] = []
     captured_env: list[object] = []
+    captured_cwd: list[object] = []
 
     def _fake_popen(cmd: list[str], **kwargs: object) -> MagicMock:
         captured_cmd.append(cmd)
         captured_env.append(kwargs.get("env"))
+        captured_cwd.append(kwargs.get("cwd"))
         return fake_proc
 
     url, token, proc = ensure_local_proxy(
@@ -118,8 +127,12 @@ def test_ensure_local_proxy_spawns_and_waits_for_readiness(monkeypatch: pytest.M
     )
     assert url == local_proxy_url(4000)
     assert token == "rendezvous-token-from-child"
-    assert captured_env == [None]
-    assert captured_cmd[0][1:4] == ["-I", "-m", "litellm.proxy.proxy_cli"]
+    assert isinstance(captured_env[0], dict)
+    assert "PYTHONPATH" not in captured_env[0]
+    assert "LITELLM_MASTER_KEY" not in captured_env[0]
+    assert captured_cwd == [str(tmp_path)]
+    assert "-I" not in captured_cmd[0]
+    assert captured_cmd[0][1:4] == ["-P", "-m", "litellm.proxy.proxy_cli"]
     assert proc is fake_proc
 
 
@@ -441,4 +454,23 @@ def test_managed_command_uses_windows_shim_escaping_on_win32(monkeypatch: pytest
     cmd = _managed_command(r"C:\npm\claude.cmd", ["claude", "--model", "ollama/m&calc.exe"])
     assert isinstance(cmd, str)
     assert "cmd.exe" in cmd.lower()
+    assert '"--model"' in cmd
     assert '"ollama/m&calc.exe"' in cmd
+
+
+def test_read_local_proxy_rendezvous_rejects_and_removes_stale_dead_pid(tmp_path: object) -> None:
+    import json
+    from pathlib import Path
+
+    from litellm.proxy.client.cli.commands.local_proxy import read_local_proxy_rendezvous
+
+    assert isinstance(tmp_path, Path)
+    rendezvous = tmp_path / "local-proxy-4123.json"
+    rendezvous.write_text(
+        json.dumps({"pid": 999_999_999, "host": "127.0.0.1", "port": 4123, "token": "stale-token"}),
+        encoding="utf-8",
+    )
+    rendezvous.chmod(0o600)
+
+    assert read_local_proxy_rendezvous(4123, environ={"LITELLM_LOCAL_STATE_DIR": str(tmp_path)}) is None
+    assert not rendezvous.exists()
