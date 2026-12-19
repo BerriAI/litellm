@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from litellm.proxy.granian_respawn import (
+    REPLACEMENT_ENV,
     STARTUP_REPORTS_ENV,
     process_is_running,
     report_worker_failed,
@@ -29,6 +30,14 @@ def _no_exit() -> bool:
     return False
 
 
+def _not_shutting_down() -> bool:
+    return False
+
+
+def _shutting_down() -> bool:
+    return True
+
+
 def _only_other_processes_run(pid: int) -> bool:
     return pid != os.getpid()
 
@@ -39,15 +48,16 @@ def _fail_startup_within(seconds: float) -> None:
 
 def test_respawn_turns_on_once_a_worker_started_while_the_others_still_start() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
         report_worker_started()
         assert on.wait(timeout=10)
     assert not off.is_set()
+    assert REPLACEMENT_ENV not in os.environ
 
 
 def test_respawn_stays_off_until_a_worker_started_and_the_reports_are_removed_after() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
         directory: Final = Path(os.environ[STARTUP_REPORTS_ENV])
         assert not on.wait(timeout=0.5)
     assert not directory.exists()
@@ -56,14 +66,14 @@ def test_respawn_stays_off_until_a_worker_started_and_the_reports_are_removed_af
 
 def test_respawn_never_turns_on_once_a_worker_exited_before_any_worker_started() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), lambda: True, 1):
+    with respawn_after_startup(_switch(on, off), lambda: True, _not_shutting_down):
         report_worker_started()
         assert not on.wait(timeout=0.5)
 
 
 def test_respawn_never_turns_on_after_a_worker_fails_before_any_worker_started() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
         _fail_startup_within(seconds=1.5)
         report_worker_started()
         assert not on.wait(timeout=0.5)
@@ -71,7 +81,7 @@ def test_respawn_never_turns_on_after_a_worker_fails_before_any_worker_started()
 
 def test_a_replacement_that_fails_its_startup_turns_respawn_off_before_it_exits() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
         report_worker_started()
         assert on.wait(timeout=10)
         _fail_startup_within(seconds=1.5)
@@ -80,24 +90,41 @@ def test_a_replacement_that_fails_its_startup_turns_respawn_off_before_it_exits(
 
 def test_a_replacement_that_exits_right_after_its_startup_turns_respawn_off() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1, worker_is_running=_only_other_processes_run):
+    with respawn_after_startup(
+        _switch(on, off), _no_exit, _not_shutting_down, worker_is_running=_only_other_processes_run
+    ):
         report_worker_started()
         assert on.wait(timeout=10)
         report_worker_started()
         assert off.wait(timeout=10)
 
 
-def test_a_worker_killed_right_after_the_first_startup_leaves_respawn_on() -> None:
+def test_a_worker_spawned_before_respawn_turned_on_that_exits_right_after_its_startup_leaves_respawn_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1, worker_is_running=_only_other_processes_run):
+    with respawn_after_startup(
+        _switch(on, off), _no_exit, _not_shutting_down, worker_is_running=_only_other_processes_run
+    ):
         report_worker_started()
         assert on.wait(timeout=10)
+        monkeypatch.delenv(REPLACEMENT_ENV)
+        report_worker_started()
+        assert not off.wait(timeout=0.5)
+
+
+def test_a_replacement_that_exits_right_after_its_startup_while_granian_shuts_down_leaves_respawn_on() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), _no_exit, _shutting_down, worker_is_running=_only_other_processes_run):
+        report_worker_started()
+        assert on.wait(timeout=10)
+        report_worker_started()
         assert not off.wait(timeout=0.5)
 
 
 def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
         report_worker_started()
         assert on.wait(timeout=10)
         report_worker_started()
@@ -119,7 +146,7 @@ def test_process_is_running_never_signals_a_windows_process(monkeypatch: pytest.
 
 def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, 1, temp_root=str(tmp_path / "missing")):
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down, temp_root=str(tmp_path / "missing")):
         report_worker_started()
     assert not on.is_set()
 
@@ -136,7 +163,6 @@ def test_a_worker_reports_its_startup_after_the_reports_directory_was_removed(
 class _Server:
     def __init__(self, *interrupt_children: int) -> None:
         self.respawn_failed_workers: bool = False
-        self.workers: int = 1
         self.interrupt_children: Final = interrupt_children
         self.replaced_after_start: threading.Event = threading.Event()
         self.respawn_on_after_a_failed_startup: threading.Event = threading.Event()
@@ -158,7 +184,6 @@ class _Server:
 class _ServerWithoutExitedWorkers:
     def __init__(self) -> None:
         self.respawn_failed_workers: bool = False
-        self.workers: int = 1
         self.replaced: threading.Event = threading.Event()
 
     def serve(self) -> None:
@@ -168,6 +193,36 @@ class _ServerWithoutExitedWorkers:
                 self.replaced.set()
                 return
             _ = self.replaced.wait(0.1)
+
+
+class _ServerWhoseReplacementExitsRightAfterItsStartup:
+    def __init__(self, shutting_down: bool) -> None:
+        self.respawn_failed_workers: bool = False
+        self.interrupt_signal: Final = shutting_down
+        self.respawn_on_after_the_replacement_exited: threading.Event = threading.Event()
+        self.ticks: Final = threading.Event()
+
+    def serve(self) -> None:
+        report_worker_started()
+        for _ in range(20):
+            if self.respawn_failed_workers:
+                break
+            _ = self.ticks.wait(0.1)
+        report_worker_started()
+        _ = self.ticks.wait(0.5)
+        if self.respawn_failed_workers:
+            self.respawn_on_after_the_replacement_exited.set()
+
+
+@pytest.mark.parametrize(("shutting_down", "respawn_stays_on"), [(True, True), (False, False)])
+def test_serve_ignores_a_replacement_that_exits_right_after_its_startup_only_while_granian_shuts_down(
+    shutting_down: bool, respawn_stays_on: bool
+) -> None:
+    server: Final = _ServerWhoseReplacementExitsRightAfterItsStartup(shutting_down)
+    serve_replacing_dead_workers(
+        server, process_workers=False, start_reaper=MagicMock(), worker_is_running=_only_other_processes_run
+    )
+    assert server.respawn_on_after_the_replacement_exited.is_set() is respawn_stays_on
 
 
 @pytest.mark.parametrize("process_workers", [True, False])

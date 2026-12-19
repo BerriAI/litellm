@@ -193,6 +193,9 @@ def test_granian_replaces_each_killed_worker_and_the_replacement_serves(tmp_path
         )
         assert proxy.poll() is None, f"the proxy exited with {proxy.returncode} after the second worker was killed"
         assert len(_worker_pids(supervisor)) == WORKERS
+
+        assert stop_child(proxy, grace_seconds=60) == 0
+        assert CRASH_LOOP_WARNING not in _console(log)
     finally:
         stop_child(proxy)
 

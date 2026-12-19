@@ -6,7 +6,8 @@ directory the main process created whether its startup finished or failed. The m
 a worker has started with none exited. A worker that fails its startup turns respawn back off before it exits, so
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
-startup outlasts, so a replacement that exits within 5.5 s after it reported its startup also turns respawn off.
+startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
+reported its startup also turns respawn off, unless Granian is shutting down.
 """
 
 import asyncio
@@ -24,6 +25,7 @@ from uuid import uuid4
 from litellm._logging import print_startup_message, print_startup_warning
 
 STARTUP_REPORTS_ENV: Final = "LITELLM_GRANIAN_STARTUP_REPORTS_DIR"
+REPLACEMENT_ENV: Final = "LITELLM_GRANIAN_REPLACEMENT_WORKER"
 RESPAWN_ON_NOTICE: Final = "LiteLLM Proxy: a Granian worker started, so a worker that exits is now replaced"
 STOP_WARNING: Final = "LiteLLM Proxy: a Granian worker failed its startup, so the proxy stops"
 CRASH_LOOP_WARNING: Final = (
@@ -34,11 +36,11 @@ _POLL_SECONDS: Final = 0.1
 _ACKNOWLEDGE_POLLS: Final = 20
 _STARTED: Final = "started-"
 _FAILED: Final = "failed-"
+_REPLACED: Final = "replaced-"
 
 
 class GranianServer(Protocol):
     respawn_failed_workers: bool
-    workers: int
 
     def serve(self) -> None: ...
 
@@ -56,7 +58,8 @@ def _report(name: str) -> Path | None:
 
 
 def report_worker_started() -> None:
-    _ = _report(f"{_STARTED}{os.getpid()}-{uuid4().hex}")
+    prefix: Final = _REPLACED if REPLACEMENT_ENV in os.environ else _STARTED
+    _ = _report(f"{prefix}{os.getpid()}-{uuid4().hex}")
 
 
 async def report_worker_failed() -> None:
@@ -82,7 +85,7 @@ def process_is_running(pid: int) -> bool:
 
 
 def _exited_right_after_its_startup(report: Path, now: float, worker_is_running: Callable[[int], bool]) -> bool:
-    pid: Final = int(report.name.removeprefix(_STARTED).partition("-")[0])
+    pid: Final = int(report.name.removeprefix(_REPLACED).partition("-")[0])
     return now - _started_at(report) <= _CRASH_LOOP_SECONDS and not worker_is_running(pid)
 
 
@@ -90,12 +93,11 @@ def _started_at(report: Path) -> float:
     return report.stat().st_mtime
 
 
-def _a_replacement_exited_right_after_its_startup(
-    directory: Path, workers: int, worker_is_running: Callable[[int], bool]
-) -> bool:
+def _a_replacement_exited_right_after_its_startup(directory: Path, worker_is_running: Callable[[int], bool]) -> bool:
     now: Final = time.time()
-    replacements: Final = sorted(directory.glob(f"{_STARTED}*"), key=_started_at)[workers:]
-    return any(_exited_right_after_its_startup(report, now, worker_is_running) for report in replacements)
+    return any(
+        _exited_right_after_its_startup(report, now, worker_is_running) for report in directory.glob(f"{_REPLACED}*")
+    )
 
 
 def _failures(directory: Path) -> tuple[Path, ...]:
@@ -129,16 +131,17 @@ def _stopped_after_a_failure(turn_respawn: Callable[[bool], None], directory: Pa
 def _replace_until_a_startup_fails(
     turn_respawn: Callable[[bool], None],
     directory: Path,
-    workers: int,
+    shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool],
     stopped: threading.Event,
 ) -> None:
+    os.environ[REPLACEMENT_ENV] = "1"
     turn_respawn(True)
     print_startup_message(RESPAWN_ON_NOTICE)
     while not stopped.wait(_POLL_SECONDS):
         if _stopped_after_a_failure(turn_respawn, directory):
             return
-        if _a_replacement_exited_right_after_its_startup(directory, workers, worker_is_running):
+        if not shutting_down() and _a_replacement_exited_right_after_its_startup(directory, worker_is_running):
             turn_respawn(False)
             print_startup_warning(f"{CRASH_LOOP_WARNING}\n")
             return
@@ -148,12 +151,12 @@ def _supervise(
     turn_respawn: Callable[[bool], None],
     directory: Path,
     a_worker_exited: Callable[[], bool],
-    workers: int,
+    shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool],
     stopped: threading.Event,
 ) -> None:
     if _a_worker_started(directory, a_worker_exited, stopped):
-        _replace_until_a_startup_fails(turn_respawn, directory, workers, worker_is_running, stopped)
+        _replace_until_a_startup_fails(turn_respawn, directory, shutting_down, worker_is_running, stopped)
     while not stopped.wait(_POLL_SECONDS):
         _acknowledge(_failures(directory))
 
@@ -162,7 +165,7 @@ def _supervise(
 def respawn_after_startup(
     turn_respawn: Callable[[bool], None],
     a_worker_exited: Callable[[], bool],
-    workers: int,
+    shutting_down: Callable[[], bool],
     worker_is_running: Callable[[int], bool] = process_is_running,
     temp_root: str | None = None,
 ) -> Generator[None, None, None]:
@@ -176,7 +179,7 @@ def respawn_after_startup(
     stopped: Final = threading.Event()
     watcher: Final = threading.Thread(
         target=_supervise,
-        args=(turn_respawn, directory, a_worker_exited, workers, worker_is_running, stopped),
+        args=(turn_respawn, directory, a_worker_exited, shutting_down, worker_is_running, stopped),
         name="granian-respawn",
         daemon=True,
     )
@@ -187,11 +190,15 @@ def respawn_after_startup(
         stopped.set()
         watcher.join()
         _ = os.environ.pop(STARTUP_REPORTS_ENV, None)
+        _ = os.environ.pop(REPLACEMENT_ENV, None)
         shutil.rmtree(directory, ignore_errors=True)
 
 
 def serve_replacing_dead_workers(
-    server: GranianServer, process_workers: bool, start_reaper: Callable[[], object]
+    server: GranianServer,
+    process_workers: bool,
+    start_reaper: Callable[[], object],
+    worker_is_running: Callable[[int], bool] = process_is_running,
 ) -> None:
     if process_workers:
         start_reaper()
@@ -202,5 +209,8 @@ def serve_replacing_dead_workers(
     def a_worker_exited() -> bool:
         return bool(getattr(server, "interrupt_children", ()))
 
-    with respawn_after_startup(turn_respawn, a_worker_exited, server.workers):
+    def shutting_down() -> bool:
+        return bool(getattr(server, "interrupt_signal", False))
+
+    with respawn_after_startup(turn_respawn, a_worker_exited, shutting_down, worker_is_running):
         server.serve()
