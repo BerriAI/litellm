@@ -39,7 +39,7 @@ from litellm.proxy.db.pgbouncer import (
     start_in_container_pgbouncer,
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
-from litellm.proxy.granian_respawn import respawn_after_startup
+from litellm.proxy.granian_respawn import serve_replacing_dead_workers
 from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -790,20 +790,11 @@ class ProxyInitializationHelpers:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
         server: Final = Granian(**kwargs)  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
-        if isinstance(server, MPServer):
-            start_query_engine_reaper()
-
-        def turn_respawn(enabled: bool) -> None:
-            server.respawn_failed_workers = enabled
-
-        def workers_to_start() -> int:
-            return server.workers  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # granian is not type-checked
-
-        def a_worker_exited() -> bool:
-            return bool(server.interrupt_children)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # granian is not type-checked
-
-        with respawn_after_startup(turn_respawn, workers_to_start, a_worker_exited):
-            server.serve()
+        serve_replacing_dead_workers(
+            server,  # pyright: ignore[reportUnknownArgumentType]  # granian is not type-checked
+            process_workers=isinstance(server, MPServer),
+            start_reaper=start_query_engine_reaper,
+        )
 
     _init_granian_server = init_granian_server
 
