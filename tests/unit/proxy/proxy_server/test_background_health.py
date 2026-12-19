@@ -963,3 +963,186 @@ async def test_run_background_health_check_keeps_checking_when_building_wildcard
         await _run_background_health_check()
 
     assert proxy_server.health_check_results["healthy_endpoints"] == [{"model": "m", "model_id": "explicit"}]
+
+
+class _TickRecorder:
+    """Drives the loop for a fixed number of ticks on a fake clock, recording what each tick did."""
+
+    def __init__(self, ticks: int) -> None:
+        self.now = 1000.0
+        self.ticks = ticks
+        self.probed: list[list[str]] = []
+        self.sleeps: list[float] = []
+        self.saves: list[dict[str, object]] = []
+        self.routed: list[list[object]] = []
+        self.published: list[list[str]] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.published.append(
+            sorted(str(e["model_id"]) for e in proxy_server.health_check_results["unhealthy_endpoints"])
+        )
+        if len(self.sleeps) >= self.ticks:
+            raise asyncio.CancelledError()
+        self.now += seconds
+
+    async def probe(
+        self, model_list: list[dict[str, object]], *_a: object, **_kw: object
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, object]]:
+        ids = [str(_MODEL_INFO.validate_python(m["model_info"])["id"]) for m in model_list]
+        self.probed.append(ids)
+        return [], [{"model": "m", "model_id": i, "tick": len(self.probed)} for i in ids], {}
+
+    def save(self, _prisma: object, _manager: object, model_list: list[dict[str, object]], *_a: object, **kw: object):
+        self.saves.append(
+            {
+                "ids": [_MODEL_INFO.validate_python(m["model_info"])["id"] for m in model_list],
+                "lock_ttl": kw["lock_ttl"],
+                "scoped": kw["scope"] is not None,
+            }
+        )
+
+    def route(self, healthy: list[object], unhealthy: list[object], *_a: object) -> None:
+        self.routed.append(sorted(str(e["model_id"]) for e in [*healthy, *unhealthy]))
+
+
+def _run_ticks_with(monkeypatch: pytest.MonkeyPatch, model_info_by_id: dict[str, dict[str, object]], ticks: int):
+    from litellm.proxy.health_check_utils.background_health_check_schedule import BackgroundHealthCheckSchedule
+
+    recorder: Final = _TickRecorder(ticks)
+    _one_cycle_with(monkeypatch, None, [])
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_model_list",
+        [
+            {"model_name": i, "litellm_params": {"model": f"openai/{i}"}, "model_info": {"id": i, **info}}
+            for i, info in model_info_by_id.items()
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server, "BackgroundHealthCheckSchedule", lambda: BackgroundHealthCheckSchedule(recorder.clock)
+    )
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", recorder.probe)
+    monkeypatch.setattr(proxy_server, "_schedule_background_health_check_db_save", recorder.save)
+    monkeypatch.setattr(proxy_server, "_write_health_state_to_router_cache", recorder.route)
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", recorder.sleep)
+    return recorder
+
+
+@pytest.mark.asyncio
+async def test_run_background_health_check_without_overrides_probes_everything_every_global_interval(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _run_ticks_with(monkeypatch, {"a": {}, "b": {}}, ticks=3)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert recorder.probed == [["a", "b"], ["a", "b"], ["a", "b"]]
+    assert recorder.sleeps == [60, 60, 60]
+    assert recorder.saves == [{"ids": ["a", "b"], "lock_ttl": 60, "scoped": False}] * 3
+
+
+@pytest.mark.asyncio
+async def test_run_background_health_check_probes_each_deployment_on_its_own_interval(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _run_ticks_with(
+        monkeypatch,
+        {
+            "cheap": {"health_check_interval": 20},
+            "image": {"health_check_interval": 600},
+            "opted-out": {"health_check_interval": 20, "disable_background_health_check": True},
+            "default": {},
+        },
+        ticks=4,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert recorder.probed == [["cheap", "image", "default"], ["cheap"], ["cheap"], ["cheap", "default"]]
+    assert recorder.sleeps == [20, 20, 20, 20]
+    assert recorder.saves == [
+        {"ids": ["cheap", "image", "default"], "lock_ttl": 20, "scoped": False},
+        {"ids": ["cheap"], "lock_ttl": 20, "scoped": True},
+        {"ids": ["cheap"], "lock_ttl": 20, "scoped": True},
+        {"ids": ["cheap", "default"], "lock_ttl": 20, "scoped": True},
+    ]
+    assert recorder.routed == [["cheap", "default", "image"], ["cheap"], ["cheap"], ["cheap", "default"]]
+    assert recorder.published == [["cheap", "default", "image"]] * 4
+    assert {str(e["model_id"]): e["tick"] for e in proxy_server.health_check_results["unhealthy_endpoints"]} == {
+        "cheap": 4,
+        "default": 4,
+        "image": 1,
+    }
+    assert proxy_server.health_check_results["unhealthy_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_run_background_health_check_drops_the_last_result_of_a_deployment_that_is_no_longer_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _run_ticks_with(
+        monkeypatch, {"cheap": {"health_check_interval": 20}, "removed": {"health_check_interval": 600}}, ticks=2
+    )
+    first_sleep: Final = recorder.sleep
+
+    async def _remove_after_first_tick(seconds: float) -> None:
+        await first_sleep(seconds)
+        proxy_server.llm_model_list = [m for m in proxy_server.llm_model_list if m["model_name"] == "cheap"]
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _remove_after_first_tick)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert recorder.probed == [["cheap", "removed"], ["cheap"]]
+    assert recorder.published == [["cheap", "removed"], ["cheap"]]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_ticks_db_save_is_gated_on_its_own_window_not_the_full_ticks(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+):
+    from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+
+    saves: Final = _capture_saves(monkeypatch)
+
+    def _save(scope: str | None) -> None:
+        _schedule_background_health_check_db_save(
+            prisma_client=MagicMock(),
+            shared_health_manager=None,
+            model_list=[],
+            healthy_endpoints=[],
+            unhealthy_endpoints=[],
+            pod_lock_manager=PodLockManager(redis_cache=router_redis[0]),
+            lock_ttl=60,
+            scope=scope,
+        )
+
+    for scope in (None, "cheap", None, "cheap", "other"):
+        _save(scope)
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    assert len(saves) == 3
+
+
+@pytest.mark.asyncio
+async def test_run_background_health_check_wakes_every_global_interval_without_probing_deployments_not_yet_due(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _run_ticks_with(monkeypatch, {"image": {"health_check_interval": 150}}, ticks=4)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert recorder.probed == [["image"], ["image"]]
+    assert recorder.sleeps == [60, 60, 30, 60]
+    assert len(recorder.saves) == 2
+    assert recorder.published == [["image"]] * 4
