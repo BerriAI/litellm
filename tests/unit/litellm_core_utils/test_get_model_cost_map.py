@@ -34,7 +34,12 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     registration_rows,
 )
 from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
-from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
+from litellm.utils import (
+    catalog_with_runtime_registrations,
+    get_model_cost_key,
+    model_cost_registration_batch,
+    runtime_model_cost_registrations,
+)
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 _BUNDLED: Final = GetModelCostMap.read_local_model_cost_map_bytes()
@@ -592,6 +597,34 @@ def test_a_registration_finds_a_key_swapped_in_by_hand_without_moving_the_last_k
     litellm.register_model({registered: {"litellm_provider": "openai", "mode": "chat"}})
 
     assert get_model_cost_key("lit-swapped-in-by-hand") == "Lit-Swapped-In-By-Hand"
+
+
+def _swap_a_key_in_by_hand(swapped_in: str) -> None:
+    """Replace a key with ``swapped_in`` keeping the dict's length and last key, which its stamp cannot see."""
+    removed, *_, last = litellm.model_cost
+    del litellm.model_cost[removed]
+    last_row: Final = litellm.model_cost.pop(last)
+    litellm.model_cost[swapped_in] = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.model_cost[last] = last_row
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_a_registration_batch_heals_the_name_index_once_not_once_per_registration():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({"lit-batch-first": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+        _swap_a_key_in_by_hand("Lit-Swapped-Mid-Batch")
+        litellm.register_model({"lit-batch-second": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-mid-batch") is None
+        assert get_model_cost_key("LIT-BATCH-SECOND") == "lit-batch-second"
+
+    litellm.register_model({"lit-after-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-mid-batch") == "Lit-Swapped-Mid-Batch"
 
 
 @pytest.mark.usefixtures("own_model_cost")
