@@ -301,6 +301,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/cursor-cli/",),
     ),
     LazyFeature(
+        name="gnani_websocket_tts",
+        module_path="litellm.proxy.pass_through_endpoints.gnani_websocket",
+        path_prefixes=("/gnani/api/v1/tts",),
+    ),
+    LazyFeature(
         name="llm_passthrough",
         route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints",
