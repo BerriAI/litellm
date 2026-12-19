@@ -636,9 +636,11 @@ def _credentials_blob(value: object) -> str | Mapping[str, object]:
 
 
 def _mcp_server_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(prisma_client).table
+    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(
+        prisma_client, use_writer=use_writer
+    ).table
     return table
 
 
@@ -808,9 +810,10 @@ async def _db_find_mcp_server_rows(
 
 
 async def _db_find_mcp_server_row(
-    prisma_client: PrismaClient, server_id: str
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-    return await _mcp_server_table_actions(prisma_client).find_unique(where={"server_id": server_id})
+    table: Final = _mcp_server_table_actions(prisma_client, use_writer=use_writer)
+    return await table.find_unique(where={"server_id": server_id})
 
 
 MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
@@ -1442,12 +1445,15 @@ async def _update_mcp_server_row(
 
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
-    if not identifier_write and not protocol_write and not binding_write:
+    plain_write: Final = not (identifier_write or protocol_write or binding_write)
+    if plain_write and expected_updated_at is None:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
         # may already belong to another row, so that name needs the check too.
-        existing: Final = await _db_find_mcp_server_row(prisma_client, server_id)
+        existing: Final = await _db_find_mcp_server_row(
+            prisma_client, server_id, use_writer=expected_updated_at is not None
+        )
         if existing is None:
             return None
         return await _mcp_server_write_if_identifier_free(
@@ -1502,7 +1508,9 @@ async def update_mcp_server(
     url_provided: Final = "url" in prepared_data and prepared_data["url"] is not None
     issuer_provided: Final = "issuer" in prepared_data
     if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided:
-        existing = await _db_find_mcp_server_row(prisma_client, data.server_id)
+        existing = await _db_find_mcp_server_row(
+            prisma_client, data.server_id, use_writer=expected_updated_at is not None
+        )
 
     auth_type_changed: Final = bool(
         data.auth_type

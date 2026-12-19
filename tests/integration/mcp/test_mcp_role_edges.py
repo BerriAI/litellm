@@ -21,8 +21,9 @@ from integration._support.mcp import (
     tool_calls,
     tool_names,
 )
-from integration._support.roles import assign, custom_role, holder, person, second_proxy, unique, waiting_on
+from integration._support.roles import Person, assign, custom_role, holder, person, second_proxy, unique, waiting_on
 
+STORED: Final = """SELECT to_jsonb(server) AS stored FROM "LiteLLM_MCPServerTable" server WHERE server_id = %s"""
 HEALTH: Final = "/v1/mcp/server/health"
 
 
@@ -83,6 +84,17 @@ def test_the_connected_app_view_lists_no_server_a_role_only_shows(scenario: Scen
     assert server_id not in _ids(scenario, "/v1/mcp/server?connected_app_view=true", viewer.key)
 
 
+def test_status_fields_sent_beside_a_limit_change_nothing(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    before: Final = read_rows(STORED, (server_id,))[0]["stored"]
+    body: Final = {"server_id": server_id, "rpm": 8, "approval_status": "rejected", "submitted_by": "someone-else"}
+    edited: Final = scenario.gateway.request("PUT", "/v1/mcp/server", body, key=person(scenario, "mcp-operator").key)
+    assert edited.status_code == 202, edited.text
+    after: Final = read_rows(STORED, (server_id,))[0]["stored"]
+    assert {name for name in before if before[name] != after[name]} == {"rpm", "updated_at", "updated_by"}
+
+
 def test_an_error_text_is_shown_only_while_its_server_is_unchanged(scenario: Scenario) -> None:
     auditor: Final = person(scenario, "mcp-auditor")
     name: Final = unique("srv")
@@ -112,6 +124,44 @@ def test_an_error_text_is_shown_only_while_its_server_is_unchanged(scenario: Sce
         with second_proxy(scenario.gateway) as other:
             for gateway in (other, scenario.gateway):
                 assert calls(gateway)[0] == {**logged, "error_message": None, "error_hidden": True}
+
+
+def test_a_role_cannot_make_an_address_trusted(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    editor: Final = holder(scenario, "mcp.server.connection.update")
+    body: Final = {"server_id": server_id, "token_url": "http://169.254.169.254/latest", "auth_type": "oauth2"}
+    edited: Final = scenario.gateway.request("PUT", "/v1/mcp/server", body, key=editor.key)
+    stored: Final = read_rows(STORED, (server_id,))[0]["stored"]
+    assert edited.status_code in (202, 400), edited.text
+    assert "trusted" not in str(stored["mcp_info"]).lower()
+
+
+def _names(gateway: Gateway, path: str, who: Person) -> set[str]:
+    listed: Final = gateway.request("GET", path, key=who.key)
+    assert listed.status_code == 200, listed.text
+    return {tool["name"] for tool in listed.json()["tools"]}
+
+
+def test_a_role_lists_the_allowed_tools_or_on_request_every_tool(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+        path: Final = f"/v1/mcp/server/{server_id}/tools"
+        editor: Final = holder(scenario, "mcp.server.read", "mcp.server.connection.update")
+        every: Final = _names(scenario.gateway, path, editor)
+        assert len(every) > 1
+        kept: Final = sorted(every)[0]
+        narrowed: Final = {
+            "server_id": server_id,
+            "allowed_tools": [kept],
+            "mcp_info": {"tool_allowlist_enforced": True},
+        }
+        edited: Final = scenario.gateway.request("PUT", "/v1/mcp/server", narrowed, key=editor.key)
+        assert edited.status_code == 202, edited.text
+        with second_proxy(scenario.gateway) as other:
+            assert _names(other, path, editor) == {kept}
+        assert _names(scenario.gateway, path, editor) == {kept}
+        assert _names(scenario.gateway, f"{path}?include_disabled_tools=true", editor) == every
 
 
 def test_nobody_becomes_a_role_holder_through_the_team_they_share(scenario: Scenario) -> None:
@@ -173,6 +223,36 @@ def test_an_invitation_being_claimed_while_its_user_gains_a_role_sets_no_passwor
         assert claimed.result().status_code == 401, claimed.result().text
     stored: Final = read_rows('SELECT password FROM "LiteLLM_UserTable" WHERE user_id = %s', (target,))
     assert stored == [{"password": None}]
+
+
+def test_a_role_holder_is_recorded_under_their_own_name(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    operator: Final = person(scenario, "mcp-operator", metadata={"allow_litellm_changed_by_header": True})
+    edited: Final = scenario.gateway.request(
+        "PUT",
+        "/v1/mcp/server",
+        {"server_id": server_id, "rpm": 6},
+        key=operator.key,
+        headers={"litellm-changed-by": "someone-else"},
+    )
+    assert edited.status_code == 202, edited.text
+
+    def authors() -> list[str]:
+        rows: Final = scenario.gateway.request("GET", "/audit", params={"object_id": server_id, "action": "updated"})
+        return [row["changed_by"] for row in rows.json()["audit_logs"]]
+
+    assert eventually(authors, lambda names: len(names) == 1) == [operator.user_id]
+
+
+def test_a_tool_label_cannot_take_over_another_servers_tool(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    body: Final = {"server_id": server_id, "tool_name_to_display_name": {"add": "other-multiply"}}
+    path: Final = "/v1/mcp/server"
+    labeller, connector = (holder(scenario, f"mcp.server.{part}.update") for part in ("metadata", "connection"))
+    assert scenario.gateway.request("PUT", path, body, key=labeller.key).status_code == 403
+    assert scenario.gateway.request("PUT", path, body, key=connector.key).status_code == 202
 
 
 @pytest.mark.parametrize(

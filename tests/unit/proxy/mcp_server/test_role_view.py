@@ -17,6 +17,7 @@ from litellm.proxy.mcp_server.role_view import (
     REWRITTEN,
     hide_upstream_details,
     host_only,
+    names_hidden_value,
     server_for_role,
     shared_credential_version,
     union_of_views,
@@ -75,6 +76,13 @@ def test_the_config_view_shows_hosts_and_names() -> None:
         assert (view.description, view.rpm, view.mcp_info) == ("searches things", 60, {"description": "d"})
         assert not (view.credentials or view.env or view.args or view.command)
         assert view.health_check_error == f"401 from {HIDDEN} Bearer {HIDDEN} was refused"
+
+
+def test_an_edit_made_from_a_view_is_caught_by_its_placeholder() -> None:
+    shown: Final = server_for_role(_server(), READ_CONFIG).model_dump()
+    assert names_hidden_value([shown["static_headers"]])
+    assert names_hidden_value([shown["env_vars"]])
+    assert not names_hidden_value(["plain", {"X-Token": "new"}, ["a"], None, 3])
 
 
 def test_a_role_fills_what_today_hides_and_replaces_nothing_it_shows() -> None:

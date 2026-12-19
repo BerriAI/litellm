@@ -10,14 +10,16 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, Scenario
+from integration._support.mcp import mcp_peer, register_mcp
 from integration._support.process import owned_proxy
-from integration._support.roles import ROLES, role_of_user
+from integration._support.roles import ROLES, assign, role_of_user, unique
 from integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
 KEY_ID: Final = "role-signing-key"
 ADMIN_SCOPE: Final = "litellm_proxy_admin"
+OWN_PERMISSIONS: Final = "/management/v1/users/me/permissions"
 
 
 class Issuer:
@@ -44,6 +46,32 @@ def _proxy_trusting(issuer: Issuer, gateway: Gateway, directory: Path) -> Iterat
     with wire_server(issuer.keys) as jwks:
         with owned_proxy(gateway, directory, {"JWT_PUBLIC_KEY_URL": jwks.url}, config=path) as proxy:
             yield proxy
+
+
+def _own_permissions(proxy: Gateway, token: str) -> list[str]:
+    answer: Final = proxy.request("GET", OWN_PERMISSIONS, key=token)
+    assert answer.status_code == 200, answer.text
+    return answer.json()["permissions"]
+
+
+def _edit(proxy: Gateway, token: str, server_id: str, **change: object) -> int:
+    return proxy.request("PUT", "/v1/mcp/server", {"server_id": server_id, **change}, key=token).status_code
+
+
+def test_a_role_applies_to_a_token_that_names_its_holder(gateway: Gateway, scenario: Scenario, tmp_path: Path) -> None:
+    issuer: Final = Issuer()
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    operator, plain = (scenario.user(user_role="internal_user") for _ in range(2))
+    assign(gateway, operator, "mcp-operator")
+    team_id: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": operator}])
+
+    with _proxy_trusting(issuer, gateway, tmp_path) as proxy:
+        for token in (issuer.token(sub=operator), issuer.token(sub=operator, groups=[team_id])):
+            assert _edit(proxy, token, server_id, rpm=60) == 202
+            assert _edit(proxy, token, server_id, url="https://example.com/mcp") == 403
+            assert "mcp.server.limits.update" in _own_permissions(proxy, token)
+        assert _edit(proxy, issuer.token(sub=plain), server_id, rpm=61) == 403
 
 
 def test_only_a_token_with_the_admin_scope_manages_roles(gateway: Gateway, scenario: Scenario, tmp_path: Path) -> None:

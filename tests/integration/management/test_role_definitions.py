@@ -123,7 +123,7 @@ def test_a_role_cannot_take_a_built_in_name(gateway: Gateway, name: str) -> None
     assert gateway.request("POST", ROLES, {"name": name, "permissions": ["mcp.server.read"]}).status_code == 409
 
 
-@pytest.mark.parametrize("user_role, role_ids", [("internal_user", ("mcp-viewer",)), ("proxy_admin_viewer", ())])
+@pytest.mark.parametrize("user_role, role_ids", [("internal_user", ("mcp-admin",)), ("proxy_admin_viewer", ())])
 def test_no_role_opens_the_role_routes(scenario: Scenario, user_role: str, role_ids: tuple[str, ...]) -> None:
     someone: Final = person(scenario, *role_ids, user_role=user_role)
     attempts: Final = (

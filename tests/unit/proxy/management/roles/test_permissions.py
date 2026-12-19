@@ -15,13 +15,24 @@ from litellm.proxy.management.roles.permissions import (
 INSPECTOR: Final = {"mcp.server.read", "mcp.server.config.read", "mcp.server.health.run"}
 ROLES: Final = {
     "mcp-viewer": {"mcp.server.read"},
+    "mcp-operator": {*INSPECTOR, "mcp.server.limits.update"},
     "mcp-auditor": {*INSPECTOR, "mcp.logs.read", "mcp.audit.read"},
+    "mcp-admin": {
+        *INSPECTOR,
+        "mcp.server.limits.update",
+        "mcp.server.metadata.update",
+        "mcp.server.connection.update",
+        "mcp.logs.read",
+        "mcp.audit.read",
+    },
 }
+EDIT: Final = {"mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"}
 OPENED: Final = {
     "GET /v1/mcp/server": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}/tools": {"mcp.server.read"},
     "GET /v1/mcp/server/health": {"mcp.server.health.run"},
+    "PUT /v1/mcp/server": EDIT,
     "GET /v1/mcp/logs": {"mcp.logs.read"},
     "GET /audit": {"mcp.audit.read"},
     "GET /audit/{id}": {"mcp.audit.read"},
@@ -35,6 +46,12 @@ def test_built_in_roles_hold_exactly_what_they_advertise() -> None:
 def test_every_permission_is_described() -> None:
     assert PERMISSIONS.keys() == set(Permission)
     assert all(info.description for info in PERMISSIONS.values())
+
+
+def test_permissions_that_can_reach_beyond_their_name_are_marked_trusted() -> None:
+    assert {permission.value for permission, info in PERMISSIONS.items() if info.trusted} == {
+        "mcp.server.connection.update",
+    }
 
 
 def _with_each_method(path: str, methods: Iterable[str]) -> Iterator[str]:
@@ -59,6 +76,10 @@ def test_each_route_opens_to_exactly_these_permissions_and_no_other_route_opens(
 @pytest.mark.parametrize("method, template", [("GET", None), ("GET", ""), ("DELETE", "/v1/mcp/server")])
 def test_a_route_nobody_listed_opens_to_no_role(method: str, template: str | None) -> None:
     assert permissions_opening(method, template) == frozenset()
+
+
+def test_the_method_is_matched_in_any_case() -> None:
+    assert permissions_opening("put", "/v1/mcp/server") == permissions_opening("PUT", "/v1/mcp/server")
 
 
 def test_a_name_from_another_version_grants_nothing_beside_one_this_version_knows() -> None:

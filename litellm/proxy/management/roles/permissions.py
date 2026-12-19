@@ -61,12 +61,32 @@ BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
         for role in (
             BuiltInRole("mcp-viewer", "MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
             BuiltInRole(
+                "mcp-operator",
+                "MCP Operator",
+                "Watches servers and tunes their limits",
+                _INSPECTOR | {Permission.MCP_SERVER_LIMITS_UPDATE},
+            ),
+            BuiltInRole(
                 "mcp-auditor",
                 "MCP Auditor",
                 "Reads tool calls and the history of changes",
                 _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
             ),
+            BuiltInRole(
+                "mcp-admin",
+                "MCP Admin",
+                "Manages everything in MCP that does not need a proxy admin",
+                frozenset(permission for permission in Permission if permission.value.startswith("mcp.")),
+            ),
         )
+    }
+)
+
+_EDIT_SERVER: Final = frozenset(
+    {
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
+        Permission.MCP_SERVER_CONNECTION_UPDATE,
     }
 )
 
@@ -77,6 +97,7 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("GET", "/v1/mcp/server/{server_id}"): _VIEWER,
         ("GET", "/v1/mcp/server/{server_id}/tools"): _VIEWER,
         ("GET", "/v1/mcp/server/health"): frozenset({Permission.MCP_SERVER_HEALTH_RUN}),
+        ("PUT", "/v1/mcp/server"): _EDIT_SERVER,
         ("GET", "/v1/mcp/logs"): frozenset({Permission.MCP_LOGS_READ}),
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),

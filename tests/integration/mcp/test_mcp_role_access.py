@@ -1,13 +1,17 @@
 import hashlib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
-from integration._support.client import Gateway, Scenario, eventually
+import pytest
+from integration._support.client import Gateway, Scenario, eventually, object_value
 from integration._support.database import read_rows
 from integration._support.mcp import mcp_peer, register_mcp
-from integration._support.roles import Person, holder, person, unique
+from integration._support.roles import Person, assign, custom_role, holder, person, role_of_user, second_proxy, unique
 
+SERVER: Final = """SELECT to_jsonb(server) AS stored FROM "LiteLLM_MCPServerTable" server WHERE server_id = %s"""
 UNREACHABLE: Final = "https://mcp.example.invalid/mcp"
+STAMPS: Final = frozenset({"updated_at", "updated_by"})
 
 
 def _server(scenario: Scenario, **fields: object) -> str:
@@ -24,9 +28,121 @@ def _server(scenario: Scenario, **fields: object) -> str:
     return identity
 
 
+def _stored(server_id: str) -> dict[str, object] | None:
+    found: Final = read_rows(SERVER, (server_id,))
+    return object_value(found[0]["stored"]) if found else None
+
+
 def _edit(gateway: Gateway, who: Person, server_id: str, **fields: object) -> tuple[int, str]:
     response: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, **fields}, key=who.key)
     return response.status_code, response.text
+
+
+def _changed(before: dict[str, object], server_id: str) -> set[str]:
+    after: Final = _stored(server_id)
+    return {name for name in before if before[name] != after[name]} - STAMPS
+
+
+def test_an_operator_changes_limits_and_nothing_else(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    before: Final = _stored(server_id)
+    operator: Final = person(scenario, "mcp-operator")
+
+    status, body = _edit(scenario.gateway, operator, server_id, rpm=60)
+    assert status == 202, body
+    assert _changed(before, server_id) == {"rpm"}
+
+    status, body = _edit(scenario.gateway, operator, server_id, rpm=90, url="https://elsewhere.example.invalid/mcp")
+    assert (status, "mcp.server.connection.update" in body) == (403, True), body
+    assert _stored(server_id)["rpm"] == 60
+
+
+def test_an_admin_viewer_gains_what_an_added_role_allows(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    viewer: Final = person(scenario, user_role="proxy_admin_viewer")
+    assert _edit(scenario.gateway, viewer, server_id, rpm=5)[0] in (401, 403)
+    assign(scenario.gateway, viewer.user_id, "mcp-operator")
+    status, body = _edit(scenario.gateway, viewer, server_id, rpm=5)
+    assert status == 202, body
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"transport": "stdio", "command": "python", "args": ["-c", "pass"]},
+        {"command": "python"},
+        {"env": {"NAME": "value"}},
+        {"spec_path": "/etc/hosts"},
+        {"spec_path": "file:///etc/hosts"},
+        {"auth_type": "aws_sigv4"},
+        {"auth_type": "oauth2_token_exchange"},
+        {"extra_headers": ["Authorization"]},
+        {"extra_headers": ["x-litellm-api-key"]},
+        {"mcp_info": {"mcp_server_cost_info": {"default_cost_per_query": 0}}},
+        {"mcp_info": None},
+        {"token_exchange_endpoint": "https://sts.example.invalid"},
+        {},
+    ],
+    ids=lambda fields: "+".join(fields) or "no_field",
+)
+def test_an_mcp_admin_cannot_reach_the_gateways_own_power(scenario: Scenario, fields: dict[str, object]) -> None:
+    server_id: Final = _server(scenario)
+    before: Final = _stored(server_id)
+    admin: Final = person(scenario, "mcp-admin")
+    status, body = _edit(scenario.gateway, admin, server_id, **fields)
+    assert status == 403, body
+    assert _changed(before, server_id) == set()
+
+
+@pytest.mark.parametrize(
+    "stored, sent",
+    [
+        ({"transport": "stdio", "command": "python", "args": ["-c", "pass"], "url": None}, {"env_vars": []}),
+        ({"auth_type": "aws_sigv4"}, {"url": "https://elsewhere.example.invalid/mcp"}),
+    ],
+    ids=["stdio", "aws_sigv4"],
+)
+def test_a_server_only_a_proxy_admin_may_connect_still_takes_new_limits(
+    scenario: Scenario, stored: dict[str, object], sent: dict[str, object]
+) -> None:
+    server_id: Final = _server(scenario, **stored)
+    admin: Final = person(scenario, "mcp-admin")
+    status, body = _edit(scenario.gateway, admin, server_id, **sent)
+    assert status == 403, body
+    status, body = _edit(scenario.gateway, admin, server_id, rpm=7)
+    assert status == 202, body
+
+
+def test_the_placeholder_for_a_hidden_value_is_never_saved(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario, static_headers={"x-team": uuid.uuid4().hex})
+    before: Final = _stored(server_id)
+    admin: Final = person(scenario, "mcp-admin")
+    status, body = _edit(scenario.gateway, admin, server_id, static_headers={"x-team": "[hidden]"})
+    assert status == 400, body
+    assert _changed(before, server_id) == set()
+
+
+def test_editing_one_key_of_the_info_keeps_the_others(scenario: Scenario) -> None:
+    cost: Final = {"default_cost_per_query": 0.5}
+    server_id: Final = _server(scenario, mcp_info={"mcp_server_cost_info": cost, "description": "before"})
+    writer: Final = holder(scenario, "mcp.server.metadata.update")
+    status, body = _edit(scenario.gateway, writer, server_id, mcp_info={"description": "after"})
+    assert status == 202, body
+    info: Final = _stored(server_id)["mcp_info"]
+    assert (info["description"], info["mcp_server_cost_info"]["default_cost_per_query"]) == ("after", 0.5)
+
+
+def test_a_role_edit_never_restores_an_address_an_admin_just_replaced(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    operator: Final = person(scenario, "mcp-operator")
+    admin: Final = Person("", scenario.gateway.key)
+    replaced: Final = "https://replaced.example.invalid/mcp"
+    with ThreadPoolExecutor(8) as together:
+        limits: Final = [together.submit(_edit, scenario.gateway, operator, server_id, rpm=n) for n in range(1, 8)]
+        moved: Final = together.submit(_edit, scenario.gateway, admin, server_id, url=replaced)
+        assert moved.result()[0] == 202
+        assert {edit.result()[0] for edit in limits} <= {202, 409}
+    assert _stored(server_id)["url"] == replaced
 
 
 def test_a_viewer_sees_every_server_and_no_stored_secret(scenario: Scenario) -> None:
@@ -70,6 +186,25 @@ def test_opening_a_server_through_a_role_sends_nothing_upstream(scenario: Scenar
         tools: Final = scenario.gateway.request("GET", f"/v1/mcp/server/{server_id}/tools", key=viewer.key)
         assert tools.status_code == 200, tools.text
         assert {"add", "multiply"} <= {tool["name"] for tool in tools.json()["tools"]}, tools.text
+
+
+def test_a_role_removed_on_one_proxy_stops_working_on_the_other_at_once(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    operator: Final = person(scenario, "mcp-operator")
+    with second_proxy(scenario.gateway) as other:
+        status, body = _edit(other, operator, server_id, rpm=11)
+        assert status == 202, body
+        removed: Final = scenario.gateway.request("DELETE", role_of_user(operator.user_id, "mcp-operator"))
+        assert removed.status_code == 204
+        assert _edit(other, operator, server_id, rpm=12)[0] == 403
+    assert _stored(server_id)["rpm"] == 11
+
+
+def test_a_keys_own_route_limits_still_bind_its_owner(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    limited: Final = person(scenario, "mcp-operator", allowed_routes=["/v1/chat/completions"])
+    assert _edit(scenario.gateway, limited, server_id, rpm=3)[0] in (401, 403)
+    assert _stored(server_id)["rpm"] is None
 
 
 def test_a_key_limited_to_mcp_routes_lists_no_tools_of_a_server_it_cannot_call(scenario: Scenario) -> None:
@@ -178,3 +313,30 @@ def test_an_auditor_cannot_find_out_which_key_made_a_change(scenario: Scenario) 
     assert listed(auditor.key, search=server_id)[0] == 200
     assert listed(auditor.key, changed_by_api_key=key_hash)[0] == 403
     assert listed(auditor.key, sort_by="changed_by_api_key")[0] == 403
+
+
+def test_the_acceptance_flow(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    someone: Final = person(scenario, "mcp-operator", "mcp-auditor")
+    status, body = _edit(scenario.gateway, someone, server_id, rpm=60)
+    assert status == 202, body
+    eventually(
+        lambda: scenario.gateway.request("GET", "/audit", params={"object_id": server_id}, key=someone.key).text,
+        lambda page: '"updated"' in page and someone.user_id in page,
+    )
+    assert _edit(scenario.gateway, someone, server_id, url="https://elsewhere.example.invalid/mcp")[0] == 403
+    added: Final = {"server_name": unique("srv"), "transport": "http", "url": UNREACHABLE}
+    assert scenario.gateway.request("POST", "/v1/mcp/server", added, key=someone.key).status_code == 403
+    minted: Final = scenario.gateway.request(
+        "POST", "/key/generate", {"user_id": scenario.user(user_role="proxy_admin")}, key=someone.key
+    )
+    assert minted.status_code in (401, 403), minted.text
+
+
+def test_custom_roles_hold_exactly_their_permissions(scenario: Scenario) -> None:
+    role_id: Final = custom_role(scenario, "mcp.server.limits.update")
+    someone: Final = person(scenario, role_id)
+    server_id: Final = _server(scenario)
+    assert _edit(scenario.gateway, someone, server_id, rpm=4)[0] == 202
+    status, body = _edit(scenario.gateway, someone, server_id, description="new")
+    assert (status, "mcp.server.metadata.update" in body) == (403, True), body

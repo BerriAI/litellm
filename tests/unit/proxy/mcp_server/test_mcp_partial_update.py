@@ -9,6 +9,7 @@ must be cleared rather than left at its stored value.
 """
 
 import json
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -331,6 +332,23 @@ async def test_repointing_mcp_server_preserves_only_explicit_oauth_settings_when
     assert data_dict["authorization_url"] is None
     assert json.loads(data_dict["credentials"]) == {}
     assert "preserve_explicit_oauth_settings" not in data_dict
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_merges_credentials_into_the_writers_row():
+    mock_prisma = _mock_prisma()
+    table = mock_prisma.db.litellm_mcpservertable
+    table.find_unique = AsyncMock(return_value=_existing_row("api_key", credentials={"auth_value": "replaced"}))
+    table.update_many = AsyncMock(return_value=0)
+    current = _existing_row("api_key", credentials={"auth_value": "current"})
+    mock_prisma.writer_db.litellm_mcpservertable = AsyncMock(find_unique=AsyncMock(return_value=current))
+
+    update = UpdateMCPServerRequest(server_id="my-test-server", credentials={"scopes": ["read"]})
+    read_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await update_mcp_server(mock_prisma, update, "test-user", expected_updated_at=read_at)
+
+    written = json.loads(table.update_many.call_args[1]["data"]["credentials"])
+    assert written == {"auth_value": "current", "scopes": ["read"]}
 
 
 @pytest.mark.asyncio

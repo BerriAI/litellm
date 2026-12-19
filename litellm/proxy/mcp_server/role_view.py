@@ -2,7 +2,7 @@
 
 import re
 from base64 import b64encode
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import chain
 from typing import Final
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -168,6 +168,10 @@ def union_of_views(today: LiteLLM_MCPServerTable, role: LiteLLM_MCPServerTable) 
             name: _widest(getattr(today, name), getattr(role, name)) for name in LiteLLM_MCPServerTable.model_fields
         }
     )
+
+
+def names_hidden_value(values: Iterable[object]) -> bool:
+    return HIDDEN in chain.from_iterable(map(_strings, values))
 
 
 def _address_secrets(address: object) -> Iterator[str]:

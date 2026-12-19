@@ -275,6 +275,11 @@ if MCP_AVAILABLE:
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
+    from litellm.proxy.mcp_server.role_access import (
+        changed_meanwhile,
+        merged_info,
+        require_to_edit,
+    )
     from litellm.proxy.mcp_server.role_view import (
         hide_upstream_details,
         server_for_role,
@@ -887,6 +892,13 @@ if MCP_AVAILABLE:
         return sorted(
             [*widened, *(view for server_id, view in by_role.items() if server_id not in shown)],
             key=_mcp_server_display_order,
+        )
+
+    async def _written_server_response(
+        record: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, roles: RolesOfCaller
+    ) -> LiteLLM_MCPServerTable:
+        return (
+            _redact_mcp_credentials(record) if _user_is_full_admin(caller) else _role_view(record, await roles.held())
         )
 
     def _sanitize_mcp_server_list_for_non_admin(
@@ -3491,6 +3503,7 @@ if MCP_AVAILABLE:
     async def edit_mcp_server(
         payload: UpdateMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(
             None,
             description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
@@ -3518,15 +3531,27 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
 
         # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
-                        "PUT /v1/mcp/server"
-                    )
-                },
+        edited_by_role: Final = (
+            None
+            if _user_is_full_admin(user_api_key_dict)
+            else await require_to_edit(
+                prisma_client,
+                payload,
+                frozenset(payload_fields_set),
+                user_api_key_dict,
+                roles,
+                HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
+                            "PUT /v1/mcp/server"
+                        )
+                    },
+                ),
             )
+        )
+        if edited_by_role is not None and "mcp_info" in payload_fields_set:
+            payload.mcp_info = dict(merged_info(payload, edited_by_role))  # rebind-ok: a role changes single keys
 
         from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
 
@@ -3542,7 +3567,7 @@ if MCP_AVAILABLE:
         # Protocol or transport edits require this read; other edits may continue on read failure
         # while skipping the best-effort stale-token purge.
         try:
-            old_server_record = await get_mcp_server(prisma_client, payload.server_id)
+            old_server_record = edited_by_role or await get_mcp_server(prisma_client, payload.server_id)
             old_server_record_read_failed = False
         except Exception as exc:  # noqa: BLE001 - advisory read; invalidation is best-effort end-to-end
             verbose_logger.warning(
@@ -3611,12 +3636,15 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
-            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
+            expected_updated_at=edited_by_role.updated_at if edited_by_role is not None else None,
+            stamp_oauth_urls=edited_by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):
             raise_mcp_write_failure(mcp_server_record_updated)
 
+        if mcp_server_record_updated is None and edited_by_role is not None:
+            raise changed_meanwhile()
         if mcp_server_record_updated is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -3660,11 +3688,7 @@ if MCP_AVAILABLE:
                     exc,
                 )
 
-        # TODO: Enterprise: Finish audit log trail
-        if is_audit_logging_enabled():
-            pass
-
-        return _redact_mcp_credentials(mcp_server_record_updated)
+        return await _written_server_response(mcp_server_record_updated, user_api_key_dict, roles)
 
     @router.post(
         "/make_public",
