@@ -806,6 +806,13 @@ def _outgoing_messages(
         ),
         pytest.param(
             "databricks-meta-llama-3-3-70b-instruct",
+            [{"role": "user", "content": [{**block, "annotations": []} for block in _TWO_TEXT_BLOCKS]}],
+            _JSON_OBJECT,
+            "Reply in JSON",
+            id="json-object-two-annotated-blocks-joined",
+        ),
+        pytest.param(
+            "databricks-meta-llama-3-3-70b-instruct",
             [{"role": "user", "content": _TWO_TEXT_BLOCKS}],
             {},
             _TWO_TEXT_BLOCKS,

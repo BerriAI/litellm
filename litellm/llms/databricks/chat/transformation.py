@@ -157,8 +157,9 @@ def _block_without_annotations(block: object) -> object:
     return {key: value for key, value in fields.items() if key != "annotations"}
 
 
-def _content_list(message: Mapping[str, object]) -> Sequence[object] | None:
-    return as_object_list(message.get("content"))
+def _content_list(message: object) -> Sequence[object] | None:
+    fields: Final = as_str_mapping(message)
+    return None if fields is None else as_object_list(fields.get("content"))
 
 
 def _strip_openai_annotations(message: AllMessageValues) -> AllMessageValues:
@@ -180,7 +181,8 @@ def _is_system(message: Mapping[str, object]) -> bool:
 
 
 def _json_mode_message(message: AllMessageValues, drop_params: bool) -> AllMessageValues:
-    candidate: Final = _without_cache_control(message) if drop_params else message
+    unannotated: Final = _strip_openai_annotations(message)
+    candidate: Final = _without_cache_control(unannotated) if drop_params else unannotated
     texts: Final = _plain_texts(candidate)
     if "cache_control" in candidate or not (texts or _has_string_content(candidate)):
         return message
