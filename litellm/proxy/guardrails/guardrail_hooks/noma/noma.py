@@ -541,13 +541,9 @@ class NomaGuardrail(CustomGuardrail):
         except Exception as e:
             verbose_proxy_logger.error("Noma background user message check failed: %s", e)
 
-    async def _check_tool_description_background(
-        self,
-        request_data: dict[str, object],
-        user_auth: UserAPIKeyAuth | None,
-    ) -> None:
+    async def _wait_for_tool_list_slot(self, check: Coroutine[object, object, None]) -> None:
         async with self._tool_list_scans:
-            await self._check_user_message_background(request_data, user_auth)
+            await check
 
     async def _check_llm_response_background(
         self,
@@ -606,12 +602,10 @@ class NomaGuardrail(CustomGuardrail):
         # In monitor mode, run Noma check in background and return immediately
         if self.monitor_mode:
             try:
-                check: Final = (
-                    self._check_tool_description_background
-                    if call_type == CallTypes.list_mcp_tools.value
-                    else self._check_user_message_background
+                check: Final = self._check_user_message_background(data, user_api_key_dict)
+                self._create_background_noma_check(
+                    self._wait_for_tool_list_slot(check) if call_type == CallTypes.list_mcp_tools.value else check
                 )
-                self._create_background_noma_check(check(data, user_api_key_dict))
             except Exception as e:
                 verbose_proxy_logger.error("Failed to start background Noma pre-call check: %s", e)
             return data
