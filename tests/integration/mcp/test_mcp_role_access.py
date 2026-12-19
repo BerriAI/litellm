@@ -199,6 +199,54 @@ def test_a_name_someone_is_already_granted_needs_the_connection_permission(scena
     assert (refused.status_code, "mcp.server.connection.update" in refused.text) == (403, True), refused.text
 
 
+def test_an_import_with_one_refused_server_creates_none(scenario: Scenario) -> None:
+    creator: Final = holder(scenario, "mcp.server.create")
+    good, bad = unique("srv"), unique("srv")
+    refused: Final = scenario.gateway.request(
+        "POST",
+        "/v1/mcp/server/import",
+        {
+            "mcpServers": {
+                good: {"type": "http", "url": UNREACHABLE},
+                bad: {"command": "python", "args": ["-c", "pass"]},
+            }
+        },
+        key=creator.key,
+    )
+    assert refused.status_code == 403, refused.text
+    for name in (good, bad):
+        assert read_rows('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_name = %s', (name,)) == []
+
+
+def test_an_import_skips_a_server_that_exists_and_adds_the_rest(scenario: Scenario) -> None:
+    creator: Final = holder(scenario, "mcp.server.create")
+    old, new = unique("srv"), unique("srv")
+
+    def imported(*names: str) -> dict[str, list[dict[str, object]]]:
+        body: Final = {"mcpServers": {name: {"type": "http", "url": UNREACHABLE} for name in names}}
+        response: Final = scenario.gateway.request("POST", "/v1/mcp/server/import", body, key=creator.key)
+        assert response.status_code == 200, response.text
+        for server in response.json()["imported"]:
+            path = f"/v1/mcp/server/{server['server_id']}"
+            scenario.cleanups.callback(scenario.gateway.request, "DELETE", path)
+        return response.json()
+
+    assert [server["name"] for server in imported(old)["imported"]] == [old]
+    again: Final = imported(old, new)
+    assert [[server["name"] for server in again[part]] for part in ("skipped", "imported")] == [[old], [new]]
+
+
+def test_deleting_needs_its_own_permission(scenario: Scenario) -> None:
+    server_id: Final = _server(scenario)
+    operator: Final = person(scenario, "mcp-operator")
+    remover: Final = holder(scenario, "mcp.server.delete")
+    path: Final = f"/v1/mcp/server/{server_id}"
+    assert scenario.gateway.request("DELETE", path, key=operator.key).status_code == 403
+    deleted: Final = scenario.gateway.request("DELETE", path, key=remover.key)
+    assert deleted.status_code == 202, deleted.text
+    assert _stored(server_id) is None
+
+
 def test_a_viewer_sees_every_server_and_no_stored_secret(scenario: Scenario) -> None:
     secret: Final = uuid.uuid4().hex
     server_id: Final = _server(
@@ -240,6 +288,21 @@ def test_opening_a_server_through_a_role_sends_nothing_upstream(scenario: Scenar
         tools: Final = scenario.gateway.request("GET", f"/v1/mcp/server/{server_id}/tools", key=viewer.key)
         assert tools.status_code == 200, tools.text
         assert {"add", "multiply"} <= {tool["name"] for tool in tools.json()["tools"]}, tools.text
+
+
+def test_testing_a_saved_server_at_a_new_address_sends_it_nothing(scenario: Scenario) -> None:
+    secret: Final = uuid.uuid4().hex
+    server_id: Final = _server(scenario, auth_type="bearer_token", credentials={"auth_value": secret})
+    creator: Final = holder(scenario, "mcp.server.create")
+    with mcp_peer() as elsewhere:
+        refused: Final = scenario.gateway.request(
+            "POST",
+            "/mcp-rest/test/tools/list",
+            {"server_id": server_id, "url": elsewhere.url, "transport": "http", "auth_type": "bearer_token"},
+            key=creator.key,
+        )
+        assert refused.status_code == 403, refused.text
+        assert elsewhere.drain() == ()
 
 
 def test_a_role_removed_on_one_proxy_stops_working_on_the_other_at_once(scenario: Scenario) -> None:

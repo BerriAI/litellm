@@ -17,6 +17,7 @@ class Permission(str, Enum):
     MCP_SERVER_METADATA_UPDATE = "mcp.server.metadata.update"
     MCP_SERVER_CONNECTION_UPDATE = "mcp.server.connection.update"
     MCP_SERVER_CREATE = "mcp.server.create"
+    MCP_SERVER_DELETE = "mcp.server.delete"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
 
@@ -48,6 +49,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_CREATE: PermissionInfo(
             "Add and import remote servers, and test any address the gateway can reach", trusted=True
         ),
+        Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }
@@ -94,6 +96,7 @@ _EDIT_SERVER: Final = frozenset(
     }
 )
 _ADD_SERVER: Final = frozenset({Permission.MCP_SERVER_CREATE})
+_TEST_SERVER: Final = frozenset({Permission.MCP_SERVER_CREATE, Permission.MCP_SERVER_CONNECTION_UPDATE})
 
 # Holding any one of these opens the route. The handler then checks what the request actually does.
 _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyType(
@@ -102,8 +105,13 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("GET", "/v1/mcp/server/{server_id}"): _VIEWER,
         ("GET", "/v1/mcp/server/{server_id}/tools"): _VIEWER,
         ("GET", "/v1/mcp/server/health"): frozenset({Permission.MCP_SERVER_HEALTH_RUN}),
+        ("GET", "/v1/mcp/discover"): _ADD_SERVER,
         ("PUT", "/v1/mcp/server"): _EDIT_SERVER,
         ("POST", "/v1/mcp/server"): _ADD_SERVER,
+        ("POST", "/v1/mcp/server/import"): _ADD_SERVER,
+        ("POST", "/mcp-rest/test/connection"): _TEST_SERVER,
+        ("POST", "/mcp-rest/test/tools/list"): _TEST_SERVER,
+        ("DELETE", "/v1/mcp/server/{server_id}"): frozenset({Permission.MCP_SERVER_DELETE}),
         ("GET", "/v1/mcp/logs"): frozenset({Permission.MCP_LOGS_READ}),
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),

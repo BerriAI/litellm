@@ -23,18 +23,25 @@ ROLES: Final = {
         "mcp.server.metadata.update",
         "mcp.server.connection.update",
         "mcp.server.create",
+        "mcp.server.delete",
         "mcp.logs.read",
         "mcp.audit.read",
     },
 }
 EDIT: Final = {"mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"}
+TEST: Final = {"mcp.server.create", "mcp.server.connection.update"}
 OPENED: Final = {
     "GET /v1/mcp/server": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}": {"mcp.server.read"},
     "GET /v1/mcp/server/{server_id}/tools": {"mcp.server.read"},
     "GET /v1/mcp/server/health": {"mcp.server.health.run"},
+    "GET /v1/mcp/discover": {"mcp.server.create"},
     "PUT /v1/mcp/server": EDIT,
     "POST /v1/mcp/server": {"mcp.server.create"},
+    "POST /v1/mcp/server/import": {"mcp.server.create"},
+    "POST /mcp-rest/test/connection": TEST,
+    "POST /mcp-rest/test/tools/list": TEST,
+    "DELETE /v1/mcp/server/{server_id}": {"mcp.server.delete"},
     "GET /v1/mcp/logs": {"mcp.logs.read"},
     "GET /audit": {"mcp.audit.read"},
     "GET /audit/{id}": {"mcp.audit.read"},

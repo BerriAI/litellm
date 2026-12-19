@@ -12,7 +12,7 @@ from litellm.proxy.management.roles.untyped import general_setting
 from litellm.proxy.mcp_server.db import get_mcp_server, mcp_identifier_is_granted
 from litellm.proxy.mcp_server.oauth_utils import strip_admin_oauth_url_trust
 from litellm.proxy.mcp_server.role_view import HIDDEN, names_hidden_value
-from litellm.proxy.mcp_server.role_write_rules import EDIT_PERMISSION, add_needs, edit_needs
+from litellm.proxy.mcp_server.role_write_rules import EDIT_PERMISSION, add_needs, edit_needs, gateway_only
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -85,6 +85,19 @@ async def require_to_reach(
     await require(caller, roles, needs, refusal)
     if isinstance(server, NewMCPServerRequest):
         _refuse_hidden_values(server)
+
+
+async def require_to_borrow_credentials(
+    server_id: str, caller: UserAPIKeyAuth, roles: CallerRoles, refusal: HTTPException
+) -> None:
+    """A test under a saved server's id uses its credentials, so it is open only where a role may edit that server."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    from litellm.proxy.proxy_server import prisma_client
+
+    stored: Final = await get_mcp_server(prisma_client, server_id, use_writer=True) if prisma_client else None
+    if stored is None or gateway_only(stored, _key_header()):
+        await require(caller, roles, NeedsProxyAdmin(), refusal)
 
 
 async def require_to_create(

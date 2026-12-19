@@ -178,6 +178,16 @@ def test_a_role_lists_the_allowed_tools_or_on_request_every_tool(scenario: Scena
         assert _names(scenario.gateway, f"{path}?include_disabled_tools=true", editor) == every
 
 
+def test_the_catalog_offers_a_role_only_servers_it_can_add(scenario: Scenario) -> None:
+    path: Final = "/v1/mcp/discover"
+    assert scenario.gateway.request("GET", path, key=holder(scenario, "mcp.server.read").key).status_code == 403
+    shown: Final = scenario.gateway.request("GET", path, key=holder(scenario, "mcp.server.create").key)
+    assert shown.status_code == 200, shown.text
+    assert {server["transport"] for server in shown.json()["servers"]} == {"http", "sse"}
+    everything: Final = scenario.gateway.request("GET", path).json()["servers"]
+    assert len(everything) > len(shown.json()["servers"]) > 0
+
+
 def test_a_role_holder_hears_that_a_program_needs_a_proxy_admin(scenario: Scenario) -> None:
     creator: Final = holder(scenario, "mcp.server.create")
     body: Final = {"server_name": unique("srv"), "transport": "stdio", "command": "python", "args": ["-V"]}
@@ -274,6 +284,30 @@ def test_a_tool_label_cannot_take_over_another_servers_tool(scenario: Scenario) 
     labeller, connector = (holder(scenario, f"mcp.server.{part}.update") for part in ("metadata", "connection"))
     assert scenario.gateway.request("PUT", path, body, key=labeller.key).status_code == 403
     assert scenario.gateway.request("PUT", path, body, key=connector.key).status_code == 202
+
+
+def test_testing_a_saved_server_needs_what_editing_it_needs(scenario: Scenario) -> None:
+    connector: Final = holder(scenario, "mcp.server.connection.update")
+    test: Final = "/mcp-rest/test/tools/list"
+    stored: Final = uuid.uuid4().hex
+    signed: Final = {"auth_type": "bearer_token", "credentials": {"auth_value": stored}}
+    with mcp_peer() as peer:
+        plain, reserved = (
+            register_mcp(scenario, peer, unique("srv"), **fields)
+            for fields in (signed, {"extra_headers": ["Authorization"]})
+        )
+        peer.drain()
+        body: Final = {"url": peer.url, "transport": "http", "auth_type": "bearer_token"}
+        allowed: Final = scenario.gateway.request("POST", test, {**body, "server_id": plain}, key=connector.key)
+        assert (allowed.status_code, bool(allowed.json()["tools"])) == (200, True), allowed.text
+        received: Final = [sent["headers"].get(b"authorization") for sent in peer.drain()]
+        assert received and set(received) == {f"Bearer {stored}".encode()}
+        refusals: Final = [
+            scenario.gateway.request("POST", test, {**body, "server_id": server_id}, key=connector.key).status_code
+            for server_id in (reserved, unique("nobody"))
+        ]
+        assert refusals == [403, 403]
+        assert peer.drain() == ()
 
 
 @pytest.mark.parametrize(

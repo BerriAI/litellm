@@ -37,6 +37,9 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.management.roles.authorize import CallerRoles
+from litellm.proxy.management.roles.dependency import NO_ROLES, RolesOfCaller
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
     resolve_effective_servers,
@@ -1976,22 +1979,54 @@ if MCP_AVAILABLE:
                 "message": f"Failed to load OpenAPI spec: {e}",
             }
 
+    async def _require_to_test(
+        server: NewMCPServerRequest, caller: UserAPIKeyAuth, roles: CallerRoles, refusal: HTTPException
+    ) -> None:
+        """Testing under a saved server's id sends its stored credentials to the submitted address."""
+        from litellm.proxy.mcp_server.role_access import require_to_borrow_credentials, require_to_reach
+
+        await require_to_reach(
+            server,
+            caller,
+            roles,
+            refusal,
+            Permission.MCP_SERVER_CONNECTION_UPDATE if server.server_id else Permission.MCP_SERVER_CREATE,
+        )
+        if server.server_id:
+            await require_to_borrow_credentials(server.server_id, caller, roles, refusal)
+
+    def _test_result_for(
+        result: Mapping[str, object], tested: NewMCPServerRequest, caller: UserAPIKeyAuth
+    ) -> Mapping[str, object]:
+        """Only a proxy admin reads a raw upstream error: it can quote a credential the test inherited."""
+        message: Final = result.get("message")
+        if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not isinstance(message, str):
+            return result
+        from litellm.proxy.mcp_server.role_view import hide_upstream_details
+
+        return {**result, "message": hide_upstream_details(message, tested)}
+
     @router.post("/test/connection", dependencies=[Depends(user_api_key_auth)])
     async def test_connection(
         request: Request,
         new_mcp_server_request: NewMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Test if we can connect to the provided MCP server before adding it
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await _require_to_test(
+            new_mcp_server_request,
+            user_api_key_dict,
+            roles,
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to test MCP server connections. Only PROXY_ADMIN users can perform this action."
                 },
-            )
+            ),
+        )
 
         staged: Final = _stage_server_test(new_mcp_server_request, request.headers)
 
@@ -2002,30 +2037,36 @@ if MCP_AVAILABLE:
             await client.run_with_session(_noop)
             return {"status": "ok"}
 
-        return await _execute_with_mcp_client(
+        result: Final = await _execute_with_mcp_client(
             staged.request,
             _test_connection_operation,
             mcp_auth_header=staged.mcp_auth_header,
             oauth2_headers=staged.oauth2_headers,
             raw_headers=safe_get_request_headers(request),
         )
+        return _test_result_for(result, staged.request, user_api_key_dict)
 
     @router.post("/test/tools/list", dependencies=[Depends(user_api_key_auth)])
     async def test_tools_list(
         request: Request,
         new_mcp_server_request: NewMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Preview tools available from MCP server before adding it
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await _require_to_test(
+            new_mcp_server_request,
+            user_api_key_dict,
+            roles,
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to test MCP server tools. Only PROXY_ADMIN users can perform this action."
                 },
-            )
+            ),
+        )
 
         staged: Final = _stage_server_test(new_mcp_server_request, request.headers)
 
@@ -2063,10 +2104,11 @@ if MCP_AVAILABLE:
                 "message": "Successfully retrieved tools",
             }
 
-        return await _execute_with_mcp_client(
+        result: Final = await _execute_with_mcp_client(
             staged.request,
             _list_tools_operation,
             mcp_auth_header=staged.mcp_auth_header,
             oauth2_headers=staged.oauth2_headers,
             raw_headers=safe_get_request_headers(request),
         )
+        return _test_result_for(result, staged.request, user_api_key_dict)

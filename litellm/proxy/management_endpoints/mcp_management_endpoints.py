@@ -2353,6 +2353,7 @@ if MCP_AVAILABLE:
     async def import_mcp_servers(
         payload: MCPConnectorImportRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency injection
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Bulk-import MCP connectors. Accepts the Claude Desktop / Claude Code
@@ -2362,14 +2363,13 @@ if MCP_AVAILABLE:
         """
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error": "User does not have permission to import mcp servers. You can only import mcp servers if you are a PROXY_ADMIN."
-                },
-            )
-
+        refusal: Final = HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "User does not have permission to import mcp servers. You can only import mcp servers if you are a PROXY_ADMIN."
+            },
+        )
+        await require(user_api_key_dict, roles, NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE})), refusal)
         conversions: Final = convert_connector_entries(payload)
         existing_servers: Final = await get_all_mcp_servers(prisma_client)
         existing_names: Final = frozenset(
@@ -2432,6 +2432,9 @@ if MCP_AVAILABLE:
             )
 
         classified: Final = tuple(_classify(index, conversion) for index, conversion in enumerate(conversions))
+        for entry in classified:
+            if isinstance(entry, ConvertedConnector):
+                await require_to_create(prisma_client, entry.request, user_api_key_dict, roles, refusal)
         outcomes: Final = tuple(
             [await _create(entry) if isinstance(entry, ConvertedConnector) else entry for entry in classified]
         )
@@ -2854,6 +2857,7 @@ if MCP_AVAILABLE:
     async def remove_mcp_server(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(
             None,
             description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
@@ -2874,15 +2878,19 @@ if MCP_AVAILABLE:
         )
 
         # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await require(
+            user_api_key_dict,
+            roles,
+            NeedsPermissions(frozenset({Permission.MCP_SERVER_DELETE})),
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "Call not allowed to delete MCP server. User is not a proxy admin. route={}".format(
                         "DELETE /v1/mcp/server"
                     )
                 },
-            )
+            ),
+        )
 
         from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
 
@@ -3795,6 +3803,7 @@ if MCP_AVAILABLE:
         query: str | None = Query(None, description="Search filter for server names and descriptions"),
         category: str | None = Query(None, description="Filter by category"),
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Returns a curated list of well-known MCP servers that can be added to the proxy.
@@ -3802,34 +3811,43 @@ if MCP_AVAILABLE:
         Used by the UI to show a discovery grid when adding new MCP servers.
         """
         # Admin Viewer follows the read-parity rule.
-        if not user_api_key_has_admin_view(user_api_key_dict):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": f"Only proxy admins can access MCP discovery. Your role={user_api_key_dict.user_role}"
-                },
+        is_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
+        if not is_admin_view:
+            await require(
+                user_api_key_dict,
+                roles,
+                NeedsPermissions(frozenset({Permission.MCP_SERVER_CREATE})),
+                HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": f"Only proxy admins can access MCP discovery. Your role={user_api_key_dict.user_role}"
+                    },
+                ),
             )
 
         registry: Final = _load_mcp_registry()
-        servers = registry.get("servers", [])
+        # No role can add a server that runs a program on the gateway.
+        all_servers: Final = tuple(
+            server for server in registry.get("servers", []) if is_admin_view or server.get("transport") != "stdio"
+        )
+        servers = all_servers
 
         # Apply query filter
         if query:
             query_lower: Final = query.lower()
-            servers = [
+            servers = tuple(
                 s
                 for s in servers
                 if query_lower in s.get("name", "").lower()
                 or query_lower in s.get("title", "").lower()
                 or query_lower in s.get("description", "").lower()
-            ]
+            )
 
         # Apply category filter
         if category:
-            servers = [s for s in servers if s.get("category", "") == category]
+            servers = tuple(s for s in servers if s.get("category", "") == category)
 
         # Extract unique categories from the full list (before filtering)
-        all_servers: Final = registry.get("servers", [])
         categories: Final = sorted(set(s.get("category", "Other") for s in all_servers))
 
         return {
