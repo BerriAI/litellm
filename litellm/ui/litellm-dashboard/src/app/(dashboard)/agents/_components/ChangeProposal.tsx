@@ -17,7 +17,11 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const available = teams.data?.filter(
     (row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId),
   );
-  const selected = agents.find((agent) => agent.agent_id === target);
+  const found = agents.find((agent) => agent.agent_id === target);
+  // A worker that has not loaded the agent yet leaves it out of the list, which must not cost the member their draft.
+  const [known, setKnown] = useState(found);
+  if (found && found !== known) setKnown(found);
+  const selected = found ?? (known?.agent_id === target ? known : undefined);
   const missing = Boolean(target && !selected);
   const showRetry = !selected && (target || list.isError);
   if (teams.isError && !teams.data) {
@@ -58,7 +62,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
           onChange={(e) => setTarget(e.target.value)}
         >
           <option value="">{t("create")}</option>
-          {target && !selected && <option value={target}>{target}</option>}
+          {target && !found && <option value={target}>{target}</option>}
           {agents.map((agent) => (
             <option key={agent.agent_id} value={agent.agent_id}>
               {agent.agent_name} · {t("version", { version: agent.version })}
@@ -79,7 +83,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
           key={target}
           {...props}
           agent={selected}
-          listFailed={list.isError}
+          listFailed={list.isError || Boolean(target && !found)}
           onReload={reload}
           team={available.some((row) => row.team_id === team) ? team : ""}
         />

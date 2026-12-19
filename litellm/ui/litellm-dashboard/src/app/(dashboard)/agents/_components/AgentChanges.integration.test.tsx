@@ -308,6 +308,12 @@ describe("agent change requests", () => {
     expect(await screen.findByText(/agent list could not refresh/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
 
+    server.agents = [];
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+    expect(screen.getByLabelText("Description")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+
     server.agents = [{ ...agent, version: 4, litellm_params: { timeout: 30 } }];
     await user.click(screen.getByRole("button", { name: "Try again" }));
     const review = await screen.findByRole("checkbox", { name: /I reviewed v4/ });
