@@ -161,6 +161,23 @@ def _success_target(kwargs: Mapping[str, object]) -> tuple[str, Mapping[str, obj
     return str(deployment_id), metadata
 
 
+def _record_activity_for_success(kwargs: Mapping[str, object], target: tuple[str, Mapping[str, object]]) -> None:
+    """Record successful inference for the background health-probe skip (issue #49930).
+
+    A model that just served traffic already proves it is healthy, so the background loop
+    skips its probe instead of evicting a served KV prefix with a short probe prompt.
+    """
+    from litellm.proxy.health_endpoints.model_activity_tracker import record_model_activity
+
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    litellm_model: Final = params.get("model")
+    record_model_activity(
+        model_id=target[0],
+        model_name=str(target[1].get("model_group")),
+        litellm_model=litellm_model if isinstance(litellm_model, str) else None,
+    )
+
+
 class RustHealthCallbacks:
     """Outcome callbacks read into the Rust core's health state."""
 
@@ -584,6 +601,7 @@ class RustHealthCallbacks:
         target: Final = _success_target(kwargs)
         if target is None:
             return None
+        _record_activity_for_success(kwargs, target)
         counted: Final = self._drive_sync_steps(self._handle.count_success(target[0], callbacks)).get("counted")
         return deployment_successes_key(target[0]) if counted is True else None
 
@@ -641,6 +659,7 @@ class RustHealthCallbacks:
         target: Final = _success_target(kwargs)
         if target is None:
             return
+        _record_activity_for_success(kwargs, target)
         if (callbacks or {}).get("success", True):
             await self.repin_after_success(kwargs, completion_response)
         tokens: Final[object] = logged.get("total_tokens", 0)
