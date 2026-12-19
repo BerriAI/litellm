@@ -15893,6 +15893,7 @@
         "evaluationDetails": "Evaluation Details",
         "durationMs": "{{ms}}ms",
         "rawResponse": "Raw Guardrail Response",
+        "detailsRedacted": "Details hidden (message redaction is on)",
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",

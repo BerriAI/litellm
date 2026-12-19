@@ -1691,11 +1691,17 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         from opentelemetry import trace
         from opentelemetry.trace import Status, StatusCode
 
+        from litellm.litellm_core_utils.redact_messages import (
+            should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy helper
+        )
+
         # raw_gen_ai_request is non-standard in semconv mode.
         if self._gen_ai_semconv_latest_experimental:
             return
 
-        if not self._capture_in_span():
+        if not self._capture_in_span() or should_redact_message_logging(
+            kwargs  # pyright: ignore[reportUnknownArgumentType]  # logging kwargs are untyped here
+        ):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})

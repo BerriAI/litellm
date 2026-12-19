@@ -120,7 +120,7 @@ from litellm.exceptions import (
 from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, prompt_free_guardrail_spans
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
@@ -210,6 +210,7 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    _guardrail_information_without_prompt_text,  # pyright: ignore[reportPrivateUsage]  # strips a verdict like the stored payload
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -218,6 +219,8 @@ from litellm.litellm_core_utils.redact_messages import (
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
     redacted_standard_logging_payload,
+    redacting_every_call,
+    redacts_every_call,
     should_redact_message_logging,
     with_own_containers,
 )
@@ -1186,6 +1189,14 @@ class _OwnHookOutcome:
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
     result: object
+    unredacted: "_LogHookRun | None" = None
+
+
+def _scans_with_generic_logging_hook(guardrail: CustomGuardrail) -> bool:
+    return (
+        next((owner for owner in type(guardrail).__mro__ if "async_logging_hook" in vars(owner)), None)
+        is CustomGuardrail
+    )
 
 
 _SYNC_STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "complete_response")
@@ -1605,8 +1616,13 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         ## DYNAMIC LANGFUSE / GCS / logging callback KEYS ##
+        requested_dynamic_params: Final = self.initialize_standard_callback_dynamic_params(kwargs)
         self.standard_callback_dynamic_params: StandardCallbackDynamicParams = (
-            self.initialize_standard_callback_dynamic_params(kwargs)
+            cast(  # cast-ok: the same params with one supported key set
+                StandardCallbackDynamicParams, {**requested_dynamic_params, "turn_off_message_logging": True}
+            )
+            if redacts_every_call()
+            else requested_dynamic_params
         )
         self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(kwargs)
 
@@ -6024,6 +6040,11 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             self._emit_stored_standard_logging_payload()
 
+        callbacks: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
+
         ## BUILD COMPLETE STREAMED RESPONSE
         if "async_complete_streaming_response" in self.model_call_details:
             return  # break out of this.
@@ -6036,6 +6057,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         is_pass_through_call: Final = self._is_pass_through_call()
 
+        raw_streaming_response: object = None  # rebind-ok: only the stream branch below has a response to copy
         if complete_streaming_response is not None:
             print_verbose("Async success callbacks: Got a complete streaming response")
 
@@ -6075,6 +6097,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 self._as_served_chat_response(complete_streaming_response)
             )
             self.model_call_details["async_complete_streaming_response"] = logged_streaming_response
+            raw_streaming_response = (  # rebind-ok: the payload build below redacts the response in place
+                copy.deepcopy(logged_streaming_response) if self._runs_raw_logging_only_scan(callbacks) else None
+            )
 
             ## STANDARDIZED LOGGING PAYLOAD
             try:
@@ -6114,15 +6139,13 @@ class Logging(LiteLLMLoggingBaseClass):
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
         delivers_final_stream_log: Final[bool] = complete_streaming_response is not None or is_pass_through_call
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
         delivery_callbacks: Final = (
             self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
         )
 
         self._snapshot_held_sync_success()
+        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
+        unredacted: Final = self._raw_call_for_logging_only_scan(hook_callbacks, result, raw_streaming_response)
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -6132,9 +6155,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
+        prepared: Final = _LogHookRun(
+            details=self.model_call_details, result=self._with_full_tool_names(result), unredacted=unredacted
+        )
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
@@ -6179,6 +6203,74 @@ class Logging(LiteLLMLoggingBaseClass):
                 verbose_logger.exception("Could not schedule synchronous success callbacks")
         await flush_post_call_redis_batches()
 
+    def _runs_raw_logging_only_scan(self, callbacks: Iterable[object]) -> bool:
+        # A call that a raw scan makes (a judge, an image description) is scanned redacted, otherwise a guardrail
+        # that calls a model on what it scans would raw-scan its own call and start another one, without end.
+        return (
+            not redacts_every_call()
+            and should_redact_message_logging(self.model_call_details)
+            and any(
+                isinstance(callback, CustomGuardrail)
+                and _scans_with_generic_logging_hook(callback)
+                and self._runs_logging_only_guardrail(callback)
+                for callback in callbacks
+            )
+        )
+
+    def _runs_logging_only_guardrail(self, guardrail: CustomGuardrail) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        try:
+            return guardrail.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # data is untyped
+                data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
+            )
+        except Exception:  # noqa: BLE001  # its own logging hook reports the same error per callback
+            verbose_logger.debug("Skipping the raw logging_only scan for %s", guardrail.guardrail_name, exc_info=True)
+            return False
+
+    def _raw_call_for_logging_only_scan(
+        self, callbacks: Iterable[object], result: object, raw_streaming_response: object
+    ) -> _LogHookRun | None:
+        if not self._runs_raw_logging_only_scan(callbacks):
+            return None
+        return _LogHookRun(
+            details={
+                **self._model_call_details_with_request_messages(),
+                **(
+                    {"async_complete_streaming_response": raw_streaming_response}
+                    if raw_streaming_response is not None
+                    else {}
+                ),
+            },
+            result=self._with_full_tool_names(result),
+        )
+
+    async def _logged_details_with_unredacted_scan(
+        self, guardrail: CustomGuardrail, unredacted: _LogHookRun
+    ) -> dict[str, object]:  # mutable-ok: loggers take a dict
+        logged: Final = as_str_mapping(self._model_call_details_view.get("standard_logging_object"))
+        with prompt_free_guardrail_spans(), redacting_every_call():
+            scanned_details, _ = await guardrail.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
+                kwargs={**unredacted.details, "standard_logging_object": logged},
+                result=unredacted.result,
+                call_type=self.call_type,
+            )
+        scanned: Final = as_str_mapping(scanned_details.get("standard_logging_object"))
+        if logged is None or scanned is None or scanned is logged:
+            return self.model_call_details
+        earlier: Final = as_object_list(logged.get("guardrail_information")) or []
+        added: Final = (as_object_list(scanned.get("guardrail_information")) or [])[len(earlier) :]
+        return {
+            **self.model_call_details,
+            "standard_logging_object": {
+                **logged,
+                "guardrail_information": [
+                    *earlier,
+                    *(as_object_list(_guardrail_information_without_prompt_text(list(added))) or []),
+                ],
+            },
+        }
+
     def _async_logging_hook_start(
         self, prepared: _LogHookRun, callback: object, _kwargs: object
     ) -> Awaitable[Patch | None] | None:
@@ -6219,8 +6311,15 @@ class Logging(LiteLLMLoggingBaseClass):
 
         before: Final = self.model_call_details
         with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
-            run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
-                kwargs=before, result=prepared.result, call_type=self.call_type
+            run.details, run.result = (
+                (
+                    await self._logged_details_with_unredacted_scan(callback, prepared.unredacted),
+                    prepared.result,
+                )
+                if prepared.unredacted is not None and _scans_with_generic_logging_hook(callback)
+                else await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
+                    kwargs=before, result=prepared.result, call_type=self.call_type
+                )
             )
         return _LogHookRun(details=run.details, result=run.result)
 

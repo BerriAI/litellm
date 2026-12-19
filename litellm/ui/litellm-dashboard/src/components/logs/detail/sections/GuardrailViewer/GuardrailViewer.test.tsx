@@ -76,6 +76,14 @@ const redactedContentFilter: Partial<GuardrailInformation> = {
   masked_entity_count: { blocked_word: 1 },
 };
 
+const flaggedCustomRail: Partial<GuardrailInformation> = {
+  guardrail_name: "custom-rail",
+  guardrail_provider: "custom_guardrail",
+  guardrail_mode: "logging_only",
+  guardrail_status: "guardrail_flagged",
+  masked_entity_count: {},
+};
+
 describe("GuardrailViewer", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -311,6 +319,45 @@ describe("GuardrailViewer", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.queryByText("Classification")).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["litellm_content_filter", "logging_only"],
+    ["litellm_content_filter", "pre_call"],
+    ["model_armor", "post_call"],
+  ])("shows a neutral note instead of an error when a %s %s verdict was redacted", async (provider, mode) => {
+    const user = userEvent.setup();
+    const data = makeGuardrailInformation({
+      guardrail_name: "redacted-rail",
+      guardrail_provider: provider,
+      guardrail_mode: mode,
+      guardrail_response: "redacted-by-litellm",
+      masked_entity_count: {},
+    });
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("redacted-rail"));
+
+    expect(screen.getByText("Details hidden (message redaction is on)")).toBeInTheDocument();
+    expect(screen.queryByText("Error")).not.toBeInTheDocument();
+    expect(screen.queryByText("Raw Guardrail Response")).not.toBeInTheDocument();
+  });
+
+  it.each([["match_details"], ["classification"]])(
+    "shows the redaction note when only %s was redacted and there is no guardrail_response",
+    async (field) => {
+      const user = userEvent.setup();
+      const data = {
+        ...makeGuardrailInformation(flaggedCustomRail),
+        guardrail_response: null,
+        [field]: "redacted-by-litellm",
+      };
+      renderWithProviders(<GuardrailViewer data={data} />);
+
+      await user.click(screen.getByText("custom-rail"));
+
+      expect(screen.getByText("Details hidden (message redaction is on)")).toBeInTheDocument();
+    },
+  );
 
   it("still renders structured match_details and classification after expanding", async () => {
     const user = userEvent.setup();

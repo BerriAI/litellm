@@ -4253,6 +4253,46 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         self.assertEqual(error_spans[0].status.description, expected_description)
 
 
+@pytest.mark.parametrize(
+    ("metadata", "dynamic_params", "exported"),
+    [
+        ({"headers": {"litellm-enable-message-redaction": "true"}}, {}, False),
+        ({"headers": {"x-litellm-enable-message-redaction": "true"}}, {}, False),
+        ({}, {"turn_off_message_logging": True}, False),
+        ({}, {}, True),
+        ({"headers": {"litellm-enable-message-redaction": "true"}}, {"turn_off_message_logging": False}, True),
+    ],
+    ids=["header", "x-header", "key-or-team-setting", "no-redaction", "redaction-turned-off-for-the-call"],
+)
+def test_the_raw_request_span_follows_the_call_s_own_message_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, object],
+    dynamic_params: dict[str, object],
+    exported: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    prompt: Final = "raw span prompt text"
+    reply: Final = "raw span reply text"
+    kwargs: Final = {
+        "litellm_params": {"custom_llm_provider": "openai", "metadata": metadata},
+        "standard_callback_dynamic_params": dynamic_params,
+        "original_response": json.dumps({"choices": [{"message": {"role": "assistant", "content": reply}}]}),
+        "additional_args": {"complete_input_dict": {"messages": [{"role": "user", "content": prompt}]}},
+    }
+
+    with provider.get_tracer(__name__).start_as_current_span("litellm_request") as parent:
+        otel._maybe_log_raw_request(kwargs, {}, None, None, parent)
+
+    raw_spans: Final = [span for span in exporter.get_finished_spans() if span.name == RAW_REQUEST_SPAN_NAME]
+    raw_text: Final = [json.dumps(dict(span.attributes or {})) for span in raw_spans]
+    assert (len(raw_text), any(prompt in text and reply in text for text in raw_text)) == (int(exported), exported)
+
+
 class TestRawSpanAttributeIsolation(unittest.TestCase):
     """Issue #3: raw_gen_ai_request span should only contain provider-specific
     llm.{provider}.* attributes, not the duplicated gen_ai.* / metadata.* attrs."""

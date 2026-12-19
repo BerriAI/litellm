@@ -8,11 +8,13 @@
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
 import asyncio
+import contextlib
+import contextvars
 import copy
 import inspect
 import json
 from collections import deque
-from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
@@ -94,6 +96,22 @@ class _HasAction(Protocol):
 
 
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
+_redacts_every_call: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_redacts_every_call", default=False
+)
+
+
+@contextlib.contextmanager
+def redacting_every_call() -> Generator[None]:
+    token: Final = _redacts_every_call.set(True)
+    try:
+        yield
+    finally:
+        _redacts_every_call.reset(token)
+
+
+def redacts_every_call() -> bool:
+    return _redacts_every_call.get()
 
 
 def opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
