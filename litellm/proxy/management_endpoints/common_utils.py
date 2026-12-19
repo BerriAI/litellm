@@ -2,7 +2,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Literal, Optional, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -176,6 +176,36 @@ def metadata_keeping_blocked_ai_tools(
     if not stored_block or (sent_fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in sent_fields):
         return sent_metadata
     return with_blocked_ai_tools(sent_metadata, stored_block)
+
+
+def _blocked_ai_tools_admin_only(verb: Literal["set", "change"], owner: Literal["user", "team"]) -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"error": f"Only proxy admins can {verb} blocked_ai_tools on a {owner}."},
+    )
+
+
+def enforce_new_blocked_ai_tools_admin(
+    caller: UserAPIKeyAuth, owner: Literal["user", "team"], requested: Sequence[str] | None, metadata: object
+) -> None:
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not (requested or blocked_ai_tools(metadata)):
+        return
+    raise _blocked_ai_tools_admin_only("set", owner)
+
+
+def enforce_blocked_ai_tools_change_admin(
+    caller: UserAPIKeyAuth,
+    owner: Literal["user", "team"],
+    sent_metadata: object,
+    requested: Sequence[str] | None,
+    stored_metadata: object,
+) -> None:
+    written: Final = blocked_ai_tools(metadata_keeping_blocked_ai_tools(sent_metadata, requested, stored_metadata))
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or frozenset(written) == frozenset(
+        blocked_ai_tools(stored_metadata)
+    ):
+        return
+    raise _blocked_ai_tools_admin_only("change", owner)
 
 
 def validate_rollover_budget_patch(

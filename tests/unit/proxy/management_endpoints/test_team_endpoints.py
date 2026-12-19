@@ -16892,18 +16892,30 @@ async def test_new_team_persists_require_trace_id_in_metadata(
     assert team_data["metadata"] == expected
 
 
+_NEW_TEAM_BLOCKS: Final = pytest.mark.parametrize(
+    "fields",
+    [
+        {"metadata": {"region": "us"}, "blocked_ai_tools": ["copilot", "user-agent:curl"]},
+        {"metadata": {"region": "us", "blocked_ai_tools": ["copilot", "user-agent:curl"]}},
+    ],
+    ids=["field", "metadata"],
+)
+
+
+@_NEW_TEAM_BLOCKS
 @pytest.mark.asyncio
 async def test_new_team_stores_blocked_ai_tools_in_metadata(
-    mock_db_client: MagicMock, mock_admin_auth: UserAPIKeyAuth, monkeypatch: pytest.MonkeyPatch
+    mock_db_client: MagicMock,
+    mock_admin_auth: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "default_team_settings", None)
     monkeypatch.setattr(litellm, "default_team_params", {})
     mock_team_create: Final = _wire_new_team_prisma(mock_db_client)
 
     await new_team(
-        data=NewTeamRequest(
-            team_alias="no-copilot", metadata={"region": "us"}, blocked_ai_tools=["copilot", "user-agent:curl"]
-        ),
+        data=NewTeamRequest.model_validate({"team_alias": "no-copilot", **fields}),
         http_request=MagicMock(spec=Request),
         user_api_key_dict=mock_admin_auth,
     )
@@ -16912,6 +16924,41 @@ async def test_new_team_stores_blocked_ai_tools_in_metadata(
         "region": "us",
         "blocked_ai_tools": ["copilot", "user-agent:curl"],
     }
+
+
+@_NEW_TEAM_BLOCKS
+@pytest.mark.asyncio
+async def test_org_admin_cannot_create_a_team_with_blocked_ai_tools(
+    mock_db_client: MagicMock, fields: dict[str, object]
+) -> None:
+    mock_team_create: Final = _wire_new_team_prisma(mock_db_client)
+
+    with (
+        _org_admins(("u-team-admin", "org-1")),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._should_auto_add_team_creator",
+            return_value=False,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.get_org_object",
+            new=AsyncMock(return_value=MagicMock()),
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._check_org_team_limits",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await new_team(
+                data=NewTeamRequest.model_validate({"team_alias": "no-copilot", "organization_id": "org-1", **fields}),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=_non_admin_auth(),
+            )
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can set blocked_ai_tools on a team." in str(exc.value.message)
+    mock_team_create.assert_not_awaited()
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])
@@ -19423,6 +19470,70 @@ async def test_team_admin_cannot_change_the_team_blocked_ai_tools(data: UpdateTe
     assert str(exc.value.code) == "403"
     assert "blocked_ai_tools" in str(exc.value.message)
     assert not prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "data"),
+    [
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=[]),
+        ),
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us", "blocked_ai_tools": []}),
+        ),
+        (
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "us", "blocked_ai_tools": ["cursor"]}),
+        ),
+        ({"region": "us"}, UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=["copilot"])),
+    ],
+    ids=["lift-with-field", "lift-in-metadata", "replace-in-metadata", "add-with-field"],
+)
+async def test_org_admin_cannot_change_the_team_blocked_ai_tools(
+    stored: dict[str, object], data: UpdateTeamRequest
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, stored)
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can change blocked_ai_tools on a team." in str(exc.value.message)
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "written"),
+    [
+        (UpdateTeamRequest(team_id="test_team_id", team_alias="renamed"), None),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+        (
+            UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=["copilot"]),
+            {"region": "us", "blocked_ai_tools": ["copilot"]},
+        ),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+    ],
+    ids=["other-field", "metadata-without-the-key", "field-resent-unchanged", "metadata-resent-unchanged"],
+)
+async def test_org_admin_update_team_keeps_the_team_blocked_ai_tools(
+    data: UpdateTeamRequest, written: dict[str, object] | None, disable_audit_logging_for_mocked_team: None
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
 
 
 @pytest.mark.asyncio

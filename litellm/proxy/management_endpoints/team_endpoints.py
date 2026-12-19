@@ -187,6 +187,8 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
+    enforce_blocked_ai_tools_change_admin,
+    enforce_new_blocked_ai_tools_admin,
     member_budget_patch,
     metadata_keeping_blocked_ai_tools,
     semantic_cache_metadata_changed,
@@ -1947,6 +1949,9 @@ async def new_team(
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
         validate_semantic_cache_metadata(attribute_or_none(data, "metadata"))
+        enforce_new_blocked_ai_tools_admin(
+            user_api_key_dict, "team", data.blocked_ai_tools, attribute_or_none(data, "metadata")
+        )
         validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
@@ -2890,6 +2895,9 @@ async def update_team(
             requested_metadata, _existing_team_metadata
         ):
             validate_semantic_cache_metadata(requested_metadata, _existing_team_metadata)
+        enforce_blocked_ai_tools_change_admin(
+            user_api_key_dict, "team", requested_metadata, data.blocked_ai_tools, _existing_team_metadata
+        )
         validate_blocked_ai_tools(data.blocked_ai_tools, requested_metadata)
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})

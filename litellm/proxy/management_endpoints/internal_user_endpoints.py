@@ -53,7 +53,6 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.ai_tool_identity import blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
@@ -74,6 +73,8 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_opted_out_global_guardrails_caller_permission,
+    enforce_blocked_ai_tools_change_admin,
+    enforce_new_blocked_ai_tools_admin,
     metadata_keeping_blocked_ai_tools,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
@@ -575,17 +576,6 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
-def enforce_user_blocked_ai_tools_admin(
-    caller: UserAPIKeyAuth, requested: Sequence[str] | None, metadata: object
-) -> None:
-    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not (requested or blocked_ai_tools(metadata)):
-        return
-    raise HTTPException(
-        status_code=403,
-        detail={"error": "Only proxy admins can set blocked_ai_tools on a user."},
-    )
-
-
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -668,8 +658,8 @@ async def new_user(
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
-        enforce_user_blocked_ai_tools_admin(
-            user_api_key_dict, data.blocked_ai_tools, attribute_or_none(data, "metadata")
+        enforce_new_blocked_ai_tools_admin(
+            user_api_key_dict, "user", data.blocked_ai_tools, attribute_or_none(data, "metadata")
         )
         validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         from litellm.proxy.proxy_server import _license_check, prisma_client
@@ -1823,15 +1813,8 @@ async def _write_user_update(
 def _metadata_with_blocked_ai_tools(
     user_request: UpdateUserRequest, metadata: object, stored_metadata: object, caller: UserAPIKeyAuth
 ) -> object:
-    updated: Final = metadata_keeping_blocked_ai_tools(metadata, user_request.blocked_ai_tools, stored_metadata)
-    if caller.user_role != LitellmUserRoles.PROXY_ADMIN.value and frozenset(blocked_ai_tools(updated)) != frozenset(
-        blocked_ai_tools(stored_metadata)
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can change blocked_ai_tools on a user."},
-        )
-    return updated
+    enforce_blocked_ai_tools_change_admin(caller, "user", metadata, user_request.blocked_ai_tools, stored_metadata)
+    return metadata_keeping_blocked_ai_tools(metadata, user_request.blocked_ai_tools, stored_metadata)
 
 
 async def _update_single_user_helper(
