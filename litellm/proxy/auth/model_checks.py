@@ -668,12 +668,13 @@ def _catch_all_catalog(litellm_params: LiteLLM_Params | None) -> Sequence[str]:
     )
 
 
-def _pins_a_catch_all(wildcard_model: str, litellm_params: LiteLLM_Params | None) -> bool:
+def _pins_a_catch_all_to_a_live_listing(wildcard_model: str, litellm_params: LiteLLM_Params | None) -> bool:
     return (
         wildcard_model != "*"
         and litellm_params is not None
         and litellm_params.model == "*"
-        and bool(litellm_params.custom_llm_provider)
+        and litellm_params.custom_llm_provider is not None
+        and _lists_served_model_ids(litellm_params.custom_llm_provider, litellm_params)
     )
 
 
@@ -833,7 +834,7 @@ def _custom_llm_provider_prefix(wildcard_model: str, litellm_params: LiteLLM_Par
         or not litellm_params.custom_llm_provider
         or "/" in wildcard_model
         or wildcard_model == "*"
-        or litellm_params.model == "*"
+        or _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
         or "/" in litellm_params.model
         or not _check_wildcard_routing(litellm_params.model)
     ):
@@ -865,7 +866,7 @@ def _known_models_from_wildcard(
         else _deployment_pattern_naming_listed_ids(wildcard_model, litellm_params)
     )
     wildcard_provider_prefix, has_provider_prefix, wildcard_suffix = wildcard_model_to_expand.partition("/")
-    pins_a_catch_all: Final = _pins_a_catch_all(wildcard_model, litellm_params)
+    pins_a_catch_all: Final = _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
     if not has_provider_prefix and deployment_pattern_naming_listed_ids is None and not pins_a_catch_all:
         return ()
 

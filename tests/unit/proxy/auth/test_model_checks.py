@@ -3277,6 +3277,60 @@ def test_every_id_a_catch_all_pinned_to_a_live_listing_lists_reaches_the_id_the_
     assert sorted(model_info_names) == sorted(v1_models)
 
 
+@pytest.mark.parametrize(
+    ("model_name", "pinned_provider", "catalog_id", "listed_id"),
+    [
+        pytest.param(
+            "my-*",
+            "gemini",
+            "gemini/gemini-pinned-static-9",
+            "my-gemini-pinned-static-9",
+            id="slashless-name",
+        ),
+        pytest.param(
+            "gemini/*",
+            "gemini",
+            "gemini/gemini-pinned-static-9",
+            "gemini/gemini-pinned-static-9",
+            id="provider-name",
+        ),
+        pytest.param(
+            "my-*",
+            "groq",
+            "groq/openai/pinned-static-oss-9",
+            "my-openai/pinned-static-oss-9",
+            id="catalog-id-with-an-org",
+        ),
+    ],
+)
+def test_a_catch_all_pinned_to_a_static_catalog_keeps_listing_catalog_ids_without_the_provider_prefix(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, pinned_provider: str, catalog_id: str, listed_id: str
+) -> None:
+    import litellm
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-pinned-static-catalog")
+    router: Final = Router(
+        model_list=[
+            {"model_name": model_name, "litellm_params": {"model": "*", "custom_llm_provider": pinned_provider}}
+        ]
+    )
+    catalog_model: Final = catalog_id.rsplit("/", 1)[-1]
+    with _registered_chat_models({catalog_id: pinned_provider}):
+        v1_models: Final = _v1_models(router, model_name)
+        model_info_names: Final = [
+            str(row["model_name"])
+            for row in expand_wildcard_deployments_for_model_info(
+                [dict(deployment) for deployment in router.registry().deployments() or []], router
+            )
+        ]
+
+    assert [listed for listed in v1_models if listed.endswith(catalog_model)] == [listed_id]
+    assert [listed for listed in model_info_names if listed.endswith(catalog_model)] == [listed_id]
+
+
 @pytest.mark.parametrize(("model_name", "listed_org_id"), [("vllm/*", "vllm/gpt-oss-20b"), ("*", "gpt-oss-20b")])
 def test_a_custom_llm_provider_that_keeps_the_deployment_prefix_lists_only_ids_that_reach_a_served_model(
     openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model_name: str, listed_org_id: str
