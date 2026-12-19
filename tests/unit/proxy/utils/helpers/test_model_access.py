@@ -1085,6 +1085,34 @@ async def test_team_tag_lists_a_wildcard_model_only_to_its_own_team(team_id: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "lists_alias"), [("team-1", True), ("team-2", False)])
+async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_team(
+    team_id: str, lists_alias: bool
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"model_name_{owner}_legacy",
+                "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+                "model_info": {"access_groups": ["my-tag"], "team_id": owner},
+            }
+            for owner in ("team-1", "team-2")
+        ],
+        model_group_alias={"team1-alias": "model_name_team-1_legacy"},
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"), user_id="user-1", team_id=team_id, models=[], team_models=["my-tag"]
+        ),
+    )
+
+    assert ("team1-alias" in result) is lists_alias
+    assert f"model_name_{team_id}_legacy" in result
+
+
+@pytest.mark.asyncio
 async def test_agent_ceiling_on_a_tag_keeps_the_model_the_team_of_the_key_serves_under_it() -> None:
     router: Final = Router(model_list=[_team_tagged_deployment("team-1", "own-team-model")])
 

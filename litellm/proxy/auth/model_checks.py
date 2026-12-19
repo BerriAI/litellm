@@ -288,6 +288,16 @@ def _team_configured_name_groups(
     )
 
 
+def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias in registry.aliases()
+            if alias in names and (target := registry.resolve(alias, kind="alias")) is not None
+        }
+    )
+
+
 def team_visible_model_access_groups(
     llm_router: Router, team_id: str | None
 ) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
@@ -304,6 +314,7 @@ def team_visible_model_access_groups(
     own_configured_names: Final = _team_configured_name_groups(
         _deployments_named_any_of(registry, team_only_names), team_id, team_only_names
     )
+    own_alias_targets: Final = _alias_targets(registry, team_only_names)
     return {
         group: list(
             dict.fromkeys(
@@ -311,7 +322,9 @@ def team_visible_model_access_groups(
                     *(
                         member
                         for member in members
-                        if member in shared_names or (member, group) in own_configured_names
+                        if member in shared_names
+                        or (member, group) in own_configured_names
+                        or (own_alias_targets.get(member), group) in own_configured_names
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
                 )
