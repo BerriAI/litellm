@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, List, cast
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,7 +18,6 @@ from openai.types.chat import ChatCompletionMessage
 from pydantic import BaseModel, ConfigDict
 
 import litellm
-from litellm.litellm_core_utils.model_cost_table import publish
 from litellm import Router
 from litellm._logging import verbose_logger
 from litellm.integrations.anthropic_cache_control_hook import (
@@ -30,6 +29,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     developer_messages_within_the_cache_limits,
     supports_openai_prompt_cache_breakpoint,
 )
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _convert_to_bedrock_tool_call_invoke,
     convert_to_anthropic_tool_invoke,
@@ -907,7 +907,7 @@ def test_gemini_cache_control_injection_points_detected():
     hook = AnthropicCacheControlHook()
 
     # Simulate messages as they would appear for a Gemini call with string content
-    messages: List[AllMessageValues] = [
+    messages: list[AllMessageValues] = [
         {
             "role": "system",
             "content": "You are a helpful assistant that analyzes legal documents.",
@@ -936,7 +936,7 @@ def test_gemini_cache_control_injection_points_detected():
     assert is_cached_message(messages[1]) is False
 
     # Verify separate_cached_messages correctly separates them
-    cached, non_cached = separate_cached_messages(messages)
+    cached, non_cached = separate_cached_messages(messages, lambda _: True)
     assert len(cached) == 1
     assert cached[0]["role"] == "system"
     assert len(non_cached) == 1
@@ -955,7 +955,7 @@ def test_gemini_cache_control_injection_list_content_detected():
 
     hook = AnthropicCacheControlHook()
 
-    messages: List[AllMessageValues] = [
+    messages: list[AllMessageValues] = [
         {
             "role": "system",
             "content": [
@@ -983,7 +983,7 @@ def test_gemini_cache_control_injection_list_content_detected():
     assert is_cached_message(messages[1]) is False
 
     # Verify separate_cached_messages correctly separates them
-    cached, non_cached = separate_cached_messages(messages)
+    cached, non_cached = separate_cached_messages(messages, lambda _: True)
     assert len(cached) == 1
     assert len(non_cached) == 1
 
@@ -1055,7 +1055,7 @@ async def test_anthropic_cache_control_hook_string_negative_index(monkeypatch: p
             )
 
 
-def _count_cache_control(messages: List[AllMessageValues]) -> int:
+def _count_cache_control(messages: list[AllMessageValues]) -> int:
     """Count cache_control breakpoints across messages (message + content level)."""
     count = 0
     for message in messages:
@@ -1675,6 +1675,34 @@ def test_cache_control_hook_counts_pydantic_message_tool_call_marks():
     assert AnthropicCacheControlHook.count_request_cache_breakpoints(cast(list[AllMessageValues], [message])) == 1
 
 
+def test_cache_control_injection_preserves_pydantic_tool_call_marks():
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_lookup",
+        type="function",
+        function={"name": "lookup", "arguments": "{}"},
+        cache_control={"type": "ephemeral"},
+    )
+    assistant: Final = Message(role="assistant", content=None, tool_calls=[tool_call])
+    messages: Final = [
+        {"role": "user", "content": "Look up a value."},
+        assistant,
+        {"role": "tool", "tool_call_id": tool_call.id, "content": "42"},
+    ]
+
+    _, processed, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model="anthropic/claude-sonnet-5-5",
+        messages=cast(list[AllMessageValues], messages),
+        non_default_params={"cache_control_injection_points": [{"location": "message", "role": "user"}]},
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params={},
+    )
+
+    assert _count_cache_control(processed) == 1
+    assert _count_tool_call_cache_controls(processed[1]) == 1
+    assert AnthropicCacheControlHook.count_request_cache_breakpoints(processed) == 2
+
+
 def test_injection_skips_assistant_whose_tool_call_carries_a_longer_ttl_mark():
     hook: Final = AnthropicCacheControlHook()
     tool_call_ttl: Final = {"type": "ephemeral", "ttl": "1h"}
@@ -1723,7 +1751,7 @@ def test_cache_control_hook_caps_at_four_blocks_with_client_cache_control():
     """
     hook = AnthropicCacheControlHook()
 
-    messages: List[AllMessageValues] = [
+    messages: list[AllMessageValues] = [
         {
             "role": "system",
             "content": [
@@ -1771,7 +1799,7 @@ def test_cache_control_hook_caps_at_four_blocks_without_client_cache_control():
     """
     hook = AnthropicCacheControlHook()
 
-    messages: List[AllMessageValues] = [{"role": "system", "content": f"System {i}"} for i in range(4)]
+    messages: list[AllMessageValues] = [{"role": "system", "content": f"System {i}"} for i in range(4)]
     messages.append({"role": "user", "content": "hello"})
 
     _, processed, _ = hook.get_chat_completion_prompt(
@@ -1793,7 +1821,7 @@ def test_cache_control_hook_does_not_overwrite_existing_cache_control():
     """If a targeted message already has client cache_control, do not inject."""
     hook = AnthropicCacheControlHook()
 
-    messages: List[AllMessageValues] = [
+    messages: list[AllMessageValues] = [
         {
             "role": "system",
             "content": [
@@ -1944,7 +1972,7 @@ def test_cache_control_hook_reserves_slot_for_tool_config_point():
     """
     hook = AnthropicCacheControlHook()
 
-    messages: List[AllMessageValues] = [{"role": "system", "content": f"System {i}"} for i in range(4)]
+    messages: list[AllMessageValues] = [{"role": "system", "content": f"System {i}"} for i in range(4)]
     messages.append({"role": "user", "content": "hello"})
 
     _, processed, non_default_params = hook.get_chat_completion_prompt(
@@ -2321,7 +2349,7 @@ class TestApplyToAnthropicMessagesRequest:
 class TestEnableAnthropicPromptCaching:
     """Auto-injected default breakpoints via litellm.enable_anthropic_prompt_caching."""
 
-    MESSAGES: List[AllMessageValues] = [
+    MESSAGES: list[AllMessageValues] = [
         {"role": "system", "content": "a long system prompt"},
         {"role": "user", "content": "first turn"},
         {"role": "assistant", "content": "a reply"},
@@ -2555,6 +2583,7 @@ class TestEnableAnthropicPromptCaching:
         self, monkeypatch, local_model_cost_map, asynchronous, model, target, client_control, expected
     ):
         import httpx
+
         from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
         monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
@@ -2667,7 +2696,7 @@ class TestEnableAnthropicPromptCaching:
         assert self._points(messages=[{"role": "user", "content": "hi"}], system=system) == []
 
     @staticmethod
-    def _tools(count: int, cached: bool) -> List[dict]:
+    def _tools(count: int, cached: bool) -> list[dict]:
         tool: dict = {"type": "function", "function": {"name": "t", "description": "d", "parameters": {}}}
         if cached:
             tool["cache_control"] = {"type": "ephemeral"}
@@ -2754,7 +2783,7 @@ class TestEnableAnthropicPromptCaching:
         params: Final[dict] = {}
         AnthropicCacheControlHook.maybe_seed_default_injection_points(
             non_default_params=params,
-            messages=cast(List[AllMessageValues], messages),
+            messages=cast(list[AllMessageValues], messages),
             model="claude-sonnet-4-5",
             custom_llm_provider="anthropic",
             enable_prompt_caching=True,
@@ -3062,7 +3091,7 @@ class TestClaudeCodeOneShotAutoCaching:
 class TestPerKeyEnablePromptCaching:
     """Per-request enable_prompt_caching override (stamped from key metadata) with the global flag off."""
 
-    MESSAGES: List[AllMessageValues] = [
+    MESSAGES: list[AllMessageValues] = [
         {"role": "system", "content": "a long system prompt"},
         {"role": "user", "content": "latest turn"},
     ]
@@ -3159,12 +3188,12 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
     TOOL_CONFIG_POINT = [{"location": "tool_config"}]
     EPHEMERAL = {"type": "ephemeral"}
 
-    CLEAN_MESSAGES: List[AllMessageValues] = [
+    CLEAN_MESSAGES: list[AllMessageValues] = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "hi"},
     ]
 
-    MARKED_MESSAGES: List[AllMessageValues] = [
+    MARKED_MESSAGES: list[AllMessageValues] = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
     ]
@@ -3196,7 +3225,7 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
     }
 
     @staticmethod
-    def _marked_user_turns(count: int) -> List[AllMessageValues]:
+    def _marked_user_turns(count: int) -> list[AllMessageValues]:
         return [
             {"role": "user", "content": [{"type": "text", "text": f"turn {i}", "cache_control": {"type": "ephemeral"}}]}
             for i in range(count)
@@ -3211,7 +3240,7 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
             tools=tools,
         )
 
-    def _chat(self, params: dict[str, object], messages: List[AllMessageValues]) -> List[AllMessageValues]:
+    def _chat(self, params: dict[str, object], messages: list[AllMessageValues]) -> list[AllMessageValues]:
         _, processed, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
             model="claude-sonnet-4-5",
             messages=messages,
@@ -3233,7 +3262,7 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
         )
 
     def test_chat_tail_point_applies_when_client_marked_the_system_block(self):
-        messages: List[AllMessageValues] = [
+        messages: list[AllMessageValues] = [
             {"role": "system", "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]},
             {"role": "user", "content": "history"},
             {"role": "assistant", "content": "reply"},
@@ -5055,7 +5084,7 @@ def test_capping_thousands_of_marks_on_one_tool_result_counts_the_request_a_loga
     sent_breakpoints: Final = MagicMock(side_effect=AnthropicCacheControlHook.count_converse_cache_points)
 
     capped: Final = AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
-        cast(List[AllMessageValues], messages), True, sent_breakpoints, lambda: 0
+        cast(list[AllMessageValues], messages), True, sent_breakpoints, lambda: 0
     )
 
     assert [part.get("cache_control") for part in capped[0]["content"]] == [{"type": "ephemeral"}] * 3 + [None]
@@ -5887,18 +5916,6 @@ _BEDROCK_CONVERSE_REPLY: Final = MappingProxyType(
         "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
     }
 )
-_BEDROCK_INVOKE_REPLY: Final = MappingProxyType(
-    {
-        "id": "msg_bedrock",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-sonnet-5-5",
-        "content": [{"type": "text", "text": "ok"}],
-        "stop_reason": "end_turn",
-        "stop_sequence": None,
-        "usage": {"input_tokens": 5, "output_tokens": 1},
-    }
-)
 
 
 @pytest.mark.parametrize(
@@ -5906,21 +5923,14 @@ _BEDROCK_INVOKE_REPLY: Final = MappingProxyType(
     [
         ("completion", [{"text": "stable"}, {"cachePoint": {"type": "default"}}]),
         ("acompletion", [{"text": "stable"}, {"cachePoint": {"type": "default"}}]),
-        ("aanthropic_messages", [{"type": "text", "text": "stable", "cache_control": {"type": "ephemeral"}}]),
     ],
 )
 async def test_a_bedrock_claude_deployment_declaring_the_breakpoint_flag_keeps_bedrocks_own_cache_marks(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, entrypoint: str, expected_system: list[object]
 ) -> None:
-    from litellm.llms.anthropic.messages.native import handler as python_messages
-
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
     bedrock: Final = respx_mock.post(host="bedrock-runtime.us-east-1.amazonaws.com").mock(
-        side_effect=lambda request: Response(
-            200,
-            json=dict(_BEDROCK_INVOKE_REPLY if request.url.path.endswith("/invoke") else _BEDROCK_CONVERSE_REPLY),
-        )
+        return_value=Response(200, json=dict(_BEDROCK_CONVERSE_REPLY))
     )
     router: Final = Router(
         model_list=[

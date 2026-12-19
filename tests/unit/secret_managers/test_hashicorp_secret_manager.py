@@ -1,6 +1,8 @@
 import datetime
 import json
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
@@ -638,3 +640,48 @@ def test_configuration_matches_native_parity_fixture(
     assert manager.vault_login_namespace == case["expected_login_namespace"]
     assert manager.vault_secret_namespace == case["expected_secret_namespace"]
     assert login_url == expected_login_url
+
+
+@respx.mock
+def test_a_forgotten_secret_is_read_from_vault_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_SECRET_NAMESPACE": "teams/team-a"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/teams/team-a/secret/data/REDIS_PASSWORD").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"data": {"key": "before-rotation"}}}),
+            httpx.Response(200, json={"data": {"data": {"key": "after-rotation"}}}),
+        ]
+    )
+
+    first: Final = manager.sync_read_secret("REDIS_PASSWORD")
+    cached: Final = manager.sync_read_secret("REDIS_PASSWORD")
+    manager.forget_cached_secret("REDIS_PASSWORD")
+    reread: Final = manager.sync_read_secret("REDIS_PASSWORD")
+
+    assert (first, cached, reread, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)
+
+
+@respx.mock
+def test_a_read_that_started_before_a_secret_was_forgotten_does_not_cache_the_old_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_SECRET_NAMESPACE": "teams/team-a"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    release, first_request = threading.Event(), threading.Event()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if first_request.is_set():
+            return httpx.Response(200, json={"data": {"data": {"key": "after-rotation"}}})
+        first_request.set()
+        _ = release.wait(timeout=5)
+        return httpx.Response(200, json={"data": {"data": {"key": "before-rotation"}}})
+
+    respx.get(f"{VAULT_ADDR}/v1/teams/team-a/secret/data/REDIS_PASSWORD").mock(side_effect=answer)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(manager.sync_read_secret, "REDIS_PASSWORD")
+        assert first_request.wait(timeout=5), "the first read never reached Vault"
+        manager.forget_cached_secret("REDIS_PASSWORD")
+        release.set()
+        old_read = in_flight.result(timeout=5)
+
+    assert (old_read, manager.sync_read_secret("REDIS_PASSWORD")) == ("before-rotation", "after-rotation")

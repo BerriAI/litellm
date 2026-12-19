@@ -1,5 +1,6 @@
 #### What this does ####
 #    On success, logs events to Langfuse
+import json
 import os
 import re
 import traceback
@@ -24,12 +25,16 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_exceptions_from_params,
     json_contains,
     reconstruct_model_name,
+    require_attributes,
     safe_deep_copy,
+    subscript,
+    unpackable_mapping,
 )
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_environment_value,
 )
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
@@ -65,6 +70,15 @@ _REDACTED_PROXY_HEADERS: Final[frozenset[str]] = frozenset({"authorization", "co
 def _object_mapping(value: object) -> Mapping[str, object] | None:
     """Return ``value`` as an opaque mapping when it is a dict."""
     return value if isinstance(value, dict) else None
+
+
+class _DumpsToMapping(Protocol):
+    def json(self) -> Mapping[str, object]: ...
+
+
+def _first_message_dump(response_obj: object) -> Mapping[str, object]:
+    message: Final = subscript(subscript(subscript(response_obj, "choices"), 0), "message")
+    return require_attributes(message, _DumpsToMapping, "json").json()
 
 
 def _widened_items(mapping: Mapping[str, object]) -> Iterable[tuple[object, object]]:
@@ -105,6 +119,17 @@ def _is_session_header_trace(trace_id: object, session_id: object, proxy_server_
     )
 
 
+def caller_tag_list(value: object) -> tuple[str, ...]:
+    parsed: Final = (
+        safe_json_loads(value, default=value) if isinstance(value, str) and value.strip().startswith("[") else value
+    )
+    if isinstance(parsed, list):
+        return tuple(tag if isinstance(tag, str) else json.dumps(tag, default=str) for tag in parsed)
+    if isinstance(parsed, str) and parsed:
+        return tuple(tag for tag in (part.strip() for part in parsed.split(",")) if tag) if "," in parsed else (parsed,)
+    return ()
+
+
 def langfuse_trace_metadata(metadata: object, proxy_server_request: object) -> Mapping[str, object]:
     entries: Final = _object_mapping(metadata) or _NO_METADATA
     request: Final = _object_mapping(proxy_server_request)
@@ -142,10 +167,28 @@ def langfuse_trace_id(
     return trace_id
 
 
+def request_langfuse_trace_id(
+    litellm_params: Mapping[str, object], standard_trace_id: object, litellm_trace_id: object, litellm_call_id: object
+) -> str | None:
+    proxy_server_request: Final = litellm_params.get("proxy_server_request")
+    trace_id: Final = langfuse_trace_id(
+        metadata=langfuse_trace_metadata(litellm_params.get("metadata"), proxy_server_request),
+        standard_trace_id=standard_trace_id,
+        litellm_trace_id=litellm_trace_id,
+        litellm_call_id=litellm_call_id,
+        proxy_server_request=proxy_server_request,
+    )
+    return trace_id if isinstance(trace_id, str) else None
+
+
 class _UsageObject(Protocol):
     """Token-count surface the Langfuse logger reads off a response usage payload."""
 
     def get(self, key: Literal["cache_creation_input_tokens", "cache_read_input_tokens"], /) -> int | None: ...
+
+
+def _usage_object(usage: object) -> _UsageObject:
+    return require_attributes(usage, _UsageObject, "get")
 
 
 def _chat_usage(raw_usage: _UsageObject | None) -> _UsageObject | None:
@@ -157,19 +200,19 @@ def _chat_usage(raw_usage: _UsageObject | None) -> _UsageObject | None:
     returned unchanged.
     """
     if isinstance(raw_usage, ResponseAPIUsage):
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_usage)
+        return _usage_object(ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_usage))
     usage_fields: Final = _object_mapping(raw_usage)
     if usage_fields is None or not (
         ResponseAPILoggingUtils.is_response_api_usage(usage_fields) or "prompt_tokens" in usage_fields
     ):
         return raw_usage
     try:
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_fields)
+        return _usage_object(ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_fields))
     except ValueError:
         return raw_usage
 
 
-def _extract_cache_read_input_tokens(usage_obj) -> int:
+def _extract_cache_read_input_tokens(usage_obj: _UsageObject) -> int:
     """
     Extract cache_read_input_tokens from usage object.
 
@@ -296,12 +339,12 @@ def _trace_public_flag(value: object) -> bool | None:
 
 
 def resolve_langfuse_credentials(
-    langfuse_public_key=None,
-    langfuse_secret=None,
-    langfuse_secret_key=None,
-    langfuse_host=None,
+    langfuse_public_key: str | None = None,
+    langfuse_secret: str | None = None,
+    langfuse_secret_key: str | None = None,
+    langfuse_host: str | None = None,
     allow_env_credentials: bool = True,
-):
+) -> tuple[str | None, str | None, str]:
     if allow_env_credentials is False and langfuse_host is not None:
         secret_key = langfuse_secret or langfuse_secret_key
         public_key = langfuse_public_key
@@ -352,7 +395,7 @@ class LangFuseLogger:
         langfuse_secret=None,
         langfuse_host=None,
         langfuse_environment: str | None = None,
-        flush_interval=1,
+        flush_interval: int = 1,
         allow_env_credentials: bool = True,
     ):
         try:
@@ -461,7 +504,8 @@ class LangFuseLogger:
     def add_metadata_from_header(litellm_params: dict, metadata: dict) -> dict[str, object]:
         """
         Adds metadata from proxy request headers to Langfuse logging if keys start with "langfuse_"
-        and overwrites litellm_params.metadata if already included.
+        and overwrites litellm_params.metadata if already included. The header's `tags` are only returned,
+        since the router appends to the request's own tag list on the next attempt.
 
         For example if you want to append your trace to an existing `trace_id` via header, send
         `headers: { ..., langfuse_existing_trace_id: your-existing-trace-id }` via proxy request.
@@ -472,21 +516,24 @@ class LangFuseLogger:
         if litellm_params.get("proxy_server_request") is None:
             return metadata
 
+        proxy_headers: Final = as_str_mapping(litellm_params.get("proxy_server_request", {}).get("headers")) or {}
+        header_metadata: Final = {
+            header.replace("langfuse_", "", 1): value
+            for header, value in proxy_headers.items()
+            if header.startswith("langfuse_")
+        }
         if metadata is None:
-            metadata = {}
+            return header_metadata
 
-        proxy_headers: Final = litellm_params.get("proxy_server_request", {}).get("headers", {}) or {}
+        for trace_param_key, value in header_metadata.items():
+            if trace_param_key in metadata:
+                verbose_logger.warning("Overwriting Langfuse `%s` from request header", trace_param_key)
+            else:
+                verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
+            if trace_param_key != "tags":
+                metadata[trace_param_key] = value  # rebind-ok: other callbacks and later attempts read these keys
 
-        for metadata_param_key in proxy_headers:
-            if metadata_param_key.startswith("langfuse_"):
-                trace_param_key = metadata_param_key.replace("langfuse_", "", 1)
-                if trace_param_key in metadata:
-                    verbose_logger.warning("Overwriting Langfuse `%s` from request header", trace_param_key)
-                else:
-                    verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
-                metadata[trace_param_key] = proxy_headers.get(metadata_param_key)
-
-        return metadata
+        return {**metadata, **header_metadata}
 
     def log_event_on_langfuse(
         self,
@@ -586,10 +633,10 @@ class LangFuseLogger:
         | RerankResponse
         | HttpxBinaryResponseContent
         | ResponsesAPIResponse,
-        prompt: dict,
+        prompt: Mapping[str, object],
         level: str,
         status_message: str | None,
-    ) -> tuple[dict | None, str | dict | Sequence[object] | None]:
+    ) -> tuple[Mapping[str, object] | None, str | Mapping[str, object] | Sequence[object] | None]:
         """
         Get the input and output content for Langfuse logging
 
@@ -605,7 +652,7 @@ class LangFuseLogger:
             output: The output content for Langfuse logging
         """
         input = None
-        output: str | dict | Sequence[object] | None = None
+        output: str | Mapping[str, object] | Sequence[object] | None = None
         if level == "ERROR" and status_message is not None and isinstance(status_message, str):
             input = prompt
             output = status_message
@@ -625,10 +672,10 @@ class LangFuseLogger:
             output = self._get_text_completion_content_for_langfuse(response_obj)
         elif response_obj is not None and isinstance(response_obj, litellm.ImageResponse):
             input = prompt
-            output = response_obj.get("data", None)
+            output = response_obj.data
         elif response_obj is not None and isinstance(response_obj, litellm.TranscriptionResponse):
             input = prompt
-            output = response_obj.get("text", None)
+            output = response_obj.text
         elif response_obj is not None and isinstance(response_obj, litellm.RerankResponse):
             input = prompt
             output = response_obj.results
@@ -653,7 +700,9 @@ class LangFuseLogger:
             output = response_obj.get("response", "")
         return input, output
 
-    async def _async_log_event(self, kwargs, response_obj, start_time, end_time, user_id):
+    async def _async_log_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object, user_id: object
+    ):
         """
         Langfuse SDK uses a background thread to log events
 
@@ -665,16 +714,16 @@ class LangFuseLogger:
         user_id: str | None,
         metadata: dict[str, object],
         litellm_params: dict,
-        output: str | dict | Sequence[object] | None,
+        output: str | Mapping[str, object] | Sequence[object] | None,
         start_time: datetime | None,
         end_time: datetime | None,
         kwargs: dict,
-        optional_params: dict,
-        input: dict | None,
+        optional_params: dict[str, object],
+        input: Mapping[str, object] | None,
         response_obj,
         level: str,
         litellm_call_id: str | None,
-    ) -> tuple:
+    ) -> tuple[str | None, str | None]:
         verbose_logger.debug("Langfuse Layer Logging - logging to langfuse via sdk v%s", self.langfuse_sdk_version)
 
         try:
@@ -682,7 +731,13 @@ class LangFuseLogger:
                 StandardLoggingPayload | None,
                 kwargs.get("standard_logging_object", None),
             )
-            tags = self._get_langfuse_tags(standard_logging_object=standard_logging_object)
+            proxy_headers: Final = (
+                as_str_mapping((litellm_params.get("proxy_server_request") or {}).get("headers")) or _NO_METADATA
+            )
+            tags = self._get_langfuse_tags(
+                standard_logging_object=standard_logging_object,
+                header_tags=caller_tag_list(proxy_headers.get("langfuse_tags")),
+            )
 
             allowlisted_metadata: Final[StandardLoggingMetadata | Mapping[str, object]] = (
                 standard_logging_object["metadata"] if standard_logging_object is not None else _NO_METADATA
@@ -765,7 +820,7 @@ class LangFuseLogger:
                 trace_name = f"litellm-{kwargs.get('call_type', 'completion')}"
 
             if existing_trace_id is not None:
-                trace_params: dict[str, Any] = {"id": existing_trace_id}
+                trace_params: dict[str, object] = {"id": existing_trace_id}
 
                 # Update the following keys for this trace
                 for metadata_param_key in update_trace_keys:
@@ -805,7 +860,7 @@ class LangFuseLogger:
                     key: value for key, value in metadata.items() if isinstance(value, (str, int, float, bool))
                 }
                 trace_params["metadata"] = {
-                    **(trace_params.get("metadata") or _NO_METADATA),
+                    **unpackable_mapping(trace_params.get("metadata") or _NO_METADATA),
                     "metadata_passed_to_litellm": debug_metadata,
                 }
 
@@ -1016,13 +1071,12 @@ class LangFuseLogger:
     @staticmethod
     def _get_chat_content_for_langfuse(
         response_obj: ModelResponse,
-    ) -> str | None:
+    ) -> Mapping[str, object] | None:
         """
         Get the chat content for Langfuse logging
         """
         if response_obj.choices and len(response_obj.choices) > 0:
-            output: Final = response_obj["choices"][0]["message"].json()
-            return output
+            return _first_message_dump(response_obj)
         else:
             return None
 
@@ -1054,12 +1108,14 @@ class LangFuseLogger:
     @staticmethod
     def _get_langfuse_tags(
         standard_logging_object: StandardLoggingPayload | None,
+        header_tags: tuple[str, ...] = (),
     ) -> list[str]:
-        if standard_logging_object is None:
-            return []
-        return standard_logging_object.get("request_tags", []) or []
+        request_tags: Final = (standard_logging_object or {}).get("request_tags") or []
+        if not header_tags:
+            return request_tags
+        return list(dict.fromkeys(header_tags + caller_tag_list(request_tags)))
 
-    def add_default_langfuse_tags(self, tags, kwargs, metadata):
+    def add_default_langfuse_tags(self, tags: list[str], kwargs: Mapping[str, object], metadata) -> list[str]:
         """
         Helper function to add litellm default langfuse tags
 
@@ -1203,11 +1259,11 @@ class LangFuseLogger:
 
 
 def _add_prompt_to_generation_params(
-    generation_params: dict,
-    clean_metadata: dict,
+    generation_params: dict[str, object],
+    clean_metadata: dict[str, object],
     prompt_management_metadata: StandardLoggingPromptManagementMetadata | None,
     langfuse_client: "LangfuseApiClient",
-) -> dict:
+) -> dict[str, object]:
     from langfuse.model import (
         ChatPromptClient,
         Prompt_Chat,
@@ -1312,7 +1368,7 @@ def _end_grounding_span(*, tracing: "LangfuseTracing", parent: "LangfuseObservat
     ).end()
 
 
-def log_requester_metadata(clean_metadata: Mapping[str, object]):
+def log_requester_metadata(clean_metadata: Mapping[str, object]) -> Mapping[str, object]:
     returned_metadata: Final = {}
     requester_metadata: Final[object] = clean_metadata.get("requester_metadata") or {}
     for k, v in clean_metadata.items():
