@@ -3,11 +3,15 @@
 import atexit
 import importlib
 import importlib.util
+import os
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Final
 
 import click
@@ -17,6 +21,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 DEFAULT_LOCAL_HOST: Final = "127.0.0.1"
 DEFAULT_LOCAL_PORT: Final = 4000
 LOCAL_API_KEY: Final = "litellm-local"
+LOCAL_STATE_DIR_ENV_VAR: Final = "LITELLM_LOCAL_STATE_DIR"
 
 _ENTER_CUSTOM_CHOICE: Final = "__enter_custom__"
 _SKIP_MODEL_CHOICE: Final = "__skip__"
@@ -30,7 +35,13 @@ class _ModelsResponsePayload(BaseModel, frozen=True):
     data: tuple[_ModelListItem, ...] = ()
 
 
+class _LocalRendezvousPayload(BaseModel, frozen=True):
+    port: int
+    token: str = ""
+
+
 _MODELS_RESPONSE_ADAPTER: Final = TypeAdapter(_ModelsResponsePayload)
+_RENDEZVOUS_ADAPTER: Final = TypeAdapter(_LocalRendezvousPayload)
 
 
 class LocalProxyError(RuntimeError):
@@ -78,18 +89,102 @@ def _start_command_hint(port: int) -> str:
     return f"uvx 'litellm[proxy]' --local{port_flag}"
 
 
+def _generate_ephemeral_token() -> str:
+    return "".join(("sk", "-local-", ssl.RAND_bytes(24).hex()))
+
+
+def local_proxy_rendezvous_path(port: int, environ: Mapping[str, str] | None = None) -> Path:
+    env: Final = environ if environ is not None else os.environ
+    state_dir_raw: Final = env.get(LOCAL_STATE_DIR_ENV_VAR, "").strip()
+    state_dir: Final = Path(state_dir_raw) if state_dir_raw else Path.home() / ".litellm"
+    return state_dir / f"local-proxy-{port}.json"
+
+
+def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = None) -> str | None:
+    path: Final = local_proxy_rendezvous_path(port, environ)
+    try:
+        file_stat: Final = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(file_stat.st_mode):
+        return None
+    if hasattr(os, "getuid"):
+        if file_stat.st_uid != os.getuid():
+            return None
+        if (file_stat.st_mode & 0o077) != 0:
+            return None
+    try:
+        payload: Final = _RENDEZVOUS_ADAPTER.validate_json(path.read_bytes())
+    except (OSError, ValidationError, ValueError):
+        return None
+    token: Final = payload.token.strip()
+    return token if payload.port == port and token else None
+
+
+def resolve_local_api_key(
+    explicit_api_key: str | None = None,
+    *,
+    port: int = DEFAULT_LOCAL_PORT,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    if explicit_api_key and explicit_api_key.strip():
+        return explicit_api_key.strip()
+    env: Final = environ if environ is not None else os.environ
+    master_key: Final = env.get("LITELLM_MASTER_KEY", "").strip()
+    if master_key:
+        return master_key
+    return read_local_proxy_rendezvous(port, env)
+
+
+def verify_local_proxy_token(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout_s: float = 1.0,
+    get: Callable[..., requests.Response] = requests.get,
+) -> bool:
+    url: Final = f"{base_url.rstrip('/')}/v1/models"
+    try:
+        response: Final = get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout_s)
+        if response.status_code != 200:
+            return False
+        payload: Final[object] = response.json()
+        return (
+            isinstance(payload, Mapping)
+            and payload.get("object") == "list"
+            and isinstance(payload.get("data"), list)
+        )
+    except (requests.RequestException, ValueError):
+        return False
+
+
 def ensure_local_proxy(
     port: int = DEFAULT_LOCAL_PORT,
     *,
+    explicit_api_key: str | None = None,
     wait_timeout_s: float = 30.0,
     poll_interval_s: float = 0.25,
     is_running: Callable[[str], bool] = is_local_proxy_running,
+    verify_token: Callable[[str, str], bool] = verify_local_proxy_token,
+    resolve_token: Callable[[str | None, int], str | None] | None = None,
     has_proxy_runtime: Callable[[], bool] = proxy_runtime_installed,
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
-) -> tuple[str, subprocess.Popen[bytes] | None]:
+) -> tuple[str, str, subprocess.Popen[bytes] | None]:
     base_url: Final = local_proxy_url(port)
+    token_resolver: Final = (
+        resolve_token
+        if resolve_token is not None
+        else lambda explicit, p: resolve_local_api_key(explicit, port=p)
+    )
+    existing_token: Final = token_resolver(explicit_api_key, port)
     if is_running(base_url):
-        return base_url, None
+        if existing_token and verify_token(base_url, existing_token):
+            return base_url, existing_token, None
+        raise LocalProxyError(
+            f"A server is already listening at {base_url}, but no matching local rendezvous token or valid "
+            "--api-key / LITELLM_MASTER_KEY was found for it. Refusing to attach to an unverified listener. "
+            f"Pass `--api-key`, set `LITELLM_MASTER_KEY`, or pick another port with `--local-port`."
+        )
 
     if not has_proxy_runtime():
         raise LocalProxyError(
@@ -97,9 +192,15 @@ def ensure_local_proxy(
             f"environment. Start one in another terminal with:\n  {_start_command_hint(port)}"
         )
 
+    spawn_token: Final = (
+        explicit_api_key.strip()
+        if explicit_api_key and explicit_api_key.strip()
+        else os.environ.get("LITELLM_MASTER_KEY", "").strip() or _generate_ephemeral_token()
+    )
+    spawn_env: Final = {**os.environ, "LITELLM_MASTER_KEY": spawn_token}
     cmd: Final = [sys.executable, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
     with tempfile.TemporaryFile() as stderr_log:
-        proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log)
+        proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env)
 
         def _cleanup() -> None:
             stop_local_proxy(proc)
@@ -118,8 +219,8 @@ def ensure_local_proxy(
                 stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
                 detail = f"\n{stderr_text}" if stderr_text else ""
                 raise LocalProxyError(f"Local LiteLLM proxy exited early (code {exit_code}).{detail}")
-            if is_running(base_url):
-                return base_url, proc
+            if is_running(base_url) and verify_token(base_url, spawn_token):
+                return base_url, spawn_token, proc
             time.sleep(poll_interval_s)
 
         stop_local_proxy(proc)

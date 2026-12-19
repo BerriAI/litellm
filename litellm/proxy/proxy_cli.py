@@ -1635,7 +1635,7 @@ def run_server(
         )
         return
 
-    if local and not utility_command:
+    if local and not utility_command and not skip_server_startup:
         from litellm.proxy.local_mode import (
             DEFAULT_LOCAL_HOST,
             LOCAL_MODE_ENV_VAR,
@@ -1643,9 +1643,11 @@ def run_server(
             LocalModeError,
             discover_local_providers,
             format_local_banner,
+            generate_ephemeral_local_token,
             is_loopback_host,
             validate_local_host,
             write_ephemeral_local_config,
+            write_local_proxy_rendezvous,
         )
 
         host_source: Final = ctx.get_parameter_source("host")
@@ -1658,8 +1660,13 @@ def run_server(
             raise click.ClickException(str(err)) from None
 
         os.environ[LOCAL_MODE_ENV_VAR] = "true"
-        if is_loopback_host(host) and not (master_key_env and master_key_env.strip()):
-            os.environ.setdefault("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
+        local_banner_api_key: Final[str | None] = (
+            None if has_explicit_master_key else generate_ephemeral_local_token()
+        )
+        if local_banner_api_key is not None and is_loopback_host(host):
+            os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
         if config is None:
             for db_env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
                 os.environ.pop(db_env_var, None)
@@ -1668,7 +1675,7 @@ def run_server(
                 config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
             except LocalModeError as err:
                 raise click.ClickException(str(err)) from None
-            click.echo(format_local_banner(discovery, host=host, port=port))
+            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
 
     from pydantic import ValidationError
 

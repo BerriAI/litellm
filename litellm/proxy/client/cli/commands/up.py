@@ -167,13 +167,17 @@ def _resolve_up_target(
     local_port: int,
 ) -> tuple[str, str, subprocess.Popen[bytes] | None]:
     if local:
-        from .local_proxy import LOCAL_API_KEY, LocalProxyError, ensure_local_proxy
+        from .local_proxy import LocalProxyError, ensure_local_proxy
 
+        explicit_key: Final = cli_context_obj(ctx).get("api_key")
         try:
-            resolved_url, local_proc = ensure_local_proxy(port=local_port)
+            resolved_url, resolved_key, local_proc = ensure_local_proxy(
+                port=local_port,
+                explicit_api_key=explicit_key,
+            )
         except LocalProxyError as e:
             raise click.ClickException(str(e)) from None
-        return resolved_url, LOCAL_API_KEY, local_proc
+        return resolved_url, resolved_key, local_proc
 
     ctx_obj: Final = cli_context_obj(ctx)
     remote_url: Final = ctx_obj["base_url"]

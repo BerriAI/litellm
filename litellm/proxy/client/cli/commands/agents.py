@@ -1459,7 +1459,6 @@ def _resolve_launch_target(
         )
 
     from .local_proxy import (
-        LOCAL_API_KEY,
         LocalProxyError,
         ensure_local_proxy,
         has_explicit_model_arg,
@@ -1468,8 +1467,12 @@ def _resolve_launch_target(
         run_managed_subprocess,
     )
 
+    explicit_key: Final = cli_context_obj(ctx).get("api_key")
     try:
-        local_base_url, local_proc = ensure_local_proxy(port=local_port)
+        local_base_url, local_api_key, local_proc = ensure_local_proxy(
+            port=local_port,
+            explicit_api_key=explicit_key,
+        )
     except LocalProxyError as e:
         raise click.ClickException(str(e)) from None
 
@@ -1483,7 +1486,7 @@ def _resolve_launch_target(
 
     resolved_launcher: Final = _make_managed_launcher(local_proc) if local_proc is not None else _hand_off
     selected_model: Final = (
-        pick_local_model(local_base_url, binary=binary, api_key=LOCAL_API_KEY, interactive=started_interactive)
+        pick_local_model(local_base_url, binary=binary, api_key=local_api_key, interactive=started_interactive)
         if not has_explicit_model_arg(args) and started_interactive
         else None
     )
@@ -1493,7 +1496,7 @@ def _resolve_launch_target(
     )
     return _LaunchTarget(
         base_url=local_base_url,
-        api_key=LOCAL_API_KEY,
+        api_key=local_api_key,
         key_from_stored_login=False,
         skip_verify=skip_verify,
         spawned_proxy=local_proc,

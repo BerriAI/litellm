@@ -61,14 +61,27 @@ def test_is_local_proxy_running_returns_false_on_connection_error() -> None:
     assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is False
 
 
-def test_ensure_local_proxy_attaches_when_already_running() -> None:
-    url, proc = ensure_local_proxy(
+def test_ensure_local_proxy_attaches_when_already_running_with_verified_token() -> None:
+    url, token, proc = ensure_local_proxy(
         port=4321,
+        explicit_api_key="verified-local-token",
         is_running=lambda candidate: candidate == "http://127.0.0.1:4321",
+        verify_token=lambda candidate, tok: candidate == "http://127.0.0.1:4321" and tok == "verified-local-token",
         has_proxy_runtime=lambda: False,
     )
     assert url == "http://127.0.0.1:4321"
+    assert token == "verified-local-token"
     assert proc is None
+
+
+def test_ensure_local_proxy_refuses_unverified_listener() -> None:
+    with pytest.raises(LocalProxyError, match="Refusing to attach to an unverified listener"):
+        ensure_local_proxy(
+            port=4321,
+            is_running=lambda _: True,
+            resolve_token=lambda _explicit, _port: None,
+            has_proxy_runtime=lambda: True,
+        )
 
 
 def test_ensure_local_proxy_fails_with_uvx_hint_when_cli_only() -> None:
@@ -84,15 +97,24 @@ def test_ensure_local_proxy_spawns_and_waits_for_readiness() -> None:
     checks = iter([False, False, True])
     fake_proc = MagicMock()
     fake_proc.poll.return_value = None
+    captured_env: dict[str, str] = {}
 
-    url, proc = ensure_local_proxy(
+    def _fake_popen(cmd: list[str], **kwargs: object) -> MagicMock:
+        env = kwargs.get("env")
+        if isinstance(env, dict):
+            captured_env.update(env)
+        return fake_proc
+
+    url, token, proc = ensure_local_proxy(
         port=4000,
         poll_interval_s=0.0,
         is_running=lambda _: next(checks),
+        verify_token=lambda _u, tok: tok == captured_env.get("LITELLM_MASTER_KEY"),
         has_proxy_runtime=lambda: True,
-        popen=lambda cmd, **kwargs: fake_proc,
+        popen=_fake_popen,
     )
     assert url == local_proxy_url(4000)
+    assert token == captured_env["LITELLM_MASTER_KEY"]
     assert proc is fake_proc
 
 
@@ -203,16 +225,19 @@ def test_local_model_launch_overrides_maps_each_harness() -> None:
     assert opencode_args == ("--model", "litellm/ollama/llama3.2")
 
 
-def test_resolve_launch_target_preserves_skip_verify_for_local_model_sync() -> None:
+def test_resolve_launch_target_preserves_skip_verify_and_explicit_api_key() -> None:
     import click
 
     from litellm.proxy.client.cli.commands.agents import _resolve_launch_target
 
-    ctx = click.Context(click.Command("opencode"), obj={"base_url": "http://127.0.0.1:4000"})
+    ctx = click.Context(
+        click.Command("opencode"),
+        obj={"base_url": "http://127.0.0.1:4000", "api_key": "explicit-local-key"},
+    )
     with patch(
         "litellm.proxy.client.cli.commands.local_proxy.ensure_local_proxy",
-        return_value=("http://127.0.0.1:4000", None),
-    ):
+        return_value=("http://127.0.0.1:4000", "explicit-local-key", None),
+    ) as mock_ensure:
         target = _resolve_launch_target(
             ctx,
             "opencode",
@@ -224,3 +249,26 @@ def test_resolve_launch_target_preserves_skip_verify_for_local_model_sync() -> N
         )
 
     assert target.skip_verify is False
+    assert target.api_key == "explicit-local-key"
+    mock_ensure.assert_called_once_with(port=4000, explicit_api_key="explicit-local-key")
+
+
+def test_resolve_up_target_forwards_explicit_api_key_in_local_mode() -> None:
+    import click
+
+    from litellm.proxy.client.cli.commands.up import _resolve_up_target
+
+    ctx = click.Context(
+        click.Command("up"),
+        obj={"base_url": "http://127.0.0.1:4000", "api_key": "explicit-up-key"},
+    )
+    with patch(
+        "litellm.proxy.client.cli.commands.local_proxy.ensure_local_proxy",
+        return_value=("http://127.0.0.1:4000", "explicit-up-key", None),
+    ) as mock_ensure:
+        url, key, proc = _resolve_up_target(ctx, local=True, local_port=4000)
+
+    assert url == "http://127.0.0.1:4000"
+    assert key == "explicit-up-key"
+    assert proc is None
+    mock_ensure.assert_called_once_with(port=4000, explicit_api_key="explicit-up-key")

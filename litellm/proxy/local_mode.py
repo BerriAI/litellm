@@ -10,6 +10,7 @@ import atexit
 import ipaddress
 import json
 import os
+import ssl
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ import yaml
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 LOCAL_MODE_ENV_VAR: Final = "LITELLM_LOCAL_MODE"
+LOCAL_STATE_DIR_ENV_VAR: Final = "LITELLM_LOCAL_STATE_DIR"
 DEFAULT_LOCAL_HOST: Final = "127.0.0.1"
 DEFAULT_OLLAMA_API_BASE: Final = "http://127.0.0.1:11434"
 LOCAL_PLACEHOLDER_API_KEY: Final = "litellm-local"
@@ -241,7 +243,61 @@ def write_ephemeral_local_config(discovery: LocalDiscoveryResult) -> Path:
     return path
 
 
-def format_local_banner(discovery: LocalDiscoveryResult, *, host: str, port: int) -> str:
+def generate_ephemeral_local_token() -> str:
+    """Generate a FIPS-compliant unpredictable per-instance token for `litellm --local`."""
+    return "".join(("sk", "-local-", ssl.RAND_bytes(24).hex()))
+
+
+def local_proxy_rendezvous_path(port: int, environ: Mapping[str, str] | None = None) -> Path:
+    env: Final = environ if environ is not None else os.environ
+    state_dir_raw: Final = env.get(LOCAL_STATE_DIR_ENV_VAR, "").strip()
+    state_dir: Final = Path(state_dir_raw) if state_dir_raw else Path.home() / ".litellm"
+    return state_dir / f"local-proxy-{port}.json"
+
+
+def write_local_proxy_rendezvous(
+    *,
+    host: str,
+    port: int,
+    token: str,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    path: Final = local_proxy_rendezvous_path(port, environ)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+
+    payload: Final = json.dumps({"pid": os.getpid(), "host": host, "port": port, "token": token})
+    fd, tmp_raw = tempfile.mkstemp(prefix=f".local-proxy-{port}-", suffix=".tmp", dir=str(path.parent))
+    tmp_path: Final = Path(tmp_raw)
+    try:
+        os.chmod(tmp_raw, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    def _cleanup() -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    atexit.register(_cleanup)
+    return path
+
+
+def format_local_banner(
+    discovery: LocalDiscoveryResult,
+    *,
+    host: str,
+    port: int,
+    api_key: str | None = None,
+) -> str:
     base_url: Final = f"http://{host}:{port}"
     provider_lines: Final[tuple[str, ...]] = (
         (
@@ -258,6 +314,7 @@ def format_local_banner(discovery: LocalDiscoveryResult, *, host: str, port: int
         else ()
     )
     port_flag: Final = f" --local-port {port}" if port != 4000 else ""
+    token_display: Final = api_key if api_key else "$LITELLM_MASTER_KEY"
     lines: Final[tuple[str, ...]] = (
         "",
         f"LiteLLM Local Mode listening on {base_url} (DB-free, loopback)",
@@ -270,8 +327,8 @@ def format_local_banner(discovery: LocalDiscoveryResult, *, host: str, port: int
         f"  lite opencode --local{port_flag}",
         "",
         "Or point any client directly:",
-        f"  ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={LOCAL_PLACEHOLDER_API_KEY}",
-        f"  OPENAI_BASE_URL={base_url}/v1 OPENAI_API_KEY={LOCAL_PLACEHOLDER_API_KEY}",
+        f"  ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={token_display}",
+        f"  OPENAI_BASE_URL={base_url}/v1 OPENAI_API_KEY={token_display}",
         "",
     )
     return "\n".join(lines)

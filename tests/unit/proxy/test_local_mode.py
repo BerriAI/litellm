@@ -225,3 +225,27 @@ def test_ignored_db_env_vars_prevent_database_url_reconstruction(monkeypatch: py
         monkeypatch.delenv(env_var, raising=False)
 
     assert construct_database_url_from_env_vars() is None
+
+
+def test_ephemeral_token_and_rendezvous_roundtrip(tmp_path: Path) -> None:
+    from litellm.proxy.client.cli.commands.local_proxy import read_local_proxy_rendezvous
+    from litellm.proxy.local_mode import (
+        LOCAL_STATE_DIR_ENV_VAR,
+        generate_ephemeral_local_token,
+        write_local_proxy_rendezvous,
+    )
+
+    token_a = generate_ephemeral_local_token()
+    token_b = generate_ephemeral_local_token()
+    assert token_a != token_b
+    assert len(token_a) >= 48
+
+    env = {LOCAL_STATE_DIR_ENV_VAR: str(tmp_path)}
+    path = write_local_proxy_rendezvous(host="127.0.0.1", port=4312, token=token_a, environ=env)
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert read_local_proxy_rendezvous(4312, environ=env) == token_a
+
+    # World-readable rendezvous files must be rejected on POSIX
+    if hasattr(os, "getuid"):
+        os.chmod(path, 0o644)
+        assert read_local_proxy_rendezvous(4312, environ=env) is None
