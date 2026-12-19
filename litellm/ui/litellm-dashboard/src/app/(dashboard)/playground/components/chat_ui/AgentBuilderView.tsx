@@ -495,9 +495,9 @@ export default function AgentBuilderView({
         </div>
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 flex-col overflow-auto md:flex-row md:overflow-hidden">
         {/* Roster */}
-        <div className="w-60 shrink-0 border-r border-border bg-card flex flex-col">
+        <div className="flex max-h-56 w-full shrink-0 flex-col overflow-auto border-b border-border bg-card md:max-h-none md:w-60 md:border-e md:border-b-0">
           <div className="flex items-center justify-between border-b border-border p-3">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               {t("playground.chatUi.agentBuilderView.agents")}
@@ -525,7 +525,7 @@ export default function AgentBuilderView({
                       key={key}
                       type="button"
                       onClick={() => setSelectedId(key)}
-                      className={`mb-1 w-full rounded-md border-l-2 px-3 py-2 text-left text-sm transition-colors ${
+                      className={`mb-1 w-full rounded-md border-s-2 px-3 py-2 text-start text-sm transition-colors ${
                         selectedId === key ? "border-info bg-info/10 text-info" : "border-transparent hover:bg-accent"
                       }`}
                     >
@@ -537,7 +537,7 @@ export default function AgentBuilderView({
                 <button
                   type="button"
                   onClick={handleAddAgent}
-                  className="mb-1 w-full rounded-md border border-dashed border-border px-3 py-2 text-left text-sm text-muted-foreground hover:border-info hover:bg-info/10 hover:text-foreground"
+                  className="mb-1 w-full rounded-md border border-dashed border-border px-3 py-2 text-start text-sm text-muted-foreground hover:border-info hover:bg-info/10 hover:text-foreground"
                 >
                   <Plus className="mr-1 inline size-4" /> {t("playground.chatUi.agentBuilderView.newAgent")}
                 </button>
@@ -547,7 +547,7 @@ export default function AgentBuilderView({
         </div>
 
         {/* Main content */}
-        <div className="flex flex-1 flex-col overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {selectedId === null && !isNewAgent && agentModels.length === 0 && !loadingAgents && (
             <div className="flex flex-1 items-center justify-center p-8 text-muted-foreground">
               {t("playground.chatUi.agentBuilderView.noAgents")}
@@ -558,7 +558,7 @@ export default function AgentBuilderView({
               <Tabs
                 value={activeTab}
                 onValueChange={(value) => goToTab(value as AgentTab)}
-                className="flex flex-1 flex-col overflow-hidden"
+                className="flex min-w-0 flex-1 flex-col overflow-hidden"
               >
                 <TabsList variant="line" className="h-auto w-full justify-start rounded-none border-b p-0 pl-4">
                   <TabsTrigger value="configure" className="flex-none rounded-none px-4 py-2">

@@ -1,5 +1,6 @@
 "use client";
 
+import { useDirection } from "@base-ui/react/direction-provider";
 import {
   type Cell,
   type Column,
@@ -147,10 +148,10 @@ function stickyLayer(isPinned: boolean, isHeader: boolean): string {
 
 function pinnedShadow(pinned: false | ColumnPinnedSide): string {
   if (pinned === "left") {
-    return "shadow-[inset_-1px_0_0_var(--color-border)]";
+    return "shadow-[inset_-1px_0_0_var(--color-border)] rtl:shadow-[inset_1px_0_0_var(--color-border)]";
   }
   if (pinned === "right") {
-    return "shadow-[inset_1px_0_0_var(--color-border)]";
+    return "shadow-[inset_1px_0_0_var(--color-border)] rtl:shadow-[inset_-1px_0_0_var(--color-border)]";
   }
   return "";
 }
@@ -172,8 +173,8 @@ function computeStickyStyle<TData, TValue>(
   const style: React.CSSProperties = {
     position: "sticky",
     ...(stickyTop ? { top: 0 } : {}),
-    ...(left !== undefined ? { left } : {}),
-    ...(right !== undefined ? { right } : {}),
+    ...(left !== undefined ? { insetInlineStart: `${left}px` } : {}),
+    ...(right !== undefined ? { insetInlineEnd: `${right}px` } : {}),
   };
 
   return {
@@ -230,7 +231,7 @@ function DataTableHeadCell<TData>({ header, size, stickyHeader, enableColumnResi
           onTouchStart={header.getResizeHandler()}
           onDoubleClick={() => column.resetSize()}
           className={cn(
-            "absolute top-0 right-0 h-full w-1 cursor-col-resize touch-none select-none hover:bg-border",
+            "absolute top-0 end-0 h-full w-1 cursor-col-resize touch-none select-none hover:bg-border",
             column.getIsResizing() ? "bg-primary" : "",
           )}
         />
@@ -369,7 +370,7 @@ function MessageRow({
     <TableRow className="hover:bg-transparent">
       <TableCell colSpan={colSpan} className={messageCell({ stretch })}>
         {stretch ? (
-          <div className="sticky left-0 flex h-full w-[100cqw] items-center justify-center">{children}</div>
+          <div className="sticky start-0 flex h-full w-[100cqw] items-center justify-center">{children}</div>
         ) : (
           children
         )}
@@ -409,7 +410,7 @@ function SkeletonCell<TData>({ column, index }: { column: Column<TData, unknown>
     );
   }
   if (shape === "badge") {
-    return <Skeleton className={cn("h-5 w-16 rounded-full", meta?.numeric ? "ml-auto" : "")} />;
+    return <Skeleton className={cn("h-5 w-16 rounded-full", meta?.numeric ? "ms-auto" : "")} />;
   }
   if (shape === "chips") {
     return (
@@ -428,7 +429,7 @@ function SkeletonCell<TData>({ column, index }: { column: Column<TData, unknown>
       </div>
     );
   }
-  return <Skeleton className={cn("h-3.5", width, meta?.numeric ? "ml-auto" : "")} />;
+  return <Skeleton className={cn("h-3.5", width, meta?.numeric ? "ms-auto" : "")} />;
 }
 
 function SkeletonRows<TData>({
@@ -532,6 +533,7 @@ function useDataTableInstance<TData extends RowData, TValue>(
     onRowSelectionChange,
   } = props;
 
+  const columnResizeDirection = useDirection();
   const sortingState = useControllable(sorting, onSortingChange, defaultSorting ?? []);
   const paginationState = useControllable(pagination, onPaginationChange, {
     pageIndex: 0,
@@ -574,6 +576,7 @@ function useDataTableInstance<TData extends RowData, TValue>(
     enableSortingRemoval,
     enableColumnResizing,
     columnResizeMode,
+    columnResizeDirection,
     onSortingChange: sortingState.onChange,
     onPaginationChange: paginationState.onChange,
     onColumnFiltersChange: filterState.onChange,

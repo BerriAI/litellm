@@ -227,7 +227,7 @@ export function ComparisonPanel({
   );
 
   return (
-    <div className="bg-card first:border-l-0 border-l border-border flex flex-col min-h-0">
+    <div className="bg-card first:border-s-0 border-s border-border flex flex-col min-h-0">
       <div className="border-b flex items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-center gap-3 flex-1">
           <UnifiedSelector

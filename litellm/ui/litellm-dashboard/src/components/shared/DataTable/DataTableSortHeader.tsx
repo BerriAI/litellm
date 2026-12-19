@@ -195,7 +195,7 @@ export function DataTableMultiSortHeader<TData>({ table, fields, className }: Da
                     onClick={() => table.setSorting([{ id: option.id, desc: option.desc }])}
                   >
                     <option.Icon className="size-3.5" /> {option.label}
-                    {isActive && <Check className="ml-auto size-3.5" />}
+                    {isActive && <Check className="ms-auto size-3.5" />}
                   </Menu.Item>
                 );
               })}

@@ -1,3 +1,4 @@
+import { DirectionProvider } from "@base-ui/react/direction-provider";
 import { describe, it, expect, beforeEach } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { Sheet, SheetTitle } from "@/components/ui/sheet";
@@ -11,6 +12,28 @@ describe("ResizableSheetContent", () => {
   beforeEach(() => {
     localStorage.clear();
     Object.defineProperty(window, "innerWidth", { value: 2000, configurable: true, writable: true });
+  });
+
+  it("widens a right-to-left drawer when its handle moves right", () => {
+    render(
+      <DirectionProvider direction="rtl">
+        <Sheet open>
+          <ResizableSheetContent storageKey="rtl">
+            <SheetTitle>Request details</SheetTitle>
+          </ResizableSheetContent>
+        </Sheet>
+      </DirectionProvider>,
+    );
+
+    const handle = screen.getByRole("separator");
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(handle).toHaveAttribute("aria-valuenow", "80");
+
+    fireEvent.pointerDown(handle);
+    fireEvent.pointerMove(window, { clientX: 1200 });
+    fireEvent.pointerUp(window);
+    expect(handle).toHaveAttribute("aria-valuenow", "60");
+    expect(localStorage.getItem("rtl")).toBe("60");
   });
 
   it("resizes by dragging the handle, clamps to the minimum, and persists on release", () => {

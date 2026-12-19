@@ -607,7 +607,7 @@ const WorkflowRuns: React.FC<WorkflowRunsProps> = ({ accessToken }) => {
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
           <SheetContent
             showCloseButton={false}
-            className="overflow-y-auto p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[680px]"
+            className="overflow-y-auto p-0 data-[axis=inline]:w-full data-[axis=inline]:sm:max-w-[680px]"
           >
             <SheetTitle className="sr-only">{t("workflows.drawer.srTitle")}</SheetTitle>
             <SheetDescription className="sr-only">{t("workflows.drawer.srDescription")}</SheetDescription>

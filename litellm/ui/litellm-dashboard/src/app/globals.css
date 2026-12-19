@@ -7,6 +7,22 @@
 @plugin '@tailwindcss/forms';
 @plugin '../components/publicModelHub/catalogVariant.ts';
 
+@font-face {
+  font-family: Vazirmatn;
+  src: url("./fonts/vazirmatn-variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+html:lang(fa) {
+  --font-sans: Vazirmatn, ui-sans-serif, system-ui, sans-serif;
+
+  body {
+    font-family: var(--font-sans);
+  }
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* shadcn Base UI primitives reference these variants; upstream omits them (shadcn-ui/ui#9196) */
@@ -409,6 +425,11 @@
 }
 
 @layer base {
+  :is(pre, textarea[class*="font-mono"], input[class*="font-mono"]):dir(rtl) {
+    direction: ltr;
+    text-align: left;
+  }
+
   *,
   ::after,
   ::before,
