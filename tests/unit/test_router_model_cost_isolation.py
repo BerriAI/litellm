@@ -4330,7 +4330,10 @@ def test_a_custom_priced_chat_pin_request_leaves_its_unpinned_sibling_on_respons
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
 
 
-def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["openai", "azure_ai"])
+def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
     """A deployment that names its provider twice, in ``custom_llm_provider`` and in the model, registers
     under its own key, so its ``max_input_tokens`` override stays off the row its siblings read."""
     _register_routing_test_row(monkeypatch, "responses")
@@ -4341,8 +4344,8 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
             {
                 "model_name": "small-window",
                 "litellm_params": {
-                    "model": "openai/routing-test-model",
-                    "custom_llm_provider": "openai",
+                    "model": f"{provider}/routing-test-model",
+                    "custom_llm_provider": provider,
                     "api_key": "sk-test",
                 },
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},

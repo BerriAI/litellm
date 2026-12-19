@@ -39,6 +39,7 @@ from litellm.utils import (
     ProviderConfigManager,
     get_valid_models,
     potential_model_names_in_lookup_order,
+    provider_lists_served_model_ids,
     resolve_check_provider_endpoint,
 )
 
@@ -150,12 +151,7 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
 
 
 def _lists_served_model_ids(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
-    model_info: Final = _provider_model_info(provider)
-    return (
-        model_info is not None
-        and resolve_check_provider_endpoint(None, litellm_params)
-        and model_info.lists_served_model_ids()
-    )
+    return resolve_check_provider_endpoint(None, litellm_params) and provider_lists_served_model_ids(provider)
 
 
 def _routable_served_ids(

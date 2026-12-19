@@ -4851,7 +4851,14 @@ def _get_builtin_model_info_for_registration(
     changing the map mid-walk, is retried, so a transient failure registers exactly
     where the untripped lookup would.
     """
-    lookups: Final = (lookup_catalog_model_info(model, custom_llm_provider) for _ in range(_REGISTRATION_ATTEMPTS))
+    lookups: Final = (
+        _lookup_mapped_model_info(
+            lambda: get_model_info_helper(
+                model=model, custom_llm_provider=custom_llm_provider, catalog_only=True, own_names_only=True
+            )
+        )
+        for _ in range(_REGISTRATION_ATTEMPTS)
+    )
     return next(
         (lookup for lookup in lookups if not (isinstance(lookup, ModelInfoLookupMiss) and lookup.tripped)),
         ModelInfoLookupMiss(tripped=True),
@@ -7812,9 +7819,19 @@ def _model_cost_lookup_order(
 def _provider_catalog_name_of_a_served_id(
     potential_model_names: PotentialModelNamesAndCustomLLMProvider,
 ) -> tuple[str, ...]:
-    provider_id_prefix: Final = f"{potential_model_names['custom_llm_provider']}/"
+    provider: Final = potential_model_names["custom_llm_provider"]
+    provider_id_prefix: Final = f"{provider}/"
     split_model: Final = potential_model_names["split_model"]
-    return (split_model.removeprefix(provider_id_prefix),) if split_model.startswith(provider_id_prefix) else ()
+    if not split_model.startswith(provider_id_prefix) or not provider_lists_served_model_ids(provider):
+        return ()
+    return (split_model.removeprefix(provider_id_prefix),)
+
+
+def provider_lists_served_model_ids(provider: str) -> bool:
+    if provider not in LlmProvidersSet:
+        return False
+    model_info: Final = ProviderConfigManager.get_provider_model_info(model=None, provider=LlmProviders(provider))
+    return model_info is not None and model_info.lists_served_model_ids()
 
 
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
@@ -8071,6 +8088,7 @@ def get_model_info_helper(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -8083,6 +8101,7 @@ def get_model_info_helper(
         catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
         exact_key=exact_key,
+        own_names_only=own_names_only,
     )
     return looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8097,6 +8116,7 @@ def _look_up_model_info(
     preserve_unset_costs: bool = False,
     declared_keys: AbstractSet[str] = frozenset(),
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -8193,15 +8213,20 @@ def _look_up_model_info(
                custom_llm_provider="perplexity", where 1-6 all read the leading "perplexity/" as the litellm prefix
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             8. 'split_model' without its repeated provider prefix, for an OpenAI-compatible server's own id that
-               repeats it. Checks "gpt-5.4-nano" if model="openai/openai/gpt-5.4-nano". Tried after 7 for the same reason.
+               repeats it, on a provider whose live model list returns the server's own ids. Checks "gpt-5.4-nano" if
+               model="openai/openai/gpt-5.4-nano". Tried after 7 for the same reason. Skipped with own_names_only,
+               which registering a deployment's row sets, so its model_info never lands on the row 8 names.
             """
 
+            lookup_names: Final = (
+                _own_model_cost_names(model, potential_model_names)
+                if own_names_only
+                else _model_cost_lookup_order(model, potential_model_names)
+            )
             lookup: Final = (
                 (model, _get_model_info_from_model_cost(key=model))
                 if exact_key
-                else _first_registered_match(
-                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
-                )
+                else _first_registered_match(lookup_names, model_cost_custom_llm_provider)
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]

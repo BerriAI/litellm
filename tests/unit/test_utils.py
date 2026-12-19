@@ -395,6 +395,24 @@ def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_mod
     assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
 
 
+@pytest.mark.parametrize("provider", ["azure_ai", "github"])
+def test_a_doubled_name_on_a_provider_whose_live_listing_returns_no_server_ids_stays_unmapped(
+    local_model_cost_map: None, provider: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is None
+    )
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"{provider}/{provider}/{openai_model}")
+
+
 @pytest.mark.parametrize("capability", [True, False, None])
 def test_get_model_info_anthropic_compaction(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, capability: bool | None
