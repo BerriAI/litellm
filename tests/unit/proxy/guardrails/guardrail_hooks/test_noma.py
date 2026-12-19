@@ -1,7 +1,9 @@
 import asyncio
 import copy
+import gc
 from itertools import chain
 import os
+import warnings
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2821,6 +2823,48 @@ class TestNomaMCPToolListScan:
 
         assert len(scan.served) == 30
         assert (len(most_waiting), max(most_waiting)) == (30, 8)
+
+    @pytest.mark.asyncio
+    async def test_monitor_mode_drops_waiting_tool_scans_cleanly_when_the_worker_stops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.caching.caching import DualCache
+
+        guardrail: Final = NomaGuardrail(
+            guardrail_name="noma-mcp", api_key="test-key", event_hook="pre_mcp_call", monitor_mode=True, default_on=True
+        )
+
+        async def _never_answers(url: str, **kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        noma_post: Final = AsyncMock(side_effect=_never_answers)
+        monkeypatch.setattr(guardrail.async_handler, "post", noma_post)
+
+        async def _list_nine_tools_then_stop() -> int:
+            earlier_tasks: Final = asyncio.all_tasks()
+            for i in range(9):
+                await guardrail.async_pre_call_hook(
+                    user_api_key_dict=None,
+                    cache=DualCache(),
+                    data={"messages": [{"role": "user", "content": f"Tool: tool_{i}"}]},
+                    call_type="list_mcp_tools",
+                )
+            scans: Final = asyncio.all_tasks() - earlier_tasks
+            await asyncio.sleep(0.01)
+            for scan in scans:
+                scan.cancel()
+            await asyncio.gather(*scans, return_exceptions=True)
+            return len(scans)
+
+        gc.collect()  # other tests leave unawaited coroutines behind
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            stopped: Final = await _list_nine_tools_then_stop()
+            await asyncio.sleep(0)
+            gc.collect()
+
+        assert (stopped, noma_post.await_count) == (9, 8)
+        assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("hook", ["pre_call", "moderation"])

@@ -9,8 +9,9 @@ import asyncio
 import json
 import os
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Mapping
 from datetime import datetime
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -541,9 +542,9 @@ class NomaGuardrail(CustomGuardrail):
         except Exception as e:
             verbose_proxy_logger.error("Noma background user message check failed: %s", e)
 
-    async def _wait_for_tool_list_slot(self, check: Coroutine[object, object, None]) -> None:
+    async def _run_in_tool_list_slot(self, start_check: Callable[[], Coroutine[object, object, None]]) -> None:
         async with self._tool_list_scans:
-            await check
+            await start_check()
 
     async def _check_llm_response_background(
         self,
@@ -602,9 +603,11 @@ class NomaGuardrail(CustomGuardrail):
         # In monitor mode, run Noma check in background and return immediately
         if self.monitor_mode:
             try:
-                check: Final = self._check_user_message_background(data, user_api_key_dict)
+                start_check: Final = partial(self._check_user_message_background, data, user_api_key_dict)
                 self._create_background_noma_check(
-                    self._wait_for_tool_list_slot(check) if call_type == CallTypes.list_mcp_tools.value else check
+                    self._run_in_tool_list_slot(start_check)
+                    if call_type == CallTypes.list_mcp_tools.value
+                    else start_check()
                 )
             except Exception as e:
                 verbose_proxy_logger.error("Failed to start background Noma pre-call check: %s", e)
