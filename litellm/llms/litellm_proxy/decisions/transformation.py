@@ -15,6 +15,7 @@ from litellm.llms.openai.decisions.transformation import (
 from litellm.llms.parallel_ai.decisions.transformation import ParallelAIDecisionsConfig
 from litellm.types.decisions import (
     DecisionsAudio,
+    DecisionsDocument,
     DecisionsIRRequest,
     DecisionsIRResponse,
     DecisionsVideo,
@@ -27,7 +28,7 @@ _COST_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(float)
 _COST_HEADER: Final = "x-litellm-response-cost"
 
 
-def _wire_clip(clip: DecisionsAudio | DecisionsVideo) -> str | Mapping[str, str]:
+def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
     return clip if isinstance(clip, str) else {"content_type": clip.content_type, "base64": clip.base64}
 
 
@@ -35,6 +36,7 @@ def _media_fields(request: DecisionsIRRequest) -> Mapping[str, object]:
     return {
         **({"audio": tuple(_wire_clip(clip) for clip in request.audio)} if request.audio else {}),
         **({"videos": tuple(_wire_clip(clip) for clip in request.videos)} if request.videos else {}),
+        **({"documents": tuple(_wire_clip(doc) for doc in request.documents)} if request.documents else {}),
     }
 
 
@@ -83,6 +85,9 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
         return deployment_flag is not False
 
     def supports_video_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        return deployment_flag is not False
+
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
         return deployment_flag is not False
 
     def transform_decisions_response(
@@ -134,7 +139,9 @@ class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        body: Final = ir_to_openai_request(self.request_model(model), replace(request, audio=(), videos=()))
+        body: Final = ir_to_openai_request(
+            self.request_model(model), replace(request, audio=(), videos=(), documents=())
+        )
         if isinstance(body, UnsupportedDecisionsRequest):
             return body
         return {**body, **_media_fields(request), **_drop_params_field(request)}

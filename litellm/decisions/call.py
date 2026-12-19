@@ -28,6 +28,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
     catalog_mode,
+    has_file_input,
     has_json_input,
     image_media_type,
     image_param,
@@ -39,6 +40,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     with_images_where,
     with_inlined_images,
     with_readable_raw_prompt_cache_breakpoints,
+    without_file_input,
     without_json_input,
     without_prompt_cache_breakpoints,
     without_raw_prompt_cache_breakpoints,
@@ -57,6 +59,7 @@ from litellm.types.decisions import (
     DecisionsAssets,
     DecisionsAudio,
     DecisionsBase64Image,
+    DecisionsDocument,
     DecisionsImage,
     DecisionsIRAnswer,
     DecisionsIRBoxQuestion,
@@ -95,6 +98,7 @@ DecisionsImages: TypeAlias = Sequence[str | DecisionsBase64Image | Mapping[str, 
 DecisionsAssetEntries: TypeAlias = Mapping[str, DecisionsAsset | Mapping[str, object]]
 DecisionsAudioClips: TypeAlias = Sequence[DecisionsAudio | Mapping[str, object]]
 DecisionsVideoClips: TypeAlias = Sequence[DecisionsVideo | Mapping[str, object]]
+DecisionsDocumentInputs: TypeAlias = Sequence[DecisionsDocument | Mapping[str, object]]
 DecisionsPromptCacheOptions: TypeAlias = OpenAIDecisionPromptCacheOptions | Mapping[str, object]
 DecisionsRequestFormat: TypeAlias = DecisionsRequestBody | OpenAIDecisionRequestBody
 
@@ -247,6 +251,7 @@ class SystemOneRequestFields:
     assets: object = None
     audio: DecisionsAudioClips | None = None
     videos: DecisionsVideoClips | None = None
+    documents: DecisionsDocumentInputs | None = None
 
     def validate(self, *, safety_identifier: str | None, drops_params: bool) -> DecisionsRequestBody:
         return _SYSTEMONE_REQUEST_ADAPTER.validate_python(
@@ -257,6 +262,7 @@ class SystemOneRequestFields:
                 "assets": _request_assets(self.assets, drops_params),
                 "audio": self.audio,
                 "videos": self.videos,
+                "documents": self.documents,
             }
         )
 
@@ -267,6 +273,7 @@ class OpenAIDecisionRequestFields:
     questions: OpenAIDecisionQuestions | None
     audio: DecisionsAudioClips | None = None
     videos: DecisionsVideoClips | None = None
+    documents: DecisionsDocumentInputs | None = None
     prompt_cache_key: str | None = None
     prompt_cache_options: DecisionsPromptCacheOptions | None = None
     keeps_prompt_cache_breakpoints: bool = True
@@ -281,6 +288,7 @@ class OpenAIDecisionRequestFields:
                 "safety_identifier": safety_identifier,
                 "audio": self.audio,
                 "videos": self.videos,
+                "documents": self.documents,
                 "prompt_cache_key": (
                     _valid_prompt_cache_key(self.prompt_cache_key) if drops_params else self.prompt_cache_key
                 ),
@@ -461,6 +469,7 @@ class _DeploymentCapabilities(BaseModel):
     supports_box_questions: _DeploymentFlag = None
     supports_audio_input: _DeploymentFlag = None
     supports_video_input: _DeploymentFlag = None
+    supports_pdf_input: _DeploymentFlag = None
 
     def decisions_media_flag(self, flag: bool | None, model: str, custom_llm_provider: str) -> bool | None:
         if flag is None:
@@ -474,6 +483,7 @@ class _ResolvedSupport:
     box_questions: bool
     audio: bool
     videos: bool
+    pdf: bool
 
 
 def _takes_audio(
@@ -496,6 +506,16 @@ def _takes_videos(
     )
 
 
+def _takes_pdf(
+    provider_config: BaseDecisionsConfig, model: str, custom_llm_provider: str, deployment: _DeploymentCapabilities
+) -> bool:
+    return provider_config.supports_pdf_input(
+        model,
+        custom_llm_provider,
+        deployment.decisions_media_flag(deployment.supports_pdf_input, model, custom_llm_provider),
+    )
+
+
 def deployment_refuses_media(
     model: str,
     custom_llm_provider: str,
@@ -504,23 +524,32 @@ def deployment_refuses_media(
     *,
     audio: bool,
     videos: bool,
+    documents: bool = False,
     decision_input: DecisionsIRState | DecisionsIRMessages | None,
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
+    file_input: Final = decision_input is not None and has_file_input(decision_input)
     drops_params: Final = _drops_params(call_kwargs)
-    if drops_params and not json_input:
+    if drops_params and not json_input and not file_input:
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
+    canonical_model: Final = provider_config.canonical_model(model)
+    deployment: Final = _DeploymentCapabilities.model_validate(model_info)
+    takes_audio: Final = audio and _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_videos: Final = videos and _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment)
+    takes_pdf: Final = _takes_pdf(provider_config, canonical_model, custom_llm_provider, deployment)
     if drops_params and decision_input is not None:
         headers: Final = decisions_outbound_headers(call_kwargs.get("extra_headers"), custom_llm_provider, call_kwargs)
         return _leaves_no_input(
-            _with_images_surely_kept(_supported_input(decision_input, provider_config, headers), provider_config)
+            _with_images_surely_kept(
+                _supported_input(decision_input, provider_config, headers, supports_pdf=takes_pdf), provider_config
+            ),
+            has_top_level_media=takes_audio or takes_videos or (documents and takes_pdf),
         )
-    canonical_model: Final = provider_config.canonical_model(model)
-    deployment: Final = _DeploymentCapabilities.model_validate(model_info)
     return (
-        (audio and not _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment))
-        or (videos and not _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment))
+        (audio and not takes_audio)
+        or (videos and not takes_videos)
+        or ((documents or file_input) and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
     )
 
@@ -549,6 +578,7 @@ def _resolved_support(
         ),
         audio=bool(fields.audio) and _takes_audio(provider_config, model, custom_llm_provider, deployment),
         videos=bool(fields.videos) and _takes_videos(provider_config, model, custom_llm_provider, deployment),
+        pdf=_takes_pdf(provider_config, model, custom_llm_provider, deployment),
     )
 
 
@@ -561,6 +591,7 @@ def _fields_without_unsupported_media(
         fields,
         audio=fields.audio if support.audio else None,
         videos=fields.videos if support.videos else None,
+        documents=fields.documents if support.pdf else None,
     )
 
 
@@ -614,6 +645,8 @@ def _unsupported_params(
     refuses_box_questions: Final = _has_box_question(ir_request.questions) and not support.box_questions
     refuses_audio: Final = bool(ir_request.audio) and not support.audio
     refuses_videos: Final = bool(ir_request.videos) and not support.videos
+    refuses_documents: Final = bool(ir_request.documents) and not support.pdf
+    refuses_file_input: Final = has_file_input(ir_request.input) and not support.pdf
     refuses_developer_and_system_messages: Final = (
         _has_developer_or_system_message(ir_request.input)
         and not provider_config.supports_developer_and_system_messages
@@ -632,6 +665,8 @@ def _unsupported_params(
         *(("box questions",) if refuses_box_questions else ()),
         *(("audio",) if refuses_audio else ()),
         *(("videos",) if refuses_videos else ()),
+        *(("documents",) if refuses_documents else ()),
+        *(("input_file",) if refuses_file_input else ()),
         *(("developer and system messages",) if refuses_developer_and_system_messages else ()),
         *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
         *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
@@ -667,11 +702,14 @@ def _supported_input(
     decision_input: DecisionsIRState | DecisionsIRMessages,
     provider_config: BaseDecisionsConfig,
     headers: Mapping[str, str],
+    *,
+    supports_pdf: bool,
 ) -> DecisionsIRState | DecisionsIRMessages:
     supported_messages: Final = _supported_messages(decision_input, provider_config)
-    supported_input: Final = (
+    without_unsupported_json: Final = (
         supported_messages if provider_config.supports_json_input else without_json_input(supported_messages)
     )
+    supported_input: Final = without_unsupported_json if supports_pdf else without_file_input(without_unsupported_json)
     if provider_config.supports_images_in(supported_input, headers):
         return supported_input
     return with_images_where(supported_input, _no_image)
@@ -685,7 +723,7 @@ def _without_unsupported_params(
 ) -> DecisionsIRRequest:
     return replace(
         ir_request,
-        input=_supported_input(ir_request.input, provider_config, headers),
+        input=_supported_input(ir_request.input, provider_config, headers, supports_pdf=support.pdf),
         safety_identifier=ir_request.safety_identifier if provider_config.supports_safety_identifier else None,
         prompt_cache_key=ir_request.prompt_cache_key if provider_config.supports_prompt_cache else None,
         prompt_cache_options=ir_request.prompt_cache_options if provider_config.supports_prompt_cache else None,
@@ -696,8 +734,10 @@ def _without_unsupported_params(
     )
 
 
-def _leaves_no_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> bool:
-    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages
+def _leaves_no_input(
+    decision_input: DecisionsIRState | DecisionsIRMessages, *, has_top_level_media: bool = False
+) -> bool:
+    return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages and not has_top_level_media
 
 
 def _without_malformed_images(
@@ -707,7 +747,9 @@ def _without_malformed_images(
     if not malformed:
         return ir_request
     well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
-    if not drops_params or _leaves_no_input(well_formed.input):
+    if not drops_params or _leaves_no_input(
+        well_formed.input, has_top_level_media=bool(well_formed.audio or well_formed.videos or well_formed.documents)
+    ):
         return _MalformedImages(count=malformed)
     return well_formed
 
@@ -726,7 +768,9 @@ def _provider_ir_request(
     if not _drops_params(kwargs):
         return _UnsupportedParams(names=unsupported)
     supported: Final = _without_unsupported_params(ir_request, provider_config, headers, support)
-    if _leaves_no_input(supported.input):
+    if _leaves_no_input(
+        supported.input, has_top_level_media=bool(supported.audio or supported.videos or supported.documents)
+    ):
         return _NothingLeftAfterDrop(names=unsupported, missing="input to decide on")
     if not supported.questions:
         return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
