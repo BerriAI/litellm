@@ -219,6 +219,17 @@
     "api_key_env": "COGNITION_API_KEY",
     "api_base_env": "COGNITION_API_BASE"
   },
+  "coreweave": {
+    "base_url": "https://api.inference.wandb.ai/v1",
+    "api_key_env": ["FORGE_API_KEY", "COREWEAVE_API_KEY"],
+    "api_base_env": "COREWEAVE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    }
+  },
   "coralbricks": {
     "base_url": "https://inference.coralbricks.ai/v1",
     "api_key_env": "CORALBRICKS_API_KEY",

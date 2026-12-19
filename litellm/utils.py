@@ -7576,8 +7576,11 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
-        if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
-            return litellm.model_cost[model]["max_output_tokens"]
+        entry: Final = litellm.model_cost.get(model)
+        if entry is not None and (
+            "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb")
+        ):
+            return entry.get("max_output_tokens")
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
@@ -9265,6 +9268,9 @@ def validate_environment(
                 keys_in_environment = True
             else:
                 missing_keys.append("NEBIUS_API_KEY")
+        elif custom_llm_provider == "coreweave":
+            if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
+                missing_keys.append("FORGE_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
                 keys_in_environment = True
