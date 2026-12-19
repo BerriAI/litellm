@@ -478,6 +478,14 @@ describe("MCPServers catalog install and vendor clients", () => {
     expect(screen.getByText("Used by: Alpha")).toBeInTheDocument();
   });
 
+  it("finishes a GitHub App on the page GitHub returns to", async () => {
+    setSecureItem("litellm-github-app-state", "mine");
+    const app = { client_id: "Iv1.abc", client_secret: "<SECRET>", html_url: "https://github.com/apps/x" };
+    stubUiConfig(app);
+    renderPage("?code=once&state=mine", {}, { keepMountWrites: true });
+    expect(await screen.findByLabelText("Client ID")).toHaveValue("Iv1.abc");
+  });
+
   it("shows newly added servers without a reload", async () => {
     vi.mocked(networking.installMCPServers).mockResolvedValue({
       imported: [{ name: "notion", alias: "notion", server_id: "1" }],

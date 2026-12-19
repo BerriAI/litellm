@@ -15570,6 +15570,15 @@
       "saving": "Saving...",
       "saved": "{{vendor}} client ID saved",
       "saveFailed": "Not saved for: {{servers}}. Save again to retry.",
+      "github": {
+        "description": "Create a GitHub App from here. Enter the organization that owns your repositories, since an app made without one works only on your personal account. GitHub asks you to confirm, then brings you back with the client ID filled in.",
+        "organization": "Organization (optional)",
+        "create": "Create GitHub App",
+        "stateMismatch": "This GitHub App was not started from this tab. Create it again from Add client ID.",
+        "exchangeFailed": "GitHub did not return the client ID. Create the app again, or paste its client ID and secret.",
+        "installDescription": "Last step: install the app on the account that owns it, so it can reach the repositories there. You can also do this later from the app's settings on GitHub, under Install App.",
+        "install": "Install on GitHub"
+      },
       "slack": {
         "description": "Opens Slack with the app already filled in. Create it, then paste its client ID and secret here.",
         "create": "Create Slack app",
