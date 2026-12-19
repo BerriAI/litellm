@@ -5062,15 +5062,17 @@ class MCPServerManager:
         server: MCPServer,
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
+        add_prefix: bool,
     ) -> ListToolsResult | None:
         if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
-            tools: Final = (
-                await memory_tools_for_caller(user_api_key_auth, server)
-                if isinstance(server, BuiltinMemoryServer)
-                else await builtin_artifact_tools_for_caller(user_api_key_auth)
-            )
+            if isinstance(server, BuiltinMemoryServer):
+                memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
+                return ListToolsResult(
+                    tools=self._create_prefixed_tools(memory_tools, server, add_prefix, register_bare_names=False)
+                )
+            tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
             self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
@@ -5101,7 +5103,7 @@ class MCPServerManager:
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
+        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params, add_prefix)
         if local_page is not None:
             return local_page
 

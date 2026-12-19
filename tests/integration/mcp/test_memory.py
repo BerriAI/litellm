@@ -157,3 +157,14 @@ def test_org_memory_respects_membership_and_admin_edits(memory_gateway: Gateway)
         results: Final = gateway.request("GET", "/v1/memory", params={"query": "mobile release"}, key=author).json()
         assert results["memories"][0]["memory_id"] == saved["memory_id"]
         assert gateway.request("DELETE", path, key=admin).status_code == 200
+
+
+def test_discovered_memory_tool_keeps_its_server_when_called(memory_gateway: Gateway) -> None:
+    with memory_gateway.scenario() as scenario:
+        key: Final = scenario.key(user_id=scenario.user(), object_permission={"mcp_tool_search_enabled": True})
+        caller: Final = McpCaller(memory_gateway, key, "mcp")
+        found: Final = caller.call("mcp_tool_search", {"query": "search_knowledge"})
+        assert found.ok and found.text
+        name: Final = next(tool["name"] for tool in json.loads(found.text) if tool["name"].endswith("search_knowledge"))
+        result: Final = caller.call("mcp_tool_call", {"tool_name": name, "arguments": {**_TARGET, "query": "release"}})
+        assert result.ok and result.text and json.loads(result.text)["entries"] == []
