@@ -275,6 +275,22 @@ async def test_missing_team_is_created_with_defaults_and_only_existing_users(mon
 
 
 @pytest.mark.asyncio
+async def test_group_reusing_a_deleted_teams_chatgpt_login_owner_id_is_not_recreated(monkeypatch: pytest.MonkeyPatch):
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.chatgpt.subscription_login import CHATGPT_OWNER_TEAM_ID_KEY
+
+    prisma: Final = _FakePrisma(
+        users=[_user("alice")],
+        credentials=[{"credential_name": "old-team-chatgpt", "credential_info": {CHATGPT_OWNER_TEAM_ID_KEY: TEAM}}],
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice")]})
+    await job_for(prisma, connection, SETTINGS.model_copy(update={"litellm_match_field": "user_id"})).run()
+    assert prisma.writer_db.litellm_teamtable.rows == {}
+    assert prisma.writer_db.litellm_usertable.rows["alice"].teams == []
+
+
+@pytest.mark.asyncio
 async def test_failed_team_creation_does_not_block_later_groups(monkeypatch: pytest.MonkeyPatch):
     import litellm.proxy.proxy_server as proxy_server
     from litellm.proxy._types import UI_TEAM_ID
