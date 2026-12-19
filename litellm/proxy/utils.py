@@ -12205,6 +12205,19 @@ def _first_token_limit(candidates: tuple[ModelInfo, ...], field: str) -> int | N
     )
 
 
+def _declared_endpoints(info: ModelInfo) -> tuple[str, ...]:
+    endpoints: Final = info.get("supported_endpoints")
+    return tuple(endpoints) if endpoints else ()
+
+
+def _first_supported_endpoints(candidates: tuple[ModelInfo, ...]) -> tuple[str, ...]:
+    return next((endpoints for endpoints in map(_declared_endpoints, candidates) if endpoints), ())
+
+
+def _group_supported_endpoints(candidate_sets: tuple[tuple[ModelInfo, ...], ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(chain.from_iterable(map(_first_supported_endpoints, candidate_sets))))
+
+
 def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field: str) -> int | None:
     """The widest limit any deployment behind the listed name declares for ``field``.
 
@@ -12312,8 +12325,13 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
+    supported_endpoints: Final = _group_supported_endpoints(candidate_sets)
+    listed: Final[ModelInfoResponse] = (
+        {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base
+    )
+
     if not include_metadata:
-        return base
+        return listed
 
     effective_fallback_type: Final = fallback_type if fallback_type is not None else "general"
 
@@ -12329,7 +12347,7 @@ def create_model_info_response(
         llm_router=llm_router,
         fallback_type=effective_fallback_type,
     )
-    return {**base, "metadata": {"fallbacks": fallbacks}}
+    return {**listed, "metadata": {"fallbacks": fallbacks}}
 
 
 def validate_model_access(

@@ -133,6 +133,52 @@ def test_create_model_info_response_happy_path_no_metadata():
     }
 
 
+def _info_with_endpoints(endpoints_by_model):
+    def get_model_info(model):
+        if model not in endpoints_by_model:
+            raise ValueError(f"unmapped model {model}")
+        return {"mode": "image_generation", "supported_endpoints": endpoints_by_model[model]}
+
+    return get_model_info
+
+
+def test_create_model_info_response_lists_every_supported_endpoint_of_the_model():
+    endpoints = ["/v1/images/generations", "/v1/images/edits"]
+    result = create_model_info_response(
+        model_id="image-model", provider="openai", get_model_info=_info_with_endpoints({"image-model": endpoints})
+    )
+    assert (result["mode"], list(result["supported_endpoints"])) == ("image_generation", endpoints)
+
+
+@pytest.mark.parametrize("endpoints", [None, []])
+def test_create_model_info_response_omits_supported_endpoints_when_the_model_declares_none(endpoints):
+    result = create_model_info_response(
+        model_id="image-model", provider="openai", get_model_info=_info_with_endpoints({"image-model": endpoints})
+    )
+    assert "supported_endpoints" not in result
+
+
+def test_create_model_info_response_merges_supported_endpoints_across_a_group_of_different_models():
+    from litellm import Router
+
+    router = Router(
+        model_list=[
+            {"model_name": "images", "litellm_params": {"model": "openai/generate-only", "api_key": "x"}},
+            {"model_name": "images", "litellm_params": {"model": "openai/generate-and-edit", "api_key": "x"}},
+        ]
+    )
+    get_model_info = _info_with_endpoints(
+        {
+            "openai/generate-only": ["/v1/images/generations"],
+            "openai/generate-and-edit": ["/v1/images/generations", "/v1/images/edits"],
+        }
+    )
+    result = create_model_info_response(
+        model_id="images", provider="openai", llm_router=router, get_model_info=get_model_info
+    )
+    assert list(result["supported_endpoints"]) == ["/v1/images/generations", "/v1/images/edits"]
+
+
 def test_create_model_info_response_with_metadata_default_general(monkeypatch):
     monkeypatch.setattr(
         "litellm.proxy.auth.model_checks.get_all_fallbacks",
