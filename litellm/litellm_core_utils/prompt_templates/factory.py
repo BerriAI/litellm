@@ -256,6 +256,7 @@ def _handle_ollama_system_message(messages: Sequence[AllMessageValues], prompt: 
 _OLLAMA_USER_ROLES: Final = frozenset({"user", "tool", "function"})
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOOL_SCHEMA: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _ollama_bad_message(model: str, message: AllMessageValues, msg_i: int, detail: str) -> "litellm.BadRequestError":
@@ -1269,8 +1270,6 @@ def infer_protocol_value(
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
     text: Final = arguments.decode() if isinstance(arguments, (bytes, bytearray)) else arguments
-    if text == "":  # pass empty dict, if arguments is empty string - prevents call from failing
-        return VertexFunctionCall(name=name, args={"type": "object"})
     if text is not None and not isinstance(text, str):
         raise ValueError(f"Tool call arguments for tool '{name}' must be a JSON string, got {type(text).__name__}")
     args: Final = _DECODED_JSON.validate_python(
@@ -1484,11 +1483,11 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
+        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and VertexGeminiConfig.is_gemini_3_or_newer(model)
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:
@@ -1605,6 +1604,7 @@ class GeminiMediaSource:
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
     malformed_slices: tuple[str, ...] = ()
+    media_processing: str | None = None
 
 
 def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -1667,6 +1667,11 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
+    processing: Final = fields.get("processing")
+    return processing.upper() if isinstance(processing, str) and processing else None
+
+
 def _gemini_inline_url(source: str, format: str | None) -> str:
     if not format or source.startswith(("data:", "http://", "https://", "gs://")):
         return source
@@ -1686,6 +1691,7 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         inline_in_tool_result=True,
         audio_metadata=as_str_mapping(fields.get("audio_metadata")),
         malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
+        media_processing=_gemini_media_processing(fields),
     )
 
 
@@ -1758,6 +1764,7 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         malformed_slices=_malformed_slices(
             file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
         ),
+        media_processing=_gemini_media_processing(file),
     )
 
 
@@ -2451,6 +2458,40 @@ def _paused_turn_replay(
         unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
     )
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
+
+
+def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
+    try:
+        validated: Final = _OBJECT_LIST.validate_python(items)
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(as_str_mapping, validated)))
+
+
+def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+
+
+def _results_of_earlier_server_tool_uses(
+    unanswered_ids: Container[object], server_tool_results: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    """
+    Anthropic returns a hosted tool's result one response after its ``server_tool_use``
+    when that call shared a response with a client tool, and rejects the history
+    unless the later assistant turn sends the result back.
+    """
+    return tuple(
+        result
+        for result in server_tool_results
+        if _is_server_tool_result(result)
+        and isinstance(tool_use_id := result.get("tool_use_id"), str)
+        and tool_use_id in unanswered_ids
+    )
+
+
+def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
+    return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
 
 
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
@@ -3622,6 +3663,7 @@ def anthropic_messages_pt(
     user_message_types: Final = {"user", "tool", "function"}
     # reformat messages to ensure user/assistant are alternating, if there's either 2 consecutive 'user' messages or 2 consecutive 'assistant' message, merge them.
     new_messages: Final[_AnthropicMessageList] = []
+    unanswered_server_tool_use_ids: Final[set[object]] = set()  # mutable-ok: tracked across the turns built below
 
     if len(messages) == 0:
         if not litellm.modify_params:
@@ -3774,6 +3816,7 @@ def anthropic_messages_pt(
         unique_tool_ids: set[object] = set()
 
         assistant_content: list[AnthropicMessagesAssistantMessageValues] = []
+        assistant_turn_start = msg_i
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "assistant":
             assistant_content_block: ChatCompletionAssistantMessage = messages[msg_i]
@@ -4017,13 +4060,30 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
-        if assistant_content:
+        assistant_turn_blocks = tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_content)))
+        answered_in_turn = frozenset(
+            block.get("tool_use_id") for block in assistant_turn_blocks if _is_server_tool_result(block)
+        )
+        late_server_tool_results = _results_of_earlier_server_tool_uses(
+            unanswered_server_tool_use_ids - answered_in_turn,
+            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+        )
+        if assistant_content or late_server_tool_results:
             new_messages.append(
                 {
                     "role": "assistant",
-                    "content": list(_without_repeated_thinking(assistant_content, _thinking_identity)),
+                    "content": [
+                        *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+                            "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
+                        ),
+                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                    ],
                 }
             )
+            unanswered_server_tool_use_ids.difference_update(
+                answered_in_turn, (result.get("tool_use_id") for result in late_server_tool_results)
+            )
+            unanswered_server_tool_use_ids.update(_unrun_server_tool_use_ids(assistant_turn_blocks))
 
         ## MID-CONVERSATION SYSTEM MESSAGES (placement is the caller's job) ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "system":

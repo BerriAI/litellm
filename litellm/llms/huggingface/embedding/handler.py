@@ -246,7 +246,7 @@ class HuggingFaceEmbedding(BaseLLM):
         model_response.data = output_data
         model_response.model = model
         input_tokens = 0
-        for text in input:
+        for text in [input] if isinstance(input, str) else input:
             input_tokens += len(encoding.encode_ordinary(text))
 
         setattr(

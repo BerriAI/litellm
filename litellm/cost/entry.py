@@ -57,6 +57,7 @@ from litellm.cost.shared.model_resolution import (
     subscription_api_rate_model,
 )
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
+from litellm.cost.shared.ptu import call_is_covered_by_ptu
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ratio
 from litellm.cost.shared.response_costs import (
@@ -78,6 +79,12 @@ from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    claude_subscription_covers_cost,
+    claude_subscription_usage,
+)
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -211,7 +218,7 @@ def _cost_request(
         subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
     )
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
-    caller_set_prices: Final = provider_cost_is_overridden or priced_base_model is not None
+    caller_set_prices: Final = provider_cost_is_overridden
     custom_priced_request_model: Final = model if custom_pricing is True else None
     base_model_provider: Final = (
         base_model_pricing_provider(
@@ -372,6 +379,8 @@ def completion_cost(
     """
     if cache_hit is True:
         return 0.0
+    if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
+        return 0.0
 
     # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
     provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
@@ -382,6 +391,12 @@ def completion_cost(
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
     )
+    if not provider_cost_is_overridden and not custom_pricing and custom_llm_provider in (None, "anthropic"):
+        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
+        if claude_subscription_covers_cost(
+            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
+        ):
+            return 0.0
     if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
