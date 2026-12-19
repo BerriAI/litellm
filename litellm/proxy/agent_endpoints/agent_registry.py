@@ -618,7 +618,10 @@ class AgentRegistry:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
     def has_configured_name(self, name: str) -> bool:
-        return self._create_agent_id({"agent_name": name}) in self.config_agent_legacy_ids.values()
+        return self.is_config_agent(self._create_agent_id({"agent_name": name}))
+
+    def is_config_agent(self, agent_id: str) -> bool:
+        return agent_id in self.config_agent_legacy_ids.values()
 
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """

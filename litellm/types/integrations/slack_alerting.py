@@ -198,6 +198,8 @@ class AlertType(str, Enum):
     agent_change_decided = "agent_change_decided"
     model_deprecation_warnings = "model_deprecation_warnings"
     performance_alerts = "performance_alerts"
+    service_alerts = "service_alerts"
+    spend_alerts = "spend_alerts"
 
     # Outage alerts
     outage_alerts = "outage_alerts"
