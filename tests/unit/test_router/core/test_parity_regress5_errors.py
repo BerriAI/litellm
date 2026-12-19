@@ -526,7 +526,9 @@ def test_an_int_base_model_fails_as_startswith_fails(make_core: MakeCore) -> Non
 # --- a shared logging object ----------------------------------------------------------------------
 
 
-async def test_a_failure_already_logged_blocks_a_streams_count(make_core: MakeCore, host: EndpointHost) -> None:
+async def test_a_streams_failure_past_a_logged_failure_still_cools_its_deployment(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
     core: Final = make_core(
         model_list=[deployment("a", "a1", weight=1), deployment("a", "a2", weight=0)], num_retries=0, allowed_fails=0
     )
@@ -546,4 +548,4 @@ async def test_a_failure_already_logged_blocks_a_streams_count(make_core: MakeCo
     with pytest.raises(litellm.RateLimitError):
         await collect_texts(stream)
     await settle()
-    assert cooled(core, "a1", "a2") == {}
+    assert list(cooled(core, "a1", "a2")) == ["a1"]
