@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     complexity_router_decision_headers,
     ensure_response_additional_headers,
     prepare_response_for_header_attachment,
+    response_has_hidden_params,
 )
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.attempt_settlement import (
@@ -58,11 +59,14 @@ from litellm.litellm_core_utils.attempt_settlement import (
 )
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_str_mapping,
+    canonical_drop_params,
     get_parent_otel_span_from_kwargs,
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
     ROUTER_OUTCOME_LEAD,
@@ -126,7 +130,6 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
-    python_handler_name,
     realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
@@ -215,6 +218,7 @@ from litellm.router_rust.surface.health import (
     failure_status,
     first_cooldown,
     logged_call,
+    raised_status,
 )
 from litellm.router_rust.surface.health_routing import (
     HealthRouting,
@@ -645,7 +649,7 @@ def retry_after_seconds(error: BaseException) -> float | None:
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = getattr(error, "status_code", None)
+    status: Final = raised_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -655,7 +659,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "ok": False,
         "kind": failure_kind(error),
         "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-        "status_absent": getattr(error, "status_code", "") == "",
+        "status_absent": status == "",
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
@@ -861,6 +865,8 @@ class Resolved:
                 else {}
             ),
         }
+        defaults: Final = dict(as_str_mapping(get("default_litellm_params")) or {})
+        apply_best_effort_alias(defaults)
         return cls(
             # An explicit `routing_strategy=None` is stored as None (no strategy picks).
             routing_strategy=None
@@ -886,7 +892,7 @@ class Resolved:
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
             model_group_alias=MappingProxyType(dict(as_str_mapping(get("model_group_alias")) or {})),
-            default_litellm_params=MappingProxyType(dict(as_str_mapping(get("default_litellm_params")) or {})),
+            default_litellm_params=MappingProxyType(defaults),
             fallback_access_check=get("fallback_access_check"),
             fallback_budget_check=get("fallback_budget_check"),
             fallback_rate_limit_check=get("fallback_rate_limit_check"),
@@ -2277,6 +2283,7 @@ class RustCore(
         deleted: Final = [self._hosted._core_delete_deployment(id=i) for i in changes.delete]  # pyright: ignore[reportPrivateUsage]  # see __init__
         if changes.redis_cache is not None:
             # `_core_update_redis_cache`: the routing state's cache gains the Redis cache.
+            first_redis: Final = self._cache.redis_cache is None
             self._cache.attach_redis_cache(changes.redis_cache)
             redis: Final = connect(changes.redis_cache)
             self._usage.attach_redis(redis)
@@ -2285,6 +2292,9 @@ class RustCore(
             self._session_pins.attach_redis(redis)
             self._checks.prompt_caching_pin_cache.attach_redis_cache(changes.redis_cache)
             self._prerouter.attach_redis_cache(changes.redis_cache)
+            budget_limiter: Final = self._checks.budget_limiter()
+            if first_redis and budget_limiter is not None:
+                budget_limiter.reopen_provider_budgets_from_shared_cache()
         return ApplyResult(
             version=self._hosted._registry_version,  # pyright: ignore[reportPrivateUsage]  # see __init__
             upserted=upserted,
@@ -2846,7 +2856,7 @@ class RustCore(
         return self._call_sync(plan_for("completion"), request_from_call("completion", args, kwargs))
 
     def text_completion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
-        return self._endpoints.text_completion(request_from_call("text_completion", args, kwargs))
+        return self._call_sync(plan_for("text_completion"), request_from_call("text_completion", args, kwargs))
 
     def embedding(
         self,
@@ -2884,6 +2894,7 @@ class RustCore(
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
         prepared: Final = dict(request) if prepared_already else self._endpoints.prepare(plan, request, model)  # pyright: ignore[reportArgumentType]  # the name as given, which the metadata keeps
+        apply_best_effort_alias(prepared)
         if not prepared_already:
             # `async_function_with_fallbacks`: a selection the caller sent is not one the router made,
             # so it never exempts a fallback target from the access gate.
@@ -4758,6 +4769,7 @@ _ATTEMPT_LOG_NAMES: Final = MappingProxyType(
         "aspeech": "litellm.aspeech",
         "arerank": "litellm.arerank",
         "atext_completion": "litellm.atext_completion",
+        "text_completion": "litellm.text_completion",
         "aadapter_completion": "litellm.aadapter_completion",
     }
 )
@@ -5183,7 +5195,7 @@ class _Driver:
         with contextlib.suppress(RuntimeError):
             fire(
                 deployment_id,
-                getattr(self._last_error, "status_code", ""),
+                raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
             )
 
@@ -5288,7 +5300,7 @@ class _Driver:
                     event.get("deployment_id"),
                     event.get("pod"),
                     event.get("cooldown_time"),
-                    getattr(self._last_error, "status_code", ""),
+                    raised_status(self._last_error),
                 )
                 continue
             if event.get("kind") == "selected":
@@ -5562,7 +5574,7 @@ class _Driver:
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
         from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
 
-        return is_create_that_may_already_exist(python_handler_name(self._plan), error)
+        return is_create_that_may_already_exist(self._plan.handler, error)
 
     def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
         from litellm.router_utils.fallback_event_handlers import log_create_not_resent
@@ -5920,9 +5932,10 @@ class _Driver:
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
         request: Final = self._request if inherited is None else inherited
-        params: Final = as_str_mapping(step.get("params"))
-        if params is None:
+        target: Final = as_str_mapping(step.get("params"))
+        if target is None:
             return request
+        params: Final = canonical_drop_params(target)
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}
@@ -6303,7 +6316,11 @@ class _Driver:
     def _head_response(self) -> object | None:
         """``set_response_headers`` up to its usage read: the deployment id, the model group the
         response was served as and the routers' decisions."""
-        response: Final = prepare_response_for_header_attachment(self._last_response)
+        last: Final = self._last_response
+        sync_stream: Final = self._plan.sync and hasattr(last, "__next__")
+        if sync_stream and hasattr(last, "__dict__") and not response_has_hidden_params(last):
+            set_hidden_params(last, {})
+        response: Final = last if sync_stream else prepare_response_for_header_attachment(last)
         if response is None:
             return None
         name, kwargs = self._served
