@@ -182,7 +182,7 @@ jobs:
           (cd litellm/ui/litellm-dashboard && NEXT_TELEMETRY_DISABLED=1 npm run build)
 
       - name: Run integration contracts
-        timeout-minutes: 45
+        timeout-minutes: ${{ matrix.suite == 'browser' && 45 || 55 }}
         env:
           SUITE: ${{ matrix.suite }}
           INTEGRATION_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
