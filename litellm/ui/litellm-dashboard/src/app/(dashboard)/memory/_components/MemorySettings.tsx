@@ -16,14 +16,16 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 
+const memorySettingsQuery = {
+  queryKey: ["memory", "settings"],
+  queryFn: async () => (await backgroundFetchClient.GET("/memory/settings")).data ?? null,
+  retry: false,
+  gcTime: 0,
+};
+
 export function MemorySettings() {
   const { t } = useTranslation();
-  const { data: settings } = useQuery({
-    queryKey: ["memory", "settings"],
-    queryFn: async () => (await backgroundFetchClient.GET("/memory/settings")).data ?? null,
-    retry: false,
-    gcTime: 0,
-  });
+  const { data: settings } = useQuery(memorySettingsQuery);
   if (!settings) return null;
   if (!settings.enabled) {
     return (
