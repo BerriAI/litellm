@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload, runtime_checkable
 from weakref import ReferenceType, WeakKeyDictionary
 from weakref import ref as weakref_ref
 
@@ -29,6 +29,7 @@ from mcp.client.session import ClientRequestContext, ElicitationFnT, LoggingFnT,
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import request_within_origin
 from mcp.shared._stream_protocols import ReadStream, WriteStream
 from mcp.shared.dispatcher import CallOptions
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
@@ -235,6 +236,7 @@ def _first_non_cancelled_cause(exc: BaseException, cleanup_errors: tuple[Excepti
 
 _SDK_READ_TIMEOUT_CODE: Final = REQUEST_TIMEOUT
 """The code the MCP SDK puts on its own elapsed read timeout."""
+_RETRYABLE_DELETE_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 
 
 def as_mcp_read_timeout(exc: BaseException) -> TimeoutError | None:
@@ -471,7 +473,7 @@ class _ToolListingSessionTracker:
 
     def pause_expiration(self, session_key: _SessionKey, page: int = 0) -> None:
         if session_key in self.closing:
-            raise MCPError(code=-32602, message="Upstream session is closing; start a fresh listing")
+            raise MCPToolListingSessionExpired()
         previous: Final = self._releases.get(session_key)
         duplicate: Final = previous is not None and 0 < page <= previous.page
         if not self.is_active(session_key) and not duplicate:
@@ -672,11 +674,21 @@ class MCPToolListingSessionError(MCPError):
     """A worker cannot safely return a page for this listing."""
 
 
+class MCPToolListingSessionExpired(MCPToolListingSessionError):
+    def __init__(self) -> None:
+        super().__init__(code=-32602, message="Upstream session is closing or expired; start a fresh listing")
+
+
 class MCPToolListingSessionLimitError(MCPToolListingSessionError):
     """Raised when a worker cannot admit another retained MCP tool listing session."""
 
     def __init__(self) -> None:
         super().__init__(code=INTERNAL_ERROR, message="Too many active MCP tool listing sessions")
+
+
+@runtime_checkable
+class _ListingCloseCoordinator(Protocol):
+    async def reserve_close(self, server_url: str, session_id: str) -> float: ...
 
 
 class ToolListingSessionLeaseCoordinator(Protocol):
@@ -713,6 +725,7 @@ class ToolListingSession:
         self.final_page_retry_window_seconds = max(0.0, final_page_retry_window_seconds)
         self.lease_coordinator = lease_coordinator
         self.reattaching = session_id is not None
+        self.upstream_gone = False
         self.lease_token: str | None = None
         self.initialized = False
         self.retention_seconds: float | None = None
@@ -720,6 +733,7 @@ class ToolListingSession:
         self.preserve_delay = False
         self.retry: _ListingRetry | None = None
         self._release_retained: Callable[[float], None] | None = None
+        self._reattached_key: _SessionKey | None = None
         self._abandoned_delay: float | None = None
 
     @property
@@ -774,6 +788,10 @@ class ToolListingSession:
             return
         self.retention_seconds = None
 
+    def pause_expiration(self, key: _SessionKey) -> None:
+        listing_session_tracker().pause_expiration(key, self.page)
+        self._reattached_key = key
+
     @property
     def pending_aggregate(self) -> bool:
         return self._pending_retry_window is not None
@@ -796,6 +814,8 @@ class ToolListingSession:
         self.stop_retaining(preserve_reattaching=_should_preserve_continuation_on_error(exc))
 
     async def observe_response(self, response: httpx2.Response) -> None:
+        if self.reattaching and response.status_code in {404, 410} and response.request.method == "POST":
+            self.upstream_gone = True
         if self.session_id is None and response.is_success:
             header_session_id: Final = response.headers.get("mcp-session-id")
             if header_session_id:
@@ -1527,6 +1547,263 @@ class MCPClient:
             raise close_cancellation
         await anyio.lowlevel.checkpoint_if_cancelled()
         return result
+
+    async def _pause_listing_session_expiration(
+        self, http_client: httpx2.AsyncClient | None, listing_session: ToolListingSession | None
+    ) -> bool:
+        """Pause local expiration and acquire a distributed hold; returns True when local expiration was paused."""
+        if http_client is None or listing_session is None or not listing_session.reattaching:
+            return False
+        if listing_session.session_id is None or not self.server_url:
+            return False
+        key: Final = (self.server_url, listing_session.session_id)
+        tracker: Final = listing_session_tracker()
+        listing_session.pause_expiration(key)
+        coordinator: Final = listing_session.lease_coordinator
+        if coordinator is None:
+            return True
+        token: Final = listing_session.lease_token or f"{listing_session.page}:{os.urandom(8).hex()}"
+        hold: Final = partial(
+            coordinator.hold_active,
+            *key,
+            token,
+            max(self.timeout, MCP_TOOL_LISTING_TIMEOUT, listing_session.final_page_retry_window_seconds) + 5.0,
+        )
+        try:
+            # Reuse the token if Redis applied the write but the reply was lost.
+            with anyio.fail_after(2.0):
+                for delay in (0.1, 0.2, 0.4, 0.8):
+                    try:
+                        acquired = await hold()
+                        break
+                    except Exception:  # noqa: BLE001  # retry transport failures within the shared deadline
+                        await asyncio.sleep(delay)
+                else:
+                    acquired = await hold()
+        except asyncio.CancelledError:
+            listing_session.set_lease_token(token)
+            raise
+        except Exception as error:
+            tracker.release_active(key)
+            listing_session.reject_reattachment()
+            raise MCPToolListingSessionError(
+                code=INTERNAL_ERROR, message="Listing coordination unavailable; retry the same cursor"
+            ) from error
+        if acquired is False:
+            tracker.release_active(key)
+            listing_session.reject_reattachment()
+            raise MCPToolListingSessionExpired()
+        listing_session.set_lease_token(token)
+        return True
+
+    async def _release_listing_session_lease(self, listing_session: ToolListingSession, idle_seconds: float) -> None:
+        """Release the distributed lease only; callers release local active state via listing_session_tracker()."""
+        coordinator: Final = listing_session.lease_coordinator
+        token: Final = listing_session.lease_token
+        if coordinator is None or token is None:
+            return
+        if listing_session.session_id is None or not self.server_url:
+            return
+        try:
+            await _run_bounded_cleanup(
+                partial(coordinator.release_active, self.server_url, listing_session.session_id, token, idle_seconds),
+                anyio.current_time() + 1.0,
+            )
+        except Exception:  # noqa: BLE001  # lease sync must not fail tool listing
+            verbose_logger.debug("MCP tool listing session lease release failed")
+        else:
+            listing_session.set_lease_token(None)
+
+    async def _remaining_listing_session_hold(
+        self,
+        lease_coordinator: ToolListingSessionLeaseCoordinator | None,
+        session_id: str | None,
+        *,
+        bounded: bool = False,
+    ) -> float | None:
+        if lease_coordinator is None or session_id is None or not self.server_url:
+            return 0.0
+        try:
+            operation: Final = (
+                lease_coordinator.reserve_close
+                if bounded and isinstance(lease_coordinator, _ListingCloseCoordinator)
+                else lease_coordinator.remaining_hold_seconds
+            )
+            read: Final = partial(operation, self.server_url, session_id)
+            value: Final = await _run_bounded_cleanup(read, anyio.current_time() + 1) if bounded else await read()
+            return max(0.0, value)
+        except Exception:  # noqa: BLE001  # lease read failure or timeout defers cleanup up to cursor TTL
+            verbose_logger.debug("MCP tool listing session lease read failed")
+            return None
+
+    async def _mark_listing_session_closed(
+        self, lease_coordinator: ToolListingSessionLeaseCoordinator | None, session_id: str | None, ttl_seconds: float
+    ) -> None:
+        if lease_coordinator is None or session_id is None or not self.server_url:
+            return
+        try:
+            await asyncio.wait_for(lease_coordinator.mark_closed(self.server_url, session_id, ttl_seconds), 1.0)
+        except Exception:  # noqa: BLE001  # lease sync must not fail cleanup
+            verbose_logger.debug("MCP tool listing session close mark failed")
+
+    async def _is_listing_session_closed(
+        self, lease_coordinator: ToolListingSessionLeaseCoordinator | None, server_url: str, session_id: str | None
+    ) -> bool:
+        if lease_coordinator is None or session_id is None or not server_url:
+            return False
+        try:
+            closed: Final = await asyncio.wait_for(lease_coordinator.filter_closed(((server_url, session_id),)), 1.0)
+        except Exception:  # noqa: BLE001  # lease read failure falls back to local state
+            verbose_logger.debug("MCP tool listing session close read failed")
+            return False
+        else:
+            return (server_url, session_id) in closed
+
+    @staticmethod
+    def _defer_delay(remaining: float | None, budget: float, step: float) -> float:
+        if remaining is None:
+            return min(budget, step) if budget > 0 else 0.0
+        if remaining <= 0:
+            return 0.0
+        return min(remaining, step) if step > 0 else remaining
+
+    async def _shorten_listing_session_lease(
+        self,
+        shorten: Callable[[float], Awaitable[None]],
+        delay_seconds: float,
+        release: Callable[[float], None],
+    ) -> None:
+        try:
+            await asyncio.wait_for(shorten(delay_seconds), 1.0)
+        except Exception:  # noqa: BLE001  # fail-open: leave cursor-TTL expiry intact when Redis release fails
+            return
+        release(delay_seconds)
+
+    async def _reject_listing_session(
+        self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, retry_delete: Callable[[], bool]
+    ) -> MCPError | None:
+        try:
+            await self._delete_listing_session_http(http_client, listing_session.headers, retry_delete)
+        except Exception:  # noqa: BLE001  # cleanup failure must not mask capacity rejection
+            verbose_logger.debug("MCP tool listing session termination failed")
+        if not listing_session.requires_retention:
+            return None
+        if listing_session.lease_coordinator is None:
+            verbose_logger.warning(
+                "MCP tool listing session limit reached on this worker without coordination Redis. "
+                "Multi-worker deployments need Redis for listing sessions, set general_settings.coordination_redis"
+            )
+        return MCPToolListingSessionLimitError()
+
+    async def _delete_listing_session_http(
+        self,
+        http_client: httpx2.AsyncClient,
+        headers: Mapping[str, str],
+        defer: Callable[[], bool] | None = None,
+        *,
+        on_active: Callable[[], None] | None = None,
+    ) -> httpx2.Response | None:
+        url: Final = self.server_url or ""
+        session_id: Final = httpx2.Headers(headers)["mcp-session-id"]
+
+        async def delete() -> httpx2.Response:
+            # Schedule retries inside the shield, before caller cancellation can hide the response.
+            try:
+                response: Final = await request_within_origin(http_client, "DELETE", url, headers=headers)
+            except (Exception, asyncio.CancelledError) as error:
+                if defer is None or defer() or not isinstance(error, httpx2.TransportError):
+                    raise
+            else:
+                if response.status_code not in _RETRYABLE_DELETE_STATUSES or defer is None or defer():
+                    return response
+            # Keep the close reservation and the original one-second deadline
+            # for a single inline retry when the cleanup queue is full.
+            await asyncio.sleep(0.1)
+            return await request_within_origin(http_client, "DELETE", url, headers=headers)
+
+        return await _run_bounded_cleanup(
+            partial(listing_session_tracker().delete_if_idle, (url, session_id), delete, on_active),
+            anyio.current_time() + 1,
+        )
+
+    async def _terminate_listing_session(
+        self,
+        auth_headers: Mapping[str, str],
+        session_headers: Mapping[str, str],
+        lease_coordinator: ToolListingSessionLeaseCoordinator | None = None,
+        session_id: str | None = None,
+        owner_key: tuple[str, str] | None = None,
+        max_defer_deadline: float | None = None,
+        retry_step: float = MCP_TOOL_LISTING_FINAL_PAGE_RETRY_WINDOW_SECONDS,
+    ) -> None:
+        server_url: Final = self.server_url
+        if not server_url or await self._is_listing_session_closed(lease_coordinator, server_url, session_id):
+            return
+        deadline: Final = (
+            max_defer_deadline
+            if max_defer_deadline is not None
+            else time.monotonic() + MCP_TOOL_LISTING_CURSOR_TTL_SECONDS
+        )
+        budget: Final = deadline - time.monotonic()
+        step: Final = retry_step or min(budget, 5.0)
+
+        def schedule_retry(delay: float, *, allow_zero: bool = False) -> None:
+            if (delay < 0 if allow_zero else delay <= 0) or session_id is None:
+                return
+            retry_fn: Final = partial(
+                self._terminate_listing_session,
+                auth_headers,
+                session_headers,
+                lease_coordinator,
+                session_id,
+                owner_key,
+                deadline,
+                retry_step,
+            )
+            if not listing_session_tracker().defer_if_absent(
+                (server_url, session_id), owner_key or ("", server_url), delay, retry_fn
+            ):
+                verbose_logger.warning("MCP listing cleanup could not reserve a retry slot")
+
+        remaining: Final = await self._remaining_listing_session_hold(lease_coordinator, session_id, bounded=True)
+        if session_id is not None and listing_session_tracker().is_retained_or_active((server_url, session_id)):
+            if listing_session_tracker().is_active((server_url, session_id)):
+                schedule_retry(0.0, allow_zero=True)
+            return
+
+        defer_for: Final = MCPClient._defer_delay(remaining, budget, step)
+        if defer_for > 0:
+            schedule_retry(defer_for)
+            return
+        factory: Final = self._create_httpx_client_factory(transport=self._upstream_transport)
+        http_client: Final = factory(
+            headers=dict(auth_headers) | dict(session_headers), timeout=httpx2.Timeout(self.timeout)
+        )
+
+        def schedule_delete_retry() -> None:
+            retry_budget: Final = deadline - time.monotonic()
+            schedule_retry(MCPClient._defer_delay(None, retry_budget, retry_step or min(retry_budget, 5.0)))
+
+        try:
+            delete_response: Final = await self._delete_listing_session_http(
+                http_client, session_headers, on_active=partial(schedule_retry, 0.0, allow_zero=True)
+            )
+            if delete_response is None:
+                return
+            if delete_response.status_code < 300 or delete_response.status_code in {404, 410}:
+                await self._mark_listing_session_closed(
+                    lease_coordinator, session_id, MCP_TOOL_LISTING_CURSOR_TTL_SECONDS
+                )
+            elif delete_response.status_code in _RETRYABLE_DELETE_STATUSES:
+                schedule_delete_retry()
+        except Exception:  # noqa: BLE001  # background cleanup must not fail the event loop
+            verbose_logger.debug("Deferred MCP tool listing session termination failed")
+            schedule_delete_retry()
+        finally:
+            try:
+                await _run_bounded_cleanup(http_client.aclose, anyio.current_time() + 1)
+            except Exception:  # noqa: BLE001  # background cleanup must not fail the event loop
+                verbose_logger.debug("Deferred MCP tool listing HTTP client cleanup failed")
 
     def open_persistent_session(
         self,
