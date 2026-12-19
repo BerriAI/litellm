@@ -14,9 +14,10 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.claude_subscription import MESSAGES_URL, ClaudeCodeSubscriptionClient
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.router import RouterRateLimitError
 
 MODEL: Final = "claude-sonnet-5-5"
@@ -65,6 +66,7 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         assert litellm.completion_cost(completion_response=response) == 0
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert "x-api-key" not in request.headers
+        assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
         assert json.loads(request.content)["messages"] == [
             {"role": "user", "content": [{"type": "text", "text": "ping"}]}
         ]
@@ -253,6 +255,7 @@ async def test_native_messages_uses_the_official_path_and_only_the_configured_cr
     request: Final = upstream.calls.last.request
     assert request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
     assert "x-api-key" not in request.headers
+    assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
 
 
 def streaming_response() -> httpx.Response:
@@ -361,7 +364,10 @@ async def test_local_client_switches_credentials_and_isolates_logins(
         AsyncMock(returncode=result.returncode, communicate=AsyncMock(return_value=(result.stdout, b"")))
         for result in results
     )
+    logger: Final = CustomLogger()
+    monkeypatch.setattr(litellm, "input_callback", [logger])
     with (
+        patch.object(logger, "log_pre_api_call") as pre_call,
         patch("subprocess.run", side_effect=results) as sync_run,
         patch("asyncio.create_subprocess_exec", side_effect=children) as async_run,
     ):
@@ -379,6 +385,12 @@ async def test_local_client_switches_credentials_and_isolates_logins(
             assert answer.usage.total_tokens == 15
             assert litellm.completion_cost(completion_response=answer, custom_llm_provider="claude_subscription") == 0
             assert litellm.completion_cost(completion_response=answer) == 0
+    assert [call.kwargs["messages"][0]["content"] for call in pre_call.call_args_list] == [
+        "--help",
+        "--help",
+        "second prompt",
+    ]
+    assert all(not call.kwargs["kwargs"].get("api_key") for call in pre_call.call_args_list)
     run: Final = async_run if async_mode else sync_run
     assert [call.kwargs["env"]["CLAUDE_CODE_OAUTH_TOKEN"] for call in run.call_args_list] == [
         TOKEN,

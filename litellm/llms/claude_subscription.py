@@ -167,6 +167,8 @@ class ClaudeCodeSubscriptionClient:
                 llm_provider=PROVIDER,
             )
         timeout: Final = ctx.timeout.read if isinstance(ctx.timeout, httpx.Timeout) else ctx.timeout
+        # The local process takes its credential only through its isolated environment.
+        ctx.logging.pre_call(input=ctx.messages, api_key=None)
         if ctx.acompletion:
             return self._run_async(model, token, prompt, timeout)
         return self._run(model, token, prompt, timeout)
