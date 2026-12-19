@@ -48,6 +48,7 @@ async def test_patch_user_updates_fields():
     mock_db = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    mock_db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     # active=False triggers cascading key-block. No keys here, so return [].
@@ -284,6 +285,7 @@ async def test_patch_user_multiple_fields_without_path():
     mock_db = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    mock_db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db.litellm_verificationtoken.update_many = AsyncMock(return_value=None)
@@ -335,7 +337,7 @@ async def test_patch_user_multiple_fields_without_path():
     assert metadata["scim_active"] is False
     assert metadata["scim_metadata"]["givenName"] == "New"
     assert metadata["scim_metadata"]["familyName"] == "User"
-    assert update_data["user_alias"] == "New Display Name"
+    assert update_data["user_alias"] == "new.display.name"
     assert "" not in metadata  # Ensure no empty string key
     assert result.active is False
 

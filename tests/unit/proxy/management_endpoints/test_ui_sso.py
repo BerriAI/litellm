@@ -1178,7 +1178,7 @@ def test_build_sso_user_update_data_fills_empty_user_alias_from_display_name():
         existing_user_alias=None,
     )
 
-    assert update_data == {"user_email": "jane.doe@example.com", "user_alias": "Doe, Jane"}
+    assert update_data == {"user_email": "jane.doe@example.com", "user_alias": "doe.jane"}
 
 
 def test_build_sso_user_update_data_keeps_existing_user_alias():
@@ -1211,14 +1211,14 @@ def test_build_sso_user_update_data_keeps_existing_user_alias():
     [
         (
             CustomOpenID(id="user-1", display_name="Doe, Jane", first_name="Jane", last_name="Doe", team_ids=[]),
-            "Doe, Jane",
+            "doe.jane",
         ),
-        (CustomOpenID(id="user-1", first_name="Jane", last_name="Doe", team_ids=[]), "Jane Doe"),
-        (CustomOpenID(id="user-1", display_name="user-1", first_name="Jane", team_ids=[]), "Jane"),
+        (CustomOpenID(id="user-1", first_name="Jane", last_name="Doe", team_ids=[]), "jane.doe"),
+        (CustomOpenID(id="user-1", display_name="user-1", first_name="Jane", team_ids=[]), "jane"),
         (CustomOpenID(id="user-1", display_name="user-1", team_ids=[]), None),
-        (CustomOpenID(id="user-1", display_name="   ", first_name=" Jane ", last_name="Doe", team_ids=[]), "Jane Doe"),
+        (CustomOpenID(id="user-1", display_name="   ", first_name=" Jane ", last_name="Doe", team_ids=[]), "jane.doe"),
         (CustomOpenID(id="user-1", display_name="   ", first_name=" ", team_ids=[]), None),
-        ({"id": "user-1", "display_name": "Dict User", "first_name": None, "last_name": None}, "Dict User"),
+        ({"id": "user-1", "display_name": "Dict User", "first_name": None, "last_name": None}, "dict.user"),
         (None, None),
     ],
 )
@@ -1342,6 +1342,7 @@ async def test_upsert_sso_user_updates_role_for_existing_user():
     # Mock prisma client
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_usertable.update_many = AsyncMock()
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     # Existing user in DB with old role
     existing_user = LiteLLM_UserTable(
@@ -1389,6 +1390,7 @@ async def test_upsert_sso_user_fills_user_alias_for_existing_user():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_usertable.update_many = AsyncMock()
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     existing_user = LiteLLM_UserTable(
         user_id="S-1-5-21-adfs-user",
@@ -1416,7 +1418,7 @@ async def test_upsert_sso_user_fills_user_alias_for_existing_user():
 
     mock_prisma.db.litellm_usertable.update_many.assert_called_once_with(
         where={"user_id": "S-1-5-21-adfs-user"},
-        data={"user_email": "jane.doe@example.com", "user_alias": "Doe, Jane"},
+        data={"user_email": "jane.doe@example.com", "user_alias": "doe.jane"},
     )
 
 
@@ -1459,7 +1461,7 @@ async def test_insert_sso_user_sets_user_alias_from_display_name(user_id: str):
     assert new_user_request.sso_user_id == user_id
     assert new_user_request.metadata == {"auth_provider": "generic"}
     assert new_user_request.user_email == "jane.doe@example.com"
-    assert new_user_request.user_alias == "Doe, Jane"
+    assert new_user_request.user_alias == "doe.jane"
 
 
 @pytest.mark.parametrize("user_id", ["", "   "])
@@ -1548,6 +1550,7 @@ async def test_upsert_sso_user_no_role_in_sso_response():
     # Mock prisma client
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_usertable.update_many = AsyncMock()
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     # Existing user in DB
     existing_user = LiteLLM_UserTable(

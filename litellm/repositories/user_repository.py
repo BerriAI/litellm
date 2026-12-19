@@ -367,16 +367,61 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         """
         return await _count_billable_users(self.table)
 
+    async def _upsert_user_with_alias_lock(
+        self,
+        data: Mapping[str, object],
+        normalized_alias: str,
+        *,
+        allow_existing: bool,
+    ) -> "prisma_models.LiteLLM_UserTable | None":
+        from litellm.proxy.management_helpers.user_alias import (
+            check_duplicate_user_alias,
+            lock_user_aliases_in_tx,
+        )
+
+        tx_client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
+        async with tx_client.tx() as transaction:
+            await lock_user_aliases_in_tx(transaction, (normalized_alias,))
+            raw_uid: Final = data.get("user_id")
+            user_id_str: Final = raw_uid if isinstance(raw_uid, str) else None
+            if allow_existing and user_id_str is not None:
+                existing_row: Final = await transaction.litellm_usertable.find_unique(where={"user_id": user_id_str})
+                if existing_row is not None:
+                    return existing_row
+            await check_duplicate_user_alias(
+                normalized_alias,
+                self._prisma_client,
+                exclude_user_id=user_id_str if allow_existing else None,
+                tx=transaction,
+            )
+            if not allow_existing:
+                return await transaction.litellm_usertable.create(data=dict(data))
+            return await transaction.litellm_usertable.upsert(
+                where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
+            )
+
     async def upsert_user(
         self, data: Mapping[str, object], *, allow_existing: bool = True
     ) -> "prisma_models.LiteLLM_UserTable | None":
         """Return the user row, or None when a new free SSO user would exceed capacity."""
+        from litellm.proxy.management_helpers.user_alias import (
+            check_duplicate_user_alias,
+            lock_user_aliases_in_tx,
+            normalize_user_alias,
+            supports_prisma_tx,
+        )
+
+        raw_alias: Final = data.get("user_alias")
+        normalized_alias: Final = normalize_user_alias(raw_alias) if isinstance(raw_alias, str) else None
         scope: Final = _FREE_SSO_CREATION.get()
-        if (
+        enforce_free_sso: Final = not (
             scope is None
             or (scope[0] is not None and scope[0] != data["user_id"])
             or scope[1] is not asyncio.current_task()
-        ):
+        )
+        if not enforce_free_sso:
+            if normalized_alias is not None and supports_prisma_tx(self._prisma_client):
+                return await self._upsert_user_with_alias_lock(data, normalized_alias, allow_existing=allow_existing)
             if not allow_existing:
                 return await self.table.create(data=dict(data))
             return await self.table.upsert(
@@ -387,11 +432,19 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         async with client.tx() as transaction:
             await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await transaction.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(468530001)")
+            if normalized_alias is not None:
+                await lock_user_aliases_in_tx(transaction, (normalized_alias,))
             existing: Final = await transaction.litellm_usertable.find_unique(where={"user_id": data["user_id"]})
             if existing is not None:
                 return existing
             if await _count_billable_users(transaction.litellm_usertable) >= 5:
                 return None
+            if normalized_alias is not None:
+                await check_duplicate_user_alias(
+                    normalized_alias,
+                    self._prisma_client,
+                    tx=transaction,
+                )
             return await transaction.litellm_usertable.upsert(
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )

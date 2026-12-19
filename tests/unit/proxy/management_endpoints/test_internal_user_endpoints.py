@@ -2558,14 +2558,14 @@ def test_update_internal_user_params_ignores_other_nones():
     Test that other fields are still filtered out if None
     """
     # Create test data with other None fields
-    data_json = {"user_alias": None, "user_id": "test_user", "max_budget": 100.0}
-    data = UpdateUserRequest(user_alias=None, user_id="test_user", max_budget=100.0)
+    data_json = {"user_email": None, "user_id": "test_user", "max_budget": 100.0}
+    data = UpdateUserRequest(user_email=None, user_id="test_user", max_budget=100.0)
 
     # Call the function
     non_default_values = _update_internal_user_params(data_json=data_json, data=data)
 
     # Assertions
-    assert "user_alias" not in non_default_values
+    assert "user_email" not in non_default_values
     assert non_default_values["max_budget"] == 100.0
 
 
@@ -2626,6 +2626,7 @@ def test_update_internal_user_params_preserves_model_budget_presence_and_neighbo
         model_max_budget=replacement,
         max_budget=50,
         user_alias=None,
+        user_email=None,
         models=[],
         allowed_cache_controls=[],
         config={},
@@ -2634,6 +2635,7 @@ def test_update_internal_user_params_preserves_model_budget_presence_and_neighbo
         "user_id": "user-spruce",
         "model_max_budget": replacement,
         "max_budget": 50,
+        "user_alias": None,
     }
 
 
