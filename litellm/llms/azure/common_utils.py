@@ -658,7 +658,8 @@ def _parse_azure_deployment_endpoint(url: str) -> _ParsedAzureDeploymentEndpoint
 def _azure_deployment_api_version(api_base: str | None) -> str | None:
     if api_base is None or "/openai/deployments" not in api_base:
         return None
-    return _parse_azure_deployment_endpoint(api_base).api_version
+    api_version: Final = _parse_azure_deployment_endpoint(api_base).api_version
+    return None if BaseAzureLLM.is_azure_v1_api_version(api_version) else api_version
 
 
 def _azure_deployment_client_updates(
