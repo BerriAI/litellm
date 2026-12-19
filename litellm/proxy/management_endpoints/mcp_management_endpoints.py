@@ -228,6 +228,7 @@ if MCP_AVAILABLE:
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
         credential_satisfies_binding,
+        decide_pending_mcp_server,
         delete_mcp_server,
         delete_user_credential,
         delete_user_env_vars,
@@ -278,12 +279,15 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.role_access import (
         changed_meanwhile,
         merged_info,
+        require_to_add,
         require_to_create,
+        require_to_decide,
         require_to_edit,
     )
     from litellm.proxy.mcp_server.role_view import (
         hide_upstream_details,
         server_for_role,
+        submission_for_role,
         union_of_views,
     )
     from litellm.proxy.mcp_server.server_resolution import (
@@ -1824,25 +1828,41 @@ if MCP_AVAILABLE:
     @management_endpoint_wrapper
     async def get_mcp_server_submissions(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Admin-only endpoint to view all user-submitted MCP servers pending review.
         """
-        if user_api_key_dict.user_role not in (
+        reviews: Final = not _user_is_full_admin(user_api_key_dict) and await roles.holds(
+            Permission.MCP_SUBMISSION_READ
+        )
+        if not reviews and user_api_key_dict.user_role not in (
             LitellmUserRoles.PROXY_ADMIN,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
         ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": "Admin access required to view MCP server submissions."},
+            await require(
+                user_api_key_dict,
+                roles,
+                NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ})),
+                HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"error": "Admin access required to view MCP server submissions."},
+                ),
             )
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
         submissions: Final = await get_mcp_submissions(prisma_client)
+        by_role: Final = [submission_for_role(item) for item in submissions.items] if reviews else []
+        if reviews and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY:
+            return submissions.model_copy(update={"items": by_role})
         submissions.items = _redact_mcp_credentials_list(submissions.items)
         if not _user_is_full_admin(user_api_key_dict):
             submissions.items = _sanitize_mcp_server_list_for_non_admin(submissions.items)
+        if reviews:
+            submissions.items = [
+                union_of_views(today, role) for today, role in zip(submissions.items, by_role, strict=True)
+            ]
         return submissions
 
     @router.post(
@@ -1932,6 +1952,43 @@ if MCP_AVAILABLE:
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 
+    async def _decide_as_reviewer(
+        server_id: str,
+        decision: Literal[MCPApprovalStatus.active, MCPApprovalStatus.rejected],
+        caller: UserAPIKeyAuth,
+        roles: RolesOfCaller,
+        refusal: HTTPException,
+        review_notes: str | None = None,
+    ) -> LiteLLM_MCPServerTable:
+        await require(caller, roles, NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_DECIDE})), refusal)
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        submitted: Final = await get_mcp_server(prisma_client, server_id, use_writer=True)
+        if submitted is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"MCP server '{server_id}' not found."}
+            )
+        await require_to_decide(submitted, caller, roles, refusal)
+        decided_already: Final = HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": "This submission was changed or decided already. Reload it and try again."},
+        )
+        if submitted.approval_status != MCPApprovalStatus.pending_review:
+            raise decided_already
+        if decision == MCPApprovalStatus.active:
+            await require_to_add(
+                prisma_client, submitted, caller, roles, refusal, permission=Permission.MCP_SUBMISSION_DECIDE
+            )
+        decided: Final = await decide_pending_mcp_server(
+            prisma_client, submitted, decision, caller.user_id or "", review_notes
+        )
+        if decided is None:
+            raise decided_already
+        await audit_mcp_server_change("updated", server_id, caller, before=submitted, after=decided)
+        if decision == MCPApprovalStatus.active:
+            await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(decided.submitted_by)
+            await global_mcp_server_manager.reload_servers_from_database()
+        return submission_for_role(decided)
+
     @router.put(
         "/server/{server_id}/approve",
         description="Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.",
@@ -1942,15 +1999,17 @@ if MCP_AVAILABLE:
     async def approve_mcp_server_submission(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Admin approves a pending or previously-rejected MCP server — sets approval_status=active and loads it into the runtime registry.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        if not _user_is_full_admin(user_api_key_dict):
+            refusal: Final = HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to approve MCP server submissions."},
             )
+            return await _decide_as_reviewer(server_id, MCPApprovalStatus.active, user_api_key_dict, roles, refusal)
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
@@ -1988,14 +2047,18 @@ if MCP_AVAILABLE:
         server_id: str,
         payload: RejectMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
     ):
         """
         Admin rejects a pending MCP server — sets approval_status=rejected with optional review_notes.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        if not _user_is_full_admin(user_api_key_dict):
+            refusal: Final = HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to reject MCP server submissions."},
+            )
+            return await _decide_as_reviewer(
+                server_id, MCPApprovalStatus.rejected, user_api_key_dict, roles, refusal, payload.review_notes
             )
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")

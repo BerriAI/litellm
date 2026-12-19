@@ -156,3 +156,16 @@ def merged_info(payload: UpdateMCPServerRequest, stored: LiteLLM_MCPServerTable)
 
 def changed_meanwhile() -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": _CHANGED_MEANWHILE})
+
+
+async def require_to_decide(
+    server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, roles: CallerRoles, refusal: HTTPException
+) -> None:
+    """Nobody decides their own submission, and an unknown submitter could be the reviewer."""
+    own: Final = server.submitted_by is None or server.submitted_by == caller.user_id
+    await require(
+        caller,
+        roles,
+        NeedsProxyAdmin() if own else NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_DECIDE})),
+        refusal,
+    )

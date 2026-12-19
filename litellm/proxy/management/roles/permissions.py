@@ -20,6 +20,8 @@ class Permission(str, Enum):
     MCP_SERVER_CREATE = "mcp.server.create"
     MCP_SERVER_DELETE = "mcp.server.delete"
     MCP_TOOLSET_WRITE = "mcp.toolset.write"
+    MCP_SUBMISSION_READ = "mcp.submission.read"
+    MCP_SUBMISSION_DECIDE = "mcp.submission.decide"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
 
@@ -54,6 +56,8 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         ),
         Permission.MCP_SERVER_DELETE: PermissionInfo("Delete a server"),
         Permission.MCP_TOOLSET_WRITE: PermissionInfo("Create, change and delete toolsets", trusted=True),
+        Permission.MCP_SUBMISSION_READ: PermissionInfo("See submitted servers, with their full URL"),
+        Permission.MCP_SUBMISSION_DECIDE: PermissionInfo("Approve or reject a server someone else submitted"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }
@@ -82,6 +86,12 @@ BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
                 "MCP Auditor",
                 "Reads tool calls and the history of changes",
                 _INSPECTOR | {Permission.MCP_LOGS_READ, Permission.MCP_AUDIT_READ},
+            ),
+            BuiltInRole(
+                "mcp-security-reviewer",
+                "MCP Security Reviewer",
+                "Approves or rejects submitted servers",
+                _INSPECTOR | {Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE},
             ),
             BuiltInRole(
                 "mcp-admin",
@@ -117,6 +127,9 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("POST", "/mcp-rest/test/connection"): _TEST_SERVER,
         ("POST", "/mcp-rest/test/tools/list"): _TEST_SERVER,
         ("DELETE", "/v1/mcp/server/{server_id}"): frozenset({Permission.MCP_SERVER_DELETE}),
+        ("GET", "/v1/mcp/server/submissions"): frozenset({Permission.MCP_SUBMISSION_READ}),
+        ("PUT", "/v1/mcp/server/{server_id}/approve"): frozenset({Permission.MCP_SUBMISSION_DECIDE}),
+        ("PUT", "/v1/mcp/server/{server_id}/reject"): frozenset({Permission.MCP_SUBMISSION_DECIDE}),
         ("GET", "/v1/mcp/toolset"): frozenset({Permission.MCP_TOOLSET_READ}),
         ("GET", "/v1/mcp/toolset/{toolset_id}"): frozenset({Permission.MCP_TOOLSET_READ}),
         ("POST", "/v1/mcp/toolset"): frozenset({Permission.MCP_TOOLSET_WRITE}),

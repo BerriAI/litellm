@@ -20,6 +20,7 @@ from litellm.proxy.mcp_server.role_view import (
     names_hidden_value,
     server_for_role,
     shared_credential_version,
+    submission_for_role,
     union_of_views,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -76,6 +77,18 @@ def test_the_config_view_shows_hosts_and_names() -> None:
         assert (view.description, view.rpm, view.mcp_info) == ("searches things", 60, {"description": "d"})
         assert not (view.credentials or view.env or view.args or view.command)
         assert view.health_check_error == f"401 from {HIDDEN} Bearer {HIDDEN} was refused"
+
+
+def test_a_reviewer_sees_the_whole_address_they_judge_and_no_credential() -> None:
+    server: Final = _server(url="https://mcp.example.com/mcp?tenant=7", approval_status="pending_review")
+    shown: Final = submission_for_role(server)
+    assert (shown.url, shown.credentials, shown.static_headers) == (server.url, None, {"X-Token": HIDDEN})
+
+
+@pytest.mark.parametrize("status", ["active", "rejected", None])
+def test_a_decided_submission_is_shown_by_its_host(status: str | None) -> None:
+    server: Final = _server(url="https://mcp.example.com/mcp?tenant=7", approval_status=status)
+    assert submission_for_role(server).url == "https://mcp.example.com"
 
 
 def test_an_edit_made_from_a_view_is_caught_by_its_placeholder() -> None:

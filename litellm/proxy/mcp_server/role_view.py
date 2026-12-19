@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from pydantic import BaseModel
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable, MCPEnvVarScope
+from litellm.proxy._types import MCPApprovalStatus
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management.roles.untyped import is_list, is_mapping
 from litellm.types.mcp import MCPAuth
@@ -98,6 +99,7 @@ _SECRETS: Final = (
     "aws_session_token",
 )
 NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+_REVIEWED_IN_FULL: Final = frozenset({"url", "spec_path"})
 _SHOWN_INFO: Final = frozenset(
     {
         "server_name",
@@ -155,6 +157,14 @@ def server_for_role(server: LiteLLM_MCPServerTable, held: frozenset[Permission])
             "health_check_error": hide_upstream_details(server.health_check_error, server),
         }
     )
+
+
+def submission_for_role(server: LiteLLM_MCPServerTable) -> LiteLLM_MCPServerTable:
+    """Reviewers judge the address, so it is shown whole until the submission is decided."""
+    shown: Final = server_for_role(server, frozenset({Permission.MCP_SERVER_CONFIG_READ}))
+    if server.approval_status != MCPApprovalStatus.pending_review:
+        return shown
+    return shown.model_copy(update={name: getattr(server, name) for name in _REVIEWED_IN_FULL})
 
 
 def _widest(today: object, role: object) -> object:

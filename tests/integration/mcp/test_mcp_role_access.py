@@ -334,6 +334,87 @@ def test_a_key_limited_to_mcp_routes_lists_no_tools_of_a_server_it_cannot_call(s
     assert reached.status_code not in (401, 403), reached.text
 
 
+def _team_member(scenario: Scenario, *role_ids: str) -> Person:
+    team_id: Final = scenario.team()
+    user_id: Final = scenario.member(team_id)
+    for role_id in role_ids:
+        assign(scenario.gateway, user_id, role_id)
+    return Person(user_id, scenario.key(user_id=user_id, team_id=team_id))
+
+
+def _submit(scenario: Scenario, submitter: Person, **fields: object) -> str:
+    response: Final = scenario.gateway.request(
+        "POST",
+        "/v1/mcp/server/register",
+        {"server_name": unique("srv"), "transport": "http", "url": UNREACHABLE, **fields},
+        key=submitter.key,
+    )
+    assert response.status_code == 201, response.text
+    server_id: Final = response.json()["server_id"]
+    scenario.cleanups.callback(scenario.gateway.request, "DELETE", f"/v1/mcp/server/{server_id}")
+    return server_id
+
+
+def _decide(scenario: Scenario, who: Person, server_id: str, decision: str) -> int:
+    path: Final = f"/v1/mcp/server/{server_id}/{decision}"
+    return scenario.gateway.request("PUT", path, {}, key=who.key).status_code
+
+
+def test_a_reviewer_decides_others_submissions_and_never_their_own(scenario: Scenario) -> None:
+    submitter: Final = _team_member(scenario)
+    reviewer: Final = _team_member(scenario, "mcp-security-reviewer")
+    others, own, unknown = (_submit(scenario, who) for who in (submitter, reviewer, submitter))
+    write_rows('UPDATE "LiteLLM_MCPServerTable" SET submitted_by = NULL WHERE server_id = %s', (unknown,))
+
+    assert _decide(scenario, submitter, others, "approve") in (401, 403)
+    deciding: Final = Person(reviewer.user_id, scenario.key(user_id=reviewer.user_id))
+    assert _decide(scenario, reviewer, others, "approve") == 403
+    decisions: Final = tuple(_decide(scenario, deciding, each, "approve") for each in (others, own, unknown))
+    assert decisions == (200, 403, 403)
+    statuses: Final = tuple(_stored(each)["approval_status"] for each in (others, own, unknown))
+    assert statuses == ("active", "pending_review", "pending_review")
+
+
+def test_a_submission_that_opens_access_by_itself_needs_the_connection_permission(scenario: Scenario) -> None:
+    server_id: Final = _submit(scenario, _team_member(scenario), allow_all_keys=True)
+    assert _decide(scenario, person(scenario, "mcp-security-reviewer"), server_id, "approve") == 403
+    assert _decide(scenario, person(scenario, "mcp-admin"), server_id, "approve") == 200
+
+
+def test_a_reviewer_who_is_late_hears_it_is_decided(scenario: Scenario) -> None:
+    server_id: Final = _submit(scenario, _team_member(scenario))
+    first, late = (person(scenario, "mcp-security-reviewer") for _ in range(2))
+    assert [_decide(scenario, who, server_id, "approve") for who in (first, late)] == [200, 409]
+
+
+def test_a_reviewer_role_takes_nothing_from_what_an_admin_viewer_sees(scenario: Scenario) -> None:
+    server_id: Final = _submit(scenario, _team_member(scenario), mcp_info={"contact": "platform"})
+    viewer: Final = person(scenario, user_role="proxy_admin_viewer")
+
+    def submission() -> dict[str, object]:
+        listed: Final = scenario.gateway.request("GET", "/v1/mcp/server/submissions", key=viewer.key)
+        assert listed.status_code == 200, listed.text
+        return next(item for item in listed.json()["items"] if item["server_id"] == server_id)
+
+    today: Final = submission()
+    assign(scenario.gateway, viewer.user_id, "mcp-security-reviewer")
+    both: Final = submission()
+    assert {name for name, value in today.items() if value not in (None, "", [], {}) and both[name] != value} == set()
+    assert (today["mcp_info"]["contact"], today["url"], both["url"]) == ("platform", None, UNREACHABLE)
+
+
+def test_two_reviewers_at_once_leave_one_decision(scenario: Scenario) -> None:
+    reviewers: Final = tuple(person(scenario, "mcp-security-reviewer") for _ in range(2))
+    server_id: Final = _submit(scenario, _team_member(scenario))
+    with ThreadPoolExecutor(2) as together:
+        approve, reject = (
+            together.submit(_decide, scenario, who, server_id, decision)
+            for who, decision in zip(reviewers, ("approve", "reject"), strict=True)
+        )
+        outcome: Final = (approve.result(), reject.result(), _stored(server_id)["approval_status"])
+    assert outcome in ((200, 409, "active"), (409, 200, "rejected"))
+
+
 def test_toolsets_open_by_permission(scenario: Scenario) -> None:
     server_id: Final = _server(scenario)
     viewer: Final = holder(scenario, "mcp.toolset.read")
