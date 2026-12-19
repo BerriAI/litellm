@@ -1613,6 +1613,7 @@ from .exceptions import (
     ImageFetchError,
     MalformedRequestFieldError as MalformedRequestFieldError,
     MissingMessageRoleError as MissingMessageRoleError,
+    ModelBlockedError as ModelBlockedError,
     VectorStoreSearchError,
     NotFoundError,
     PermissionDeniedError,
