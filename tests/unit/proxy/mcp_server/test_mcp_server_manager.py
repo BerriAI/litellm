@@ -8727,13 +8727,36 @@ class TestMCPServerManager:
         assert listed is not None and listed.description == "listed catalog"
 
     @pytest.mark.parametrize(
-        ("default_on", "server_guardrails", "granting_team_metadata", "policy_team", "earlier_team_grants", "signed"),
+        ("default_on", "server_guardrails", "granting_team_metadata", "policy_scope", "earlier_team_grants", "signed"),
         [
             pytest.param(False, None, None, None, False, False, id="off-by-default-and-unattached"),
             pytest.param(False, ("mcp-jwt-signer",), None, None, False, True, id="attached-to-mcp-server"),
             pytest.param(True, None, None, None, False, True, id="on-by-default"),
             pytest.param(
                 False, None, {"guardrails": ["mcp-jwt-signer"]}, None, False, True, id="attached-to-granting-team"
+            ),
+            pytest.param(
+                False, None, None, {"models": ["MCP: docs-search"]}, False, True, id="policy-scoped-to-a-prefixed-tool"
+            ),
+            pytest.param(False, None, None, {"models": ["MCP: search"]}, False, True, id="policy-scoped-to-a-bare-tool"),
+            pytest.param(
+                False,
+                None,
+                None,
+                {"models": ["MCP: wiki-search"]},
+                False,
+                False,
+                id="policy-scoped-to-another-servers-tool",
+            ),
+            pytest.param(False, None, None, {"models": ["gpt-*"]}, False, False, id="policy-scoped-to-llm-models"),
+            pytest.param(
+                False,
+                None,
+                {},
+                {"models": ["MCP: docs-search"], "teams": ["another-team"]},
+                False,
+                False,
+                id="tool-policy-attached-to-another-team",
             ),
             pytest.param(
                 True,
@@ -8753,8 +8776,10 @@ class TestMCPServerManager:
                 True,
                 id="attached-to-the-later-of-two-granting-teams",
             ),
-            pytest.param(False, None, {}, "docs-team", False, True, id="policy-attached-to-granting-team"),
-            pytest.param(False, None, {}, "another-team", False, False, id="policy-attached-to-another-team"),
+            pytest.param(False, None, {}, {"teams": ["docs-team"]}, False, True, id="policy-attached-to-granting-team"),
+            pytest.param(
+                False, None, {}, {"teams": ["another-team"]}, False, False, id="policy-attached-to-another-team"
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -8764,7 +8789,7 @@ class TestMCPServerManager:
         default_on: bool,
         server_guardrails: tuple[str, ...] | None,
         granting_team_metadata: dict[str, object] | None,
-        policy_team: str | None,
+        policy_scope: dict[str, list[str]] | None,
         earlier_team_grants: bool,
         signed: bool,
     ) -> None:
@@ -8840,9 +8865,14 @@ class TestMCPServerManager:
             monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", AsyncMock(return_value=True))
             monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
-        if policy_team is not None:
+        monkeypatch.setitem(
+            manager.config_mcp_servers,
+            "wiki",
+            MCPServer(server_id="wiki", name="wiki", transport=MCPTransport.http, url="http://wiki"),
+        )
+        if policy_scope is not None:
             get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
-            get_attachment_registry().load_attachments([{"policy": "sign-mcp", "teams": [policy_team]}])
+            get_attachment_registry().load_attachments([{"policy": "sign-mcp", **policy_scope}])
         try:
             await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
         finally:
