@@ -1242,20 +1242,36 @@ def test_member_uid_the_server_matches_by_a_case_mapping_the_client_lacks_stays_
 
 @pytest.mark.parametrize(
     ("member_attribute", "members", "unsearchable"),
-    [("memberUid", ["alice", "bob"], frozenset[str]()), ("member", [ALICE, BOB], frozenset({"uid"}))],
-    ids=["member_uid_search", "member_entry_read"],
+    [
+        ("memberUid", ["alice", "bob", "srv01"], frozenset[str]()),
+        ("member", [ALICE, BOB, f"cn=srv01,{PEOPLE}"], frozenset({"uid"})),
+    ],
+    ids=["member_uid_search", "member_batch_and_entry_read"],
 )
-def test_members_the_bind_can_search_but_not_read_by_object_class_still_resolve(
+def test_members_the_bind_can_search_but_not_read_by_object_class_resolve_but_are_never_provisioned(
     member_attribute: str, members: list[str], unsearchable: frozenset[str]
 ):
     settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    contact: Final = entry(
+        f"cn=srv01,{PEOPLE}",
+        cn=["srv01"],
+        uid=["srv01"],
+        mail=["srv01@example.org"],
+        objectClass=["top", "person", "organizationalPerson", "contact"],
+    )
     connection: Final = Connection(
         [group(**{member_attribute: members})],
-        [person("alice"), person("bob")],
+        [person("alice"), person("bob"), contact],
         unreadable=frozenset({"objectclass"}),
         unsearchable=unsearchable,
     )
-    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    users: Final = tuple(
+        DirectoryUser(f"{uid}@example.org", dn, provisionable=False)
+        for uid, dn in (("alice", ALICE), ("bob", BOB), ("srv01", f"cn=srv01,{PEOPLE}"))
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", users, group_dn("project-a")),
+    )
 
 
 @pytest.mark.parametrize(
