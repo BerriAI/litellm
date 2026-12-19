@@ -287,6 +287,7 @@ describe("provider_info_helpers", () => {
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,
+        Providers.CYSUO,
         Providers.DATAROBOT,
         Providers.DOCKER_MODEL_RUNNER,
         Providers.DOTPROMPT,
