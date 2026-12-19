@@ -1,18 +1,22 @@
 import { z } from "zod";
 import type { Agent } from "@/components/agents/types";
 import type { ChangeDetail, Proposal } from "./changeRequests";
-import { isRawJSON, parseChangeJson, stringifyChangeJson } from "./changeJson";
 
-const object = z.custom<Record<string, unknown>>((value) => {
-  const isObject = value !== null && typeof value === "object" && !Array.isArray(value);
-  return isObject && !isRawJSON(value);
-});
+const object = z.custom<Record<string, unknown>>(
+  (value) => value !== null && typeof value === "object" && !Array.isArray(value),
+);
 const record = (value: unknown) => object.safeParse(value).data ?? {};
 const text = (value: unknown) => (typeof value === "string" ? value : "");
-const pretty = (value: unknown) => (value === undefined ? "" : stringifyChangeJson(value, null, 2));
-const amount = z
-  .union([z.number(), z.custom(isRawJSON)])
-  .refine((value) => Number(isRawJSON(value) ? value.rawJSON : value) >= 0);
+const pretty = (value: unknown) => (value === undefined ? "" : JSON.stringify(value, null, 2));
+
+// Refuse a number that the browser would send as a different one.
+function exact(_key: string, value: unknown) {
+  if (typeof value !== "number") return value;
+  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+    throw new Error("Number out of range");
+  }
+  return value;
+}
 
 export type ManagedAgent = Agent & { version: number };
 export function managed(agent: Agent): agent is ManagedAgent {
@@ -44,7 +48,7 @@ type Section = { fields: Record<string, unknown> } | Invalid;
 
 function parse<T>(input: string, schema: z.ZodType<T>) {
   try {
-    return schema.safeParse(parseChangeJson(input)).data;
+    return schema.safeParse(JSON.parse(input, exact)).data;
   } catch {
     return undefined;
   }
@@ -83,7 +87,7 @@ function parameterChanges(draft: Draft, original: Draft, suggested: unknown): Se
   if (!options || ["identity", "make_public", "is_public", "cost_per_query", "model"].some((key) => key in options)) {
     return { invalid: "options" };
   }
-  const cost = draft.cost === "" ? null : parse(draft.cost, amount);
+  const cost = draft.cost === "" ? null : parse(draft.cost, z.number().min(0));
   if (cost === undefined) return { invalid: "cost" };
   const litellm_params = {
     ...options,

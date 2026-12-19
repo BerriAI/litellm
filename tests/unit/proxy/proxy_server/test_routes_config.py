@@ -81,37 +81,6 @@ def test_config_update_happy_admin(client, auth_as, mock_prisma, monkeypatch):
     assert normalize(response.json()) == {"message": "Config updated successfully"}
 
 
-def test_editing_slack_keeps_hidden_and_untouched_destinations_from_storage(client, auth_as, mock_prisma, monkeypatch):
-    from litellm.proxy import proxy_server as ps
-    from litellm.proxy._types import LitellmUserRoles
-
-    table = _install_litellm_config(mock_prisma)
-    saved = {
-        "agent_change_proposed": "os.environ/REVIEW_URL",
-        "agent_change_decided": ["https://example.invalid/one", "https://example.invalid/two"],
-        "budget_alerts": "os.environ/BUDGET_URL",
-    }
-    table.find_first.return_value = MagicMock(
-        param_value={"alerting": ["email"], "alert_to_webhook_url": saved, "alert_types": ["agent_change_proposed"]}
-    )
-    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
-    monkeypatch.setattr(ps, "proxy_config", MagicMock(add_deployment=AsyncMock()))
-    with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.post(
-            "/config/update",
-            params={"alert_route_scope": ["budget_alerts", "llm_exceptions"]},
-            json={
-                "general_settings": {"alert_to_webhook_url": {"llm_exceptions": ""}, "alert_types": ["budget_alerts"]}
-            },
-        )
-    assert response.status_code == 200
-    assert json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"]) == {
-        "alerting": ["email", "slack"],
-        "alert_to_webhook_url": {**saved, "llm_exceptions": ""},
-        "alert_types": ["agent_change_proposed", "budget_alerts"],
-    }
-
-
 def test_config_update_persists_optional_pre_call_checks(client, auth_as, mock_prisma, monkeypatch):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -295,13 +264,20 @@ def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_i
     assert persisted["success_callback"] == ["langfuse"]
 
 
-@pytest.mark.parametrize("payload,field", [
-    ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
-    *[({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
-      for value in ([], ["X-Tenant-ID"])],
-    *[({"general_settings": {"fail_startup_on_invalid_guardrail": value}}, "fail_startup_on_invalid_guardrail")
-      for value in (True, False)],
-])
+@pytest.mark.parametrize(
+    "payload,field",
+    [
+        ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
+        *[
+            ({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
+            for value in ([], ["X-Tenant-ID"])
+        ],
+        *[
+            ({"general_settings": {"fail_startup_on_invalid_guardrail": value}}, "fail_startup_on_invalid_guardrail")
+            for value in (True, False)
+        ],
+    ],
+)
 def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, monkeypatch, payload, field):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -501,15 +477,18 @@ def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, mo
     assert "error" in response.json().get("detail", {})
 
 
-@pytest.mark.parametrize("field,value,message", [
-    ("not_a_real_field_xyz", 1, "Invalid field"),
-    ("required_customer_headers", ["X-Tenant-ID"], "can only be set in the YAML config file"),
-    (
-        "fail_startup_on_invalid_guardrail",
-        True,
-        "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
-    ),
-])
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("not_a_real_field_xyz", 1, "Invalid field"),
+        ("required_customer_headers", ["X-Tenant-ID"], "can only be set in the YAML config file"),
+        (
+            "fail_startup_on_invalid_guardrail",
+            True,
+            "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+        ),
+    ],
+)
 def test_config_field_update_invalid_field(client, auth_as, mock_prisma, monkeypatch, field, value, message):
     """Unknown field_name is rejected with 400 + 'Invalid field=' detail."""
     from litellm.proxy import proxy_server as ps

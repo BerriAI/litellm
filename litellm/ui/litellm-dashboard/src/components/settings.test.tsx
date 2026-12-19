@@ -91,7 +91,7 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("saves a cleared Slack webhook without copying inherited or hidden destinations", async () => {
+  it("saves a cleared Slack webhook alongside the inherited default and selected alerts", async () => {
     const fallback = "https://example.invalid/default";
     const custom = "https://example.invalid/exceptions";
     mockGetCallbacksCall.mockResolvedValue({
@@ -101,8 +101,8 @@ describe("Settings", () => {
         {
           name: "slack",
           variables: { SLACK_WEBHOOK_URL: fallback },
-          alerts_to_webhook: { llm_exceptions: custom, agent_change_proposed: "https://example.invalid/review" },
-          active_alerts: ["llm_exceptions", "agent_change_proposed"],
+          alerts_to_webhook: { llm_exceptions: custom },
+          active_alerts: ["llm_exceptions"],
         },
       ],
     });
@@ -113,48 +113,16 @@ describe("Settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
 
     await waitFor(() =>
-      expect(setCallbacksCall).toHaveBeenCalledWith(
-        defaultProps.accessToken,
-        {
-          general_settings: {
-            alert_to_webhook_url: { llm_exceptions: "" },
-            alert_types: ["llm_exceptions"],
-          },
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: {
+          alert_to_webhook_url: expect.objectContaining({
+            llm_exceptions: "",
+            llm_too_slow: fallback,
+          }),
+          alert_types: ["llm_exceptions"],
         },
-        expect.arrayContaining(["llm_exceptions", "llm_too_slow"]),
-      ),
+      }),
     );
-    expect(vi.mocked(setCallbacksCall).mock.calls[0][2]).not.toContain("agent_change_proposed");
-  });
-
-  it("blocks writes after a failed read and allows setup after retrying an unconfigured Slack destination", async () => {
-    mockGetCallbacksCall.mockRejectedValueOnce(new Error("Offline"));
-    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
-    const retry = await screen.findByRole("button", { name: "Retry" });
-    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
-    expect(save).toBeDisabled();
-    fireEvent.click(retry);
-    expect(await screen.findByText("Slack is off. Saving these settings turns it on.")).toBeVisible();
-    expect(save).toBeEnabled();
-  });
-
-  it("refuses to overwrite alerts if Slack returns a null active list", async () => {
-    mockGetCallbacksCall.mockResolvedValueOnce({ alerts: [{ name: "slack", active_alerts: null }], callbacks: [] });
-    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
-    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
-  });
-
-  it("shows both change events with no saved webhook map when enabled", async () => {
-    mockGetCallbacksCall.mockResolvedValueOnce({
-      alerts: [{ name: "email" }, { name: "slack", active_alerts: [] }],
-      enable_change_requests: true,
-      callbacks: [],
-    });
-    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
-    expect(await screen.findByText("Agent change proposed")).toBeVisible();
-    expect(screen.getByText("Agent change decided")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeEnabled();
   });
 
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {
@@ -606,21 +574,20 @@ describe("Settings", () => {
 
     await user.click(await screen.findByRole("tab", { name: "Alerting Types" }));
 
-    const webhookInput = await screen.findByLabelText("LLM Exceptions", { selector: "input" });
+    const webhookInput = document.querySelector('input[name="llm_exceptions"]') as HTMLInputElement;
+    expect(webhookInput).not.toBeNull();
     fireEvent.change(webhookInput, { target: { value: "https://hooks.example.com/llm-exceptions" } });
 
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => {
-      expect(vi.mocked(setCallbacksCall)).toHaveBeenCalledWith(
-        "token",
-        {
-          general_settings: expect.objectContaining({
-            alert_to_webhook_url: { llm_exceptions: "https://hooks.example.com/llm-exceptions" },
+      expect(vi.mocked(setCallbacksCall)).toHaveBeenCalledWith("token", {
+        general_settings: expect.objectContaining({
+          alert_to_webhook_url: expect.objectContaining({
+            llm_exceptions: "https://hooks.example.com/llm-exceptions",
           }),
-        },
-        expect.arrayContaining(["llm_exceptions"]),
-      );
+        }),
+      });
     });
   });
 

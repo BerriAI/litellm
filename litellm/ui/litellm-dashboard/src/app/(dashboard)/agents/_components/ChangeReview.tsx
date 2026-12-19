@@ -68,7 +68,6 @@ function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
 
 type ReviewProps = {
   id: string;
-  scope: string;
   userId: string;
   admin: boolean;
   historyHead?: number | null;
@@ -81,7 +80,7 @@ type ReviewProps = {
 
 export function ChangeReview(props: ReviewProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const detail = useChangeDetail(props.scope, props.id);
+  const detail = useChangeDetail(props.id);
   if (detail.isError) {
     return (
       <div role="alert">

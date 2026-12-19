@@ -1,12 +1,11 @@
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import type { changeFailure } from "./changeRequests";
-import { stringifyChangeJson } from "./changeJson";
 
 export function ChangeValue(props: { value: unknown } | { json: string }) {
   return (
     <pre className="max-h-64 overflow-auto rounded-md bg-muted p-3 text-xs whitespace-pre-wrap break-all">
-      {"json" in props ? props.json : stringifyChangeJson(props.value, null, 2)}
+      {"json" in props ? props.json : JSON.stringify(props.value, null, 2)}
     </pre>
   );
 }

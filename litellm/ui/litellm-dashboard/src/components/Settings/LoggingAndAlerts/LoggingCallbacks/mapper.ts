@@ -39,9 +39,7 @@ export const slackToPayload = (
   alertTypes: AlertType[],
 ): SlackPayload => ({
   general_settings: {
-    alert_to_webhook_url: Object.fromEntries(
-      alertTypes.filter((key) => typeof webhookUrls[key] === "string").map((key) => [key, webhookUrls[key]]),
-    ),
-    alert_types: activeAlerts.filter((key) => alertTypes.includes(key)),
+    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
+    alert_types: activeAlerts,
   },
 });

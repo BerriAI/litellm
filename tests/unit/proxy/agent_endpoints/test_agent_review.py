@@ -1,0 +1,251 @@
+import json
+from typing import Final
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints.agent_destinations import destinations
+from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, public_url, shown
+from litellm.proxy.agent_endpoints.agent_review import displayed, restored, review_diff, suggested_change
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.proposal_config import edited
+from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, strings
+
+MARKER: Final = REDACTED_BY_LITELM_STRING
+
+
+@given(st.none() | agents, agents)
+def test_no_hidden_value_is_ever_shown(base: AgentSnapshot | None, proposed: AgentSnapshot) -> None:
+    for output in (displayed(proposed), review_diff(base, proposed), suggested_change(base, proposed)):
+        assert [text for text in strings(output) if SECRET in text] == []
+
+
+@given(st.none() | agents, agents)
+def test_every_change_reaches_the_reviewer(base: AgentSnapshot | None, proposed: AgentSnapshot) -> None:
+    """An empty hidden setting holds nothing, so only those may go unmentioned."""
+    old, new = ({} if base is None else leaves(base)), leaves(proposed)
+    changed: Final = {
+        name_of(path)
+        for path in old.keys() | new.keys()
+        if (is_public(path) or any(side[path].hides_something for side in (old, new) if path in side))
+        and (
+            path not in old
+            or path not in new
+            or canonical_json_bytes(old[path].value) != canonical_json_bytes(new[path].value)
+        )
+    }
+    diff: Final = json.loads(canonical_json_bytes(review_diff(base, proposed)))
+    assert {*diff["changed_public_fields"], *(change["path"] for change in diff["protected_changes"])} == changed
+
+
+@given(agents)
+def test_an_unchanged_agent_has_an_empty_review(snapshot: AgentSnapshot) -> None:
+    diff: Final = review_diff(snapshot, snapshot)
+    assert (diff["changed_public_fields"], diff["protected_changes"]) == ({}, ())
+    assert suggested_change(snapshot, snapshot) == {}
+
+
+@given(agents, agents)
+def test_a_restore_returns_the_old_card_and_parameters_without_any_old_credential(
+    live: AgentSnapshot, source: AgentSnapshot
+) -> None:
+    result: Final = restored(live, source)
+    if isinstance(result, Refused):
+        assert result.code in ("review_required", "invalid_field")
+        return
+    before, earlier, after = leaves(live), leaves(source), leaves(result)
+    sealed: Final = {path: leaf.value for path, leaf in before.items() if leaf.hides_something}
+    assert {path: leaf.value for path, leaf in after.items() if leaf.hides_something} == sealed
+    described: Final = {
+        path for path in earlier if path[0] == "agent_card_params" and not earlier[path].hides_something
+    }
+    assert {path: after[path].value for path in described} == {path: earlier[path].value for path in described}
+    for column in ("agent_name", "static_headers", "extra_headers", "kill_switch", "tpm_limit", "enabled"):
+        assert getattr(result, column) == getattr(live.normalized(), column)
+
+
+@given(agents)
+def test_restoring_the_current_version_changes_nothing(live: AgentSnapshot) -> None:
+    result: Final = restored(live, live)
+    assert isinstance(result, AgentSnapshot)
+    assert canonical_json_bytes(result.litellm_params or {}) == canonical_json_bytes(live.litellm_params or {})
+    assert canonical_json_bytes(result.agent_card_params or {}) == canonical_json_bytes(live.agent_card_params or {})
+
+
+@pytest.mark.parametrize(("old", "new"), [(False, 0), (1, True), (1, 1.0), (10**20, 10**20 + 1)])
+def test_a_reviewer_sees_changes_a_browser_would_round_away(old: object, new: object) -> None:
+    diff: Final = review_diff(agent(litellm_params={"timeout": old}), agent(litellm_params={"timeout": new}))
+    assert diff["changed_public_fields"] == {
+        "litellm_params.timeout": {"old_json": json.dumps(old), "proposed_json": json.dumps(new)}
+    }
+
+
+def test_a_review_names_hidden_changes_headers_and_destinations() -> None:
+    base: Final = agent(
+        litellm_params={"model": "gpt-4o", "api_key": "k1", "extra_headers": {"X-A": "1", "X-B": "1"}},
+        agent_card_params=card("https://a.example.com/v1"),
+        static_headers={"X-Static": "1"},
+        extra_headers=["X-User"],
+        tpm_limit=1000,
+    )
+    proposed: Final = agent(
+        litellm_params={"model": "gpt-4.1", "api_key": "k2", "extra_headers": {"X-A": "2", "X-C": "1"}},
+        agent_card_params=card("https://a.example.com/v2?token=t"),
+        extra_headers=["X-User", "X-Tenant"],
+        tpm_limit=2000,
+    )
+    diff: Final = json.loads(canonical_json_bytes(review_diff(base, proposed)))
+    assert diff == {
+        "changed_public_fields": {
+            "agent_card_params.url": {
+                "old_json": '"https://a.example.com/v1"',
+                "proposed_json": f'"https://a.example.com/v2?{MARKER}"',
+            },
+            "extra_headers": {"old_json": '["X-User"]', "proposed_json": '["X-User","X-Tenant"]'},
+            "litellm_params.model": {"old_json": '"gpt-4o"', "proposed_json": '"gpt-4.1"'},
+            "tpm_limit": {"old_json": "1000", "proposed_json": "2000"},
+        },
+        "protected_changes": [
+            {"path": "agent_card_params.url", "change": "added"},
+            {"path": "litellm_params.api_key", "change": "modified"},
+            {"path": "litellm_params.extra_headers.X-A", "change": "modified"},
+            {"path": "litellm_params.extra_headers.X-B", "change": "removed"},
+            {"path": "litellm_params.extra_headers.X-C", "change": "added"},
+            {"path": "static_headers.X-Static", "change": "removed"},
+        ],
+        "destinations": {
+            "agent_card_params.url": {
+                "old": "https://a.example.com/v1",
+                "proposed": f"https://a.example.com/v2?{MARKER}",
+                "changed": True,
+            }
+        },
+        "header_names": {
+            "static_headers": {"added": [], "removed": ["X-Static"], "changed": []},
+            "extra_headers": {"added": ["X-Tenant"], "removed": [], "changed": []},
+            "litellm_extra_headers": {"added": ["X-C"], "removed": ["X-B"], "changed": ["X-A"]},
+        },
+    }
+
+
+def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
+    base: Final = agent(agent_card_params=card(), litellm_params={"model": "m", "timeout": 5, "api_key": "k"})
+    change: Final = {
+        "agent_card_params": {"description": "New"},
+        "litellm_params": {"timeout": None, "max_tokens": 9, "api_key": "k2"},
+        "extra_headers": ["X-Tenant"],
+    }
+    proposed: Final = edited(base, change)
+    assert isinstance(proposed, AgentSnapshot)
+    suggestion: Final = json.loads(canonical_json_bytes(suggested_change(base, proposed)))
+    assert suggestion == {
+        "agent_card_params": {"description": "New"},
+        "litellm_params": {"timeout": None, "max_tokens": 9},
+        "extra_headers": ["X-Tenant"],
+    }
+    again: Final = edited(base, {**suggestion, "litellm_params": {**suggestion["litellm_params"], "api_key": "k2"}})
+    assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
+
+
+def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
+    live: Final = agent(
+        agent_card_params=card(description="now"),
+        litellm_params={
+            "model": "new",
+            "api_key": "live",
+            "client_id": "live-id",
+            "make_public": True,
+            "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live"},
+        },
+        rpm_limit=9,
+    )
+    source: Final = agent(
+        agent_card_params=card(description="then"),
+        litellm_params={
+            "model": "old",
+            "timeout": 3,
+            "api_key": "old",
+            "client_id": "old-id",
+            "make_public": False,
+            "extra_body": {"k": "old"},
+            "databricks_oauth": {"client_id": "old-oauth", "client_secret": "old", "scope": "all"},
+        },
+        rpm_limit=1,
+    )
+    result: Final = restored(live, source)
+    assert isinstance(result, AgentSnapshot)
+    assert json.loads(canonical_json_bytes(result)) == {
+        **json.loads(canonical_json_bytes(live)),
+        "agent_card_params": card(description="then"),
+        "litellm_params": {
+            "model": "old",
+            "timeout": 3,
+            "api_key": "live",
+            "client_id": "live-id",
+            "make_public": True,
+            "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live", "scope": "all"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("live", "source"),
+    [
+        ({"api_base": "https://new.example.com", "api_key": "k"}, {"api_base": "https://old.example.com"}),
+        ({"api_base": "https://a.example.com/v1"}, {"api_base": "https://a.example.com/v1?token=t"}),
+        ({"api_base": "https://a.example.com/v1?token=t"}, {"api_base": "https://a.example.com/v1"}),
+        ({"api_base": "https://a.example.com/v1"}, {"api_base": "http://127.0.0.1/v1"}),
+    ],
+)
+def test_a_restore_that_would_misplace_a_credential_is_refused(
+    live: dict[str, object], source: dict[str, object]
+) -> None:
+    assert isinstance(restored(agent(litellm_params=live), agent(litellm_params=source)), Refused)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("plain words", "plain words"),
+        ("https://a.example.com:8443/v1", "https://a.example.com:8443/v1"),
+        ("http://[2001:db8::1]:8080/v1", "http://[2001:db8::1]:8080/v1"),
+        ("https://user:pw@a.example.com/v1", f"https://a.example.com/v1?{MARKER}"),
+        ("https://a.example.com/v1?sig=abc#frag", f"https://a.example.com/v1?{MARKER}"),
+        ("langgraph/https://a.example.com/v1?t=1", f"langgraph/https://a.example.com/v1?{MARKER}"),
+        (
+            "See https://a.example.com/?a=1 and https://b.example.com/ now",
+            f"See https://a.example.com/?{MARKER} and https://b.example.com/ now",
+        ),
+        ("https://a.example.com:notaport/v1", MARKER),
+        ("file:///etc/passwd", MARKER),
+    ],
+)
+def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(text: str, expected: str) -> None:
+    assert shown(text) == expected
+
+
+def test_every_destination_is_shown_without_credentials() -> None:
+    snapshot: Final = agent(
+        agent_card_params=card(
+            "https://u:p@card.example.com/a",
+            additionalInterfaces=[{"url": "https://more.example.com/b", "transport": "JSONRPC"}],
+            supportedInterfaces=[{"url": "http://127.0.0.1:4000/a2a/id"}],
+        ),
+        litellm_params={
+            "model": "langgraph/https://model.example.com/c",
+            "api_base": "https://base.example.com/d",
+            "client_id": "id",
+            "databricks_oauth": {"client_id": "id"},
+        },
+    )
+    assert {field: public_url(url) for field, url in destinations(snapshot).items()} == {
+        "agent_card_params.url": f"https://card.example.com/a?{MARKER}",
+        "agent_card_params.additionalInterfaces[0].url": "https://more.example.com/b",
+        "litellm_params.api_base": "https://base.example.com/d",
+        "litellm_params.workspace_url": "https://base.example.com/d",
+        "litellm_params.databricks_oauth.workspace_url": "https://base.example.com/d",
+        "litellm_params.model": "https://model.example.com/c",
+    }

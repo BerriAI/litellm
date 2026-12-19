@@ -22,6 +22,7 @@ from tests.integration._support.agent_changes import (
     CONFIGURED_AGENT,
     REDACTED,
     ROOT,
+    TRUSTED_TENANT,
     Fleet,
     Person,
     Row,
@@ -82,7 +83,7 @@ CASES: Final = tuple(
 )
 # No request can reach these on a running proxy. A legacy access group lists agents by a column on the agent's own row,
 # so it can never name an agent that does not exist yet, and a proxy refuses to start with a salt key it cannot encode.
-# tests/unit covers both policies directly.
+# test_agent_history_real_io.py and test_agent_snapshot.py cover both policies directly.
 UNREACHABLE: Final = frozenset({"G.group_hits.0", "G.group_hits.1", "P.create.cipher_failure", "P.edit.cipher_failure"})
 
 
@@ -309,9 +310,7 @@ def _admin_save(world: World, **fields: JsonValue) -> None:
 def _state_of_proposal(world: World, state: str) -> str:
     if state == "missing":
         return str(uuid.uuid4())
-    proposal: Final = string_value(
-        world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"]
-    )
+    proposal: Final = string_value(world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"])
     action: Final[Mapping[str, tuple[str, str, dict[str, JsonValue]]]] = {
         "deployed": ("reviewer", "decide", {"deploy": True}),
         "rejected": ("reviewer", "decide", {"deploy": False, "note": "Please revise"}),
@@ -423,14 +422,18 @@ def _decide(world: World, case: Case) -> Seen:
 
 def _assert_refreshed(world: World, version: int) -> None:
     eventually(
-        lambda: JSON_OBJECT.validate_json(world.send("reviewer", "GET", f"/v1/agents/{world.agent}").content)["version"],
+        lambda: JSON_OBJECT.validate_json(world.send("reviewer", "GET", f"/v1/agents/{world.agent}").content)[
+            "version"
+        ],
         lambda seen: seen == version,
         seconds=20,
     )
 
 
 def _permission_of_team(world: World) -> str:
-    return string_value(world.row('SELECT * FROM "LiteLLM_TeamTable" WHERE team_id=%s', world.team)["object_permission_id"])
+    return string_value(
+        world.row('SELECT * FROM "LiteLLM_TeamTable" WHERE team_id=%s', world.team)["object_permission_id"]
+    )
 
 
 def _access_group(world: World, *agents: str) -> str:
@@ -447,7 +450,9 @@ def _access_group(world: World, *agents: str) -> str:
 def _link(world: World, *agents: str) -> str:
     identity: Final = str(uuid.uuid4())
     world.execute(
-        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s,%s)', identity, list(agents)
+        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s,%s)',
+        identity,
+        list(agents),
     )
     world.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id=%s WHERE team_id=%s', identity, world.team)
     return identity
@@ -471,7 +476,9 @@ def _shape_team(world: World, shape: str, reserved: str) -> None:
     def unify(*agents: str) -> None:
         declare()
         world.execute(
-            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s', [_access_group(world, *agents)], world.team
+            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+            [_access_group(world, *agents)],
+            world.team,
         )
 
     match shape:
@@ -521,7 +528,9 @@ def _deploy_create(world: World, case: Case) -> Seen:
         "link_replaced": lambda: _link(world, world.agent),
         "lost_link_insert": lambda: _link(world, world.agent),
         "unified_changed": lambda: world.execute(
-            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s', [_access_group(world, reserved)], world.team
+            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+            [_access_group(world, reserved)],
+            world.team,
         ),
         "direct_changed": lambda: _direct_agents(world, world.agent, reserved),
         "group_changed": lambda: world.execute(
@@ -533,7 +542,9 @@ def _deploy_create(world: World, case: Case) -> Seen:
         if variation == "lost_link_insert":
             _unlink(world)
             world.execute(
-                'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s', [_access_group(world)], world.team
+                'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+                [_access_group(world)],
+                world.team,
             )
         return Seen(*_while_held(world, BETWEEN_PLAN_AND_COMMIT, meanwhile[variation], call))
     match variation:
@@ -599,9 +610,7 @@ def _rollback(world: World, case: Case) -> Seen:
     def move_agent(url: str) -> None:
         live: Final = object_value(world.live()["agent_card_params"])
         _admin_save(world, agent_card_params={**live, "url": url})
-        world.execute(
-            'DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=1', world.agent
-        )
+        world.execute('DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=1', world.agent)
         # The contract restores v2 over v3, so the move takes the place of v3.
         world.execute('DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=3', world.agent)
         world.execute(
@@ -662,7 +671,9 @@ def _rollback(world: World, case: Case) -> Seen:
                 world.agent,
             )
         case "different_agent":
-            other: Final = world.admin("POST", "/v1/agents", {"agent_name": "other-" + world.name, "agent_card_params": card("other", "x")})
+            other: Final = world.admin(
+                "POST", "/v1/agents", {"agent_name": "other-" + world.name, "agent_card_params": card("other", "x")}
+            )
             world.admin("PATCH", f"/v1/agents/{string_value(other['agent_id'])}", {"rpm_limit": 1})
             world.execute('DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=2', world.agent)
         case "missing_source":
@@ -727,7 +738,12 @@ def _admin(world: World, case: Case) -> Seen:
         return Seen(before, call("keyless"))
     if variation == "identity_failure":
         identity: Final[dict[str, JsonValue]] = {
-            "identity": {"provider": "microsoft_entra", "tenant_id": str(uuid.uuid4()), "client_id": str(uuid.uuid4())}
+            "identity": {
+                "provider": "microsoft_entra",
+                "tenant_id": TRUSTED_TENANT,
+                "client_id": str(uuid.uuid4()),
+                "service_principal_id": str(uuid.uuid4()),
+            }
         }
         with world.failing_statement(b'"LiteLLM_RetiredAgentIdentity"'):
             return Seen(before, call(site, identity))
@@ -803,7 +819,9 @@ def _call_agent(world: World, case: Case) -> Seen:
     }
     before: Final = world.state()
     response: Final = eventually(
-        lambda: world.send("owner", "POST", f"/a2a/{target}", body, site), lambda reply: reply.status_code != 404, seconds=30
+        lambda: world.send("owner", "POST", f"/a2a/{target}", body, site),
+        lambda reply: reply.status_code != 404,
+        seconds=30,
     )
     assert response.status_code == 200, response.text
     assert object_value(response.json()["result"])["parts"] == [{"kind": "text", "text": "pong"}]
@@ -826,7 +844,7 @@ def _fill_queue(world: World) -> None:
         )
         assert inserted == copies
     world.execute(
-        'UPDATE "LiteLLM_AgentRevision" SET created_at=date_trunc(\'second\', now()) WHERE status=\'proposed\' AND team_id=%s',
+        "UPDATE \"LiteLLM_AgentRevision\" SET created_at=date_trunc('second', now()) WHERE status='proposed' AND team_id=%s",
         world.team,
     )
 
@@ -1082,9 +1100,7 @@ def _grant(world: World, agent: str, before: State, after: State) -> str:
     return "link"
 
 
-def _saved(
-    world: World, case: Case, seen: Seen, agent: tuple[Row, Row], added: tuple[Row, ...], body: Row
-) -> str:
+def _saved(world: World, case: Case, seen: Seen, agent: tuple[Row, Row], added: tuple[Row, ...], body: Row) -> str:
     old, new = agent
     ordered: Final = sorted(added, key=lambda row: str(row["version"]))
     last: Final = ordered[-1]
@@ -1164,7 +1180,9 @@ def _walk(world: World, actor: str, history: bool, page: Mapping[str, JsonValue]
         if page["next_cursor"] is None:
             return
         limit = str(max(len(items), 1))
-        response = world.send(actor, "GET", ROOT, params={**filters, "limit": limit, "cursor": string_value(page["next_cursor"])})
+        response = world.send(
+            actor, "GET", ROOT, params={**filters, "limit": limit, "cursor": string_value(page["next_cursor"])}
+        )
         page = JSON_OBJECT.validate_json(response.content)
 
 
@@ -1177,8 +1195,11 @@ def _is_change_route(reply: httpx.Response) -> bool:
 def test_each_request_has_its_agreed_status_code_and_stored_effect(booted: Fleet, case: Case) -> None:
     as_admin: Final = case.text("actor") == "owner_admin" or case.text("variation") == "admin_member"
     with world(booted, owner_is_admin=as_admin) as people:
-        seen: Final = OPERATIONS[case.operation](people, case)
+        perform: Final = _gated if case.text("gate") else OPERATIONS[case.operation]
+        seen: Final = perform(people, case)
         observed: Final = (seen.response.status_code, _code(seen.response), _effect(people, case, seen))
         assert observed == (case.http, case.code, case.effect), seen.response.text
-        leaks: Final = tuple(reply.request.url.path for reply in people.sent if _is_change_route(reply) and people.marker in reply.text)
+        leaks: Final = tuple(
+            reply.request.url.path for reply in people.sent if _is_change_route(reply) and people.marker in reply.text
+        )
         assert leaks == (), "A protected value was returned"

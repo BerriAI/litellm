@@ -1,263 +1,241 @@
-from __future__ import annotations
-
 from collections.abc import Mapping
-from dataclasses import replace
-from typing import Final
+from types import MappingProxyType
+from typing import Annotated, Final, Protocol, TypeAlias
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import (
+    Field,
+    StrictStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.a2a.agent_card import normalize_protocol_version
-from litellm.proxy.agent_endpoints.agent_revision import (
-    MAX_SNAPSHOT_NESTING_DEPTH,
-    FrozenJsonValue,
-    ManagedAgentSnapshot,
-    Refused,
-    check_proposal_size,
-)
-from litellm.proxy.agent_endpoints.revision_policy import (
-    DestinationValidator,
-    Projection,
-    check_destinations,
-    is_protected,
-)
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy.a2a.agent_card import merge_agent_card, normalize_protocol_version
+from litellm.proxy.agent_endpoints.agent_destinations import check_destinations
+from litellm.proxy.agent_endpoints.agent_fields import CARD_FIELDS, OAUTH_PARAMS, PARAMS, ParamKind
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue, canonical_json_bytes
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.types.agents import AgentCard
 
-FORBIDDEN_PROPOSAL_FIELDS: Final = frozenset(
-    "kill_switch enabled execution_mode identity_managed identity access_group_ids agent_access_groups "
-    "object_permission object_permission_id rpm_limit tpm_limit session_rpm_limit session_tpm_limit "
-    "version spend agent_id created_by updated_by".split()
-)
+
+class _Kind(Protocol):
+    def validate_python(self, object: object, /, *, strict: bool | None = None) -> object: ...
+
+
+_Name: TypeAlias = Annotated[str, StringConstraints(pattern=r"\S")]
+MAX_CONFIG_BYTES: Final = 262_144
+_MAX_DEPTH: Final = 64
 _EDITABLE: Final = frozenset(("agent_card_params", "litellm_params", "static_headers", "extra_headers"))
-_CARD: Final = TypeAdapter(AgentCard)
-_MAP: Final = TypeAdapter(dict[str, object])
-_ARRAY: Final = TypeAdapter(list[object])
-_CARD_FIELDS: Final = frozenset(AgentCard.__annotations__) | {"supportedInterfaces"}
-_CARD_REQUIRED: Final = frozenset(
+_ADMIN_ONLY: Final = frozenset(
+    "agent_name kill_switch enabled execution_mode identity_managed identity access_group_ids agent_access_groups "
+    "object_permission object_permission_id rpm_limit tpm_limit session_rpm_limit session_tpm_limit "
+    "version spend agent_id created_by updated_by make_public is_public".split()
+)
+_EDITABLE_CARD: Final = frozenset(("description", "url", "skills"))
+_REQUIRED_CARD: Final = frozenset(
     "name description version capabilities defaultInputModes defaultOutputModes skills".split()
 )
-_TEXT: Final = frozenset(
-    "model custom_llm_provider api_base api_key api_version base_url client_id client_secret workspace_url scope "
-    "aws_region_name aws_access_key_id aws_secret_access_key aws_session_token aws_role_name vertex_project "
-    "vertex_location vertex_credentials cp4d_host instance_id wxo_agent_id username auth_mode thread_id "
-    "agent_card_path a2a_protocol_version".split()
+_INTERFACE: Final = frozenset(("url", "protocolVersion", "protocolBinding", "tenant"))
+# The proxy resolves these against its own environment, so a proposal must not be able to name one.
+_SECRET_REFERENCES: Final = ("os.environ/", "oidc/", "aws_kms/")
+_MAP: Final = TypeAdapter(dict[str, object])
+_LIST: Final = TypeAdapter(list[object])
+_CARD: Final = TypeAdapter(AgentCard)
+_INTERFACES: Final = TypeAdapter(list[dict[str, object]])
+_HEADERS: Final = TypeAdapter(dict[str, StrictStr | None])
+_NAMES: Final = TypeAdapter(list[_Name])
+_TEXT: Final[_Kind] = TypeAdapter(str)
+_NAME: Final[TypeAdapter[str]] = TypeAdapter(_Name)
+_AMOUNT: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
+_COUNT: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0)])
+_FLAG: Final[_Kind] = TypeAdapter(bool)
+_KINDS: Final[Mapping[ParamKind, _Kind]] = MappingProxyType(
+    {
+        "text": _TEXT,
+        "url": _TEXT,
+        "secret": _TEXT,
+        "amount": _AMOUNT,
+        "count": _COUNT,
+        "flag": _FLAG,
+        "names": _NAMES,
+        "headers": _HEADERS,
+        "values": _MAP,
+        "oauth": _MAP,
+    }
 )
-_NUMBERS: Final = frozenset(
-    "cost_per_query cost_per_second input_cost_per_second output_cost_per_second input_cost_per_token "
-    "output_cost_per_token input_cost_per_character output_cost_per_character input_cost_per_query "
-    "cache_read_input_token_cost cache_creation_input_token_cost timeout temperature top_p".split()
-)
-_INTS: Final = frozenset(("max_tokens", "max_retries"))
-_BOOLS: Final = frozenset(("drop_params", "stream", "require_trace_id_on_calls_to_agent"))
-_MAPS: Final = frozenset(("extra_body", "custom_inputs", "extra_headers", "databricks_oauth"))
-_PARAMS: Final = _TEXT | _NUMBERS | _INTS | _BOOLS | _MAPS | {"guardrails"}
-_OAUTH: Final = frozenset("client_id client_secret workspace_url scope".split())
 
 
 class _Invalid(Exception):
-    def __init__(self, path: str, code: str = "invalid_field") -> None:
-        self.refusal: Final = Refused(400, code, "Check the proposed field and submit again.", path)
+    def __init__(self, path: str, *, admin_only: bool = False) -> None:
+        super().__init__(path)
+        self.refusal: Final = Refused(
+            "forbidden_field" if admin_only else "invalid_field", "Check the proposed field and submit again.", path
+        )
 
 
-def _check_keys(data: Mapping[str, object], allowed: frozenset[str], forbidden: frozenset[str], path: str = "") -> None:
-    if extra := data.keys() - allowed:
-        key: Final = min(extra)
-        raise _Invalid(path + key, "forbidden_field" if key in forbidden else "unknown_field")
+def _check(kind: _Kind, value: object, path: str) -> None:
+    try:
+        kind.validate_python(value, strict=True)
+    except ValidationError:
+        raise _Invalid(path) from None
 
 
-def _text(value: object, path: str) -> str:
-    if not isinstance(value, str) or "\x00" in value or value.strip().startswith(("os.environ/", "oidc/", "aws_kms/")):
+def _object(value: object, path: str) -> Mapping[str, object]:
+    _check(_MAP, value, path)
+    return _MAP.validate_python(value)
+
+
+def _check_names(given: Mapping[str, object], allowed: frozenset[str], admin_only: frozenset[str], prefix: str) -> None:
+    for name in sorted(given.keys() - allowed):
+        raise _Invalid(f"{prefix}{name}", admin_only=name in admin_only)
+
+
+def _check_params(value: object, kinds: Mapping[str, ParamKind], path: str) -> None:
+    params: Final = _object(value, path)
+    _check_names(params, frozenset(kinds), _ADMIN_ONLY, f"{path}.")
+    for name, item in params.items():
+        if item is None:
+            continue
+        _check(_KINDS[kinds[name]], item, f"{path}.{name}")
+        if kinds[name] == "oauth":
+            _check_params(item, OAUTH_PARAMS, f"{path}.{name}")
+
+
+def _check_card(value: object, live: AgentSnapshot | None) -> None:
+    path: Final = "agent_card_params"
+    if value is None and live is None:
+        return
+    card: Final = _object(value, path)
+    _check_names(card, CARD_FIELDS if live is None else _EDITABLE_CARD, CARD_FIELDS, f"{path}.")
+    if not card or (live is not None and not live.agent_card_params):
         raise _Invalid(path)
-    if value == REDACTED_BY_LITELM_STRING:
-        raise _Invalid(path, "unresolved_redaction_marker")
+    if live is None and (not card.keys() >= _REQUIRED_CARD or not card.keys() & {"url", "supportedInterfaces"}):
+        raise _Invalid(path)
+    if "protocolVersion" in card and normalize_protocol_version(card["protocolVersion"]) is None:
+        raise _Invalid(f"{path}.protocolVersion")
+    if "supportedInterfaces" in card:
+        _check(_INTERFACES, card["supportedInterfaces"], f"{path}.supportedInterfaces")
+        for interface in _INTERFACES.validate_python(card["supportedInterfaces"]):
+            if not isinstance(interface.get("url"), str) or interface.keys() - _INTERFACE:
+                raise _Invalid(f"{path}.supportedInterfaces")
+    _check(_CARD, card, path)
+    # Validation drops the fields a card does not define, at any depth.
+    for name, known in _CARD.validate_python(card).items():
+        if known != card[name]:
+            raise _Invalid(f"{path}.{name}")
+
+
+def _check_change(change: Mapping[str, object], live: AgentSnapshot | None) -> None:
+    if not change:
+        raise _Invalid("change")
+    _check_names(change, _EDITABLE if live else _EDITABLE | {"agent_name"}, _ADMIN_ONLY, "")
+    if live is None:
+        _check(_NAME, change.get("agent_name"), "agent_name")
+    if "agent_card_params" in change:
+        _check_card(change["agent_card_params"], live)
+    if change.get("litellm_params") is not None:
+        _check_params(change["litellm_params"], PARAMS, "litellm_params")
+    if change.get("static_headers") is not None:
+        _check(_HEADERS, change["static_headers"], "static_headers")
+    if change.get("extra_headers") is not None:
+        _check(_NAMES, change["extra_headers"], "extra_headers")
+
+
+def _text(value: str, previous: FrozenJsonValue, path: str) -> FrozenJsonValue:
+    if value == REDACTED_BY_LITELM_STRING and previous not in (None, value):
+        return previous
+    if REDACTED_BY_LITELM_STRING in value or "\x00" in value or value.strip().startswith(_SECRET_REFERENCES):
+        raise _Invalid(path)
     return value
 
 
-def _merge(
-    value: object,
-    previous: FrozenJsonValue,
-    path: str,
-    *,
-    protected: bool = False,
-    depth: int = 0,
-    replace_map: bool = False,
+def _merged(
+    value: object, previous: FrozenJsonValue, path: str, *, depth: int = 0, whole: bool = False
 ) -> FrozenJsonValue:
-    if depth > MAX_SNAPSHOT_NESTING_DEPTH:
+    """Apply a change to the value it edits: objects merge, null removes, and a marker keeps what it stands for."""
+    if depth > _MAX_DEPTH:
         raise _Invalid(path)
-    if isinstance(value, Mapping):
-        old: Final[Projection] = previous if isinstance(previous, Mapping) else {}
-        raw: Final = _MAP.validate_python(value, strict=True)
-        keep: Final[Projection] = {} if replace_map else {k: v for k, v in old.items() if k not in raw}
+    given: Final = as_str_mapping(value)
+    if given is not None:
+        old: Final[Mapping[str, FrozenJsonValue]] = previous if isinstance(previous, Mapping) else {}
+        new: Final = _object(given, path)
+        for name in new:
+            _text(name, None, path)
         return {
-            **keep,
+            **{name: item for name, item in old.items() if name not in new and not whole},
             **{
-                _text(key, path): _merge(
-                    item,
-                    old.get(key),
-                    f"{path}.{key}",
-                    depth=depth + 1,
-                    protected=protected or is_protected(key) or key == "auth_mode",
-                    replace_map=replace_map,
-                )
-                for key, item in raw.items()
+                name: _merged(item, old.get(name), f"{path}.{name}", depth=depth + 1, whole=whole)
+                for name, item in new.items()
                 if item is not None
             },
         }
     if isinstance(value, list):
         items: Final = previous if isinstance(previous, tuple) else ()
         return tuple(
-            _merge(
-                item,
-                items[index] if index < len(items) else None,
-                f"{path}[{index}]",
-                protected=protected,
-                depth=depth + 1,
-                replace_map=True,
-            )
-            for index, item in enumerate(_ARRAY.validate_python(value))
+            _merged(item, items[i] if i < len(items) else None, f"{path}[{i}]", depth=depth + 1, whole=True)
+            for i, item in enumerate(_LIST.validate_python(value))
         )
     if isinstance(value, str):
-        if value == REDACTED_BY_LITELM_STRING and protected and previous not in (None, value):
-            return previous
-        return _text(value, path)
+        return _text(value, previous, path)
     if value is None or isinstance(value, (int, float)):
         return value
     raise _Invalid(path)
 
 
-def _validate_card(value: object, live: ManagedAgentSnapshot | None) -> None:
-    if value is None and live is None:
-        return
-    if not isinstance(value, Mapping) or (live is not None and not live.agent_card_params):
-        raise _Invalid("agent_card_params")
-    card: Final = _MAP.validate_python(value, strict=True)
-    allowed: Final = _CARD_FIELDS if live is None else frozenset(("description", "url", "skills"))
-    _check_keys(card, allowed, _CARD_FIELDS, "agent_card_params.")
-    if not card:
-        raise _Invalid("agent_card_params", "empty_change")
-    if live is None and (not _CARD_REQUIRED.issubset(card) or not {"url", "supportedInterfaces"}.intersection(card)):
-        raise _Invalid("agent_card_params")
-    if "protocolVersion" in card and normalize_protocol_version(card["protocolVersion"]) is None:
-        raise _Invalid("agent_card_params.protocolVersion")
-    if "supportedInterfaces" in card:
-        interfaces: Final = _ARRAY.validate_python(card["supportedInterfaces"], strict=True)
-        for item in interfaces:
-            interface = _MAP.validate_python(item, strict=True)
-            if not isinstance(interface.get("url"), str) or interface.keys() - {
-                "url",
-                "protocolVersion",
-                "protocolBinding",
-                "tenant",
-            }:
-                raise _Invalid("agent_card_params.supportedInterfaces")
+def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> AgentSnapshot:
+    _check_change(change, live)
+    base: Final = live or AgentSnapshot(str(_merged(change["agent_name"], None, "agent_name")))
+    current: Final = base.columns()
+    edits: Final = {name: _merged(change[name], current[name], name) for name in _EDITABLE & change.keys()}
     try:
-        checked: Final = _CARD.validate_python(card, strict=True)
-    except ValidationError as exc:
-        raise _Invalid("agent_card_params") from exc
-    for key, child in checked.items():
-        if child != card[key]:
-            raise _Invalid(f"agent_card_params.{key}", "unknown_field")
+        candidate: Final = AgentSnapshot.from_mapping({**current, **edits}).normalized()
+        # Not every Python number can be written as JSON, so a candidate counts only once it has been.
+        canonical_json_bytes(candidate)
+    except (TypeError, ValueError):
+        raise _Invalid("change") from None
+    return candidate
 
 
-def _strings(value: object, path: str) -> None:
-    for item in _ARRAY.validate_python(value, strict=True):
-        if not _text(item, path).strip():
-            raise _Invalid(path)
+def _accepted(live: AgentSnapshot | None, candidate: AgentSnapshot) -> AgentSnapshot | Refused:
+    if len(canonical_json_bytes(candidate)) > MAX_CONFIG_BYTES:
+        return Refused("config_too_large", "Reduce the proposed configuration to 256 KiB or less.", "change")
+    return check_destinations(live, candidate) or candidate
 
 
-def _validate_params(value: object) -> None:
-    params: Final = _MAP.validate_python(value, strict=True)
-    _check_keys(params, _PARAMS, frozenset(("identity", "make_public", "is_public")), "litellm_params.")
-    for key, item in params.items():
-        field = f"litellm_params.{key}"
-        if item is None or (key in _TEXT and isinstance(item, str)):
-            continue
-        if key in _BOOLS and type(item) is bool:
-            continue
-        if key in _INTS and type(item) is int and item >= 0:
-            continue
-        if key in _NUMBERS and isinstance(item, (int, float)):
-            if isinstance(item, bool) or item < 0:
-                raise _Invalid(field)
-            continue
-        if key == "guardrails":
-            _strings(item, field)
-        elif key in _MAPS:
-            entries = _MAP.validate_python(item, strict=True)
-            if key == "databricks_oauth":
-                _check_keys(entries, _OAUTH, frozenset(), field + ".")
-            if key in {"extra_headers", "databricks_oauth"} and any(
-                v is not None and not isinstance(v, str) for v in entries.values()
-            ):
-                raise _Invalid(field)
-        else:
-            raise _Invalid(field)
-
-
-def _retained(old: FrozenJsonValue, new: FrozenJsonValue, protected: bool = False) -> bool:
-    if isinstance(old, Mapping) and isinstance(new, Mapping):
-        return any(_retained(old[k], new[k], protected or is_protected(k)) for k in old.keys() & new.keys())
-    if isinstance(old, tuple) and isinstance(new, tuple):
-        return any(_retained(a, b, protected) for a, b in zip(old, new, strict=False))
-    return protected and old is not None and old == new
-
-
-def retained_secrets(live: ManagedAgentSnapshot | None, new: ManagedAgentSnapshot) -> bool:
-    return live is not None and (
-        _retained(live.static_headers, new.static_headers, True)
-        or _retained(live.litellm_params, new.litellm_params)
-        or _retained(live.agent_card_params, new.agent_card_params)
-        or bool(set(map(str.lower, live.extra_headers or ())).intersection(map(str.lower, new.extra_headers or ())))
-    )
-
-
-def _prepare(
-    live: ManagedAgentSnapshot | None, intent: Mapping[str, object], validate: DestinationValidator | None
-) -> ManagedAgentSnapshot | Refused:
-    if not intent:
-        return Refused(400, "empty_change", "Provide at least one change.", "change")
+def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:
+    """The agent as it would be after ``change``, or why its author may not propose that."""
     try:
-        _check_keys(
-            intent, _EDITABLE if live else _EDITABLE | {"agent_name"}, FORBIDDEN_PROPOSAL_FIELDS | {"agent_name"}
-        )
-        base: Final = live or ManagedAgentSnapshot(_text(intent.get("agent_name"), "agent_name"))
-        if "agent_card_params" in intent:
-            _validate_card(intent["agent_card_params"], live)
-        if intent.get("litellm_params") is not None:
-            _validate_params(intent["litellm_params"])
-        if intent.get("extra_headers") is not None:
-            _strings(intent["extra_headers"], "extra_headers")
-        editable: Final[Projection] = {
-            "static_headers": base.static_headers,
-            "extra_headers": base.extra_headers,
-            "agent_card_params": base.agent_card_params,
-            "litellm_params": base.litellm_params,
-        }
-        changes: Final = {
-            key: _merge(intent[key], editable[key], key, protected=key == "static_headers")
-            for key in editable.keys() & intent.keys()
-        }
-        candidate: Final = replace(base, **changes)
-        error: Final = check_destinations(
-            live, candidate, carries_secrets=retained_secrets(live, candidate), validate=validate
-        )
-        return error or check_proposal_size(candidate) or candidate
+        return _accepted(live, _proposed(change, live))
     except _Invalid as exc:
         return exc.refusal
-    except (TypeError, ValueError, OverflowError):
-        return Refused(400, "invalid_field", "Invalid agent configuration.", "change")
 
 
-def prepare_create(
-    intent: Mapping[str, object], *, destination_validator: DestinationValidator | None = None
-) -> ManagedAgentSnapshot | Refused:
-    return _prepare(None, intent, destination_validator)
-
-
-def prepare_edit(
-    live_snapshot: ManagedAgentSnapshot,
-    intent: Mapping[str, object],
-    *,
-    destination_validator: DestinationValidator | None = None,
-) -> ManagedAgentSnapshot | Refused:
-    return _prepare(live_snapshot, intent, destination_validator)
+def created(change: Mapping[str, object], *, agent_id: str, proxy_url: str) -> AgentSnapshot | Refused:
+    """The new agent ``change`` describes, with the card the proxy will serve for it under ``agent_id``."""
+    try:
+        new: Final = _proposed(change, None)
+    except _Invalid as exc:
+        return exc.refusal
+    card: Final = _MAP.validate_json(canonical_json_bytes(new.agent_card_params or {}))
+    served: Final = (
+        merge_agent_card(
+            card,
+            proxy_url=f"{proxy_url}/a2a/{agent_id}",
+            proxy_base_url=proxy_url,
+            name=None if card.get("name") else new.agent_name,
+        )
+        if card
+        else card
+    )
+    complete: Final = AgentSnapshot.from_mapping(
+        {
+            "agent_name": new.agent_name,
+            "agent_card_params": served,
+            "litellm_params": new.litellm_params or {},
+            "static_headers": new.static_headers,
+            "extra_headers": new.extra_headers,
+        }
+    )
+    return _accepted(None, complete.normalized())

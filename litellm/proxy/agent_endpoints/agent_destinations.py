@@ -1,0 +1,167 @@
+import asyncio
+from collections.abc import Iterator, Mapping
+from ipaddress import IPv6Address, ip_address
+from itertools import chain
+from types import MappingProxyType
+from typing import Final
+from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter
+
+import litellm
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_validate_outbound_url,
+    is_local_host,
+    is_url_destination_allowed_by_host,
+)
+from litellm.proxy.agent_endpoints.agent_fields import Path, leaves
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+
+_RESOLVE_SECONDS: Final = 5
+_HOSTS: Final = TypeAdapter(list[str])
+_AZURE_PLATFORM_ADDRESS: Final = "168.63.129.16"
+_DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
+
+
+def _embedded_url(model: FrozenJsonValue) -> str | None:
+    """Some providers put the endpoint in the model name, as in ``langgraph/https://host/path``."""
+    if not isinstance(model, str) or "://" not in model:
+        return None
+    return model[model.partition("://")[0].rfind("/") + 1 :]
+
+
+def _more_interfaces(card: Mapping[str, FrozenJsonValue]) -> Iterator[tuple[str, FrozenJsonValue]]:
+    interfaces: Final = card.get("additionalInterfaces")
+    for index, interface in enumerate(interfaces if isinstance(interfaces, tuple) else ()):
+        if isinstance(interface, Mapping):
+            yield f"agent_card_params.additionalInterfaces[{index}].url", interface.get("url")
+
+
+def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
+    """Every address an agent makes the proxy call. ``supportedInterfaces`` holds the proxy's own address instead."""
+    if snapshot is None:
+        return MappingProxyType({})
+    params, card = snapshot.litellm_params or {}, snapshot.agent_card_params or {}
+    base, oauth = params.get("api_base"), params.get("databricks_oauth")
+    uses_oauth: Final = bool(params.get("client_id") or params.get("client_secret"))
+    found: Final = (
+        ("agent_card_params.url", card.get("url")),
+        *_more_interfaces(card),
+        ("litellm_params.api_base", base),
+        ("litellm_params.base_url", params.get("base_url")),
+        ("litellm_params.cp4d_host", params.get("cp4d_host")),
+        ("litellm_params.workspace_url", params.get("workspace_url", base if uses_oauth else None)),
+        (
+            "litellm_params.databricks_oauth.workspace_url",
+            oauth.get("workspace_url", base) if isinstance(oauth, Mapping) else None,
+        ),
+        ("litellm_params.model", _embedded_url(params.get("model"))),
+    )
+    return MappingProxyType({field: url for field, url in found if isinstance(url, str)})
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts: Final = urlsplit(url)
+        port: Final = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname or parts.username is not None or port == 0:
+        return None
+    if any(char.isspace() or char in "\\\x00" for char in url):
+        return None
+    return parts.scheme, parts.hostname.lower().rstrip("."), port or _DEFAULT_PORTS[parts.scheme]
+
+
+def _is_internal(host: str) -> bool:
+    try:
+        address: Final = ip_address(host)
+    except ValueError:
+        return is_local_host(host) or all(part.isdigit() or part.startswith("0x") for part in host.split("."))
+    effective: Final = (address.ipv4_mapped or address) if isinstance(address, IPv6Address) else address
+    return (
+        not effective.is_global
+        or effective.is_multicast
+        or str(effective) == _AZURE_PLATFORM_ADDRESS
+        or str(effective).startswith("192.0.0.")
+    )
+
+
+def _is_allowed(url: str) -> bool:
+    origin: Final = _origin(url)
+    if origin is None:
+        return False
+    if not getattr(litellm, "user_url_validation", True):
+        return True
+    trusted: Final = _HOSTS.validate_python(getattr(litellm, "user_url_allowed_hosts", None) or [])
+    return is_url_destination_allowed_by_host(url, trusted) or not _is_internal(origin[1])
+
+
+def _provider(snapshot: AgentSnapshot) -> str | None:
+    params: Final = snapshot.litellm_params or {}
+    provider, model = params.get("custom_llm_provider"), params.get("model")
+    if isinstance(provider, str):
+        return provider
+    return model.partition("/")[0] if isinstance(model, str) and "/" in model else None
+
+
+def _strings(value: FrozenJsonValue) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        yield from chain.from_iterable(map(_strings, value.values()))
+    elif isinstance(value, tuple):
+        yield from chain.from_iterable(map(_strings, value))
+
+
+def _sent_credentials(snapshot: AgentSnapshot) -> frozenset[tuple[Path, str]]:
+    """What the proxy sends an agent that a reviewer cannot read, with each caller header it forwards."""
+    sent: Final = tuple(
+        leaf
+        for leaf in leaves(snapshot).values()
+        if leaf.hides_something and leaf.path[0] != "kill_switch" and leaf.path[:2] != ("litellm_params", "identity")
+    )
+    forwarded: Final = frozenset((("extra_headers",), name.lower()) for name in snapshot.extra_headers or ())
+    return forwarded | frozenset((leaf.path, text) for leaf in sent for text in _strings(leaf.value))
+
+
+def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
+    """Refuse a new address the proxy must not call, or one that would receive credentials meant for another."""
+    old, new = destinations(live), destinations(candidate)
+    moved: Final = {field: url for field, url in new.items() if url != old.get(field)}
+    blocked: Final = next((field for field, url in moved.items() if not _is_allowed(url)), None)
+    if blocked is not None:
+        return Refused("invalid_field", "Destination not allowed.", blocked)
+    if live is None or not _sent_credentials(live) & _sent_credentials(candidate):
+        return None
+    known: Final = frozenset(map(_origin, old.values()))
+    for field, url in moved.items():
+        if _origin(url) not in ((_origin(old[field]),) if field in old else known):
+            return Refused("invalid_field", "Replace inherited credentials before changing origin.", field)
+    remaining: Final = frozenset(map(_origin, new.values()))
+    redirected: Final = any(remaining != frozenset((_origin(url),)) for field, url in old.items() if field not in new)
+    if redirected or _provider(live) != _provider(candidate):
+        return Refused("invalid_field", "The new destination requires fresh credentials.", "litellm_params")
+    return None
+
+
+async def check_resolution(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
+    """Resolve each new address. This can take seconds, so never call it inside a transaction."""
+    old: Final = destinations(live)
+
+    async def resolve() -> Refused | None:
+        for field, url in destinations(candidate).items():
+            if old.get(field) == url:
+                continue
+            try:
+                await async_validate_outbound_url(url)
+            except (SSRFError, ValueError):
+                return Refused("invalid_field", "Destination not allowed.", field)
+        return None
+
+    try:
+        return await asyncio.wait_for(resolve(), timeout=_RESOLVE_SECONDS)
+    except (OSError, asyncio.TimeoutError):
+        return Refused("store_unavailable", "Destination validation unavailable.")

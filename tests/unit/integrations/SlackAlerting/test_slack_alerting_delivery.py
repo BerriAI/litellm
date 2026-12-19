@@ -77,8 +77,14 @@ async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mo
     sender = SlackAlerting(
         alerting=["slack"], alert_type_config={"agent_change_proposed": {"digest": True, "digest_interval": 0}}
     )
-    for message in ("first proposal", "second proposal", "second proposal"):
-        await sender.send_alert(message, "Low", AlertType.agent_change_proposed, {})
+    first, second = UUID(int=1), UUID(int=2)
+    for proposal in (first, second, second):
+        sender.change_alerts.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
+            )
+        )
+    await asyncio.wait_for(sender.change_alerts.join(), 5)
     sender.flush_interval = 0
     worker = asyncio.create_task(sender.periodic_flush())
     try:
@@ -87,7 +93,7 @@ async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mo
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
     text = "\n".join(_posted_texts(route))
-    assert text.count("first proposal") == text.count("second proposal") == 1
+    assert text.count(str(first)) == text.count(str(second)) == 1
 
 
 @pytest.mark.asyncio

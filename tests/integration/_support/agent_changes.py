@@ -37,6 +37,15 @@ Site: TypeAlias = Literal["on", "deny", "strict", "off", "absent", "unreadable",
 Row: TypeAlias = Mapping[str, JsonValue]
 _ROW: Final = TypeAdapter(dict[str, JsonValue])
 
+TRUSTED_TENANT: Final = "7c0f1ab2-54c7-4bb0-9a52-1b5c1f0a9c11"
+_JWT: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {
+        "enable_jwt_auth": True,
+        "litellm_jwtauth": {
+            "issuers": [{"issuer": f"https://login.microsoftonline.com/{TRUSTED_TENANT}/v2.0", "audience": "contract"}]
+        },
+    }
+)
 _FLAGS: Final[Mapping[Site, Mapping[str, JsonValue]]] = MappingProxyType(
     {
         "on": {"enable_change_requests": True},
@@ -51,7 +60,7 @@ _FLAGS: Final[Mapping[Site, Mapping[str, JsonValue]]] = MappingProxyType(
 _SALTS: Final[Mapping[Site, str]] = MappingProxyType({"keyless": ""})
 _TABLES: Final = MappingProxyType(
     {
-        "agents": ("LiteLLM_AgentsTable", "agent_id", ("spend",)),
+        "agents": ("LiteLLM_AgentsTable", "agent_id", ("spend", "updated_at")),
         "revisions": ("LiteLLM_AgentRevision", "id", ()),
         "teams": ("LiteLLM_TeamTable", "team_id", ("spend", "updated_at")),
         "permissions": ("LiteLLM_ObjectPermissionTable", "object_permission_id", ()),
@@ -68,7 +77,12 @@ def _peer(request: Request) -> Reply:
             {
                 "jsonrpc": "2.0",
                 "id": JSON_OBJECT.validate_json(request.body)["id"],
-                "result": {"kind": "message", "role": "agent", "messageId": "m", "parts": [{"kind": "text", "text": "pong"}]},
+                "result": {
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": "m",
+                    "parts": [{"kind": "text", "text": "pong"}],
+                },
             }
         ).encode()
     )
@@ -126,8 +140,18 @@ class Fleet:
             yaml.safe_dump(
                 {
                     **source,
-                    "agents": [{"agent_name": CONFIGURED_AGENT, "agent_card_params": card(CONFIGURED_AGENT, "file", self.peer.url + "/")}],
-                    "general_settings": {**object_value(source["general_settings"]), "alerting": ["webhook"], **_FLAGS[site]},
+                    "agents": [
+                        {
+                            "agent_name": CONFIGURED_AGENT,
+                            "agent_card_params": card(CONFIGURED_AGENT, "file", self.peer.url + "/"),
+                        }
+                    ],
+                    "general_settings": {
+                        **object_value(source["general_settings"]),
+                        "alerting": ["webhook"],
+                        **_JWT,
+                        **_FLAGS[site],
+                    },
                     "litellm_settings": {
                         **object_value(source["litellm_settings"]),
                         **({} if site == "strict" else {"user_url_allowed_hosts": ["127.0.0.1"]}),
@@ -220,8 +244,14 @@ class World:
     sent: list[httpx.Response] = field(default_factory=list)
 
     def send(
-        self, actor: str | None, method: str, path: str, body: Mapping[str, JsonValue] | None = None, site: Site = "on",
-        params: Mapping[str, str] | None = None, headers: Mapping[str, str] | None = None,
+        self,
+        actor: str | None,
+        method: str,
+        path: str,
+        body: Mapping[str, JsonValue] | None = None,
+        site: Site = "on",
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         response: Final = self.fleet.at(site).request(
             method, path, body, key=self.people[actor].key if actor else None, params=params, headers=headers
@@ -231,12 +261,16 @@ class World:
 
     def raw(self, actor: str, path: str, content: bytes, content_type: str, site: Site = "on") -> httpx.Response:
         response: Final = self.fleet.at(site).client.post(
-            path, content=content, headers={"Authorization": f"Bearer {self.people[actor].key}", "Content-Type": content_type}
+            path,
+            content=content,
+            headers={"Authorization": f"Bearer {self.people[actor].key}", "Content-Type": content_type},
         )
         self.sent.append(response)
         return response
 
-    def admin(self, method: str, path: str, body: Mapping[str, JsonValue] | None = None, site: Site = "strict") -> dict[str, JsonValue]:
+    def admin(
+        self, method: str, path: str, body: Mapping[str, JsonValue] | None = None, site: Site = "strict"
+    ) -> dict[str, JsonValue]:
         response: Final = self.fleet.at(site).request(method, path, body)
         assert response.status_code == 200, f"{method} {path}: {response.status_code} {response.text}"
         return JSON_OBJECT.validate_json(response.content)
@@ -256,9 +290,13 @@ class World:
         return State(
             {
                 name: {
-                    str(key): {column: item for column, item in _ROW.validate_python(value).items() if column not in hidden}
+                    str(key): {
+                        column: item for column, item in _ROW.validate_python(value).items() if column not in hidden
+                    }
                     for key, value in self.db.execute(
-                        sql.SQL("SELECT {}, to_jsonb(t) FROM {} AS t").format(sql.Identifier(key_column), sql.Identifier(table))
+                        sql.SQL("SELECT {}, to_jsonb(t) FROM {} AS t").format(
+                            sql.Identifier(key_column), sql.Identifier(table)
+                        )
                     ).fetchall()
                 }
                 for name, (table, key_column, hidden) in _TABLES.items()
@@ -266,19 +304,29 @@ class World:
         )
 
     def config(self, revision: Row) -> Row:
-        from litellm.proxy.agent_endpoints.agent_revision import canonical_json_bytes, decrypt_snapshot
+        from litellm.proxy.agent_endpoints.agent_snapshot import canonical_json_bytes, unseal
 
-        stored: Final = decrypt_snapshot(string_value(revision["config"]), signing_key=SALT)
+        stored: Final = unseal(string_value(revision["config"]), signing_key=SALT)
         return _ROW.validate_json(canonical_json_bytes(stored))
 
     def propose(
-        self, author: str, change: Mapping[str, JsonValue], *, made_from: int | None = 3, agent: str | None = None, site: Site = "on"
+        self,
+        author: str,
+        change: Mapping[str, JsonValue],
+        *,
+        made_from: int | None = 3,
+        agent: str | None = None,
+        site: Site = "on",
     ) -> dict[str, JsonValue]:
         target: Final[dict[str, JsonValue]] = (
             {} if made_from is None else {"resource_id": agent or self.agent, "made_from": made_from}
         )
         response: Final = self.send(
-            author, "POST", ROOT, {"resource_type": "agent", "team_id": self.team, "change": dict(change), **target}, site
+            author,
+            "POST",
+            ROOT,
+            {"resource_type": "agent", "team_id": self.team, "change": dict(change), **target},
+            site,
         )
         assert response.status_code == 201, f"{response.status_code} {response.text}"
         return JSON_OBJECT.validate_json(response.content)
@@ -367,7 +415,8 @@ class World:
 def _permission(world_db: psycopg.Connection[tuple[object, ...]], agents: tuple[str, ...]) -> str:
     identity: Final = str(uuid.uuid4())
     world_db.execute(
-        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s, %s)', (identity, list(agents))
+        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s, %s)',
+        (identity, list(agents)),
     )
     return identity
 
@@ -380,25 +429,38 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
     name: Final = "agent-" + uuid.uuid4().hex
     with psycopg.connect(booted.database, autocommit=True) as db:
         before: Final = {
-            table: frozenset(row[0] for row in db.execute(sql.SQL("SELECT {} FROM {}").format(sql.Identifier(key), sql.Identifier(table))).fetchall())
+            table: frozenset(
+                row[0]
+                for row in db.execute(
+                    sql.SQL("SELECT {} FROM {}").format(sql.Identifier(key), sql.Identifier(table))
+                ).fetchall()
+            )
             for table, key, _ in _TABLES.values()
         }
 
         def user(role: str) -> str:
             return string_value(
-                gateway.post("/user/new", {"user_id": f"person-{uuid.uuid4().hex}", "user_role": role, "auto_create_key": False})["user_id"]
+                gateway.post(
+                    "/user/new", {"user_id": f"person-{uuid.uuid4().hex}", "user_role": role, "auto_create_key": False}
+                )["user_id"]
             )
 
         def key(**fields: JsonValue) -> str:
             return string_value(gateway.post("/key/generate", fields)["key"])
 
         def team(*members: str) -> str:
-            identity: Final = string_value(gateway.post("/team/new", {"team_alias": "contract-" + uuid.uuid4().hex})["team_id"])
+            identity: Final = string_value(
+                gateway.post("/team/new", {"team_alias": "contract-" + uuid.uuid4().hex})["team_id"]
+            )
             for member in members:
                 gateway.post("/team/member_add", {"team_id": identity, "member": {"role": "user", "user_id": member}})
             return identity
 
-        owner, peer, reviewer = user("proxy_admin" if owner_is_admin else "internal_user"), user("internal_user"), user("proxy_admin")
+        owner, peer, reviewer = (
+            user("proxy_admin" if owner_is_admin else "internal_user"),
+            user("internal_user"),
+            user("proxy_admin"),
+        )
         viewer, outsider = user("proxy_admin_viewer"), user("internal_user")
         home, away = team(owner, peer), team(outsider)
         people: Final = {
@@ -415,7 +477,11 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
                 {
                     "agent_name": name,
                     "agent_card_params": first,
-                    "litellm_params": {"api_key": marker, "cost_per_query": 0.25, "extra_body": {"visible": 1, "password": marker}},
+                    "litellm_params": {
+                        "api_key": marker,
+                        "cost_per_query": 0.25,
+                        "extra_body": {"visible": 1, "password": marker},
+                    },
                     "static_headers": {"X-Protected": marker},
                     "extra_headers": ["x-forwarded"],
                     "rpm_limit": 500,
@@ -423,14 +489,23 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
             )["agent_id"]
         )
         for description in ("second", "third"):
-            saved = gateway.request("PATCH", f"/v1/agents/{agent}", {"agent_card_params": {**first, "description": description}})
+            saved = gateway.request(
+                "PATCH", f"/v1/agents/{agent}", {"agent_card_params": {**first, "description": description}}
+            )
             assert saved.status_code == 200, saved.text
         db.execute(
             'UPDATE "LiteLLM_TeamTable" SET object_permission_id=%s WHERE team_id=%s', (_permission(db, (agent,)), home)
         )
         built: Final = World(
-            booted, gateway.key, marker, home, away, agent, name,
-            {**people, "owner_admin": people["owner"]}, db,
+            booted,
+            gateway.key,
+            marker,
+            home,
+            away,
+            agent,
+            name,
+            {**people, "owner_admin": people["owner"]},
+            db,
         )
         assert (built.live()["version"], object_value(built.live()["agent_card_params"])["description"]) == (3, "third")
         try:
@@ -438,8 +513,12 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
         finally:
             booted.relay.arm()
             booted.relay.release()
-            for table, key_column, _ in (_TABLES[name] for name in ("revisions", "agents", "teams", "permissions", "groups")):
+            for table, key_column, _ in (
+                _TABLES[name] for name in ("revisions", "agents", "teams", "permissions", "groups")
+            ):
                 db.execute(
-                    sql.SQL("DELETE FROM {} WHERE NOT ({} = ANY(%s))").format(sql.Identifier(table), sql.Identifier(key_column)),
+                    sql.SQL("DELETE FROM {} WHERE NOT ({} = ANY(%s))").format(
+                        sql.Identifier(table), sql.Identifier(key_column)
+                    ),
                     (list(before[table]),),
                 )

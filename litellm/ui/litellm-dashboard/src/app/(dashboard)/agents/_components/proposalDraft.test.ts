@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildProposal, managed, type ManagedAgent, proposalDraft } from "./proposalDraft";
 import type { ChangeDetail } from "./changeRequests";
-import { stringifyChangeJson } from "./changeJson";
 
 const agent: ManagedAgent = {
   agent_name: "catalog",
@@ -93,20 +92,13 @@ describe("proposal drafts", () => {
     ["options", "[]"],
     ["options", "1.0"],
     ["options", '{"timeout":1e999}'],
+    ["options", '{"extra_body":{"items":[9007199254740993]}}'],
     ["options", '{"identity":true}'],
     ["headers", '{"bad":12}'],
     ["forward", '["ok",null]'],
     ["skills", "{bad json"],
   ])("reports the specific invalid field %s", (field, input) => {
     expect(buildProposal({ ...proposalDraft(agent), [field]: input }, "team", agent)).toEqual({ invalid: field });
-  });
-
-  it("serializes nested numbers without interpreting numbers inside strings or user keys", () => {
-    const values = '[1.0,1,1e5,-0.0,9007199254740993,false,null,"1.0",{"rawJSON":"2.0"}]';
-    const options = `{"extra_body":{"items":${values}}}`;
-    const result = buildProposal({ ...proposalDraft(agent), options, cost: "0.0" }, "team", agent);
-    expect(stringifyChangeJson(result)).toContain(`"items":${values}`);
-    expect(stringifyChangeJson(result)).toContain('"cost_per_query":0.0');
   });
 
   it("reopens only the author's edit on the new base, not the old configuration", () => {

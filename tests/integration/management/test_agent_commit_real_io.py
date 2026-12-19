@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import os
-import sys
 from collections.abc import Iterator
-from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
 from fastapi import HTTPException
-from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 
+from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-from litellm.proxy.agent_endpoints.agent_revision import Refused, decrypt_snapshot
-from litellm.proxy.agent_endpoints.store_transaction import run_in_store_transaction
-from tests.integration._support.database import scratch_database
+from litellm.proxy.agent_endpoints.agent_snapshot import unseal
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.db.master_key_migration import reencrypt_stored_values
+from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
 if TYPE_CHECKING:
@@ -23,14 +21,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module")
 def _migrated_database() -> Iterator[str]:
-    schema: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/schema.prisma"
-    with scratch_database() as url:
-        env: Final = {k: v for k, v in os.environ.items() if k != "DIRECT_URL"}
-        run_prisma(
-            (sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(schema)),
-            env={**env, "DATABASE_URL": url},
-            timeout=prisma_migrate_deploy_timeout(),
-        )
+    with migrated_database() as url:
         yield url
 
 
@@ -43,7 +34,7 @@ def agent_database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> 
 
 @pytest.mark.asyncio
 async def test_a_returned_refusal_after_mutation_rolls_back_on_the_primary(agent_database: str) -> None:
-    refusal: Final = Refused(409, "team_changed", "Team grant changed.")
+    refusal: Final = Refused("team_changed", "Team grant changed.")
 
     async def refuse(tx: PrismaTransaction) -> Refused:
         inserted: Final = await tx.execute_raw(
@@ -53,7 +44,7 @@ async def test_a_returned_refusal_after_mutation_rolls_back_on_the_primary(agent
         return refusal
 
     async with connected_proxy_prisma(agent_database) as client:
-        assert await run_in_store_transaction(client, refuse) == refusal
+        assert await transaction(client, refuse) == refusal
     with psycopg.connect(agent_database) as observer:
         assert (
             observer.execute(
@@ -106,7 +97,7 @@ async def test_every_admin_save_records_the_persisted_configuration_but_not_spen
         ]
         assert rows[-1][3] is None
         assert all("private-marker" not in row[3] for row in rows[:-1])
-        configs: Final = tuple(decrypt_snapshot(row[3]) for row in rows[:-1])
+        configs: Final = tuple(unseal(row[3]) for row in rows[:-1])
         assert configs[0].rpm_limit is None and configs[1].rpm_limit == 0
         assert configs[2].agent_name == "renamed" and configs[2] == configs[3]
         assert all(config.litellm_params == {"api_key": "private-marker"} for config in configs)
@@ -169,7 +160,7 @@ async def test_put_without_a_card_keeps_the_card_and_only_writes_the_supplied_se
             'SELECT config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=2', (saved.agent_id,)
         ).fetchone()
         assert row is not None
-        assert decrypt_snapshot(row[0]).agent_card_params == saved.agent_card_params
+        assert unseal(row[0]).agent_card_params == saved.agent_card_params
 
 
 @pytest.mark.asyncio
@@ -196,6 +187,27 @@ async def test_first_legacy_save_captures_the_preimage_only_on_success(
         assert observer.execute(select, ("legacy",)).fetchall() == [(1, "new")]
         baseline, edit = observer.execute(history, ("legacy",)).fetchall()
         assert baseline[:3] == (0, "baseline", "author")
-        assert decrypt_snapshot(baseline[3]).agent_name == "old"
+        assert unseal(baseline[3]).agent_name == "old"
         assert edit[:3] == (1, "admin_edit", "admin")
-        assert decrypt_snapshot(edit[3]).agent_name == "new"
+        assert unseal(edit[3]).agent_name == "new"
+
+
+@pytest.mark.asyncio
+async def test_history_stays_readable_after_the_encryption_key_is_rotated(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "rotated"}, client, "alice")
+        await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 7}, client, "alice")
+        await registry.delete_agent_from_db(saved.agent_id, client, "alice")
+        moved: Final = await reencrypt_stored_values(client.db, from_key="test-only", to_key="rotated-only")
+        assert moved is not None and moved >= 2
+    with psycopg.connect(agent_database) as observer:
+        rows: Final = observer.execute(
+            'SELECT config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version', (saved.agent_id,)
+        ).fetchall()
+    created, patched, deleted = (row[0] for row in rows)
+    assert deleted is None
+    assert [unseal(config, signing_key="rotated-only").rpm_limit for config in (created, patched)] == [None, 7]

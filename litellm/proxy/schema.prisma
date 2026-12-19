@@ -293,7 +293,6 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
-  @@index([object_permission_id])
 }
 
 model LiteLLM_AgentRevision {
@@ -301,7 +300,7 @@ model LiteLLM_AgentRevision {
   resource_type   String    @default("agent")
   resource_id     String
   team_id         String?
-  team_generation BigInt?
+  team_created_at DateTime? @client.Timestamptz(3)
   kind            String
   made_from       Int?
   version         Int?
@@ -394,7 +393,6 @@ model LiteLLM_OrganizationTable {
     keys LiteLLM_VerificationToken[]
     members LiteLLM_OrganizationMembership[] @relation("OrganizationToMembership")
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
-    @@index([object_permission_id])
 }
 
 // Model info for teams, just has model aliases for now.
@@ -442,7 +440,6 @@ model LiteLLM_TeamTable {
     budget_limits Json? // per-model budget limits for the team
     model_id Int? @unique // id for LiteLLM_ModelTable -> stores team-level model aliases
     allow_team_guardrail_config Boolean @default(false) // if true, team admin can configure guardrails for this team
-    team_generation BigInt @default(autoincrement()) @ignore
     litellm_organization_table LiteLLM_OrganizationTable?   @relation(fields: [organization_id], references: [organization_id])
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
@@ -452,7 +449,6 @@ model LiteLLM_TeamTable {
     @@index([organization_id])
     @@index([team_alias])
     @@index([created_at])
-    @@index([object_permission_id])
 }
 
 // Projects sit between teams and keys for use-case management
@@ -480,7 +476,6 @@ model LiteLLM_ProjectTable {
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   keys                 LiteLLM_VerificationToken[]
   object_permission    LiteLLM_ObjectPermissionTable? @relation(fields: [object_permission_id], references: [object_permission_id])
-  @@index([object_permission_id])
 }
 
 // Audit table for deleted teams - preserves spend and team information for historical tracking
@@ -576,7 +571,6 @@ model LiteLLM_UserTable {
     artifacts LiteLLM_ArtifactTable[]
     artifact_shares LiteLLM_ArtifactShareTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
-    @@index([object_permission_id])
 }
 
 model LiteLLM_ObjectPermissionTable {
@@ -818,8 +812,6 @@ model LiteLLM_VerificationToken {
     // SELECT ... FROM "public"."LiteLLM_VerificationToken" WHERE (("public"."LiteLLM_VerificationToken"."expires" IS NULL OR "public"."LiteLLM_VerificationToken"."expires" > $1) AND "public"."LiteLLM_VerificationToken"."budget_reset_at" < $2) OFFSET $3
     @@index([budget_reset_at, expires])
     @@index([key_alias])
-    @@index([agent_id])
-    @@index([object_permission_id])
 }
 
 model LiteLLM_JWTKeyMapping {
@@ -938,7 +930,6 @@ model LiteLLM_EndUserTable {
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
   blocked Boolean @default(false)
-  @@index([object_permission_id])
 }
 
 // Budget and shared spend for a model access group. The groups themselves are not rows anywhere:

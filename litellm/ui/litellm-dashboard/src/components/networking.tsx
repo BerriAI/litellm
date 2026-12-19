@@ -3333,18 +3333,13 @@ export const deletePassThroughEndpointsCall = async (accessToken: string, endpoi
   }
 };
 
-export const setCallbacksCall = async (
-  accessToken: string,
-  formValues: Record<string, unknown>,
-  alertRouteScope?: components["schemas"]["AlertType"][],
-) => {
+export const setCallbacksCall = async (accessToken: string, formValues: Record<string, any>) => {
   /**
    * Set callbacks on proxy
    */
   try {
     const data = await apiClient.post(`/config/update`, {
       accessToken,
-      query: alertRouteScope ? { alert_route_scope: alertRouteScope } : undefined,
       body: {
         ...formValues, // Include formValues in the request body
       },

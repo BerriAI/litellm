@@ -55,13 +55,12 @@ class ChangeAlerts:
 
     async def _deliver(self, event: AgentChangeEvent) -> None:
         sender: Final = self._sender
-        if not sender.alerting or event.event not in sender.alert_types:
-            return
         chat: Final = sender.send_alert(
             message=f"Agent change request {event.proposal_id}: {event.status}",
             level="Low",
             alert_type=event.event,
             alerting_metadata={},
+            request_model=str(event.proposal_id),  # a digest merges alerts that share a model
         )
         if "webhook" not in (sender.alerting or ()):
             await chat

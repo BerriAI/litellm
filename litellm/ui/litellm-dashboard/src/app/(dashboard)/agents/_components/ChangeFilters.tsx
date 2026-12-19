@@ -1,13 +1,11 @@
 import { useTranslation } from "react-i18next";
-import type { Agent } from "@/components/agents/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { ChangeSummary } from "./changeRequests";
+import { type ChangeSummary, useManagedAgents } from "./changeRequests";
 
 export const states = ["proposed", "rejected", "withdrawn", "deployed"] as const;
 
 type Props = {
-  agents: Agent[];
   history: boolean;
   historyAgent: string | null;
   admin: boolean;
@@ -16,8 +14,9 @@ type Props = {
   onRefresh: () => void;
 };
 
-export function ChangeFilters({ agents, history, historyAgent, admin, status, onChange, onRefresh }: Props) {
+export function ChangeFilters({ history, historyAgent, admin, status, onChange, onRefresh }: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const agents = useManagedAgents();
   function openHistory(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const value = new FormData(e.currentTarget).get("agent");
@@ -31,7 +30,7 @@ export function ChangeFilters({ agents, history, historyAgent, admin, status, on
           <div className="flex gap-2">
             <Input name="agent" id="history-agent" required list="history-agents" defaultValue={historyAgent ?? ""} />
             <datalist id="history-agents">
-              {agents.map((a) => (
+              {agents.data?.map((a) => (
                 <option key={a.agent_id} value={a.agent_id}>
                   {a.agent_name}
                 </option>

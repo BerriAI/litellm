@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -10,6 +11,8 @@ import httpx
 import psycopg
 import pytest
 import yaml
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule, run_state_machine_as_test
 from pydantic import JsonValue
 
 from tests.integration._support.client import (
@@ -22,6 +25,7 @@ from tests.integration._support.client import (
     object_value,
     string_value,
 )
+from tests.integration._support.generation import LIFECYCLE_SETTINGS, bounded_http_requests
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
@@ -120,8 +124,8 @@ class Review:
         )
 
 
-@pytest.fixture
-def review(proxy: Gateway) -> Iterator[Review]:
+@contextmanager
+def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
     with proxy.scenario() as scenario:
         team = scenario.team()
         owner = scenario.key(user_id=scenario.member(team), team_id=team)
@@ -148,6 +152,7 @@ def review(proxy: Gateway) -> Iterator[Review]:
                 "litellm_params": {"api_key": marker},
                 "static_headers": {"X-Test": marker},
                 "rpm_limit": 500,
+                "object_permission": {"agents": ["granted"]},
             },
         )
         agent = string_value(created["agent_id"])
@@ -161,6 +166,12 @@ def review(proxy: Gateway) -> Iterator[Review]:
         yield case
         deleted = proxy.request("DELETE", f"/v1/agents/{agent}")
         assert deleted.json() == {"message": f"Agent {agent} deleted successfully"}
+
+
+@pytest.fixture
+def review(proxy: Gateway) -> Iterator[Review]:
+    with _reviewed_agent(proxy) as case:
+        yield case
 
 
 def test_delegated_proposals_require_membership_in_the_selected_team(proxy: Gateway) -> None:
@@ -217,7 +228,12 @@ def test_management_reads_return_the_config_and_version_together(review: Review)
         card: Final = object_value(row["agent_card_params"])
         assert (row["version"], card["description"]) == (version, description)
         assert row["static_headers"] == {"X-Test": review.marker}
-        assert object_value(row["litellm_params"])["api_key"] == "REDACTED_BY_LITELM"
+        assert row["litellm_params"] == {"api_key": "REDACTED_BY_LITELM", "is_public": False}
+        permission: Final = object_value(row["object_permission"])
+        assert permission["agents"] == ["granted"]
+        # The response has always carried these empty Prisma relations, and never the ignored column.
+        assert {"teams", "verification_tokens"} < permission.keys()
+        assert "mcp_auth_profiles" not in permission
         listing: Final = review.proxy.request("GET", "/v1/agents", key=review.admin)
         assert listing.status_code == 200, listing.status_code
         agents: Final = tuple(map(object_value, list_value(listing.json())))
@@ -225,7 +241,8 @@ def test_management_reads_return_the_config_and_version_together(review: Review)
         assert listed["version"] == version
         assert listed["agent_card_params"] == card
         assert listed["static_headers"] == row["static_headers"]
-        assert object_value(listed["litellm_params"])["api_key"] == "REDACTED_BY_LITELM"
+        assert listed["litellm_params"] == row["litellm_params"]
+        assert listed["object_permission"] == permission
         return card
 
     initial: Final = read(3, "third")
@@ -282,8 +299,6 @@ def test_only_one_review_deploys_and_rollback_creates_a_fresh_version(review: Re
     assert review.marker not in detail.text
     assert detail.json()["diff"]["changed_public_fields"] == {
         "agent_card_params.description": {
-            "old": "third",
-            "proposed": "first change",
             "old_json": '"third"',
             "proposed_json": '"first change"',
         }
@@ -455,3 +470,107 @@ def test_only_committed_changes_notify_even_with_a_slow_or_unavailable_receiver(
         {"event": "agent_change_decided", "proposal_id": ids[0], "status": "deployed", "version": 4},
         {"event": "agent_change_decided", "proposal_id": ids[1], "status": "rejected", "version": None},
     ]
+
+
+def test_any_order_of_edits_decisions_and_restores_keeps_one_unbroken_history(proxy: Gateway) -> None:
+    class Changes(RuleBasedStateMachine):
+        """Predicts every answer from the version each proposal was made from."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.resources = ExitStack()
+            self.review = self.resources.enter_context(_reviewed_agent(proxy))
+            self.descriptions = {1: "first", 2: "second", 3: "third"}
+            self.pending: dict[str, tuple[int, str]] = {}
+            self.decided: dict[str, str] = {}
+            self.steps = 0
+
+        @property
+        def version(self) -> int:
+            return len(self.descriptions)
+
+        def _next(self) -> str:
+            self.steps += 1
+            return f"step {self.steps}"
+
+        def _send(self, method: str, path: str, body: JsonValue, key: str | None = None) -> tuple[int, str | None]:
+            response: Final = proxy.request(method, path, body, key=key or self.review.admin)
+            detail: Final = JSON_OBJECT.validate_json(response.content).get("detail")
+            return response.status_code, None if detail is None else string_value(object_value(detail)["code"])
+
+        @rule()
+        def edit(self) -> None:
+            agent: Final = f"/v1/agents/{self.review.agent}"
+            description: Final = self._next()
+            card: Final = object_value(proxy.get(agent)["agent_card_params"])
+            changed: Final[JsonValue] = {"agent_card_params": {**card, "description": description}}
+            assert self._send("PATCH", agent, changed) == (200, None)
+            self.descriptions[self.version + 1] = description
+
+        @rule()
+        def propose(self) -> None:
+            description: Final = self._next()
+            path: Final = self.review.propose(self.review.owner, description, self.version)
+            self.pending[path] = (self.version, description)
+
+        @precondition(lambda self: self.pending)
+        @rule(data=st.data())
+        def deploy(self, data: st.DataObject) -> None:
+            path: Final = data.draw(st.sampled_from(sorted(self.pending)))
+            made_from, description = self.pending[path]
+            fresh: Final = made_from == self.version
+            expected: Final = (200, None) if fresh else (409, "stale_version")
+            assert self._send("POST", f"{path}/decide", {"deploy": True}) == expected
+            if fresh:
+                self.descriptions[self.version + 1] = description
+                self.decided[path] = "deployed"
+                del self.pending[path]
+
+        @precondition(lambda self: self.pending)
+        @rule(data=st.data(), withdrawn=st.booleans())
+        def close(self, data: st.DataObject, withdrawn: bool) -> None:
+            path: Final = data.draw(st.sampled_from(sorted(self.pending)))
+            answer: Final = (
+                self._send("POST", f"{path}/withdraw", {}, self.review.owner)
+                if withdrawn
+                else self._send("POST", f"{path}/decide", {"deploy": False, "note": "no"})
+            )
+            assert answer == (200, None)
+            self.decided[path] = "withdrawn" if withdrawn else "rejected"
+            del self.pending[path]
+
+        @precondition(lambda self: self.decided)
+        @rule(data=st.data(), deploy=st.booleans())
+        def decide_again(self, data: st.DataObject, deploy: bool) -> None:
+            path: Final = data.draw(st.sampled_from(sorted(self.decided)))
+            body: Final[JsonValue] = {"deploy": deploy, "note": "again"}
+            assert self._send("POST", f"{path}/decide", body) == (409, "already_decided")
+
+        @rule(data=st.data(), behind=st.booleans())
+        def restore(self, data: st.DataObject, behind: bool) -> None:
+            source: Final = data.draw(st.integers(1, self.version - 1))
+            body: Final[JsonValue] = {"version": source, "expected_version": self.version - behind}
+            answer: Final = self._send("POST", f"/v1/agents/{self.review.agent}/rollback", body)
+            assert answer == ((409, "stale_version") if behind else (200, None))
+            if not behind:
+                self.descriptions[self.version + 1] = self.descriptions[source]
+
+        @invariant()
+        def the_live_agent_and_its_history_match(self) -> None:
+            live: Final = {"version": self.version, "description": self.descriptions[self.version], "rpm_limit": 500}
+            assert self.review.live() == [live]
+            rows: Final = proxy.rows(
+                'SELECT id, version, status FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version',
+                (self.review.agent,),
+            )
+            assert [row["version"] for row in rows if row["version"] is not None] == list(self.descriptions)
+            proposals: Final = {f"{_ROOT}/{row['id']}": row["status"] for row in rows}
+            expected: Final = {**self.decided, **dict.fromkeys(self.pending, "proposed")}
+            assert {path: proposals[path] for path in expected} == expected
+
+        def teardown(self) -> None:
+            with budget.cleanup():
+                self.resources.close()
+
+    with bounded_http_requests((proxy,), limit=3000) as budget:
+        run_state_machine_as_test(Changes, settings=LIFECYCLE_SETTINGS)

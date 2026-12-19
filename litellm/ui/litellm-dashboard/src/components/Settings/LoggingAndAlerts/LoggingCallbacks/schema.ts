@@ -21,9 +21,3 @@ export type AlertType = components["schemas"]["AlertType"];
 export const slackSchema = z.looseObject({ activeAlerts: z.custom<AlertType[]>() });
 
 export type SlackFormValues = z.output<typeof slackSchema>;
-
-export const slackSettings = z.object({
-  active_alerts: z.array(z.custom<AlertType>((value) => typeof value === "string")),
-  alerts_to_webhook: z.record(z.string(), z.union([z.string(), z.array(z.string())])).nullish(),
-  variables: z.object({ SLACK_WEBHOOK_URL: z.string().nullish() }).optional(),
-});

@@ -11,15 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.proxy import proxy_server
-from litellm.proxy.agent_endpoints.agent_revision import (
-    MAX_PROPOSAL_CONFIG_BYTES,
-    HistoryKeyUnavailable,
-    ManagedAgentSnapshot,
-    UnreadableRevision,
-    canonical_json_bytes,
-    decrypt_snapshot,
-    encrypt_snapshot,
-)
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal, unseal
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -33,18 +25,13 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_secret_map,
     encrypt_value_helper,
 )
-from litellm.proxy.db import master_key_migration
 from litellm.proxy.db.master_key_migration import (
     _SECRET_COLUMNS,
-    AGENT_REVISION_ROTATION_MAX_BYTES,
-    AGENT_REVISION_ROTATION_MAX_ROWS,
-    AgentRevisionRotation,
     Migrated,
     MigrationFailed,
     NothingToMigrate,
     ProfileRotation,
     SaltKeyStoredInDatabaseError,
-    UnreadableAgentRevisionsError,
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
@@ -53,7 +40,6 @@ from litellm.proxy.db.master_key_migration import (
     reencrypt_auth_profile_secrets,
     reencrypt_stored_values,
     replace_ciphertexts,
-    rotate_agent_revision_configs,
     stored_auth_profile_sets,
 )
 from tests._master_key import MASTER_KEY
@@ -90,10 +76,12 @@ class _FakeDatabase:
                 if secret_column.table not in self.tables_missing_from_the_schema
             ]
         select = re.fullmatch(
-            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)( ORDER BY "\1" COLLATE "C")?', query
+            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)(?: AND "\1" COLLATE "C" > (\$1))?'
+            r'( ORDER BY "\1" COLLATE "C")?(?: LIMIT (\d+))?',
+            query,
         )
         assert select is not None, query
-        primary_key, column, table, row_filter, ordered = select.groups()
+        primary_key, column, table, row_filter, after, ordered, limit = select.groups()
         assert row_filter in ("", f" AND \"{column}\"::text LIKE '%litellm_enc::%'")
         assert table not in self.tables_missing_from_the_schema, f'relation "{table}" does not exist'
         rows = [
@@ -101,7 +89,8 @@ class _FakeDatabase:
             for row in self.tables.get(table, [])
             if row.get(column) is not None and (not row_filter or "litellm_enc::" in json.dumps(row[column]))
         ]
-        return sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        in_order = sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        return [row for row in in_order if not after or str(row[primary_key]) > str(args[0])][: int(limit or len(rows))]
 
     async def execute_raw(self, query: str, *args: object) -> int:
         update = re.fullmatch(r'UPDATE "(\w+)" SET "(\w+)" = \$1(::jsonb|) WHERE "(\w+)" = \$2 AND "\2" = \$3\3', query)
@@ -875,7 +864,9 @@ async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and
 
 @pytest.mark.asyncio
 async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key() -> None:
-    tables: Final[Tables] = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    tables: Final[Tables] = {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
     stored_before: Final = json.dumps(tables)
 
     class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
@@ -1166,298 +1157,39 @@ async def test_aes_migration_locks_the_profile_rows_in_server_id_order(monkeypat
     assert [server_id for _, _, server_id in database.writes] == ["Alpha", "build", "tickets"]
 
 
-_REVISION_OLD_KEY: Final = "stub-agent-revision-old-key"
-_REVISION_NEW_KEY: Final = "stub-agent-revision-new-key"
-_REVISION_OTHER_KEY: Final = "stub-agent-revision-other-key"
-
-
-class _FakeAgentRevisionDB:
-    def __init__(
-        self,
-        rows: list[dict[str, str | None]],
-        *,
-        fail_after_writes: int | None = None,
-        conflict_ids: frozenset[str] = frozenset(),
-        include_table: bool = True,
-    ) -> None:
-        self.rows: Final = rows
-        self.fail_after_writes = fail_after_writes
-        self.conflict_ids: Final = conflict_ids
-        self.include_table: Final = include_table
-        self.batch_sizes: Final[list[int]] = []
-        self.batch_bytes: Final[list[int]] = []
-        self.writes: Final[list[str]] = []
-
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        if "information_schema.columns" in query:
-            if not self.include_table:
-                return []
-            return [{"table_name": "LiteLLM_AgentRevision", "column_name": "config"}]
-        assert '"LiteLLM_AgentRevision"' in query
-        if 'AND "id" > $1' in query:
-            after_id = str(args[0])
-            max_rows = int(str(args[1]))
-            max_bytes = int(str(args[2]))
-        else:
-            after_id = None
-            max_rows = int(str(args[0]))
-            max_bytes = int(str(args[1]))
-        candidates = sorted(
-            (r for r in self.rows if r["config"] is not None and (after_id is None or str(r["id"]) > after_id)),
-            key=lambda r: str(r["id"]),
-        )[:max_rows]
-        selected: list[dict[str, object]] = []
-        cum = 0
-        for idx, row in enumerate(candidates, 1):
-            cfg = str(row["config"])
-            cum += len(cfg.encode("utf-8"))
-            if idx == 1 or cum <= max_bytes:
-                selected.append({"id": row["id"], "config": cfg})
-            else:
-                break
-        if selected:
-            self.batch_sizes.append(len(selected))
-            self.batch_bytes.append(sum(len(str(r["config"]).encode("utf-8")) for r in selected))
-        return selected
-
-    async def execute_raw(self, query: str, *args: object) -> int:
-        assert query == 'UPDATE "LiteLLM_AgentRevision" SET "config" = $3 WHERE "id" = $1 AND "config" = $2'
-        row_id, expected, new_config = str(args[0]), str(args[1]), str(args[2])
-        if self.fail_after_writes is not None and len(self.writes) >= self.fail_after_writes:
-            raise RuntimeError("simulated interruption during rotation")
-        if row_id in self.conflict_ids:
-            return 0
-        for row in self.rows:
-            if row["id"] == row_id and row["config"] == expected:
-                row["config"] = new_config
-                self.writes.append(row_id)
-                return 1
-        return 0
-
-
-def _rich_snapshot(index: int) -> ManagedAgentSnapshot:
-    return ManagedAgentSnapshot(
-        agent_name=f"agent-{index}",
-        agent_card_params={"nested": {"depth": {"zero": 0, "empty": "", "flag": False, "items": [1, "a", None]}}},
-        litellm_params={"timeout": 0, "alias": ""},
-        static_headers={"X-Sentinel": f"stub-secret-{index}"},
-        extra_headers=("X-Trace",),
-        kill_switch={"enabled": False, "threshold": 0},
-        enabled=index % 2 == 0,
-        execution_mode="autonomous",
-        tpm_limit=0,
-        rpm_limit=index,
-    )
+def _history(count: int) -> Tables:
+    return {
+        "LiteLLM_AgentRevision": [
+            *(
+                {"id": f"rev-{number:03}", "config": seal(AgentSnapshot(f"agent-{number}"), signing_key=PREVIOUS_KEY)}
+                for number in range(count)
+            ),
+            {"id": "deletion", "config": None},
+            {"id": "corrupt", "config": "v1:acr-gcm:corrupt"},
+            {"id": "unrelated", "config": seal(AgentSnapshot("unrelated"), signing_key=UNRELATED_KEY)},
+        ]
+    }
 
 
 @pytest.mark.asyncio
-async def test_agent_revision_rotation_bounds_batches_and_preserves_logical_equality() -> None:
-    snapshots: Final = {f"rev-{i:03d}": _rich_snapshot(i) for i in range(7)}
-    rows: list[dict[str, str | None]] = [
-        {"id": rid, "config": encrypt_snapshot(snap, signing_key=_REVISION_OLD_KEY)} for rid, snap in snapshots.items()
+@pytest.mark.parametrize("count", [0, 1, 100, 101, 250])
+async def test_every_agent_version_moves_to_the_new_key_however_long_its_history(count: int) -> None:
+    tables: Final = _history(count)
+    others: Final = [dict(row) for row in tables["LiteLLM_AgentRevision"][count:]]
+    database: Final = _FakeDatabase(tables)
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == count
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == count
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 0
+    moved: Final = tables["LiteLLM_AgentRevision"][:count]
+    assert [unseal(str(row["config"]), signing_key=NEW_KEY).agent_name for row in moved] == [
+        f"agent-{number}" for number in range(count)
     ]
-    rows.insert(3, {"id": "rev-002-tombstone", "config": None})
-    db: Final = _FakeAgentRevisionDB(rows)
-
-    assert await count_values_encrypted_with(db, _REVISION_OLD_KEY) == 7
-    db.batch_sizes.clear()
-    result: Final = await rotate_agent_revision_configs(
-        db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=2, max_bytes=100_000
-    )
-
-    assert result == AgentRevisionRotation(rotated=7, skipped=0, conflicts=0, unreadable=0)
-    assert result.complete is True
-    assert db.batch_sizes == [2, 2, 2, 1]
-    assert await count_values_encrypted_with(db, _REVISION_OLD_KEY) == 0
-    assert await count_values_encrypted_with(db, _REVISION_NEW_KEY) == 7
-    for row in rows:
-        if row["id"] == "rev-002-tombstone":
-            assert row["config"] is None
-            continue
-        rid = str(row["id"])
-        rotated_cfg = str(row["config"])
-        restored = decrypt_snapshot(rotated_cfg, signing_key=_REVISION_NEW_KEY)
-        assert canonical_json_bytes(restored) == canonical_json_bytes(snapshots[rid])
-        with pytest.raises(UnreadableRevision):
-            decrypt_snapshot(rotated_cfg, signing_key=_REVISION_OLD_KEY)
+    assert tables["LiteLLM_AgentRevision"][count:] == others
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == 0
 
 
 @pytest.mark.asyncio
-async def test_agent_revision_rotation_allows_one_oversized_legacy_row_at_a_time() -> None:
-    small_a: Final = _rich_snapshot(1)
-    oversized: Final = ManagedAgentSnapshot(
-        agent_name="legacy-oversized", agent_card_params={"blob": "x" * (MAX_PROPOSAL_CONFIG_BYTES + 1024)}
-    )
-    small_b: Final = _rich_snapshot(2)
-    rows: list[dict[str, str | None]] = [
-        {"id": "rev-001", "config": encrypt_snapshot(small_a, signing_key=_REVISION_OLD_KEY)},
-        {"id": "rev-002", "config": encrypt_snapshot(oversized, signing_key=_REVISION_OLD_KEY)},
-        {"id": "rev-003", "config": encrypt_snapshot(small_b, signing_key=_REVISION_OLD_KEY)},
-    ]
-    db: Final = _FakeAgentRevisionDB(rows)
-
-    result: Final = await rotate_agent_revision_configs(
-        db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=500, max_bytes=2_000
-    )
-
-    assert result == AgentRevisionRotation(rotated=3, skipped=0, conflicts=0, unreadable=0)
-    assert result.complete is True
-    assert db.batch_sizes == [1, 1, 1]
-    assert db.batch_bytes[1] > MAX_PROPOSAL_CONFIG_BYTES
-    assert canonical_json_bytes(
-        decrypt_snapshot(str(rows[1]["config"]), signing_key=_REVISION_NEW_KEY)
-    ) == canonical_json_bytes(oversized)
-
-
-@pytest.mark.asyncio
-async def test_agent_revision_rotation_resumes_safely_after_interruption_and_is_idempotent() -> None:
-    snapshots: Final = {f"rev-{i:03d}": _rich_snapshot(i) for i in range(6)}
-    rows: list[dict[str, str | None]] = [
-        {"id": rid, "config": encrypt_snapshot(snap, signing_key=_REVISION_OLD_KEY)} for rid, snap in snapshots.items()
-    ]
-    interrupted_db: Final = _FakeAgentRevisionDB(rows, fail_after_writes=3)
-
-    with pytest.raises(RuntimeError, match="simulated interruption"):
-        await rotate_agent_revision_configs(
-            interrupted_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=2, max_bytes=100_000
-        )
-    assert interrupted_db.writes == ["rev-000", "rev-001", "rev-002"]
-
-    resumed_db: Final = _FakeAgentRevisionDB(rows)
-    resumed: Final = await rotate_agent_revision_configs(
-        resumed_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=2, max_bytes=100_000
-    )
-    assert resumed == AgentRevisionRotation(rotated=3, skipped=3, conflicts=0, unreadable=0)
-    assert resumed.complete is True
-    assert resumed_db.writes == ["rev-003", "rev-004", "rev-005"]
-
-    rerun_db: Final = _FakeAgentRevisionDB(rows)
-    rerun: Final = await rotate_agent_revision_configs(
-        rerun_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=2, max_bytes=100_000
-    )
-    assert rerun == AgentRevisionRotation(rotated=0, skipped=6, conflicts=0, unreadable=0)
-    assert rerun.complete is True
-    assert rerun_db.writes == []
-    for row in rows:
-        rid = str(row["id"])
-        assert canonical_json_bytes(
-            decrypt_snapshot(str(row["config"]), signing_key=_REVISION_NEW_KEY)
-        ) == canonical_json_bytes(snapshots[rid])
-
-
-@pytest.mark.asyncio
-async def test_agent_revision_rotation_cas_conflict_blocks_completion_and_require_unchanged() -> None:
-    rows: list[dict[str, str | None]] = [
-        {"id": "rev-001", "config": encrypt_snapshot(_rich_snapshot(1), signing_key=_REVISION_OLD_KEY)},
-        {"id": "rev-002", "config": encrypt_snapshot(_rich_snapshot(2), signing_key=_REVISION_OLD_KEY)},
-    ]
-    original_second: Final = rows[1]["config"]
-    db: Final = _FakeAgentRevisionDB(rows, conflict_ids=frozenset({"rev-002"}))
-
-    result: Final = await rotate_agent_revision_configs(db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY)
-    assert result == AgentRevisionRotation(rotated=1, skipped=0, conflicts=1, unreadable=0)
-    assert result.complete is False
-    assert rows[1]["config"] == original_second
-
-    conflict_only_db: Final = _FakeAgentRevisionDB(rows, conflict_ids=frozenset({"rev-002"}))
-    assert (
-        await reencrypt_stored_values(
-            conflict_only_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, require_unchanged=True
-        )
-        is None
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "other_key_encrypted",
-    [True, False],
-)
-async def test_agent_revision_unreadable_row_refuses_to_report_complete(other_key_encrypted: bool) -> None:
-    corrupt_value: Final = (
-        encrypt_snapshot(_rich_snapshot(9), signing_key=_REVISION_OTHER_KEY)
-        if other_key_encrypted
-        else "v1:acr-gcm:corrupted-envelope"
-    )
-    rows: list[dict[str, str | None]] = [
-        {"id": "rev-001", "config": encrypt_snapshot(_rich_snapshot(1), signing_key=_REVISION_OLD_KEY)},
-        {"id": "rev-002", "config": corrupt_value},
-    ]
-    db: Final = _FakeAgentRevisionDB(rows)
-    logs: Final[list[str]] = []
-
-    outcome: Final = await migrate_from_previous_master_key(
-        previous_master_key=_REVISION_OLD_KEY,
-        master_key=_REVISION_NEW_KEY,
-        salt_key_is_set=False,
-        database=db,
-        log=logs.append,
-    )
-
-    assert isinstance(outcome, MigrationFailed)
-    assert isinstance(outcome.error, UnreadableAgentRevisionsError)
-    assert outcome.error.unreadable_count == 1
-    assert rows[1]["config"] == corrupt_value
-    assert "Keep the previous key configured" in describe_outcome(outcome)
-
-    logs_second: Final[list[str]] = []
-    outcome_second: Final = await migrate_from_previous_master_key(
-        previous_master_key=_REVISION_OLD_KEY,
-        master_key=_REVISION_NEW_KEY,
-        salt_key_is_set=False,
-        database=db,
-        log=logs_second.append,
-    )
-    assert isinstance(outcome_second, MigrationFailed)
-    assert isinstance(outcome_second.error, UnreadableAgentRevisionsError)
-
-
-@pytest.mark.asyncio
-async def test_agent_revision_rotation_validates_bounds_keys_and_missing_table() -> None:
-    assert AGENT_REVISION_ROTATION_MAX_ROWS == 500
-    assert AGENT_REVISION_ROTATION_MAX_BYTES == 8 * 1024 * 1024
-    missing_db: Final = _FakeAgentRevisionDB([], include_table=False)
-    assert await rotate_agent_revision_configs(
-        missing_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY
-    ) == AgentRevisionRotation(rotated=0, skipped=0, conflicts=0, unreadable=0)
-    with pytest.raises(ValueError, match="positive integers"):
-        await rotate_agent_revision_configs(
-            missing_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_rows=0
-        )
-    with pytest.raises(ValueError, match="positive integers"):
-        await rotate_agent_revision_configs(
-            missing_db, from_key=_REVISION_OLD_KEY, to_key=_REVISION_NEW_KEY, max_bytes=0
-        )
-    with pytest.raises(HistoryKeyUnavailable):
-        await rotate_agent_revision_configs(missing_db, from_key=" ", to_key=_REVISION_NEW_KEY)
-    assert await count_values_encrypted_with(_FakeAgentRevisionDB([]), " ") == 0
-
-
-@pytest.mark.asyncio
-async def test_agent_revision_rotation_skips_target_rows_when_old_key_raises_history_key_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    short_old_key: Final = "short"
-    target_envelope: Final = encrypt_snapshot(_rich_snapshot(1), signing_key=_REVISION_NEW_KEY)
-    legacy_envelope: Final = encrypt_snapshot(_rich_snapshot(2), signing_key=short_old_key)
-    rows: list[dict[str, str | None]] = [
-        {"id": "rev-001", "config": target_envelope},
-        {"id": "rev-002", "config": legacy_envelope},
-    ]
-    db: Final = _FakeAgentRevisionDB(rows)
-    real_decrypt: Final = decrypt_snapshot
-
-    def fake_decrypt(envelope: str, *, signing_key: str | None = None) -> ManagedAgentSnapshot:
-        if envelope == target_envelope and signing_key == short_old_key:
-            raise HistoryKeyUnavailable("Key fails FIPS requirements.")
-        return real_decrypt(envelope, signing_key=signing_key)
-
-    monkeypatch.setattr(master_key_migration, "decrypt_snapshot", fake_decrypt)
-
-    result: Final = await rotate_agent_revision_configs(db, from_key=short_old_key, to_key=_REVISION_NEW_KEY)
-
-    assert result == AgentRevisionRotation(rotated=1, skipped=1, conflicts=0, unreadable=0)
-    assert await count_values_encrypted_with(db, short_old_key) == 0
-    assert await count_values_encrypted_with(db, _REVISION_NEW_KEY) == 2
-    assert rows[0]["config"] == target_envelope
-    assert decrypt_snapshot(rows[1]["config"] or "", signing_key=_REVISION_NEW_KEY) == _rich_snapshot(2)
+async def test_a_version_already_in_the_active_format_is_not_rewritten() -> None:
+    database: Final = _FakeDatabase(_history(3))
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY) == 0
+    assert database.writes == []

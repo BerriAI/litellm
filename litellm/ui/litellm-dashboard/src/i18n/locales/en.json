@@ -7855,9 +7855,6 @@
       }
     },
     "alertTypes": {
-      "loadFailed": "Could not load Slack settings. Your saved routes are unchanged.",
-      "retry": "Retry",
-      "disabled": "Slack is off. Saving these settings turns it on.",
       "intro": "Alerts are sent to any Slack-compatible incoming webhook URL (Slack, Rocket.Chat, Mattermost, etc.). Get Slack webhook urls from <docs>here</docs>",
       "columns": {
         "webhookUrl": "Webhook URL (Slack-compatible)"

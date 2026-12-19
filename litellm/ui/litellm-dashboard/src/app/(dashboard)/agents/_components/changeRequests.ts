@@ -1,22 +1,18 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { getAgentsList } from "@/components/networking";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import type { components, operations } from "@/lib/http/schema";
-import { parseChangeJson, stringifyChangeJson } from "./changeJson";
+import { managed } from "./proposalDraft";
 
 export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
 export type Proposal =
   operations["propose_agent_change_v1_change_requests_post"]["requestBody"]["content"]["application/json"];
-export type ChangeScope = {
-  scope: string;
-  userId: string;
-  teamsFailed: boolean;
-  retryTeams: () => void;
-};
 
 const readOptions = { retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const pageOptions = {
@@ -25,8 +21,18 @@ const pageOptions = {
   getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
 };
 
-export function useChanges(scope: string, resourceId?: string, status?: ChangeSummary["status"], enabled = true) {
-  const options = { ...pageOptions, enabled, queryKey: ["agentChanges", scope, resourceId, status] };
+// Read apart from the page's table, which a health filter can shorten.
+export function useManagedAgents() {
+  const { accessToken } = useAuthorized();
+  return useQuery({
+    ...readOptions,
+    queryKey: ["agentChangeTargets"],
+    queryFn: async () => (await getAgentsList(accessToken ?? "", false)).agents.filter(managed),
+  });
+}
+
+export function useChanges(resourceId?: string, status?: ChangeSummary["status"], enabled = true) {
+  const options = { ...pageOptions, enabled, queryKey: ["agentChanges", resourceId, status] };
   return useInfiniteQuery({
     ...options,
     queryFn: async ({ pageParam, signal }) => {
@@ -40,19 +46,14 @@ export function useChanges(scope: string, resourceId?: string, status?: ChangeSu
   });
 }
 
-export function useChangeDetail(scope: string, id: string) {
-  const options = { ...readOptions, queryKey: ["agentChange", scope, id], structuralSharing: false };
+export function useChangeDetail(id: string) {
+  const options = { ...readOptions, queryKey: ["agentChange", id] };
   return useQuery({
     ...options,
     queryFn: async ({ signal }) => {
-      const { data } = await client.GET("/v1/change_requests/{id}", {
-        params: { path: { id } },
-        parseAs: "text",
-        signal,
-      });
-      const detail = data ? (parseChangeJson(data) as ChangeDetail) : null;
-      if (!detail || detail.id !== id) throw new Error("Missing change request detail");
-      return detail;
+      const { data } = await client.GET("/v1/change_requests/{id}", { params: { path: { id } }, signal });
+      if (data?.id !== id) throw new Error("Missing change request detail");
+      return data;
     },
   });
 }
@@ -66,10 +67,7 @@ export type Action =
 function submit(action: Action) {
   switch (action.type) {
     case "propose":
-      return client.POST("/v1/change_requests", {
-        body: action.body,
-        bodySerializer: (body) => stringifyChangeJson(body),
-      });
+      return client.POST("/v1/change_requests", { body: action.body });
     case "withdraw":
       return client.POST("/v1/change_requests/{id}/withdraw", { params: { path: { id: action.id } } });
     case "decide":

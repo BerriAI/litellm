@@ -28632,7 +28632,7 @@ export interface components {
             /** Id */
             id: string;
             /** Kind */
-            kind: string;
+            kind: ("proposal_create" | "proposal_edit") | ("baseline" | "admin_create" | "admin_edit" | "delete" | "rollback");
             /** Made From */
             made_from: number | null;
             /** Note */
@@ -28683,7 +28683,7 @@ export interface components {
             /** Id */
             id: string;
             /** Kind */
-            kind: string;
+            kind: ("proposal_create" | "proposal_edit") | ("baseline" | "admin_create" | "admin_edit" | "delete" | "rollback");
             /** Made From */
             made_from: number | null;
             /** Resource Id */
@@ -29320,7 +29320,7 @@ export interface components {
          * @description Enum for alert types and management event types
          * @enum {string}
          */
-        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "agent_change_proposed" | "agent_change_decided" | "model_deprecation_warnings" | "performance_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
+        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "agent_change_proposed" | "agent_change_decided" | "model_deprecation_warnings" | "performance_alerts" | "service_alerts" | "spend_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
         /** AlertUpdate */
         AlertUpdate: {
             /**
@@ -65044,9 +65044,7 @@ export interface operations {
     };
     update_config_config_update_post: {
         parameters: {
-            query?: {
-                alert_route_scope?: components["schemas"]["AlertType"][] | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;

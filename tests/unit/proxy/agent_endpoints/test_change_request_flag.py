@@ -1,28 +1,16 @@
 from __future__ import annotations
 
-import copy
+import json
 from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from litellm.proxy._types import ConfigGeneralSettings
-from litellm.proxy.agent_endpoints.change_request_flag import (
-    ENABLE_CHANGE_REQUESTS_SETTING,
-    ChangeRequestGatedRoute,
-    ChangeRequestOperation,
-    change_requests_enabled,
-    classify_change_request_route,
-    filter_change_request_openapi_schema,
-    is_change_request_path,
-    is_change_request_route,
-    parse_enable_change_requests,
-    require_change_requests_enabled,
-)
-from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
+from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, change_requests_enabled
 from litellm.proxy.config_resolvers.settings_store import SettingsStore
 
 
@@ -73,16 +61,14 @@ class _UnreadableMapping(Mapping[str, object]):
     ],
 )
 def test_boolean_aliases_match_config_general_settings(raw_value: object, expected: bool) -> None:
-    validated: Final = ConfigGeneralSettings.model_validate({ENABLE_CHANGE_REQUESTS_SETTING: raw_value})
+    validated: Final = ConfigGeneralSettings.model_validate({"enable_change_requests": raw_value})
     assert validated.enable_change_requests is expected
-    assert parse_enable_change_requests(raw_value) is expected
-    assert change_requests_enabled({ENABLE_CHANGE_REQUESTS_SETTING: raw_value}) is expected
+    assert change_requests_enabled({"enable_change_requests": raw_value}) is expected
 
 
 @pytest.mark.parametrize("invalid_value", [None, "", " on ", "maybe", 2, -1, [], {}])
 def test_invalid_or_unreadable_flag_values_fail_closed(invalid_value: object) -> None:
-    assert parse_enable_change_requests(invalid_value) is False
-    assert change_requests_enabled({ENABLE_CHANGE_REQUESTS_SETTING: invalid_value}) is False
+    assert change_requests_enabled({"enable_change_requests": invalid_value}) is False
 
 
 def test_default_off_and_unreadable_settings_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,71 +81,21 @@ def test_default_off_and_unreadable_settings_fail_closed(monkeypatch: pytest.Mon
 
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", _raise_unreadable)
     assert change_requests_enabled() is False
-    with pytest.raises(HTTPException) as exc_info:
-        require_change_requests_enabled()
-    assert exc_info.value.status_code == 404
-    assert exc_info.value.detail == "Not Found"
 
 
 def test_yaml_and_db_settings_store_aliases_and_precedence() -> None:
-    store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({ENABLE_CHANGE_REQUESTS_SETTING}))
+    store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({"enable_change_requests"}))
     assert change_requests_enabled(store) is False
 
-    store.apply_db_row("general_settings", {ENABLE_CHANGE_REQUESTS_SETTING: True})
+    store.apply_db_row("general_settings", {"enable_change_requests": True})
     assert change_requests_enabled(store) is True
 
-    store.load_yaml({ENABLE_CHANGE_REQUESTS_SETTING: "off"})
+    store.load_yaml({"enable_change_requests": "off"})
     assert change_requests_enabled(store) is False
 
-    store.load_yaml({ENABLE_CHANGE_REQUESTS_SETTING: "on"})
-    store.apply_db_row("general_settings", {ENABLE_CHANGE_REQUESTS_SETTING: False})
+    store.load_yaml({"enable_change_requests": "on"})
+    store.apply_db_row("general_settings", {"enable_change_requests": False})
     assert change_requests_enabled(store) is True
-
-
-@pytest.mark.parametrize(
-    ("path", "method", "expected"),
-    [
-        ("/v1/change_requests", "POST", "propose"),
-        ("/v1/change_requests/", "post", "propose"),
-        ("/v1/change_requests", "GET", "list"),
-        ("/v1/change_requests/{id}", "GET", "get"),
-        ("/v1/change_requests/cr-123", "GET", "get"),
-        ("/v1/change_requests/{id}/decide", "POST", "decide"),
-        ("/v1/change_requests/cr-123/decide", "post", "decide"),
-        ("/v1/change_requests/{id}/withdraw", "POST", "withdraw"),
-        ("/v1/change_requests/cr-123/withdraw", "POST", "withdraw"),
-        ("/v1/agents/{id}/rollback", "POST", "rollback"),
-        ("/v1/agents/agent-1/rollback", "POST", "rollback"),
-        ("/v1/change_requests", "DELETE", None),
-        ("/v1/change_requests/cr-123", "POST", None),
-        ("/v1/change_requests/cr-123/decide", "GET", None),
-        ("/v1/change_requests/cr-123/withdraw", "GET", None),
-        ("/v1/change_requests//decide", "POST", None),
-        ("/v1/change_requests/./decide", "POST", None),
-        ("/v1/change_requests/../decide", "POST", None),
-        ("/v1/agents/agent-1/rollback", "GET", None),
-        ("/v1/agents/agent-1", "GET", None),
-        ("/v1/agents", "POST", None),
-        ("v1/change_requests", "GET", None),
-        ("//v1/change_requests", "GET", None),
-    ],
-)
-def test_classify_change_request_route(path: str, method: str, expected: ChangeRequestOperation | None) -> None:
-    assert classify_change_request_route(path, method) == expected
-    assert is_change_request_route(path, method) is (expected is not None)
-
-
-def test_is_change_request_path() -> None:
-    for path in (
-        "/v1/change_requests",
-        "/v1/change_requests/{id}",
-        "/v1/change_requests/{id}/decide",
-        "/v1/change_requests/{id}/withdraw",
-        "/v1/agents/{id}/rollback",
-    ):
-        assert is_change_request_path(path) is True
-    for path in ("/v1/agents", "/v1/agents/{id}", "/v1/chat/completions", "/v1/change_requests//decide"):
-        assert is_change_request_path(path) is False
 
 
 class _SamplePayload(BaseModel, frozen=True):
@@ -272,124 +208,16 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
 
 
-def _sample_openapi_schema() -> JsonObject:
-    return {
-        "openapi": "3.1.0",
-        "info": {"title": "LiteLLM", "version": "1.0"},
-        "tags": [
-            {"name": "agents", "description": "Agents"},
-            {"name": "change_requests", "description": "Agent change requests"},
-        ],
-        "paths": {
-            "/v1/agents": {
-                "get": {
-                    "tags": ["agents"],
-                    "responses": {
-                        "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Agent"}}}},
-                        "422": {
-                            "content": {
-                                "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-                            }
-                        },
-                    },
-                }
-            },
-            "/v1/change_requests": {
-                "post": {
-                    "tags": ["change_requests"],
-                    "requestBody": {
-                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProposeRequest"}}}
-                    },
-                    "responses": {
-                        "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Proposal"}}}},
-                        "422": {
-                            "content": {
-                                "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-                            }
-                        },
-                    },
-                },
-                "get": {
-                    "tags": ["change_requests"],
-                    "responses": {
-                        "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Proposal"}}}},
-                    },
-                },
-            },
-            "/v1/change_requests/{id}": {
-                "get": {
-                    "tags": ["change_requests"],
-                    "responses": {"200": {"description": "OK"}},
-                }
-            },
-            "/v1/change_requests/{id}/decide": {
-                "post": {
-                    "tags": ["change_requests"],
-                    "requestBody": {
-                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DecideRequest"}}}
-                    },
-                    "responses": {"200": {"description": "OK"}},
-                }
-            },
-            "/v1/change_requests/{id}/withdraw": {
-                "post": {
-                    "tags": ["change_requests"],
-                    "responses": {"200": {"description": "OK"}},
-                }
-            },
-            "/v1/agents/{id}/rollback": {
-                "post": {
-                    "tags": ["change_requests"],
-                    "requestBody": {
-                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RollbackRequest"}}}
-                    },
-                    "responses": {"200": {"description": "OK"}},
-                }
-            },
-        },
-        "components": {
-            "schemas": {
-                "Agent": {"type": "object"},
-                "HTTPValidationError": {
-                    "type": "object",
-                    "properties": {"detail": {"$ref": "#/components/schemas/ValidationError"}},
-                },
-                "ValidationError": {"type": "object"},
-                "ProposeRequest": {
-                    "type": "object",
-                    "properties": {"change": {"$ref": "#/components/schemas/AgentChangeInput"}},
-                },
-                "AgentChangeInput": {
-                    "type": "object",
-                    "properties": {"nested": {"$ref": "#/components/schemas/AgentChangeInput"}},
-                },
-                "Proposal": {"type": "object"},
-                "DecideRequest": {"type": "object"},
-                "RollbackRequest": {"type": "object"},
-            }
-        },
-    }
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_served_schema_lists_change_requests_only_while_they_exist(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from litellm.proxy import proxy_server
 
-
-def test_filter_openapi_schema_omits_paths_orphaned_components_and_tags_when_off() -> None:
-    original: Final = _sample_openapi_schema()
-    snapshot: Final = copy.deepcopy(original)
-
-    filtered: Final = filter_change_request_openapi_schema(original, enabled=False)
-
-    assert original == snapshot
-    paths: Final = filtered["paths"]
-    assert isinstance(paths, Mapping)
-    assert list(paths.keys()) == ["/v1/agents"]
-    components: Final = filtered["components"]
-    assert isinstance(components, Mapping)
-    schemas: Final = components["schemas"]
-    assert isinstance(schemas, Mapping)
-    assert set(schemas.keys()) == {"Agent", "HTTPValidationError", "ValidationError"}
-    assert filtered["tags"] == [{"name": "agents", "description": "Agents"}]
-
-    passthrough: Final = filter_change_request_openapi_schema(original, enabled=True)
-    assert passthrough is original
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": enabled})
+    schema: Final = json.dumps(proxy_server._build_openapi_schema(proxy_server._openapi_inputs()))
+    documented: Final = {name: name in schema for name in ("/v1/change_requests", "/rollback", "AgentChangeDetail")}
+    assert documented == dict.fromkeys(documented, enabled)
 
 
 def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() -> None:
@@ -399,17 +227,16 @@ def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() ->
     previous_schema: Final = proxy_server.app.openapi_schema
     previous_flag: Final[object] = getattr(proxy_server.app.state, "_change_requests_enabled", False)
     try:
-        store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({ENABLE_CHANGE_REQUESTS_SETTING}))
+        store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({"enable_change_requests"}))
         proxy_server._bind_general_settings_store(store)
         proxy_server.app.openapi_schema = {"openapi": "3.1.0", "paths": {}}
 
         proxy_server._bind_general_settings_store(store)
         assert proxy_server.app.openapi_schema is not None
 
-        store.apply_db_row("general_settings", {ENABLE_CHANGE_REQUESTS_SETTING: True})
+        store.apply_db_row("general_settings", {"enable_change_requests": True})
         proxy_server._bind_general_settings_store(store)
         assert proxy_server.app.openapi_schema is None
-        assert proxy_server._openapi_inputs().change_requests_enabled is True
     finally:
         proxy_server.general_settings = previous_store
         proxy_server.app.openapi_schema = previous_schema

@@ -1352,7 +1352,7 @@ Model Info:
         if response.status_code == 200:
             return True
         else:
-            verbose_proxy_logger.warning("Webhook alert failed with HTTP %s", response.status_code)
+            print("Error sending webhook alert. Error=", response.text)  # noqa: T201
 
         return False
 
@@ -1764,19 +1764,12 @@ Model Info:
             if _digest_webhook is None:
                 raise ValueError("Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment")
 
-            change: Final = alert_type in (AlertType.agent_change_proposed, AlertType.agent_change_decided)
-            digest_key: Final = (
-                f"{alert_type_name_str}:{message}"
-                if change
-                else f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
-            )
+            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:
                     self.digest_buckets[digest_key]["count"] += 1
                     self.digest_buckets[digest_key]["last_time"] = now
-                elif change and len(self.digest_buckets) >= ChangeAlerts.CAPACITY:
-                    verbose_proxy_logger.warning("Dropping agent change alert: digest queue full")
                 else:
                     self.digest_buckets[digest_key] = DigestEntry(
                         alert_type=alert_type_name_str,

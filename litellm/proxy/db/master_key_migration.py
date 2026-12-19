@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Literal
@@ -8,14 +8,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.proxy.agent_endpoints.agent_revision import (
-    FIPS_REVISION_ENVELOPE_PREFIX,
-    REVISION_ENVELOPE_PREFIX,
-    HistoryKeyUnavailable,
-    UnreadableRevision,
-    decrypt_snapshot,
-    encrypt_snapshot,
-)
+from litellm.proxy.agent_endpoints.agent_snapshot import is_sealed, opens, resealed
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -29,7 +22,6 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_secret_map,
     encrypt_value_helper,
 )
-from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.create_views import SupportsRawQueries
 
 
@@ -42,6 +34,7 @@ class _SecretColumn:
     only_rows_with_marked_ciphertexts: bool = False
     legacy_mcp_format: Literal["credential", "secret_map"] | None = None
     in_lock_order: bool = False
+    read_in_pages: bool = False
 
 
 _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
@@ -72,14 +65,12 @@ _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_UserTable", "user_id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedTeamTable", "id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedVerificationToken", "id", "metadata", only_rows_with_marked_ciphertexts=True),
+    _SecretColumn("LiteLLM_AgentRevision", "id", "config", is_json=False, read_in_pages=True),
 )
 
-_AGENT_REVISION_TABLE: Final = "LiteLLM_AgentRevision"
-_AGENT_REVISION_COLUMN: Final = "config"
-AGENT_REVISION_ROTATION_MAX_ROWS: Final = 500
-AGENT_REVISION_ROTATION_MAX_BYTES: Final = 8 * 1024 * 1024
 _STORED_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PRIMARY_KEY: Final = TypeAdapter(str)
+_PAGE_ROWS: Final = 100
 _CIPHERTEXT: Final = TypeAdapter(str)
 _MCP_SECRET_MAP: Final = TypeAdapter(dict[str, str])
 
@@ -106,23 +97,18 @@ def replace_ciphertexts(value: JsonValue, replacement_for: ReplaceCiphertext, de
 
 async def count_values_encrypted_with(database: SupportsRawQueries, signing_key: str) -> int:
     def keep(value: str) -> str | None:
+        if is_sealed(value):
+            return value if opens(value, signing_key) else None
         return None if decrypt_if_encrypted_with(value, signing_key) is None else value
 
-    existing: Final = await _existing_columns(database)
-    secret_total: Final = sum(
-        [
-            sum(
-                _replace_column_ciphertexts(
-                    secret_column, _STORED_VALUE.validate_python(row[secret_column.column]), keep
-                )[1]
-                for row in await _rows_of(database, secret_column)
-            )
-            for secret_column in _secret_columns_from(existing)
-        ]
-    )
-    if (_AGENT_REVISION_TABLE, _AGENT_REVISION_COLUMN) not in existing:
-        return secret_total
-    return secret_total + await _count_agent_revisions_encrypted_with(database, signing_key)
+    return sum([await _count_in(database, column, keep) for column in await _secret_columns_in(database)])
+
+
+async def _count_in(database: SupportsRawQueries, column: _SecretColumn, matching: ReplaceCiphertext) -> int:
+    found = 0  # rebind-ok: running total, so that only one page of rows is held at a time
+    async for row in _rows_of(database, column):
+        found += _replace_column_ciphertexts(column, _STORED_VALUE.validate_python(row[column.column]), matching)[1]
+    return found
 
 
 async def count_values_encrypted_with_or_none(
@@ -136,6 +122,8 @@ async def count_values_encrypted_with_or_none(
 
 def _reencrypting(from_key: str, to_key: str) -> ReplaceCiphertext:
     def reencrypted(value: str) -> str | None:
+        if is_sealed(value):
+            return resealed(value, from_key=from_key, to_key=to_key)
         if from_key == to_key and value.startswith(V2_GCM_PREFIX):
             return None
         plaintext: Final = decrypt_if_encrypted_with(value, from_key)
@@ -153,23 +141,15 @@ async def reencrypt_stored_values(
     upgrade_legacy_mcp: bool = False,
 ) -> int | None:
     reencrypted: Final = _reencrypting(from_key, to_key)
-    existing: Final = await _existing_columns(database)
     migrated = 0  # rebind-ok: count successful writes while stopping on the first conflict during rotation
-    for secret_column in _secret_columns_from(existing):
-        for row in await _rows_of(database, secret_column):
+    for secret_column in await _secret_columns_in(database):
+        async for row in _rows_of(database, secret_column):
             count = await _reencrypt_row(
                 database, secret_column, row, reencrypted, to_key if upgrade_legacy_mcp else None
             )
             if count is None and require_unchanged:
                 return None
             migrated += count or 0
-    if (_AGENT_REVISION_TABLE, _AGENT_REVISION_COLUMN) in existing:
-        rotation: Final = await rotate_agent_revision_configs(database, from_key=from_key, to_key=to_key)
-        if rotation.unreadable > 0:
-            raise UnreadableAgentRevisionsError(rotation.unreadable)
-        if rotation.conflicts > 0 and require_unchanged:
-            return None
-        return migrated + rotation.rotated
     return migrated
 
 
@@ -181,8 +161,10 @@ async def stored_auth_profile_sets(database: SupportsRawQueries) -> tuple[JsonVa
     if not await _has_auth_profile_column(database):
         return ()
     return tuple(
-        _STORED_VALUE.validate_python(row[_AUTH_PROFILE_COLUMN.column])
-        for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+        [
+            _STORED_VALUE.validate_python(row[_AUTH_PROFILE_COLUMN.column])
+            async for row in _rows_of(database, _AUTH_PROFILE_COLUMN)
+        ]
     )
 
 
@@ -201,7 +183,7 @@ async def reencrypt_auth_profile_secrets(
     counts: Final = tuple(
         [
             await _reencrypt_row(database, _AUTH_PROFILE_COLUMN, row, reencrypted, None)
-            for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+            async for row in _rows_of(database, _AUTH_PROFILE_COLUMN)
         ]
     )
     return ProfileRotation(
@@ -209,173 +191,40 @@ async def reencrypt_auth_profile_secrets(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class AgentRevisionRotation:
-    rotated: int
-    skipped: int
-    conflicts: int
-    unreadable: int
-
-    @property
-    def complete(self) -> bool:
-        return self.conflicts == 0 and self.unreadable == 0
-
-
-class UnreadableAgentRevisionsError(Exception):
-    def __init__(self, unreadable_count: int) -> None:
-        self.unreadable_count: Final = unreadable_count
-        super().__init__(
-            f"{unreadable_count} LiteLLM_AgentRevision row(s) could not be decrypted with either the previous "
-            "or target key. Keep the previous key configured until unreadable rows are inspected and resolved."
-        )
-
-
-async def rotate_agent_revision_configs(
-    database: SupportsRawQueries,
-    *,
-    from_key: str,
-    to_key: str,
-    max_rows: int = AGENT_REVISION_ROTATION_MAX_ROWS,
-    max_bytes: int = AGENT_REVISION_ROTATION_MAX_BYTES,
-) -> AgentRevisionRotation:
-    if max_rows < 1 or max_bytes < 1:
-        raise ValueError("max_rows and max_bytes must be positive integers.")
-    if not from_key.strip() or not to_key.strip():
-        raise HistoryKeyUnavailable("Encryption key is unavailable.")
-    if (_AGENT_REVISION_TABLE, _AGENT_REVISION_COLUMN) not in await _existing_columns(database):
-        return AgentRevisionRotation(rotated=0, skipped=0, conflicts=0, unreadable=0)
-    expected_prefix: Final = FIPS_REVISION_ENVELOPE_PREFIX if fips_mode_active() else REVISION_ENVELOPE_PREFIX
-    rotated = 0  # rebind-ok: accumulate rotated agent revision rows across seek-paginated batches
-    skipped = 0  # rebind-ok: accumulate already-target-encrypted rows across seek-paginated batches
-    conflicts = 0  # rebind-ok: accumulate per-row CAS conflicts across seek-paginated batches
-    unreadable = 0  # rebind-ok: accumulate unreadable rows across seek-paginated batches
-    async for batch in _iter_agent_revision_batches(database, max_rows=max_rows, max_bytes=max_bytes):
-        for row in batch:
-            row_id = _PRIMARY_KEY.validate_python(row["id"])
-            stored = _CIPHERTEXT.validate_python(row[_AGENT_REVISION_COLUMN])
-            try:
-                snapshot = decrypt_snapshot(stored, signing_key=from_key)
-            except (UnreadableRevision, HistoryKeyUnavailable):
-                if from_key != to_key and _can_decrypt_agent_revision(stored, to_key):
-                    skipped += 1
-                else:
-                    unreadable += 1
-                continue
-            if from_key == to_key and stored.startswith(expected_prefix):
-                skipped += 1
-                continue
-            updated = await database.execute_raw(
-                'UPDATE "LiteLLM_AgentRevision" SET "config" = $3 WHERE "id" = $1 AND "config" = $2',
-                row_id,
-                stored,
-                encrypt_snapshot(snapshot, signing_key=to_key),
-            )
-            if updated:
-                rotated += 1
-            else:
-                conflicts += 1
-    return AgentRevisionRotation(rotated=rotated, skipped=skipped, conflicts=conflicts, unreadable=unreadable)
-
-
-def _can_decrypt_agent_revision(stored: str, signing_key: str) -> bool:
-    if not signing_key.strip():
-        return False
-    try:
-        decrypt_snapshot(stored, signing_key=signing_key)
-    except (UnreadableRevision, HistoryKeyUnavailable):
-        return False
-    return True
-
-
-async def _fetch_agent_revision_batch(
-    database: SupportsRawQueries, *, after_id: str | None, max_rows: int, max_bytes: int
-) -> Sequence[Mapping[str, object]]:
-    seek: Final = ' AND "id" > $1' if after_id is not None else ""
-    limit_p, bytes_p = ("$2", "$3") if after_id is not None else ("$1", "$2")
-    params: Final[tuple[object, ...]] = (max_rows, max_bytes) if after_id is None else (after_id, max_rows, max_bytes)
-    return await database.query_raw(
-        'WITH page AS (SELECT "id", "config", '
-        'row_number() OVER (ORDER BY "id") AS rn, '
-        'sum(octet_length("config")) OVER (ORDER BY "id") AS cum_bytes '
-        'FROM (SELECT "id", "config" FROM "LiteLLM_AgentRevision" '
-        f'WHERE "config" IS NOT NULL{seek} ORDER BY "id" LIMIT {limit_p}) AS candidate) '
-        f'SELECT "id", "config" FROM page WHERE rn = 1 OR cum_bytes <= {bytes_p} ORDER BY "id"',
-        *params,
-    )
-
-
-async def _iter_agent_revision_batches(
-    database: SupportsRawQueries, *, max_rows: int, max_bytes: int
-) -> AsyncIterator[Sequence[Mapping[str, object]]]:
-    after_id: str | None = None  # rebind-ok: advance seek cursor to the last row id of each batch
-    while True:
-        batch = await _fetch_agent_revision_batch(database, after_id=after_id, max_rows=max_rows, max_bytes=max_bytes)
-        if not batch:
-            return
-        yield batch
-        after_id = _PRIMARY_KEY.validate_python(batch[-1]["id"])
-
-
-async def _count_agent_revisions_encrypted_with(database: SupportsRawQueries, signing_key: str) -> int:
-    if not signing_key.strip():
-        return 0
-    matched = 0  # rebind-ok: count matching rows across seek-paginated batches
-    async for batch in _iter_agent_revision_batches(
-        database, max_rows=AGENT_REVISION_ROTATION_MAX_ROWS, max_bytes=AGENT_REVISION_ROTATION_MAX_BYTES
-    ):
-        for row in batch:
-            if _can_decrypt_agent_revision(_CIPHERTEXT.validate_python(row[_AGENT_REVISION_COLUMN]), signing_key):
-                matched += 1
-    return matched
-
-
-async def _count_unreadable_agent_revisions(database: SupportsRawQueries, *, from_key: str, to_key: str) -> int:
-    if (_AGENT_REVISION_TABLE, _AGENT_REVISION_COLUMN) not in await _existing_columns(database):
-        return 0
-    unreadable = 0  # rebind-ok: count unreadable rows across seek-paginated batches
-    async for batch in _iter_agent_revision_batches(
-        database, max_rows=AGENT_REVISION_ROTATION_MAX_ROWS, max_bytes=AGENT_REVISION_ROTATION_MAX_BYTES
-    ):
-        for row in batch:
-            stored = _CIPHERTEXT.validate_python(row[_AGENT_REVISION_COLUMN])
-            if not _can_decrypt_agent_revision(stored, from_key) and not _can_decrypt_agent_revision(stored, to_key):
-                unreadable += 1
-    return unreadable
-
-
-async def _existing_columns(database: SupportsRawQueries) -> frozenset[tuple[str, str]]:
-    return frozenset(
-        (str(row["table_name"]), str(row["column_name"]))
+async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
+    existing: Final = frozenset(
+        (row["table_name"], row["column_name"])
         for row in await database.query_raw(
             "SELECT table_name, column_name FROM information_schema.columns "
             "WHERE table_schema = ANY (current_schemas(false))"
         )
     )
-
-
-def _secret_columns_from(existing: frozenset[tuple[str, str]]) -> tuple[_SecretColumn, ...]:
     return tuple(
         secret_column for secret_column in _SECRET_COLUMNS if (secret_column.table, secret_column.column) in existing
     )
 
 
-async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColumn, ...]:
-    return _secret_columns_from(await _existing_columns(database))
-
-
-async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -> tuple[Mapping[str, object], ...]:
+async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -> AsyncIterator[Mapping[str, object]]:
     marked_only: Final = (
         f" AND \"{secret_column.column}\"::text LIKE '%{CALLBACK_VAR_ENCRYPTED_PREFIX}%'"
         if secret_column.only_rows_with_marked_ciphertexts
         else ""
     )
     lock_order: Final = f' ORDER BY "{secret_column.primary_key}" COLLATE "C"' if secret_column.in_lock_order else ""
-    return tuple(
-        await database.query_raw(
-            f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
-            f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
-        )
+    select: Final = (
+        f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
+        f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
     )
+    if not secret_column.read_in_pages:
+        for row in await database.query_raw(select):
+            yield row
+        return
+    key: Final = f'"{secret_column.primary_key}" COLLATE "C"'
+    last = ""  # rebind-ok: the position each page starts after
+    while page := await database.query_raw(f"{select} AND {key} > $1 ORDER BY {key} LIMIT {_PAGE_ROWS}", last):
+        for row in page:
+            yield row
+        last = _PRIMARY_KEY.validate_python(page[-1][secret_column.primary_key])
 
 
 async def _reencrypt_row(
@@ -567,10 +416,12 @@ class SaltKeyStoredInDatabaseError(Exception):
 
 async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
     return any(
-        row[_CONFIG_COLUMN.primary_key] == "environment_variables"
-        and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
-        and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
-        for row in await _rows_of(database, _CONFIG_COLUMN)
+        [
+            row[_CONFIG_COLUMN.primary_key] == "environment_variables"
+            and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
+            and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
+            async for row in _rows_of(database, _CONFIG_COLUMN)
+        ]
     )
 
 
@@ -602,22 +453,12 @@ async def _migrate(
         raise SaltKeyStoredInDatabaseError
     found: Final = await count_values_encrypted_with(database, change.from_key)
     if found == 0:
-        unreadable_before: Final = await _count_unreadable_agent_revisions(
-            database, from_key=change.from_key, to_key=change.to_key
-        )
-        if unreadable_before > 0:
-            raise UnreadableAgentRevisionsError(unreadable_before)
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
     log(f"Re-encrypting {found} stored value(s) from the {change.variable} key to the {change.new_key}.")
-    migrated_count: Final = await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0
-    remaining: Final = await count_values_encrypted_with(database, change.from_key)
-    if remaining == 0:
-        unreadable_after: Final = await _count_unreadable_agent_revisions(
-            database, from_key=change.from_key, to_key=change.to_key
-        )
-        if unreadable_after > 0:
-            raise UnreadableAgentRevisionsError(unreadable_after)
-    migrated: Final = Migrated(migrated=migrated_count, remaining=remaining)
+    migrated: Final = Migrated(
+        migrated=await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0,
+        remaining=await count_values_encrypted_with(database, change.from_key),
+    )
     another_worker_migrated_everything: Final = migrated == Migrated(migrated=0, remaining=0)
     return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY if another_worker_migrated_everything else migrated
 
@@ -653,8 +494,6 @@ def describe_outcome(
                 "the proxy to migrate them."
             )
         case MigrationFailed(error=SaltKeyStoredInDatabaseError() as refusal):
-            return str(refusal)
-        case MigrationFailed(error=UnreadableAgentRevisionsError() as refusal):
             return str(refusal)
         case MigrationFailed(error=error):
             cause: Final = f"{type(error).__name__}: {error}"[:300]

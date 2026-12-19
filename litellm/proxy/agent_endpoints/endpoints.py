@@ -153,6 +153,21 @@ def _agent_ids_with_aliases(agents: Sequence[AgentResponse]) -> tuple[str, ...]:
     return tuple(chain.from_iterable(global_agent_registry.ids_for_agent(agent.agent_id) for agent in agents))
 
 
+def _attach_public_flag(agent: AgentResponse) -> None:
+    ids: Final = AGENT_REGISTRY.ids_for_agent(agent.agent_id)
+    is_public: Final = litellm.public_agent_groups is not None and not ids.isdisjoint(litellm.public_agent_groups)
+    agent.litellm_params = {**(agent.litellm_params or {}), "is_public": is_public}
+
+
+def _managed_agent(row: Mapping[str, object]) -> AgentResponse:
+    from prisma.models import LiteLLM_ObjectPermissionTable
+
+    stored: Final = row["object_permission"]
+    # Prisma's own model keeps the response shape that the A2A registry serves.
+    permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
+    return AgentResponse.model_validate({**row, "object_permission": permission})
+
+
 async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse]:
     # Read the reviewed fields and version in one snapshot. Prisma ignores version on the A2A path.
     rows: Final = await client.db.query_raw(
@@ -169,7 +184,7 @@ async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -
         list(agent_ids),
     )
     try:
-        return {agent.agent_id: agent for agent in map(AgentResponse.model_validate, rows)}
+        return {agent.agent_id: agent for agent in map(_managed_agent, rows)}
     except ValidationError:
         raise HTTPException(503, "Agent configuration could not be loaded.") from None
 
@@ -526,11 +541,7 @@ async def get_agents(
 
         # add is_public field to each agent - we do it this way, to allow setting config agents as public
         for agent in returned_agents:
-            if agent.litellm_params is None:
-                agent.litellm_params = {}
-            agent.litellm_params["is_public"] = litellm.public_agent_groups is not None and not (
-                global_agent_registry.ids_for_agent(agent.agent_id).isdisjoint(litellm.public_agent_groups)
-            )
+            _attach_public_flag(agent)
 
         if health_check:
             agents_with_url: Final = [agent for agent in returned_agents if (agent.agent_card_params or {}).get("url")]
@@ -787,8 +798,8 @@ async def create_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.warning("Error adding agent: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Could not save agent.") from e
+        verbose_proxy_logger.exception("Error adding agent to db: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 async def _stored_agent_state(registered: AgentResponse, registry: AgentRegistry) -> tuple[AgentResponse, ...]:
@@ -859,6 +870,7 @@ async def get_agent_by_id(
             if cached is None or cached.agent_name in AGENT_REGISTRY.db_agent_names:
                 raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
             agent = cached.model_copy(deep=True)
+        _attach_public_flag(agent)
 
         await _attach_keys_to_agents([agent], prisma_client)
 
@@ -981,8 +993,8 @@ async def update_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.warning("Error updating agent: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Could not save agent.") from e
+        verbose_proxy_logger.exception("Error updating agent: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.patch(
@@ -1052,24 +1064,29 @@ async def patch_agent(
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 
-        def prepare(current: AgentResponse, intent: PatchAgentRequest) -> Mapping[str, object] | None:
-            _validate_managed_identity_request(intent, current)
-            upstream_card: Final = intent.get("agent_card_params")
-            if upstream_card is None:
-                return None
-            return _build_merged_agent_card(
+        # Re-merge only when the patch actually touches agent_card_params; a
+        # patch updating just litellm_params/rate limits (``agent_card_params``
+        # omitted) shouldn't rewrite the stored card. An explicitly provided
+        # ``agent_card_params`` — even an empty dict — still goes through the
+        # merge so LiteLLM applies its security schemes and supported
+        # interfaces instead of storing a bare card.
+        patch_payload: PatchAgentRequest = request
+        upstream_card: Final = request.get("agent_card_params")
+        if upstream_card is not None:
+            merged_card: Final = _build_merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
                 http_request=http_request,
-                agent_name=intent.get("agent_name") or current.agent_name,
+                agent_name=request.get("agent_name"),
             )
+            patch_payload = {**request, "agent_card_params": merged_card}
 
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
-            agent=request,
+            agent=patch_payload,
             prisma_client=prisma_client,
             updated_by=updated_by,
-            prepare=prepare,
+            validate=lambda current: _validate_managed_identity_request(request, current),
         )
 
         return _redact_sensitive_agent_fields(
@@ -1080,8 +1097,8 @@ async def patch_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.warning("Error updating agent: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Could not save agent.") from e
+        verbose_proxy_logger.exception("Error updating agent: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete(
@@ -1137,8 +1154,8 @@ async def delete_agent(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.warning("Error deleting agent: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Could not delete agent.") from e
+        verbose_proxy_logger.exception("Error deleting agent: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post(

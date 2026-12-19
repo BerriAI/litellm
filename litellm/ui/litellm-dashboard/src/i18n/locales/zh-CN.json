@@ -7556,9 +7556,6 @@
       }
     },
     "alertTypes": {
-      "loadFailed": "无法加载 Slack 设置。已保存的路由未更改。",
-      "retry": "重试",
-      "disabled": "Slack 已关闭。保存设置后将启用 Slack。",
       "intro": "告警会发送到任意兼容 Slack 的传入 Webhook URL（Slack、Rocket.Chat、Mattermost 等）。请从<docs>此处</docs>获取 Slack Webhook URL",
       "columns": {
         "webhookUrl": "Webhook URL（兼容 Slack）"

@@ -9,6 +9,9 @@ import AgentChanges from "./AgentChanges";
 import type { ChangeDetail } from "./changeRequests";
 import type { ManagedAgent } from "./proposalDraft";
 
+const session = vi.hoisted(() => ({ userId: "admin", userRole: "Admin", isViewOnly: false, accessToken: "token" }));
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => session }));
+
 const agent: ManagedAgent = {
   agent_name: "Catalog",
   agent_id: "a",
@@ -59,8 +62,6 @@ const row: ChangeDetail = {
   diff: {
     changed_public_fields: {
       "agent_card_params.description": {
-        old: "before",
-        proposed: "after",
         old_json: '"before"',
         proposed_json: '"after"',
       },
@@ -73,19 +74,10 @@ const row: ChangeDetail = {
 
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
-const posted = vi.fn<(body: string) => void>();
-const reload = vi.fn();
-const options = {
-  admin: true,
-  userId: "admin",
-  scope: "one",
-  teams: [team],
-  agents: [agent],
-  listFailed: false,
-  teamsFailed: false,
-  onReload: reload,
-  retryTeams: vi.fn(),
-};
+const onDeployed = vi.fn();
+const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] };
+const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
+const ui = <AgentChanges onDeployed={onDeployed} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
 
 function respond(value: Partial<ChangeDetail> = {}) {
@@ -97,15 +89,25 @@ function respond(value: Partial<ChangeDetail> = {}) {
   });
 }
 
+function surroundings(pathname: string) {
+  if (pathname.endsWith("/get/ui_settings")) {
+    return Response.json({ values: {}, ...(server.enabled && { enable_change_requests: true }) });
+  }
+  if (pathname.endsWith("/team/list")) return Response.json(server.teams);
+  if (pathname.endsWith("/v1/agents")) return Response.json(server.agents ?? {}, { status: server.agents ? 200 : 503 });
+  return undefined;
+}
+
 beforeEach(() => {
+  Object.assign(session, { userId: "admin", userRole: "Admin", isViewOnly: false });
+  Object.assign(server, { enabled: true, agents: [agent], teams: [team] });
   registerAuthTokenGetter(() => "test-token");
   registerBaseUrlGetter(() => window.location.origin);
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(url, init);
+    const request = new Request(url instanceof Request ? url : new URL(String(url), window.location.origin), init);
     const { pathname, search } = new URL(request.url);
     const body = await request.text();
-    if (request.method === "POST") posted(body);
-    return requested(request.method, pathname + search, body ? JSON.parse(body) : null);
+    return surroundings(pathname) ?? requested(request.method, pathname + search, body ? JSON.parse(body) : null);
   });
   respond();
 });
@@ -115,38 +117,34 @@ afterEach(() => {
   registerBaseUrlGetter(() => "");
   vi.unstubAllGlobals();
   requested.mockReset();
-  posted.mockReset();
-  reload.mockReset();
+  onDeployed.mockReset();
   testQueryClient.clear();
 });
 
 describe("agent change requests", () => {
-  it("keeps exact numbers through revision, editing, and HTTP serialization", async () => {
+  it.each([
+    ["the feature is off", () => Object.assign(server, { enabled: false })],
+    ["the session is view-only", () => Object.assign(session, { isViewOnly: true })],
+  ])("shows nothing and asks for no changes when %s", async (_reason, arrange) => {
+    arrange();
+    const { container } = renderWithProviders(ui, detail);
+    await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+    expect(container).toBeEmptyDOMElement();
+    expect(requested).not.toHaveBeenCalled();
+  });
+
+  it("sends a rejected suggestion again with the author's edits", async () => {
     const user = userEvent.setup();
-    const numbers = "[1.0,1,false,0,9007199254740993,null]";
-    const suggestion = `{"litellm_params":{"cost_per_query":2.0,"extra_body":{"items":${numbers}}}}`;
-    const rejected = JSON.stringify({ ...row, status: "rejected", actions: [] }).replace(
-      '"suggested_change":null',
-      `"suggested_change":${suggestion}`,
-    );
-    requested.mockImplementation((method, path) => {
-      if (method === "POST") return Response.json({ ...row, actions: ["withdraw"] });
-      if (path.includes(`${root}/p`))
-        return new Response(rejected, { headers: { "Content-Type": "application/json" } });
-      return Response.json({ items: [row], next_cursor: null });
-    });
-    renderWithProviders(<AgentChanges {...options} userId="member" admin={false} />, detail);
+    const suggested = { litellm_params: { cost_per_query: 2, extra_body: { items: [1.5, 0, false, null] } } };
+    respond({ status: "rejected", actions: [], suggested_change: suggested });
+    asMember();
+    renderWithProviders(ui, detail);
     await user.click(await screen.findByRole("button", { name: "Revise and propose again" }));
-    const input = await screen.findByLabelText(/Additional LiteLLM options/);
-    expect(input).toHaveDisplayValue(/9007199254740993/);
-    fireEvent.change(input, { target: { value: `{"extra_body":{"items":${numbers},"added":3.0}}` } });
+    fireEvent.change(await screen.findByLabelText("Cost per query"), { target: { value: "0.25" } });
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
-    await waitFor(() => expect(posted).toHaveBeenCalledTimes(1));
-    const body = posted.mock.calls[0][0];
-    expect(body).toContain(`"items":${numbers}`);
-    expect(body).toContain('"added":3.0');
-    expect(body).toContain('"cost_per_query":2.0');
-    expect(body).toContain('"made_from":3');
+    const change = { litellm_params: { ...suggested.litellm_params, cost_per_query: 0.25 } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 3, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
 
   it("shows the reviewed JSON without rounding numbers or confusing null with absence", async () => {
@@ -154,12 +152,12 @@ describe("agent change requests", () => {
       diff: {
         ...row.diff,
         changed_public_fields: {
-          "litellm_params.custom_inputs.items": { old: [1], proposed: [1], old_json: "[1]", proposed_json: "[1.0]" },
-          "litellm_params.custom_inputs.value": { old: null, proposed: null, old_json: null, proposed_json: "null" },
+          "litellm_params.custom_inputs.items": { old_json: "[1]", proposed_json: "[1.0]" },
+          "litellm_params.custom_inputs.value": { old_json: null, proposed_json: "null" },
         },
       },
     });
-    renderWithProviders(<AgentChanges {...options} />, detail);
+    renderWithProviders(ui, detail);
     expect(await screen.findByText("[1.0]")).toBeInTheDocument();
     expect(screen.getByText("[1]")).toBeInTheDocument();
     expect(screen.getByText("Not set")).toBeInTheDocument();
@@ -168,7 +166,8 @@ describe("agent change requests", () => {
 
   it("opens a review without a live list, and blocks a stale decision until refreshed", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<AgentChanges {...options} agents={[]} listFailed />, detail);
+    server.agents = null;
+    renderWithProviders(ui, detail);
     expect(await screen.findByText("agent_card_params.description")).toBeInTheDocument();
     expect(screen.getByText('"before"')).toBeInTheDocument();
     expect(screen.getByText('"after"')).toBeInTheDocument();
@@ -187,7 +186,7 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Deploy" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
-    expect(reload).not.toHaveBeenCalled();
+    expect(onDeployed).not.toHaveBeenCalled();
     respond({ current_version: 4, actions: ["reject"] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
@@ -197,7 +196,8 @@ describe("agent change requests", () => {
   it("prevents self review even for a full admin and withdraws without a body", async () => {
     const user = userEvent.setup();
     respond({ actions: ["withdraw"] });
-    renderWithProviders(<AgentChanges {...options} userId="member" />, detail);
+    session.userId = "member";
+    renderWithProviders(ui, detail);
     const withdraw = await screen.findByRole("button", { name: "Withdraw proposal" });
     expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
@@ -208,14 +208,15 @@ describe("agent change requests", () => {
 
   it("sends only the member's change and guards the submission while the response is pending", async () => {
     const user = userEvent.setup();
-    const teams = [
+    asMember();
+    server.teams = [
       team,
       { ...team, team_id: "blocked", team_alias: "Blocked", blocked: true },
       { ...team, team_id: "other", team_alias: "Other", members_with_roles: [] },
     ];
-    renderWithProviders(<AgentChanges {...options} admin={false} userId="member" teams={teams} />);
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Propose a change" }));
     expect(requested).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Propose a change" }));
     await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
     expect(screen.queryByRole("option", { name: /Blocked|Other/ })).not.toBeInTheDocument();
     await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
@@ -241,27 +242,34 @@ describe("agent change requests", () => {
     ]);
   });
 
-  it("keeps the member's draft when reloading a moved base fails", async () => {
+  it("keeps the member's draft while the agent moves and the list fails to reload", async () => {
     const user = userEvent.setup();
-    const member = { ...options, admin: false, userId: "member" };
-    const { rerender } = renderWithProviders(<AgentChanges {...member} />, { searchParams: { changes: "propose" } });
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
     await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
     await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
     fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
-    rerender(<AgentChanges {...member} listFailed />);
+    const stale = { code: "stale_version", message: "Reload the agent.", current_version: 4 };
+    requested.mockImplementationOnce(() => Response.json({ detail: stale }, { status: 409 }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
+
+    server.agents = null;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/agent list could not refresh/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+
+    server.agents = [{ ...agent, version: 4 }];
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(reload).toHaveBeenCalledWith();
-    rerender(<AgentChanges {...member} agents={[{ ...agent, version: 4 }]} />);
+    const review = await screen.findByRole("checkbox", { name: /I reviewed v4/ });
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
-    await user.click(screen.getByRole("checkbox", { name: /I reviewed v4/ }));
+    await user.click(review);
+    requested.mockClear();
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
-    await waitFor(() => expect(posted).toHaveBeenCalledOnce());
-    expect(JSON.parse(posted.mock.calls[0][0])).toMatchObject({
-      made_from: 4,
-      change: { agent_card_params: { description: "my draft" } },
-    });
+    const change = { agent_card_params: { description: "my draft" } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 4, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
 
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
@@ -272,7 +280,7 @@ describe("agent change requests", () => {
       .mockImplementationOnce(() =>
         Response.json({ items: [{ ...row, id: "q", resource_id: "other" }], next_cursor: null }),
       );
-    renderWithProviders(<AgentChanges {...options} />, { searchParams: { changes: "queue" } });
+    renderWithProviders(ui, { searchParams: { changes: "queue" } });
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load change requests.");
     await user.click(screen.getByRole("button", { name: "Try again" }));
     await user.click(await screen.findByRole("button", { name: "Load more" }));
@@ -283,7 +291,7 @@ describe("agent change requests", () => {
 
   it("routes the request and rejection note through the selected dataplane", async () => {
     const user = userEvent.setup();
-    const session = {
+    const plane = {
       prefix: window.location.origin + "/control",
       dataplane: "east",
       token: "test-token",
@@ -291,9 +299,9 @@ describe("agent change requests", () => {
       canWrite: true,
       expire: vi.fn(),
     };
-    const restore = registerControlPlaneProxy(session);
+    const restore = registerControlPlaneProxy(plane);
     try {
-      renderWithProviders(<AgentChanges {...options} />, detail);
+      renderWithProviders(ui, detail);
       fireEvent.change(await screen.findByLabelText(/Reviewer note/), { target: { value: "Please revise" } });
       await user.click(screen.getByRole("button", { name: "Reject" }));
       const path = `/control/dataplanes/east/proxy${root}/p/decide`;
@@ -315,13 +323,13 @@ describe("agent change requests", () => {
         return Response.json({ items: [{ ...old, version: 3, id: "newer" }, old], next_cursor: null });
       return Response.json(old);
     });
-    renderWithProviders(<AgentChanges {...options} />, {
+    renderWithProviders(ui, {
       searchParams: { changes: "history", historyAgent: "a", changeId: "p" },
     });
     await user.click(await screen.findByRole("button", { name: "Restore version" }));
     expect(requested.mock.calls.filter(([method]) => method === "POST")).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Confirm restore" }));
-    await waitFor(() => expect(reload).toHaveBeenCalledWith({ id: "a", version: 4 }));
+    await waitFor(() => expect(onDeployed).toHaveBeenCalledOnce());
     expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 3 });
   });
 });

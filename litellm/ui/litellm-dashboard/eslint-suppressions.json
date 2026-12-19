@@ -1805,7 +1805,10 @@
       "count": 1
     },
     "no-nested-ternary": {
-      "count": 1
+      "count": 2
+    },
+    "prefer-const": {
+      "count": 4
     }
   },
   "src/components/shared/advanced_date_picker.tsx": {

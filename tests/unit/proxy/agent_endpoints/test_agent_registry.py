@@ -13,14 +13,14 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints import agent_commit
+from litellm.proxy.agent_endpoints.agent_commit import Saved
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentRegistry,
-    AgentWriteEffects,
     GrantMigrationResult,
     _restore_redacted_litellm_params,
     redact_sensitive_agent_litellm_params,
 )
-from litellm.proxy.agent_endpoints.versioned_agent_store import Written
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
 
@@ -39,19 +39,39 @@ def _test_history_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _transactional_prisma() -> MagicMock:
-    from tests.unit.proxy.agent_endpoints.test_store_transaction import _FakeTx, _FakeTxState
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-    async def read_version(sql: str, *params: object) -> Mapping[str, object] | None:
+    async def query_first(sql: str, *params: object) -> Mapping[str, object] | None:
         if "LiteLLM_RetiredAgent" in sql:
             return None
+        if 'INSERT INTO "LiteLLM_AgentRevision"' in sql:
+            return {
+                "id": params[0],
+                "resource_type": "agent",
+                "resource_id": params[1],
+                "kind": params[2],
+                "made_from": params[3],
+                "version": params[4],
+                "restored_from": params[5],
+                "status": "deployed",
+                "created_by": params[6],
+                "created_at": now,
+                "decided_by": params[7],
+                "decided_at": now,
+                "config": params[8],
+                "team_id": None,
+                "team_created_at": None,
+                "note": None,
+            }
         return {"version": 1, "identity_managed": False, "object_permission_id": None}
 
     client: Final = MagicMock()
     client.writer_db = client.db
     client.db.execute_raw = AsyncMock(return_value=0)
-    client.db.query_first = read_version
-    client.db.query_raw = _FakeTx(_FakeTxState()).query_raw
+    client.db.query_first = query_first
+    client.db.query_raw = AsyncMock(return_value=[])
     client.db.tx.return_value.__aenter__.return_value = client.db
+    client.db.tx.return_value.__aexit__.return_value = None
     return client
 
 
@@ -1352,14 +1372,14 @@ async def test_late_publication_cannot_resurrect_a_deleted_agent_or_replace_its_
     primary: Final = MagicMock(litellm_agentstable=MagicMock(find_unique=AsyncMock(return_value=None)))
     client: Final = MagicMock(writer_db=primary)
     old: Final = AgentResponse(agent_id="retired", agent_name="shared", agent_card_params={})
-    late: Final = Written(old.agent_id, 3, 4, old, AgentWriteEffects((), False))
+    late: Final = Saved(old.agent_id, 4, old)
     registry.register_agent_from_db(old.model_dump())
-    await late.after_commit(client, registry)
+    await late.publish(client, registry)
     assert registry.get_agent_list() == ()
 
     replacement: Final = old.model_copy(update={"agent_id": "replacement"})
     registry.register_agent_from_db(replacement.model_dump())
-    await late.after_commit(client, registry)
+    await late.publish(client, registry)
     assert registry.get_agent_list() == (replacement,)
 
 
@@ -1377,7 +1397,7 @@ async def test_delayed_publication_and_periodic_reload_use_the_latest_primary_ve
     replica: Final = MagicMock(litellm_agentstable=MagicMock(find_many=AsyncMock(return_value=[stale])))
     client: Final = MagicMock(db=RoutingPrismaWrapper(primary, replica), writer_db=primary)
     registry.register_agent_from_db(old.model_dump())
-    await Written(old.agent_id, 3, 4, old, AgentWriteEffects((), False)).after_commit(client, registry)
+    await Saved(old.agent_id, 4, old).publish(client, registry)
     assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
     registry.load_agents_from_db_and_config(db_agents=await registry.get_all_agents_from_db(client))
     assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
@@ -1635,7 +1655,6 @@ async def test_agent_permissions_are_written_atomically_with_the_registration(op
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "patch", "put"])
 async def test_invalid_identity_fails_before_registration_is_written(operation: str) -> None:
-    from fastapi import HTTPException
 
     registry: Final = AgentRegistry()
     client: Final = _transactional_prisma()
@@ -1660,7 +1679,6 @@ async def test_invalid_identity_fails_before_registration_is_written(operation: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "patch", "put"])
 async def test_duplicate_agent_binding_returns_conflict_for_every_write(operation: str) -> None:
-    from fastapi import HTTPException
     from prisma.errors import UniqueViolationError
 
     registry: Final = AgentRegistry()
@@ -1695,7 +1713,6 @@ async def test_duplicate_agent_binding_returns_conflict_for_every_write(operatio
 @pytest.mark.parametrize("operation", ["create", "patch", "put"])
 @pytest.mark.parametrize("owner", ["previous-agent", None])
 async def test_retired_application_cannot_transfer_to_another_agent(operation: str, owner: str | None) -> None:
-    from fastapi import HTTPException
 
     registry: Final = AgentRegistry()
     client: Final = _transactional_prisma()
@@ -1848,7 +1865,7 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
     incoming: Final[AgentConfig] = {"agent_name": "Agent", "agent_card_params": AgentCard()}
     patch: Final[PatchAgentRequest] = {"agent_name": "Agent"}
 
-    with nullcontext() if commit else pytest.raises(HTTPException, match="store_unavailable"):
+    with nullcontext() if commit else pytest.raises(RuntimeError, match="commit refused"):
         if operation == "create":
             await registry.add_agent_to_db(incoming, client, created_by="admin")
         elif operation == "delete":
@@ -1899,11 +1916,12 @@ async def test_caller_can_defer_team_cache_eviction_until_its_transaction_commit
     incoming: Final[AgentConfig] = {"agent_name": "Agent", "agent_card_params": AgentCard()}
 
     async with client.db.tx() as tx:
-        saved, effects = await registry.add_agent_in_transaction(incoming, tx, "admin")
+        saved, bindings = await registry.add_agent_in_transaction(incoming, tx, "admin")
         assert saved.agent_id == "agent-123"
         assert cache.get_cache(team) == "cached changed team"
 
-    await effects.run_after_commit(team_cache_keys=(team.key,))
+    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+    await Saved(saved.agent_id, 1, saved, bindings).publish(client, registry, team_cache_keys=(team.key,))
 
     assert cache.get_cache(team) is None
     assert cache.get_cache(other_team) == "cached unchanged team"
@@ -1911,49 +1929,35 @@ async def test_caller_can_defer_team_cache_eviction_until_its_transaction_commit
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failing_step",
-    [
+    "failing",
+    ["invalidate_access_group_caches", "publish_config_change_for_object_type", "evict_cached_bindings"],
+)
+async def test_a_failed_cache_step_stops_no_other_step_and_fails_no_save(
+    failing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: Final[list[str]] = []
+
+    def step(name: str) -> AsyncMock:
+        async def run(*_: object) -> None:
+            ran.append(name)
+            if name == failing:
+                raise RuntimeError(f"{name} failed")
+
+        return AsyncMock(side_effect=run)
+
+    steps: Final = (
+        "invalidate_access_group_caches",
         "publish_config_change_for_object_type",
         "evict_cached_bindings",
         "evict_and_broadcast",
-    ],
-)
-async def test_post_commit_effect_failure_does_not_block_remaining_effects_or_raise(
-    failing_step: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.agent_endpoints import agent_registry as registry_module
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-
-    cache: Final = UserApiKeyCache()
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
-    executed: list[str] = []
-
-    def _make_step(name: str):
-        async def _step(*_args: object, **_kwargs: object) -> None:
-            executed.append(name)
-            if name == failing_step:
-                raise RuntimeError(f"{name} failed")
-
-        return _step
-
-    for step_name in ("publish_config_change_for_object_type", "evict_cached_bindings", "evict_and_broadcast"):
-        monkeypatch.setattr(registry_module, step_name, _make_step(step_name))
-
-    effects: Final = registry_module.AgentWriteEffects(
-        binding_keys=(("microsoft_entra", "tenant", "client-a"),),
-        publish_registry_change=True,
     )
-    await effects.run_after_commit(team_cache_keys=("team:changed",))
-
-    assert sorted(executed) == sorted(
-        [
-            "publish_config_change_for_object_type",
-            "evict_cached_bindings",
-            "evict_and_broadcast",
-        ]
-    )
+    for name in steps:
+        monkeypatch.setattr(agent_commit, name, step(name))
+    registry: Final = MagicMock(apply_committed_agent=step("refresh"))
+    agent: Final = AgentResponse(agent_id="agent-123", agent_name="agent", agent_card_params={})
+    saved: Final = Saved("agent-123", 2, agent, (("microsoft_entra", "tenant", "client"),), ("staff",))
+    await saved.publish(MagicMock(), registry, team_cache_keys=("team_id:changed",))
+    assert ran == [*steps, "refresh"]
 
 
 @pytest.mark.asyncio
@@ -2024,17 +2028,15 @@ async def test_delete_agent_in_transaction_revokes_locked_tokens_before_deleting
     tx.litellm_agentstable.delete = AsyncMock(side_effect=record_delete)
     tx.litellm_retiredagent.upsert = AsyncMock(side_effect=record_upsert)
 
-    deleted, effects = await AgentRegistry().delete_agent_in_transaction("agent-123", tx, detached_groups=("staff",))
+    deleted, bindings = await AgentRegistry().delete_agent_in_transaction("agent-123", tx)
 
     assert deleted["agent_id"] == "agent-123"
-    assert effects.access_group_ids == ("staff",)
-    assert effects.publish_registry_change is False
+    assert bindings == ((("microsoft_entra", "tenant", "client-1"),) if identity_managed else ())
     assert events == expected_events
 
 
 @pytest.mark.asyncio
 async def test_a_duplicate_okta_registration_names_okta_in_the_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fastapi import HTTPException
     from prisma.errors import UniqueViolationError
 
     from litellm.proxy import proxy_server
@@ -2129,7 +2131,6 @@ async def test_rebinding_records_a_new_workload_alias_when_the_application_is_al
 async def test_rebinding_cannot_take_a_workload_alias_from_another_or_deleted_agent(
     okta_binding_write: tuple[MagicMock, AgentConfig], previous_owner: str | None
 ) -> None:
-    from fastapi import HTTPException
 
     client: Final = okta_binding_write[0]
     incoming: Final = okta_binding_write[1]

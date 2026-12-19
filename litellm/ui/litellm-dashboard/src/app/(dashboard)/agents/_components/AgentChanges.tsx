@@ -3,16 +3,16 @@ import { History, Inbox, Plus } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Agent } from "@/components/agents/types";
-import type { Team } from "@/components/key_team_helpers/key_list";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/lib/toast";
+import { isProxyAdminRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
 import { ChangeProposal } from "./ChangeProposal";
 import { ChangeReview } from "./ChangeReview";
-import { type ChangeDetail, type ChangeScope, type ChangeSummary, useChanges } from "./changeRequests";
-import { managed } from "./proposalDraft";
+import { type ChangeDetail, type ChangeSummary, useChanges } from "./changeRequests";
 
 const params = {
   changes: parseAsStringLiteral(["queue", "history", "propose"] as const),
@@ -21,22 +21,22 @@ const params = {
   changeStatus: parseAsStringLiteral(states),
 };
 
-type Props = ChangeScope & {
-  admin: boolean;
-  agents: Agent[];
-  teams?: Team[] | null;
-  listFailed: boolean;
-  onReload: (commit?: { id: string; version: number }) => void;
-};
+type Props = { userId: string; admin: boolean; onDeployed: () => void };
 
-export default function AgentChanges(props: Props) {
+export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) {
+  const { userId, userRole, isViewOnly } = useAuthorized();
+  const settings = useUISettings({ selectedDataplane: true, staleTime: 0 });
+  if (!settings.data?.enable_change_requests || isViewOnly || !userId) return null;
+  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onDeployed={onDeployed} />;
+}
+
+function Changes(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [{ changes, changeId, changeStatus, historyAgent }, update] = useQueryStates(params);
   const [earlier, setEarlier] = useState<ChangeDetail>();
   const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const queryClient = useQueryClient();
-  const agents = props.agents.filter(managed);
   const title = props.admin ? t("queue") : t("mine");
   const history = props.admin && changes === "history";
   const status = changeStatus ?? (props.admin ? "proposed" : undefined);
@@ -48,8 +48,8 @@ export default function AgentChanges(props: Props) {
   };
   const [heading, hint] = headings[changes ?? "queue"];
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ["agentChanges", props.scope] });
-    void queryClient.invalidateQueries({ queryKey: ["agentChange", props.scope] });
+    void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
+    void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
   };
   function start(button: HTMLButtonElement, view: "queue" | "history" | "propose") {
     trigger.current = button;
@@ -64,12 +64,11 @@ export default function AgentChanges(props: Props) {
   }
   function revise(row: ChangeDetail) {
     setEarlier(row);
-    props.onReload();
     void update({ changes: "propose", changeId: null, historyAgent: null });
   }
   function complete(row: ChangeDetail) {
     toast.success(t(`state.${row.status}`));
-    if (row.version != null) props.onReload({ id: row.resource_id, version: row.version });
+    if (row.version != null) props.onDeployed();
     refresh();
     setEarlier(undefined);
     void update({
@@ -106,14 +105,7 @@ export default function AgentChanges(props: Props) {
           </DialogHeader>
           <fieldset className="grid min-w-0 grid-cols-1 gap-4" disabled={busy}>
             {changes === "propose" ? (
-              <ChangeProposal
-                {...props}
-                agents={agents}
-                earlier={earlier}
-                onReload={() => props.onReload()}
-                onBusy={setBusy}
-                onSuccess={complete}
-              />
+              <ChangeProposal userId={props.userId} earlier={earlier} onBusy={setBusy} onSuccess={complete} />
             ) : (
               <>
                 {changeId ? (
@@ -122,7 +114,6 @@ export default function AgentChanges(props: Props) {
                   </Button>
                 ) : (
                   <ChangeFilters
-                    agents={agents}
                     history={history}
                     historyAgent={historyAgent}
                     admin={props.admin}
@@ -133,7 +124,6 @@ export default function AgentChanges(props: Props) {
                 )}
                 {(!history || historyAgent) && (
                   <ChangeList
-                    scope={props.scope}
                     resourceId={history ? historyAgent ?? undefined : undefined}
                     status={history ? "deployed" : status}
                     onSelect={(id) => void update({ changeId: id })}
@@ -143,7 +133,6 @@ export default function AgentChanges(props: Props) {
                             <ChangeReview
                               key={changeId}
                               id={changeId}
-                              scope={props.scope}
                               userId={props.userId}
                               admin={props.admin}
                               historyHead={history ? head : undefined}
@@ -168,20 +157,18 @@ export default function AgentChanges(props: Props) {
 }
 
 function ChangeList({
-  scope,
   resourceId,
   status,
   onSelect,
   detail,
 }: {
-  scope: string;
   resourceId?: string;
   status?: ChangeSummary["status"];
   onSelect: (id: string) => void;
   detail?: (head: number | null) => React.ReactNode;
 }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const page = useChanges(scope, resourceId, status, !detail || Boolean(resourceId));
+  const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
   if (detail && !resourceId) return detail(null);
   if (page.isError) {

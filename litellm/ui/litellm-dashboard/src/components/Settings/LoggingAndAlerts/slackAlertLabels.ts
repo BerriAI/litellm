@@ -17,12 +17,6 @@ export const alerts_to_UI_NAME = {
   performance_alerts: "loggingAndAlerts.alertTypes.labels.performanceAlerts",
   service_alerts: "loggingAndAlerts.alertTypes.labels.serviceAlerts",
   spend_alerts: "loggingAndAlerts.alertTypes.labels.spendAlerts",
-} satisfies Partial<Record<AlertType, ParseKeys>>;
-
-const changeAlertLabels = {
   agent_change_proposed: "loggingAndAlerts.alertTypes.labels.agentChangeProposed",
   agent_change_decided: "loggingAndAlerts.alertTypes.labels.agentChangeDecided",
 } satisfies Partial<Record<AlertType, ParseKeys>>;
-
-export const slackAlertLabels = (changeRequests: boolean): Partial<Record<AlertType, ParseKeys>> =>
-  changeRequests ? { ...alerts_to_UI_NAME, ...changeAlertLabels } : alerts_to_UI_NAME;

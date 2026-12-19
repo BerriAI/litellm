@@ -1,43 +1,46 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Team } from "@/components/key_team_helpers/key_list";
+import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { type ChangeDetail, type ChangeScope, useChangeAction } from "./changeRequests";
+import { type ChangeDetail, useChangeAction, useManagedAgents } from "./changeRequests";
 import { ChangeError, ChangeValue } from "./ChangeFeedback";
 import { buildProposal, type ManagedAgent, proposalDraft } from "./proposalDraft";
 
-type Props = ChangeScope & {
-  teams?: Team[] | null;
-  agents: ManagedAgent[];
-  listFailed: boolean;
+type Props = {
+  userId: string;
   earlier?: ChangeDetail;
-  onReload: () => void;
   onBusy: (busy: boolean) => void;
   onSuccess: (result: ChangeDetail) => void;
 };
 
 export function ChangeProposal(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const { teams, userId, agents, earlier, listFailed } = props;
+  const { userId, earlier } = props;
+  const teams = useTeams();
+  const list = useManagedAgents();
+  const reload = () => void list.refetch();
   const [target, setTarget] = useState(earlier?.made_from != null ? earlier.resource_id : "");
   const [team, setTeam] = useState(earlier?.team_id ?? "");
-  const available = teams?.filter((row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId));
+  const agents = list.data ?? [];
+  const available = teams.data?.filter(
+    (row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId),
+  );
   const selected = agents.find((agent) => agent.agent_id === target);
   const missing = Boolean(target && !selected);
-  const showRetry = !selected && (target || listFailed);
-  if (props.teamsFailed) {
+  const showRetry = !selected && (target || list.isError);
+  if (teams.isError) {
     return (
       <div role="alert">
         {t("teamsFailed")}
-        <Button variant="link" onClick={props.retryTeams}>
+        <Button variant="link" onClick={() => void teams.refetch()}>
           {t("retry")}
         </Button>
       </div>
     );
   }
-  if (!available) return <p role="status">{t("loading")}</p>;
+  if (!available || list.isPending) return <p role="status">{t("loading")}</p>;
   if (!available.length) return <p role="alert">{t("noTeams")}</p>;
   return (
     <div className="grid min-w-0 grid-cols-1 gap-4">
@@ -76,7 +79,7 @@ export function ChangeProposal(props: Props) {
       {showRetry && (
         <div role="alert">
           {t("listFailed")}
-          <Button variant="link" onClick={props.onReload}>
+          <Button variant="link" onClick={reload}>
             {t("retry")}
           </Button>
         </div>
@@ -86,6 +89,8 @@ export function ChangeProposal(props: Props) {
           key={target}
           {...props}
           agent={selected}
+          listFailed={list.isError}
+          onReload={reload}
           team={available.some((row) => row.team_id === team) ? team : ""}
         />
       )}
@@ -93,14 +98,11 @@ export function ChangeProposal(props: Props) {
   );
 }
 
-type EditorProps = Props & { agent?: ManagedAgent; team: string };
+type EditorProps = Props & { agent?: ManagedAgent; team: string; listFailed: boolean; onReload: () => void };
 
-function revisionState({ agent, earlier, listFailed }: EditorProps, base?: ManagedAgent) {
-  if (!agent) return { moved: false, behind: false };
-  const revisingOlderVersion = earlier != null && earlier.made_from !== agent.version;
-  const moved = agent.version !== base?.version || revisingOlderVersion;
-  const behind = listFailed || (earlier?.current_version != null && agent.version < earlier.current_version);
-  return { moved, behind };
+function hasMoved(agent?: ManagedAgent, base?: ManagedAgent, earlier?: ChangeDetail) {
+  if (!agent) return false;
+  return agent.version !== base?.version || (earlier !== undefined && earlier.made_from !== agent.version);
 }
 
 function Reconcile({
@@ -126,13 +128,14 @@ function Reconcile({
 }
 
 function Editor(props: EditorProps) {
-  const { agent, earlier, team, onBusy, onSuccess, onReload } = props;
+  const { agent, earlier, team, listFailed, onBusy, onSuccess, onReload } = props;
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [base] = useState(agent);
   const [draft, setDraft] = useState(() => proposalDraft(base, earlier));
   const [accepted, setAccepted] = useState<number>();
   const action = useChangeAction(onSuccess);
-  const { moved, behind } = revisionState(props, base);
+  const moved = hasMoved(agent, base, earlier);
+  const behind = Boolean(agent && listFailed);
   const cardAllowed = !base || Object.keys(base.agent_card_params).length > 0;
   const result = buildProposal(draft, team, base, earlier);
   const reviewed = !moved || accepted === agent?.version;
@@ -183,8 +186,7 @@ function Editor(props: EditorProps) {
           </Button>
         </div>
       ) : (
-        moved &&
-        agent && (
+        moved && (
           <Reconcile
             agent={agent}
             accepted={accepted === agent.version}
