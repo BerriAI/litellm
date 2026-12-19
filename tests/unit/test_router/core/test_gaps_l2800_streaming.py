@@ -12,6 +12,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.exceptions import MidStreamFallbackError
 from litellm.router_core import RouterCore
 from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import (
@@ -20,6 +21,7 @@ from tests.unit.test_router.core.scripted_host import (
     completion_response,
     deployment,
     rate_limit,
+    server_error,
 )
 from tests.unit.test_router.core.streaming_helpers import (
     MESSAGES,
@@ -175,3 +177,71 @@ async def test_a_responses_stream_fallback_that_answers_without_a_stream_yields_
     await drain_into(stream, seen)
     assert seen == [plain]
     assert host.deployments_called() == ["a", "b"]
+
+
+def _retryable_cut() -> MidStreamFallbackError:
+    return MidStreamFallbackError(
+        message="stream cut",
+        model="a",
+        llm_provider="anthropic",
+        original_exception=server_error(),
+        generated_content="",
+        is_pre_first_chunk=True,
+    )
+
+
+async def test_a_responses_stream_retries_after_metadata_only_before_a_retryable_error(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    """A retryable failure after only lifecycle events (created, in_progress, metadata) retries
+    in the deployment's own group: response.metadata carries no model output, so it must not
+    commit the stream as started."""
+    host.answer(
+        "openai/a",
+        responses_stream(
+            Event("response.created"),
+            Event("response.in_progress"),
+            Event("response.metadata"),
+            error=_retryable_cut(),
+        ),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=2)
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue]
+    seen: list[object] = []
+    with pytest.raises(litellm.InternalServerError):
+        await drain_into(stream, seen)
+    assert [getattr(event, "type") for event in seen] == [
+        "response.created",
+        "response.in_progress",
+        "response.metadata",
+    ]
+    assert host.deployments_called("aresponses") == ["a", "a", "a"]
+
+
+async def test_a_responses_stream_does_not_retry_after_real_output_before_a_retryable_error(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    """The same failure after a real output event (response.output_text.delta) does not retry:
+    the client already received model output."""
+    host.answer(
+        "openai/a",
+        responses_stream(
+            Event("response.created"),
+            Event("response.in_progress"),
+            Event("response.metadata"),
+            Event("response.output_text.delta", delta="Partial"),
+            error=_retryable_cut(),
+        ),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=2)
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue]
+    seen: list[object] = []
+    with pytest.raises(litellm.InternalServerError):
+        await drain_into(stream, seen)
+    assert [getattr(event, "type") for event in seen] == [
+        "response.created",
+        "response.in_progress",
+        "response.metadata",
+        "response.output_text.delta",
+    ]
+    assert host.deployments_called("aresponses") == ["a"]
