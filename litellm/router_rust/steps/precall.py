@@ -74,6 +74,7 @@ class _Tokenizer:
 class _TokenCountKey:
     encoding: str
     framing: MessageCountFraming
+    override_deployment: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +488,12 @@ class PreCallFacts:
         self._model_infos: Final = {id: _read_model_info(registry, self._model, records(id)) for id in self._candidates}
         self._windows: Final = {id: read.window for id, read in self._model_infos.items()}
         self._request_limits: Final = {
-            id: _embedding_request_limit(records(id)) if messages is None else None for id in self._candidates
+            id: (
+                _embedding_request_limit(records(id))
+                if messages is None and self._model_infos[id].is_embedding
+                else None
+            )
+            for id in self._candidates
         }
 
     def _record(self, id: str) -> Mapping[str, object]:  # a deployment id
@@ -531,10 +537,13 @@ class PreCallFacts:
     def _input_is_a_list(self) -> bool:
         return self._messages is None and _is_list(self._input)
 
-    def _request_token_counts(
-        self, openai_model: str | None, counter: Callable[..., int]
+    def _embedding_input_token_counts(
+        self,
+        text_input: object,
+        openai_model: str | None,
+        counter: Callable[..., int],
     ) -> _EmbeddingTokenCounts | None:
-        batch: Final = _embedding_batch(self._input)
+        batch: Final = _embedding_batch(text_input)
 
         if isinstance(batch, _TokenIdBatch):
             return _EmbeddingTokenCounts(
@@ -545,15 +554,83 @@ class PreCallFacts:
         if openai_model is None:
             return None
 
-        exact_counter: Final = _embedding_text_counter(self._host, openai_model, counter)
+        exact_counter: Final = _embedding_text_counter(
+            self._host, openai_model, counter
+        )
 
-        if isinstance(batch, _TextBatch) and all(map(is_plain_embedding_text, batch.texts)):
+        if isinstance(batch, _TextBatch) and all(
+            map(is_plain_embedding_text, batch.texts)
+        ):
             return _embedding_text_token_counts(exact_counter, batch.texts)
 
-        if isinstance(self._input, str) and is_plain_embedding_text(self._input):
-            return _embedding_text_token_counts(exact_counter, (self._input,))
+        if isinstance(text_input, str) and is_plain_embedding_text(text_input):
+            return _embedding_text_token_counts(exact_counter, (text_input,))
 
         return None
+    def _deployment_extra_body(self, id: str) -> Mapping[str, object]:
+        params: Final = as_str_mapping(
+            self._record(id).get("litellm_params")
+        ) or {}
+        return as_str_mapping(params.get("extra_body")) or {}
+
+    def _count_keys(
+        self, models: Mapping[str, str | None]
+    ) -> Mapping[str, _TokenCountKey]:
+        keys: Final = _token_count_keys(models)
+
+        if "extra_body" in _extras(self._request):
+            return keys
+
+        return {
+            id: (
+                _TokenCountKey(
+                    key.encoding,
+                    key.framing,
+                    override_deployment=id,
+                )
+                if self._request_limits[id] is not None
+                and "input" in self._deployment_extra_body(id)
+                else key
+            )
+            for id, key in keys.items()
+        }
+
+    def _request_token_counts(
+        self,
+        openai_model: str | None,
+        counter: Callable[..., int],
+        override_deployment: str | None = None,
+    ) -> _EmbeddingTokenCounts | None:
+        original: Final = self._embedding_input_token_counts(
+            self._input, openai_model, counter
+        )
+
+        extra_body: Final = as_str_mapping(
+            _extras(self._request).get(
+                "extra_body",
+                self._deployment_extra_body(override_deployment)
+                if override_deployment is not None
+                else None,
+            )
+        )
+
+        if extra_body is None or "input" not in extra_body:
+            return original
+
+        override: Final = self._embedding_input_token_counts(
+            extra_body["input"], openai_model, counter
+        )
+
+        if original is None:
+            return override
+
+        if override is None:
+            return original
+
+        return _EmbeddingTokenCounts(
+            longest=max(original.longest, override.longest),
+            total=max(original.total, override.total),
+        )
 
     def _count_embedding_text(self, text: str, openai_model: str | None, counter: Callable[..., int]) -> int:
         text_input: Final = _text_input(text, self._candidate_records())
@@ -565,12 +642,19 @@ class PreCallFacts:
             self._fits_within(),
         )
 
-    def _count(self, openai_model: str | None, count_request: bool = False) -> int | _EmbeddingTokenCounts | None:
+    def _count(
+        self,
+        openai_model: str | None,
+        count_request: bool = False,
+        override_deployment: str | None = None,
+    ) -> int | _EmbeddingTokenCounts | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
 
             if count_request:
-                request_counts: Final = self._request_token_counts(openai_model, counter)
+                request_counts: Final = self._request_token_counts(
+                    openai_model, counter, override_deployment
+                )
                 if request_counts is not None:
                     return request_counts
             if self._embedding_text is not None:
@@ -613,13 +697,18 @@ class PreCallFacts:
             return None
 
     async def _count_async(
-        self, openai_model: str | None, count_request: bool = False
+        self,
+        openai_model: str | None,
+        count_request: bool = False,
+        override_deployment: str | None = None,
     ) -> int | _EmbeddingTokenCounts | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
 
             if count_request:
-                request_counts: Final = await offload_token_count(self._request_token_counts)(openai_model, counter)
+                request_counts: Final = await offload_token_count(
+                    self._request_token_counts
+                )(openai_model, counter, override_deployment)
                 if request_counts is not None:
                     return request_counts
             if self._embedding_text is not None:
@@ -724,10 +813,14 @@ class PreCallFacts:
 
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models)
+        keys: Final = self._count_keys(models)
         request_keys: Final = frozenset(keys[id] for id in keys if self._request_limits[id] is not None)
         counted: Final = {
-            key: self._count(model, count_request=key in request_keys)
+            key: self._count(
+                model,
+                count_request=key in request_keys,
+                override_deployment=key.override_deployment,
+            )
             for key, model in _model_by_key(models, keys).items()
         }
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
@@ -743,10 +836,14 @@ class PreCallFacts:
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = _token_count_keys(models)
+        keys: Final = self._count_keys(models)
         request_keys: Final = frozenset(keys[id] for id in keys if self._request_limits[id] is not None)
         counted: Final = {
-            key: await self._count_async(model, count_request=key in request_keys)
+            key: await self._count_async(
+                model,
+                count_request=key in request_keys,
+                override_deployment=key.override_deployment,
+            )
             for key, model in _model_by_key(models, keys).items()
         }
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
@@ -869,11 +966,11 @@ def pre_call_checks(
         return as_str_mapping(rows.get(id)) or {}
 
     def request_overflow(id: str) -> tuple[int, int] | None:
-        limit = row(id).get("max_embedding_request_tokens")
-        count = counts.get(id)
+        limit: Final = row(id).get("max_embedding_request_tokens")
+        count: Final = counts.get(id)
         if not isinstance(limit, int) or count is None:
             return None
-        tokens = count.request_tokens
+        tokens: Final = count.request_tokens
         if tokens is None or tokens <= limit:
             return None
         return limit, tokens
@@ -911,7 +1008,7 @@ def pre_call_checks(
         if too_small:
 
             def overflow_detail(id: str) -> str:
-                overflow = request_overflow(id)
+                overflow: Final = request_overflow(id)
                 if overflow is not None:
                     limit, tokens = overflow
                     return f"Model={_error_model(records[id])}, Max Embedding Request Tokens={limit}, Got={tokens}"
