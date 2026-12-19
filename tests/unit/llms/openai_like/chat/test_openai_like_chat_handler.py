@@ -88,11 +88,12 @@ _LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
 
 def _streamed_reply(request: httpx.Request) -> httpx.Response:
     chunk: Final = {"id": "chatcmpl-separators", "choices": [{"index": 0, "delta": {"content": _LINE_SEPARATED_TEXT}}]}
-    body: Final = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
+    finish: Final = {"id": "chatcmpl-separators", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    body: Final = "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in (chunk, finish))
     return httpx.Response(200, stream=httpx.ByteStream(body.encode()))
 
 
-async def _streamed_chunks(sync_stream: bool) -> list[dict[str, object]]:
+async def _streamed_chunks(sync_stream: bool) -> list[ModelResponseStream]:
     call_args: Final = {
         "api_base": "https://openai-like.example/v1/chat/completions",
         "headers": {},
@@ -112,7 +113,7 @@ async def _streamed_chunks(sync_stream: bool) -> list[dict[str, object]]:
 async def test_stream_keeps_unicode_line_separators_inside_the_delta(sync_stream: bool) -> None:
     chunks: Final = await _streamed_chunks(sync_stream)
 
-    assert "".join(str(chunk["text"]) for chunk in chunks) == _LINE_SEPARATED_TEXT
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == _LINE_SEPARATED_TEXT
 
 
 def _logging_obj(stream: bool) -> LiteLLMLogging:
