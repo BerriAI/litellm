@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._lazy_features import load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
     LiteLLMRoutes,
@@ -147,7 +148,7 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
     return True
 
 
-def get_admin_mcp_permissions(
+async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
     tool: str | None = None,
@@ -166,6 +167,9 @@ def get_admin_mcp_permissions(
             status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group (Python 3.12+)"
         ) from exc
 
+    app: Final = _scope_app(request.scope)
+    if isinstance(app, FastAPI):
+        await load_lazy_features(app, frozenset({"mcp_management", "skill_hub"}))
     routes: Final = dict(_admin_routes(request))
     allowed: Final = tuple(
         operation.name
@@ -292,7 +296,7 @@ async def _authorize_hosted_caller(
                 for membership in stored.organization_memberships or ()
             )
         )
-        permissions: Final = get_admin_mcp_permissions(
+        permissions: Final = await get_admin_mcp_permissions(
             auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
         )
         if tool is not None and permissions.action_allowed is not True:

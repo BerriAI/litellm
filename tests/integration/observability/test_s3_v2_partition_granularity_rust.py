@@ -665,6 +665,32 @@ def test_s3_v2_audit_logs_follow_the_audit_params_granularity_not_the_request_lo
         )
 
 
+def test_s3_v2_unknown_audit_callback_name_is_reported_at_startup_and_the_valid_name_still_uploads(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    marker: Final = "s3name" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.05)
+    with wire_server(sink.respond) as bucket:
+        settings: Final = {
+            "store_audit_logs": True,
+            "audit_log_callbacks": ["s3_V2", "s3_v2"],
+            "s3_audit_callback_params": {**SINK_CREDENTIALS, "s3_endpoint_url": bucket.url},
+        }
+        with _s3_proxy(gateway, tmp_path, bucket.url, {}, settings) as owned:
+            ((key, token),) = _keys_on_fresh_connections(owned.gateway, (marker,))
+            eventually(
+                lambda: _created_key_hashes(sink, f"/{BUCKET}/{PREFIX}/audit_logs/"),
+                lambda created: token in created,
+                seconds=30,
+            )
+            owned.gateway.post("/key/delete", {"keys": [key]})
+            log: Final = owned.log.read_text()
+    initialized: Final = tuple(line for line in log.splitlines() if "Initialized Audit Log Callbacks" in line)
+    assert initialized, log
+    assert all("s3_v2" in line and "s3_V2" not in line for line in initialized), initialized
+    assert "Unknown audit_log_callbacks name 's3_V2'" in log
+
+
 @pytest.mark.parametrize("level", ["key", "team"])
 def test_s3_v2_key_and_team_logging_callback_vars_cannot_change_the_proxy_hour_layout(
     gateway: Gateway, tmp_path: Path, level: str

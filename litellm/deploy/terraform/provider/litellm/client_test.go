@@ -84,10 +84,10 @@ func TestRedactSensitiveDataNestedCredentialValues(t *testing.T) {
 func TestRedactSensitiveDataDeeplyNestedSensitiveKeys(t *testing.T) {
 	c := NewClient("http://localhost:4000", "sk-test", false)
 
-	input := `{"data":[{"litellm_params":{"model":"gpt-4","api_key":"sk-deep-456","aws_secret_access_key":"aws-secret"}},{"credentials":{"client_private_key":"private-key-fixture","client_secret":"oauth-secret-fixture","id_jag_resource_client_secret":"id-jag-fixture"}}]}`
+	input := `{"data":[{"litellm_params":{"model":"gpt-4","api_key":"sk-deep-456","aws_secret_access_key":"aws-secret"}},{"credentials":{"client_private_key":"private-key-fixture","client_secret":"oauth-secret-fixture","id_jag_resource_client_secret":"id-jag-fixture","aws_session_token":"aws-session-fixture"}}]}`
 	got := c.redactSensitiveData(input)
 
-	for _, leaked := range []string{"sk-deep-456", "aws-secret", "private-key-fixture", "oauth-secret-fixture", "id-jag-fixture"} {
+	for _, leaked := range []string{"sk-deep-456", "aws-secret", "private-key-fixture", "oauth-secret-fixture", "id-jag-fixture", "aws-session-fixture"} {
 		if strings.Contains(got, leaked) {
 			t.Errorf("redacted output leaked %q: %s", leaked, got)
 		}
@@ -124,6 +124,16 @@ func TestRedactSensitiveDataNonJSONFallback(t *testing.T) {
 	}
 	if !strings.Contains(got, "[REDACTED]") {
 		t.Errorf("fallback redaction did not redact: %s", got)
+	}
+}
+
+func TestRedactSensitiveDataNonJSONFallbackMasksAWSSessionToken(t *testing.T) {
+	c := NewClient("http://localhost:4000", "<API_KEY>", false)
+
+	input := `error before "aws_session_token": "aws-session-fixture" after`
+	want := `error before "aws_session_token": "[REDACTED]" after`
+	if got := c.redactSensitiveData(input); got != want {
+		t.Errorf("fallback redaction = %q, want %q", got, want)
 	}
 }
 

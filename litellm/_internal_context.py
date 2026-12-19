@@ -28,6 +28,8 @@ _T = TypeVar("_T")
 is_internal_call: Final[ContextVar[bool]] = ContextVar("is_internal_call", default=False)
 internal_parent_request_id: Final[ContextVar[str | None]] = ContextVar("internal_parent_request_id", default=None)
 
+inside_retrying_call: Final[ContextVar[bool]] = ContextVar("inside_retrying_call", default=False)
+
 # One request prices its totals, its per-token-type lines and the rates it reports on
 # separate code paths. Each reads the clock for off-peak pricing, so without a pinned
 # moment they can land on either side of a window boundary and disagree with each other.
@@ -46,6 +48,26 @@ _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("
 _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
+
+
+@contextmanager
+def retrying_call(*, retries_itself: bool) -> Generator[None]:
+    """Marks the calls made inside a call that retries itself, so they leave the global retry setting to it."""
+    token: Final = inside_retrying_call.set(retries_itself or inside_retrying_call.get())
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
+
+
+@contextmanager
+def applying_global_retries() -> Generator[None]:
+    """Marks calls the enclosing call leaves the global retry setting to, since it does not retry them itself."""
+    token: Final = inside_retrying_call.set(False)
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
 
 
 @contextmanager

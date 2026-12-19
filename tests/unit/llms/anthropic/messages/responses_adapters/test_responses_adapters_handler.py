@@ -30,7 +30,11 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     LiteLLMMessagesToResponsesAPIHandler,
     _build_responses_kwargs,
 )
-from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
+from litellm.llms.anthropic.messages.utils import (
+    MessagesKeyHashStamp,
+    messages_key_hash_stamp,
+    model_reasoning_efforts,
+)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
@@ -368,6 +372,75 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
     assert "/v1/responses" in rejected.value.message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "url", "provider_params"),
+    (
+        ("openai/responses/gpt-6.2-sol", "https://api.openai.com/v1/responses", {}),
+        (
+            "azure/responses/gpt-6.2-sol",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+        (
+            "azure/gpt-5.2-codex",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "caller_override",
+    (
+        {"extra_body": {"user": "request-id", "store": False}},
+        {"drop_params": True, "additional_drop_params": ["user"], "extra_body": {"store": False}},
+    ),
+    ids=("extra-body-user", "drop-user"),
+)
+async def test_stamped_messages_keep_authenticated_user_in_responses_body(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    provider_params: Mapping[str, str],
+    caller_override: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
+    with respx.mock(assert_all_called=True) as router, messages_key_hash_stamp(stamp):
+        upstream: Final = router.post(url__startswith=url).respond(
+            200,
+            json={
+                "id": "resp_wire",
+                "object": "response",
+                "created_at": 1789788253,
+                "status": "completed",
+                "model": "gpt-6.2-sol",
+                "output": [
+                    {
+                        "id": "msg_wire",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+            },
+        )
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            **provider_params,
+            metadata={"user_id": stamp.key_hash},
+            api_key="<API_KEY>",
+            **caller_override,
+        )
+
+    body: Final = json.loads(upstream.calls.last.request.content)
+    assert (body["user"], body["store"]) == (stamp.key_hash, False)
+
+
 def test_build_responses_kwargs_never_asks_the_nested_call_to_replay_a_stream():
     responses_kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
@@ -425,6 +498,30 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     )
     assert responses_kwargs["include"] == ["reasoning.encrypted_content"]
     assert "reasoning" not in responses_kwargs
+
+
+@pytest.mark.parametrize(
+    "model, deployment_kwargs, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", {"custom_llm_provider": "openai"}, False),
+        ("azure/gpt-4o-mini", {"custom_llm_provider": "azure"}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-4o-mini"}}, False),
+        ("azure/my-mini", {"custom_llm_provider": "azure", "base_model": "azure/gpt-4o-mini"}, False),
+        ("azure/my-luna", {"custom_llm_provider": "azure", "model_info": {"base_model": "azure/gpt-5.6-luna"}}, True),
+        ("openai/gpt-5.6-luna", {"custom_llm_provider": "openai"}, True),
+        ("openai/my-unlisted-deployment", {"custom_llm_provider": "openai"}, True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, deployment_kwargs: dict[str, object], asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs=deployment_kwargs,
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
 
 
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
@@ -1719,6 +1816,9 @@ DOCS_SERVER: Final = {"type": "url", "name": "docs", "url": "https://mcp.example
         pytest.param("fast", {**OPENAI_API, "service_tier": "auto"}, "priority", id="fast-wins-over-auto"),
         pytest.param(None, {**OPENAI_API, "service_tier": "flex"}, "flex", id="forwarded-tier"),
         pytest.param(None, {**OPENAI_API, "service_tier": "auto"}, "auto", id="forwarded-auto"),
+        pytest.param(
+            None, {**OPENAI_API, "service_tier": "standard_only"}, "default", id="anthropic-standard-only-as-default"
+        ),
     ],
 )
 def test_speed_fast_asks_for_the_priority_tier_unless_a_specific_service_tier_is_forwarded(
