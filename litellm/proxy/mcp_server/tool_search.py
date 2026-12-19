@@ -741,7 +741,7 @@ async def handle_mcp_tool_search(
         mcp_server_auth_headers=mcp_server_auth_headers,
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
-        use_tool_list_cache=False,
+        use_tool_list_cache=True,
     )
     results: Final = await search_mcp_tools(
         query,
@@ -789,7 +789,7 @@ async def handle_mcp_proxy_tool(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             mcp_proxy_mode=True,
-            use_tool_list_cache=False,
+            use_tool_list_cache=True,
         )
         llm_router: Final = proxy_server.llm_router
         proxy_logging_obj: Final = proxy_server.proxy_logging_obj
