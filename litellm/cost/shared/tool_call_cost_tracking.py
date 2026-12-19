@@ -108,6 +108,7 @@ class StandardBuiltInToolCostTracking:
         usage: Usage | None = None,
         custom_llm_provider: str | None = None,
         standard_built_in_tools_params: StandardBuiltInToolsParams | None = None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """
         Get the cost of using built-in tools.
@@ -125,6 +126,7 @@ class StandardBuiltInToolCostTracking:
             model=model,
             custom_llm_provider=custom_llm_provider,
             usage=usage,
+            deployment_row=deployment_row,
         )
 
         image_generation_cost: Final = StandardBuiltInToolCostTracking._handle_image_generation_cost(
@@ -144,6 +146,7 @@ class StandardBuiltInToolCostTracking:
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
+                deployment_row=deployment_row,
             )
         web_search_cost: Final = (
             StandardBuiltInToolCostTracking._handle_web_search_cost(
@@ -152,6 +155,7 @@ class StandardBuiltInToolCostTracking:
                 usage=usage,
                 standard_built_in_tools_params=tool_params,
                 response_object=response_object,
+                deployment_row=deployment_row,
             )
             if has_web_search
             else 0.0
@@ -161,6 +165,7 @@ class StandardBuiltInToolCostTracking:
                 model=model,
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
+                deployment_row=deployment_row,
             )
             if has_file_search
             else 0.0
@@ -168,7 +173,11 @@ class StandardBuiltInToolCostTracking:
         return base_cost + web_search_cost + file_search_cost
 
     @staticmethod
-    def _resolve_model_info(model: str, custom_llm_provider: str | None) -> tuple[ModelInfo | None, str | None]:
+    def _resolve_model_info(
+        model: str, custom_llm_provider: str | None, deployment_row: ModelInfo | None = None
+    ) -> tuple[ModelInfo | None, str | None]:
+        if deployment_row is not None:
+            return deployment_row, custom_llm_provider or deployment_row["litellm_provider"]
         direct: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -186,13 +195,14 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         usage: Usage | None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         from litellm.llms import get_cost_for_google_maps_grounding_request
 
         if usage is None or google_maps_grounding_requests(usage) is None:
             return 0.0
         model_info, resolved_provider = StandardBuiltInToolCostTracking._resolve_model_info(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, deployment_row=deployment_row
         )
         if model_info is None or resolved_provider is None:
             return 0.0
@@ -210,6 +220,7 @@ class StandardBuiltInToolCostTracking:
         usage: Usage | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
         response_object: object = None,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle web search cost calculation."""
         from litellm.llms import get_cost_for_web_search_request
@@ -219,7 +230,7 @@ class StandardBuiltInToolCostTracking:
         # that provider so the cost is routed and priced with the model_info that was actually
         # resolved, instead of feeding a re-resolved model into the original provider's calculator.
         model_info, resolved_provider = StandardBuiltInToolCostTracking._resolve_model_info(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, deployment_row=deployment_row
         )
 
         resolved_usage: Final = StandardBuiltInToolCostTracking._usage_with_anthropic_web_search(
@@ -472,9 +483,10 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle file search cost calculation."""
-        model_info: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
+        model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
         file_search_usage: Final[FileSearchTool | None] = standard_built_in_tools_params.get("file_search") or None
@@ -496,12 +508,13 @@ class StandardBuiltInToolCostTracking:
         model: str,
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
+        deployment_row: ModelInfo | None = None,
     ) -> float:
         """Handle Azure assistant features cost calculation."""
         if custom_llm_provider != "azure":
             return 0.0
 
-        model_info: Final = StandardBuiltInToolCostTracking._safe_get_model_info(
+        model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
 

@@ -35,6 +35,24 @@ describe("prepareModelAddRequest", () => {
     expect(deployment.modelInfoObj.team_id).toBe("team-123");
   });
 
+  it("submits an unprefixed Claude model with its subscription provider", async () => {
+    const [deployment] = (await prepareModelAddRequest(
+      {
+        custom_llm_provider: "CLAUDE_SUBSCRIPTION",
+        model_mappings: [{ public_name: "personal", litellm_model: "claude-sonnet-5-5" }],
+        api_key: "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY",
+      },
+      "token",
+      null,
+    ))!;
+
+    expect(deployment.litellmParamsObj).toMatchObject({
+      model: "claude-sonnet-5-5",
+      custom_llm_provider: "claude_subscription",
+      api_key: "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY",
+    });
+  });
+
   it("converts both cache write tiers from per-million to per-token", async () => {
     const formValues = {
       model_mappings: [{ public_name: "claude-sonnet", litellm_model: "anthropic/claude-sonnet-4-6" }],

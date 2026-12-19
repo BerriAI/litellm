@@ -3393,6 +3393,39 @@ _PATCH: Final = "*** Begin Patch\n*** End Patch"
             {0: _PATCH},
             id="custom_tool_streamed_input_is_not_repeated_by_done_events",
         ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_delta(0, '{"a":5,'),
+                _tool_arguments_delta(0, '"b":7}'),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_streamed_deltas",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_arguments_only_in_done_events",
+        ),
+        pytest.param(
+            [
+                _custom_tool_added(0),
+                _custom_tool_input_delta(0, ""),
+                _custom_tool_input_delta(0, _PATCH),
+                _custom_tool_input_done(0, _PATCH),
+                _custom_tool_item_done(0, _PATCH),
+            ],
+            {0: _PATCH},
+            id="empty_custom_tool_input_delta_before_streamed_input",
+        ),
     ],
 )
 def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_them(
@@ -3413,6 +3446,21 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
+
+
+@pytest.mark.parametrize(
+    "event_type", ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]
+)
+def test_tool_arguments_delta_event_without_a_delta_is_rejected(event_type: str) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    iterator.chunk_parser(_tool_added(0))
+
+    with pytest.raises(ValueError, match="Invalid function argument delta"):
+        iterator.chunk_parser({"type": event_type, "output_index": 0})
 
 
 def test_text_plus_tool_calls_sequence():
