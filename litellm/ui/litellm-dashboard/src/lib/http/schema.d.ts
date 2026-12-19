@@ -30697,6 +30697,11 @@ export interface components {
              */
             forward_messages_as_sent: boolean | null;
             /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
+            /**
              * Guard Name
              * @description Name of the guardrail in guardrails.ai
              */
@@ -33955,6 +33960,12 @@ export interface components {
              */
             background_health_checks?: boolean | null;
             /**
+             * Bill All Guardrail Entries On Failure
+             * @description Include custom guardrail charges added after the proxy cleans request metadata on failed calls
+             * @default false
+             */
+            bill_all_guardrail_entries_on_failure: boolean;
+            /**
              * Blocked File Extensions
              * @description file extensions (e.g. ['.exe', '.sh']) rejected on /v1/files uploads, for any purpose, matched case-insensitively against the uploaded filename. Deprecated in favour of allowed_file_extensions; still enforced, after the allowlist, when set
              */
@@ -34139,6 +34150,12 @@ export interface components {
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */
             fail_closed_rate_limit_enforcement?: boolean | null;
+            /**
+             * Fail Startup On Invalid Guardrail
+             * @description Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.
+             * @default false
+             */
+            fail_startup_on_invalid_guardrail: boolean;
             /**
              * Failed Login Block Seconds
              * @description How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300
@@ -34426,6 +34443,12 @@ export interface components {
              * @description [BETA] OpenTelemetry support - this might change, use with caution.
              */
             otel?: boolean | null;
+            /**
+             * Parse Request Body Like Route
+             * @description Parse request bodies consistently during authorization and routing.
+             * @default true
+             */
+            parse_request_body_like_route: boolean;
             /**
              * Pass Through Endpoints
              * @description Set-up pass-through endpoints for provider-specific endpoints. Docs - https://docs.litellm.ai/docs/proxy/pass_through
@@ -41970,6 +41993,11 @@ export interface components {
              * @default false
              */
             forward_messages_as_sent: boolean | null;
+            /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
             /**
              * Gateway Name
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans

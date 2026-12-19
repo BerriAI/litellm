@@ -15590,6 +15590,7 @@
         "outcome": {
           "passed": "通过",
           "flagged": "已标记",
+          "intervened": "已干预",
           "failed": "失败",
           "notRun": "未运行"
         },
@@ -16256,7 +16257,8 @@
         "mcpServerActivity": "MCP 服务器活动",
         "endpointActivity": "端点活动",
         "errors": "错误",
-        "providerCostReconciliation": "提供商成本对账"
+        "providerCostReconciliation": "提供商成本对账",
+        "more": "更多"
       },
       "exportData": "导出数据",
       "gatewayByEndpoint": {
@@ -16426,8 +16428,24 @@
       }
     },
     "overview": {
+      "viewAll": "查看全部",
+      "selectedPeriod": "所选时间段内",
+      "description": "了解费用、流量和请求健康状况。",
+      "viewModels": "查看所有模型",
+      "viewKeys": "查看所有虚拟密钥",
+      "viewUsers": "查看所有用户",
+      "successRate": "成功率",
+      "successDescription": "成功请求数 / 总请求数",
+      "notAvailable": "暂无数据",
+      "noRequests": "此时间段内没有请求",
+      "investigateFailures_one": "排查 {{count}} 个失败请求",
+      "investigateFailures_other": "排查 {{count}} 个失败请求",
+      "metricHint": "选择指标以查看下方趋势",
+      "trendControls": "用量趋势控件",
       "topVirtualKeys": "热门虚拟密钥",
       "topUsersBySpend": "费用最高的用户",
+      "requestCount_one": "{{total}} 次请求",
+      "requestCount_other": "{{total}} 次请求",
       "otherSeries": "其他",
       "weekOf": "{{date}} 当周"
     },
@@ -16948,6 +16966,13 @@
       "loadMore": "加载更多",
       "panelTitle": "用户活动",
       "noUser": "（无用户）"
+    },
+    "topTeams": {
+      "title": "费用最高的团队",
+      "viewAll": "查看所有团队",
+      "loading": "正在加载团队用量",
+      "failed": "无法加载团队用量。",
+      "empty": "此时间范围内暂无团队用量"
     },
     "topUsers": {
       "failed": "无法加载热门用户。",

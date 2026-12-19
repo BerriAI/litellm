@@ -15896,6 +15896,7 @@
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",
+          "intervened": "INTERVENED",
           "failed": "FAILED",
           "notRun": "NOT RUN"
         },
@@ -16567,12 +16568,14 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation"
+        "providerCostReconciliation": "Provider Cost Reconciliation",
+        "more": "More"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
         "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
         "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
+        "moreFlagged": "+{{count}} more",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",
@@ -16824,8 +16827,24 @@
       }
     },
     "overview": {
+      "viewAll": "View all",
+      "selectedPeriod": "For the selected period",
+      "description": "Understand spend, traffic, and request health.",
+      "viewModels": "View all models",
+      "viewKeys": "View all virtual keys",
+      "viewUsers": "View all users",
+      "successRate": "Success rate",
+      "successDescription": "Successful requests / total requests",
+      "notAvailable": "N/A",
+      "noRequests": "No requests in this period",
+      "investigateFailures_one": "Investigate {{count}} failed request",
+      "investigateFailures_other": "Investigate {{count}} failed requests",
+      "metricHint": "Select a metric to explore the trend below",
+      "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
+      "requestCount_one": "{{total}} request",
+      "requestCount_other": "{{total}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },
@@ -17346,6 +17365,13 @@
       "loadMore": "Load more",
       "panelTitle": "User activity",
       "noUser": "(no user)"
+    },
+    "topTeams": {
+      "title": "Top Teams by Spend",
+      "viewAll": "View all teams",
+      "loading": "Loading top teams",
+      "failed": "Couldn't load team usage.",
+      "empty": "No team usage in this range"
     },
     "topUsers": {
       "failed": "Could not load top users.",
