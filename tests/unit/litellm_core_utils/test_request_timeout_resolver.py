@@ -17,6 +17,7 @@ import litellm
 from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
+    get_service_tier_timeout,
 )
 
 
@@ -56,3 +57,29 @@ def test_non_default_runtime_value_treated_as_explicit(restore_request_timeout):
     litellm.request_timeout = 300
     litellm.request_timeout_explicitly_set = False
     assert get_configured_request_timeout() == 300.0
+
+
+@pytest.mark.parametrize(
+    "service_tier,expected",
+    [
+        ("flex", 900.0),
+        ("Flex", 900.0),
+        ("FLEX", 900.0),
+        (" flex ", 900.0),
+        ("priority", 60.0),
+        ("PRIORITY", 60.0),
+        ("auto", None),
+        (None, None),
+    ],
+)
+def test_service_tier_timeout_matches_the_tier_whatever_its_case(service_tier, expected):
+    litellm_params = {"timeout_by_service_tier": {"flex": 900.0, "Priority": 60.0}}
+
+    assert get_service_tier_timeout(service_tier, litellm_params, "timeout_by_service_tier") == expected
+
+
+def test_service_tier_timeout_prefers_an_exact_key_over_a_case_variant():
+    litellm_params = {"stream_timeout_by_service_tier": {"flex": 900.0, "Flex": 950.0}}
+
+    assert get_service_tier_timeout("Flex", litellm_params, "stream_timeout_by_service_tier") == 950.0
+    assert get_service_tier_timeout("FLEX", litellm_params, "stream_timeout_by_service_tier") == 900.0
