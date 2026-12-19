@@ -12,8 +12,27 @@ The crate has two layers, like `redis-resolve`
 - An `os.environ/` reference in the config is already resolved by `config-load` before this crate sees it, so nothing here strips the prefix
 - Precedence follows `proxy_cli.py`. On the writer the configured pool size, pool timeout, connect timeout and socket timeout replace what the URL pins. On the replica what the URL pins wins. `max_idle_connection_lifetime` on a URL wins on both
 - TLS is read in both dialects. libpq's `verify-full` and `sslrootcert` mean the same as Prisma's `sslmode=require` with `sslaccept=strict` and `sslcert`. libpq's `verify-ca` checks the chain without the hostname. Prisma has no such mode, so the Python host's rewrite for Prisma keeps it as `libpq_sslmode=verify-ca`, which Prisma discards and this crate reads. `sslmode=prefer` with strict verification asks the server once with a Postgres `SSLRequest` and pins `verify-full` or `disable`, and a server that cannot be reached counts as offering TLS
+- libpq's `sslmode=require` with an `sslrootcert` checks only the chain, as `verify-ca` does. This crate checks the chain and the host there, a narrowing kept on purpose, because the Prisma rewrite gives quaint the same url as `sslaccept=strict`, which checks both, and every client must verify the same server the same way
+- libpq's `sslmode=allow` (plaintext first, TLS if the server insists) reads as `prefer` on purpose. sqlx 0.9 connects `PgSslMode::Allow` in plaintext and never moves to TLS (`// FIXME: Implement ALLOW` in sqlx-postgres `src/connection/tls.rs`), so a pool given `Allow` is refused by a server that only accepts TLS, which Prisma and psycopg reach. `prefer` reaches every server `allow` reaches. Pass `Allow` once sqlx implements it
+- Both dialects are read into one `Requested` at parse time. A pinned Prisma key wins over its libpq counterpart. An unknown mode such as `allow` means `prefer` unless it asks for verification, in which case it requires TLS
+- Only quaint's `sslmode=prefer&sslaccept=strict` and equivalent inputs such as a bare `sslrootcert` need a server answer. `probe::settle` sends one SSLRequest on TCP and treats an unreachable server as offering TLS. When Prisma retires, require verified TLS for these inputs and remove the probe
+- The pool projects its options from settled `Tls`. Any `?host=` is currently read as a Unix socket and settles as offered without asking, including a TCP override until the host fix
 - An error names the setting it came from and never the URL, because the URL carries the password
 - A setting the pool cannot carry is returned in `Database::ignored` for the host to log. Only a malformed value, a non-PostgreSQL scheme or a token auth toggle fails
+
+## Which program defines what DATABASE_URL means
+
+| Who reads DATABASE_URL | Program whose reading is the truth | How a match is proven |
+| --- | --- | --- |
+| Prisma (Python host) | quaint, which parses with the `url` crate | Read the rewritten url back with `Url::query_pairs` in a Rust test |
+| Native pool (both hosts) | The same database, user and TLS Prisma reads from the same url | The same `url` crate parse, compared field by field |
+| psycopg migrations | libpq `PQconninfoParse` | psycopg `conninfo_to_dict` on the rewritten url |
+| PgBouncer | libpq for the upstream connection, PgBouncer for the ini | Parse the generated ini and the pooled url |
+| The `options` value | The Postgres server (`pg_split_opts`, `ParseLongOption`) | Unit tests that cite the Postgres source |
+
+Python's `urlsplit` is not in the table on purpose. It can be the old leg of a port PR's comparison, never the definition of a url's meaning.
+
+When readers disagree, an operator's url is accepted only when every program that reads it in that deployment accepts it. The Python host always runs Prisma, so a url Prisma refuses (for example `postgresql://u@/db?host=/run/postgresql`, a socket url with no host, which libpq accepts) is refused there. The gateway follows the same rule, so it never accepts a config the Python proxy cannot boot with.
 
 ## Differences between the two hosts on purpose
 
