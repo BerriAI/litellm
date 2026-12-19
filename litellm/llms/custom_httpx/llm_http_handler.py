@@ -7909,7 +7909,6 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
-        caller_model: str | None = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -7979,7 +7978,6 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
-                caller_model=caller_model,
                 **kwargs,
             )
             return await handler.run()
@@ -8076,7 +8074,6 @@ class BaseLLMHTTPHandler:
                     turn_usage_recorder=turn_usage_recorder,
                     frame_guard=frame_guard,
                     on_unfinished_turn=on_unfinished_turn,
-                    caller_model=caller_model,
                 )
                 return await streaming.bidirectional_forward()
 

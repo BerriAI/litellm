@@ -131,6 +131,7 @@ if TYPE_CHECKING:
         PresidioGuardrailCallback,
         ResponsesBackendWebSocket,
         ResponsesClientWebSocket,
+        ResponsesWsFrameQuotaSettlement,
         ResponsesWsQuotaRefund,
     )
     from litellm.types.router import LiteLLM_Params
@@ -143,7 +144,7 @@ class ProjectQuotaCallback(Protocol):
         requested_model: str | None,
         estimated_input_tokens: int,
         estimated_output_tokens: int,
-    ) -> ResponsesWsQuotaRefund | None: ...
+    ) -> ResponsesWsFrameQuotaSettlement | None: ...
 
 
 class TokenLimitCallback(Protocol):
@@ -2695,7 +2696,7 @@ async def _enforce_frame_project_quota(
     user_api_key_dict: UserAPIKeyAuth | None,
     model: str | None,
     raw_message: str,
-) -> tuple[ResponsesWsQuotaRefund, ...]:
+) -> tuple[ResponsesWsFrameQuotaSettlement, ...]:
     """Charge one response.create frame's estimated tokens against every
     registered project ITPM/OTPM quota callback, in isolation from PII
     masking / logging so a malformed frame still reaches those callbacks."""
@@ -2708,7 +2709,7 @@ async def _enforce_frame_project_quota(
     if not _is_json_object(msg_obj) or msg_obj.get("type") != "response.create":
         return ()
     estimated_input_tokens, estimated_output_tokens = _frame_quota_estimate(msg_obj)
-    refunds: Final = tuple(
+    settlements: Final = tuple(
         [
             await callback.enforce_project_io_token_quota_for_frame(
                 user_api_key_dict=user_api_key_dict,
@@ -2719,7 +2720,33 @@ async def _enforce_frame_project_quota(
             for callback in quota_callbacks
         ]
     )
-    return tuple(refund for refund in refunds if inspect.iscoroutinefunction(refund))
+    return tuple(settle for settle in settlements if inspect.iscoroutinefunction(settle))
+
+
+async def _settle_frame_quota(
+    settlements: Sequence[ResponsesWsFrameQuotaSettlement], turn_events: Sequence[Mapping[str, object]] = ()
+) -> None:
+    if not settlements:
+        return
+    input_tokens, output_tokens = _turn_io_tokens(turn_events)
+    for settle in settlements:
+        try:
+            await settle(input_tokens, output_tokens)
+        except Exception as e:  # noqa: BLE001  # a failed settlement must not end the client's socket
+            verbose_logger.exception("Responses WS project quota settlement failed: %s", e)
+
+
+def _turn_io_tokens(turn_events: Sequence[Mapping[str, object]]) -> tuple[int, int]:
+    from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
+
+    if not turn_events:
+        return 0, 0
+    usage: Final = ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(
+        turn_events
+    )
+    prompt_details: Final = usage.prompt_tokens_details
+    cached_tokens: Final = 0 if prompt_details is None else prompt_details.cached_tokens or 0
+    return max(usage.prompt_tokens - cached_tokens, 0), usage.completion_tokens
 
 
 async def _refund_frame_quota(refunds: Sequence[ResponsesWsQuotaRefund]) -> None:
@@ -3062,7 +3089,7 @@ async def _reject_guarded_turn(
     websocket: ResponsesClientWebSocket,
     guarded: GuardedResponsesWsFrame,
     rejection: Exception,
-    quota_refunds: Sequence[ResponsesWsQuotaRefund],
+    quota_settlements: Sequence[ResponsesWsFrameQuotaSettlement],
 ) -> None:
     """Bills the refused turn as its own failed request, answers it on the open socket, then returns its charge."""
     try:
@@ -3071,7 +3098,7 @@ async def _reject_guarded_turn(
         with contextlib.suppress(Exception):
             await websocket.send_text(_turn_rejection_frame(rejection))
     finally:
-        await _refund_frame_quota(quota_refunds)
+        await _settle_frame_quota(quota_settlements)
 
 
 _RESPONSES_WS_TERMINAL_EVENT_TYPES: Final = _HISTORY_TERMINAL_EVENT_TYPES | _RESPONSES_WS_FAILURE_EVENT_TYPES
@@ -3152,10 +3179,14 @@ class _ResponsesWsTurn:
     logging_obj: LiteLLMLoggingObj
     events: tuple[Mapping[str, object], ...] = ()
     reservation: Mapping[str, object] = field(default_factory=lambda: _NO_IO_TOKEN_RESERVATION)
+    quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = ()
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
         return _ResponsesWsTurn(
-            logging_obj=self.logging_obj, events=(*self.events, event), reservation=self.reservation
+            logging_obj=self.logging_obj,
+            events=(*self.events, event),
+            reservation=self.reservation,
+            quota_settlements=self.quota_settlements,
         )
 
     def failure(
@@ -3257,7 +3288,6 @@ class ResponsesWebSocketStreaming:
         frame_guard: ResponsesWsFrameGuard | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
-        caller_model: str | None = None,
     ):
         self.websocket = websocket
         self.backend_ws = backend_ws
@@ -3268,7 +3298,7 @@ class ResponsesWebSocketStreaming:
         self.request_data: dict[str, object] = request_data or {}
         litellm_metadata: Final = self.request_data.get("litellm_metadata")
         self.litellm_metadata: dict[str, object] = litellm_metadata if _is_json_object(litellm_metadata) else {}
-        self.quota_model: str | None = caller_model or _connection_model_group(self.litellm_metadata)
+        self.model_group: str | None = _connection_model_group(self.litellm_metadata)
         self.custom_llm_provider: str | None = custom_llm_provider
         self._open_turns: tuple[_ResponsesWsTurn, ...] = ()
         self._failure: Exception | None = None
@@ -3290,6 +3320,7 @@ class ResponsesWebSocketStreaming:
         client_frame: str | None,
         guardrail_information: tuple[Mapping[str, object], ...] = (),
         io_token_reservation: Mapping[str, object] = _NO_IO_TOKEN_RESERVATION,
+        quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = (),
     ) -> None:
         start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline start_time
         turn_logging_obj: Final = self.logging_obj.copy_for_new_call(
@@ -3302,7 +3333,9 @@ class ResponsesWebSocketStreaming:
         turn_logging_obj.pre_call(input=client_frame, api_key="")
         self._open_turns = (
             *self._open_turns,
-            _ResponsesWsTurn(logging_obj=turn_logging_obj, reservation=io_token_reservation),
+            _ResponsesWsTurn(
+                logging_obj=turn_logging_obj, reservation=io_token_reservation, quota_settlements=quota_settlements
+            ),
         )
 
     def _detach_budget_reservation(self) -> None:
@@ -3324,10 +3357,11 @@ class ResponsesWebSocketStreaming:
         client_frame: str,
         guardrail_information: tuple[Mapping[str, object], ...] = (),
         io_token_reservation: Mapping[str, object] = _NO_IO_TOKEN_RESERVATION,
+        quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = (),
     ) -> None:
         frame: Final = _json_object_or_none(client_frame)
         if frame is not None and frame.get("type") == "response.create":
-            self._start_turn(client_frame, guardrail_information, io_token_reservation)
+            self._start_turn(client_frame, guardrail_information, io_token_reservation, quota_settlements)
 
     async def _guard_frame(self, message: str) -> GuardedResponsesWsFrame | None:
         """Run the proxy's pre_call guardrails on one ``response.create`` frame.
@@ -3350,18 +3384,19 @@ class ResponsesWebSocketStreaming:
         self,
         message: str,
         turn_admission: ResponsesWsTurnAdmission | None = None,
-        quota_refunds: Sequence[ResponsesWsQuotaRefund] = (),
+        quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = (),
     ) -> None:
         guarded: Final = await self._guard_frame(message)
         if guarded is None:
+            await _settle_frame_quota(quota_settlements)
             return
-        admitted: Final = await self._admit_or_reject_turn(guarded, message, turn_admission, quota_refunds)
+        admitted: Final = await self._admit_or_reject_turn(guarded, message, turn_admission, quota_settlements)
         if admitted is None:
             return
         if guarded.pii_tokens:
             self._remember_pii_tokens(guarded.pii_tokens)
         masked: Final = await self._mask_response_create(guarded.frame)
-        self._record_client_frame(masked, guarded.guardrail_information, admitted.reservation)
+        self._record_client_frame(masked, guarded.guardrail_information, admitted.reservation, quota_settlements)
         try:
             await self.backend_ws.send(masked)
         except Exception:
@@ -3386,6 +3421,7 @@ class ResponsesWebSocketStreaming:
         self._open_turns = (turn, *self._open_turns[1:])
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
+        await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
             self._served_histories = _with_served_history(self._served_histories, event_obj)
             await self._record_turn_usage(turn)
@@ -3779,8 +3815,8 @@ class ResponsesWebSocketStreaming:
 
         return json.dumps(evt_obj) if modified else response_str
 
-    async def _enforce_or_reject_frame(self, message: str) -> tuple[ResponsesWsQuotaRefund, ...] | None:
-        """Run the per-frame project quota check and return the charge's refunds.
+    async def _enforce_or_reject_frame(self, message: str) -> tuple[ResponsesWsFrameQuotaSettlement, ...] | None:
+        """Run the per-frame project quota check and return the charge's settlements.
 
         On rejection, sends an ``error`` event to the client and returns None
         so the frame is dropped instead of forwarded, and the connection
@@ -3788,7 +3824,7 @@ class ResponsesWebSocketStreaming:
         """
         try:
             return await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.quota_model or self.authorized_model, message
+                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.authorized_model, message
             )
         except RateLimitError as e:
             await self._send_turn_refusal(e)
@@ -3799,7 +3835,7 @@ class ResponsesWebSocketStreaming:
         guarded: GuardedResponsesWsFrame,
         message: str,
         turn_admission: ResponsesWsTurnAdmission | None,
-        quota_refunds: Sequence[ResponsesWsQuotaRefund],
+        quota_settlements: Sequence[ResponsesWsFrameQuotaSettlement],
     ) -> _AdmittedTurn | None:
         verdict: Final = await _admit_frame_turn(
             turn_admission, self.token_limits, self._served_histories, message, self.request_defaults
@@ -3810,7 +3846,7 @@ class ResponsesWebSocketStreaming:
             case _RefusedTurn(rejection=rejection):
                 if self._failure is None:
                     self._failure = rejection
-                await _reject_guarded_turn(self.websocket, guarded, rejection, quota_refunds)
+                await _reject_guarded_turn(self.websocket, guarded, rejection, quota_settlements)
                 return None
 
     async def _send_turn_refusal(self, refusal: RateLimitError) -> None:
@@ -3824,15 +3860,15 @@ class ResponsesWebSocketStreaming:
         try:
             if (
                 self.first_message is not None
-                and (first_quota_refunds := await self._enforce_or_reject_frame(self.first_message)) is not None
+                and (first_quota_settlements := await self._enforce_or_reject_frame(self.first_message)) is not None
             ):
-                await self._forward_guarded_frame(self.first_message, quota_refunds=first_quota_refunds)
+                await self._forward_guarded_frame(self.first_message, quota_settlements=first_quota_settlements)
 
             while True:
                 message = await self.websocket.receive_text()
-                if (quota_refunds := await self._enforce_or_reject_frame(message)) is None:
+                if (quota_settlements := await self._enforce_or_reject_frame(message)) is None:
                     continue
-                await self._forward_guarded_frame(message, self.turn_admission, quota_refunds)
+                await self._forward_guarded_frame(message, self.turn_admission, quota_settlements)
 
         except Exception as e:
             verbose_logger.debug("Responses WS client_to_backend ended: %s", e)
@@ -3930,7 +3966,6 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
-        caller_model: str | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -3943,7 +3978,6 @@ class ManagedResponsesWebSocketHandler:
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
-        self.quota_model: str | None = caller_model or self.model_group
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4508,14 +4542,15 @@ class ManagedResponsesWebSocketHandler:
         msg_obj: Final = self._without_warmup_link(parsed)
         turn_message: Final = raw_message if msg_obj is parsed else json.dumps(msg_obj)
         try:
-            quota_refunds: Final = await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.quota_model or self.model, turn_message
+            quota_settlements: Final = await _enforce_frame_project_quota(
+                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, turn_message
             )
         except RateLimitError as e:
             await self._send_frame(turn_refusal_frame(e))
             return
         guarded: Final = await self._guard_frame(turn_message)
         if guarded is None:
+            await _settle_frame_quota(quota_settlements)
             return
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
@@ -4552,7 +4587,7 @@ class ManagedResponsesWebSocketHandler:
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:
                 self._failure = verdict.rejection
-            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_refunds)
+            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_settlements)
             return
         if guarded.pii_tokens:
             self._pii_tokens = {**self._pii_tokens, **guarded.pii_tokens}
@@ -4573,8 +4608,11 @@ class ManagedResponsesWebSocketHandler:
                 task_name="Responses WebSocket failed turn reservation give-back",
             )
             await self._send_frame(_turn_failure_frame(_as_the_client_sent(exc, client_input)))
+            await _settle_frame_quota(quota_settlements)
             return
 
+        if _is_json_object(terminal_event):
+            await _settle_frame_quota(quota_settlements, (terminal_event,))
         self._served_histories = _with_served_history(self._served_histories, terminal_event)
         self._save_turn_history(terminal_event, prior_history, current_messages)
 

@@ -1142,11 +1142,30 @@ async def test_a_responses_websocket_frame_is_held_to_key_and_team_io_limits_and
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert refusing in str(refused.value.detail)
     assert after_refusal[built : built + 2] == [30, 60]
     assert _io_tokens(side)[built : built + 2] == [0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limited", "built"), [("metadata", 0), ("team_metadata", 2)], ids=["key", "team"])
+async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_reports(
+    backend: int | None, limited: str, built: int
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    auth: Final = _auth(
+        team_id="t1", **{limited: {"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}}}
+    )
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
+    held: Final = _io_tokens(side)
+    assert settle is not None
+    await settle(18, 9)
+
+    assert held[built : built + 2] == [30, 60]
+    assert _io_tokens(side)[built : built + 2] == [18, 9]
 
 
 @pytest.mark.asyncio
@@ -1196,7 +1215,7 @@ async def test_a_responses_websocket_frame_is_held_only_to_the_key_io_limits_whe
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens_by_counter(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert "model_per_key_otpm" in str(refused.value.detail)
     assert after_refusal == {

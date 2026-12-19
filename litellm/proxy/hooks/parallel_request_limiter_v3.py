@@ -140,7 +140,7 @@ if TYPE_CHECKING:
         ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
-    from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
+    from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -1287,7 +1287,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         requested_model: str | None,
         estimated_input_tokens: int,
         estimated_output_tokens: int,
-    ) -> "ResponsesWsQuotaRefund | None":
+    ) -> "ResponsesWsFrameQuotaSettlement | None":
         """Reserve one WebSocket ``response.create`` frame's tokens against
         the caller's project ITPM/OTPM quota.
 
@@ -1295,10 +1295,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         per connection, but a connection accepts many ``response.create``
         frames over its lifetime. Without this, a project caller could send
         unlimited high-token generations after a single minimal reservation.
-        There is no per-frame post-call hook to reconcile against, so --
-        like the batch rate limiter -- this charges the estimate immediately.
-        The returned refund gives the charge back for a turn refused before it
-        reached the provider, and is a no-op once the charged window has rolled.
+        The returned settlement gives the estimate back, while its window is
+        still open, and charges the tokens the turn actually used, so a turn
+        refused before it reached the provider settles at zero.
         """
         if user_api_key_dict is None:
             return None
@@ -1316,6 +1315,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         response: Final = _native_reply(scoped.reply)
         if response["overall_code"] == "OVER_LIMIT":
             handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
+        if not scoped.descriptors:
+            return None
         refund_operations: Final = _project_io_refund_operations(
             scoped.descriptors,
             response.get("reservation_windows", frozenset()),
@@ -1323,13 +1324,20 @@ class ParallelRequestLimiterHook(CustomLogger):
             estimated_output_tokens,
             self.window_size,
         )
-        if not refund_operations:
-            return None
 
-        async def refund() -> None:
+        async def settle(input_tokens: int, output_tokens: int) -> None:
             await increment_reservation_aware_tokens(self, refund_operations, user_api_key_dict.parent_otel_span)
+            if input_tokens or output_tokens:
+                _ = await run_scoped(
+                    self,
+                    user_api_key_dict,
+                    MappingProxyType({"model": requested_model}),
+                    {"kind": "project_io"},
+                    {"kind": "settle_io", "input_tokens": input_tokens, "output_tokens": output_tokens},
+                    batched=False,
+                )
 
-        return refund
+        return settle
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def enforce_token_limits_for_frame(
