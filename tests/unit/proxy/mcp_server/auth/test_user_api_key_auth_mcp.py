@@ -35,7 +35,6 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPServerAccess,
     MCPRequestHandler,
     UnloadableEntitlementError,
-    _agent_capped_servers,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.utils import InternalUsageCache
@@ -5543,25 +5542,36 @@ async def test_get_allowed_mcp_servers_for_key_prefers_in_memory_permission():
         global_mcp_server_manager.registry.pop("direct-server", None)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("agent_servers", "group_ceiling", "expected"),
     [
-        ([], frozenset({"server_1"}), ("server_1",)),
-        ([], frozenset({"server_1", "server_2", "server_3"}), ("server_1", "server_2")),
-        ([], frozenset(), ()),
-        (["server_2"], frozenset({"server_1", "server_2"}), ("server_2",)),
-        (["server_1"], frozenset({"server_2"}), ()),
-        (["server_1"], None, ("server_1",)),
+        ([], frozenset({"server_1"}), {"server_1"}),
+        ([], frozenset({"server_1", "server_2", "server_3"}), {"server_1", "server_2"}),
+        ([], frozenset(), set()),
+        (["server_2"], frozenset({"server_1", "server_2"}), {"server_2"}),
+        (["server_1"], frozenset({"server_2"}), set()),
+        (["server_1"], None, {"server_1"}),
+        ([], None, {"server_1", "server_2"}),
     ],
 )
-def test_agent_capped_servers_intersects_agent_config_and_access_groups(agent_servers, group_ceiling, expected):
+async def test_agent_limits_intersect_agent_config_and_access_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_servers: list[str],
+    group_ceiling: frozenset[str] | None,
+    expected: set[str],
+) -> None:
     """The agent's attached access groups cap the key/team servers alongside its own
     object_permission; groups naming no server deny all."""
-    assert _agent_capped_servers(["server_1", "server_2"], agent_servers, group_ceiling) == expected
-
-
-def test_agent_capped_servers_without_agent_restrictions_is_uncapped():
-    assert _agent_capped_servers(["server_1", "server_2"], [], None) is None
+    for reader, answer in (
+        ("_get_allowed_mcp_servers_for_key", ["server_1", "server_2"]),
+        ("get_allowed_mcp_servers_for_agent", agent_servers),
+        ("_get_agent_access_group_server_ceiling", group_ceiling),
+    ):
+        monkeypatch.setattr(MCPRequestHandler, reader, AsyncMock(return_value=answer))
+    caller: Final = UserAPIKeyAuth(api_key="test-key", agent_id="agent-1")
+    access: Final = await MCPRequestHandler.get_mcp_server_access(caller)
+    assert (set(access.server_ids), access.scope) == (expected, "scoped")
 
 
 @pytest.mark.asyncio
