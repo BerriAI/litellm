@@ -1096,6 +1096,10 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    prompt_cache_alerts_flag_enabled,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -1806,8 +1810,8 @@ async def register_prompt_cache_alerts(
     prisma: PrismaClient | None,
     resources: AsyncExitStack,
 ) -> None:
-    """Needs a database and a shared salt. On when the saved switch is on, or when nothing is saved and
-    `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
+    """Needs a database, a shared salt and the experimental cost features flag. On when the saved switch is on, or
+    when nothing is saved and `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
     reads the shared Redis at each callback and leaves the callback lists when the lifespan ends.
     """
     if prisma is None:
@@ -1825,6 +1829,8 @@ async def register_prompt_cache_alerts(
     config: Final = ConfigRepository(prisma, use_writer=True)
 
     async def enabled() -> bool:
+        if not prompt_cache_alerts_flag_enabled():
+            return False
         saved: Final = await config.prompt_cache_alerts_enabled()
         return settings.get("prompt_cache_alerts") is True if saved is None else saved
 
@@ -12391,7 +12397,8 @@ class ProxyStartupEvent:
         prisma_client: PrismaClient,
         read_general_settings: Callable[[], Mapping[str, object]],
     ) -> None:
-        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting clears the gauge."""
+        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting, or the
+        experimental cost features flag being off, clears the gauge."""
         cls._spend_capture_rate_check_settings(read_general_settings())
 
         async def alert(message: str) -> None:
@@ -12410,7 +12417,7 @@ class ProxyStartupEvent:
 
         async def check() -> None:
             settings: Final = cls._spend_capture_rate_check_settings(read_general_settings())
-            if settings is None:
+            if settings is None or not spend_reconciliation_flag_enabled():
                 providers: Final[tuple[SpendCaptureProvider, ...]] = get_args(SpendCaptureProvider)
                 for provider in providers:
                     publish(provider, None)
