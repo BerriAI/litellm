@@ -1,10 +1,12 @@
 import asyncio
+import warnings
 from collections.abc import Mapping
 from itertools import chain
 from typing import Final, Optional
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import TypeAdapter
 
 import json
 
@@ -12,6 +14,7 @@ import litellm
 from litellm.types.llms.openai import (
     ContentPartDoneEvent,
     ContentPartDonePartOutputText,
+    ContentPartDonePartReasoningText,
     HttpxBinaryResponseContent,
     OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
@@ -19,6 +22,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
+    ResponsesAPIResponseToolChoice,
     ResponsesAPIStreamEvents,
 )
 
@@ -820,6 +824,33 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     assert rebuilt.model_dump()["output"] == [search_call]
 
 
+def test_allowed_tools_tool_choice_echo_survives_every_serialization():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+    response: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1741476542,
+            "object": "response",
+            "status": "completed",
+            "output": [],
+            "tool_choice": choice,
+        }
+    )
+
+    assert [json.loads(response.model_dump_json())["tool_choice"] for _ in range(2)] == [choice, choice]
+    assert json.loads(json.dumps(response.model_dump()))["tool_choice"] == choice
+
+
+def test_allowed_tools_tool_choice_validates_when_warnings_are_errors():
+    choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_weather"}]}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validated: Final = TypeAdapter(ResponsesAPIResponseToolChoice).validate_python(choice)
+
+    assert validated == choice
+
+
 def _text_delta() -> OutputTextDeltaEvent:
     return OutputTextDeltaEvent(
         type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta="hi"
@@ -847,3 +878,31 @@ def test_stream_event_dict_reads_still_miss_absent_keys():
     assert "sequence_number" not in event
     with pytest.raises(KeyError):
         event["sequence_number"]
+
+
+def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
+    from litellm.types.llms import openai as openai_types
+
+    with pytest.raises(AttributeError, match="not_an_openai_type"):
+        getattr(openai_types, "not_an_openai_type")
+
+
+def test_a_reasoning_text_part_built_with_the_deprecated_reasoning_field_carries_it_as_text() -> None:
+    part = ContentPartDonePartReasoningText.model_validate({"type": "reasoning_text", "reasoning": "a persimmon"})
+
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
+
+
+def test_a_reasoning_text_part_keeps_its_text_when_the_deprecated_reasoning_field_is_also_sent() -> None:
+    part = ContentPartDonePartReasoningText.model_validate(
+        {"type": "reasoning_text", "text": "a persimmon", "reasoning": "a quince"}
+    )
+
+    assert (part.model_dump(), part.reasoning) == ({"type": "reasoning_text", "text": "a persimmon"}, "a persimmon")
+
+
+def test_writing_the_deprecated_reasoning_attribute_of_a_reasoning_text_part_rewrites_its_text() -> None:
+    part = ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon")
+    part.reasoning = "a quince"
+
+    assert part.model_dump() == {"type": "reasoning_text", "text": "a quince"}
