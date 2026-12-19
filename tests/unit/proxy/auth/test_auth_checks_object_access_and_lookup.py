@@ -46,6 +46,7 @@ from litellm.proxy._types import (
     LiteLLM_TagTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
+    LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     LiteLLM_VerificationTokenView,
     LitellmUserRoles,
@@ -2295,61 +2296,133 @@ async def test_an_upserted_team_the_replica_has_not_received_yet_is_read_from_th
 
 @pytest.mark.asyncio
 async def test_an_upserted_team_that_cannot_be_created_and_is_not_on_the_writer_keeps_its_create_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(return_value=None))
     refused: Final = _create_refused("Default organization org-default-missing not found")
 
     with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=refused)):
-        with pytest.raises(type(refused)) as raised:
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(type(refused)) as raised:
             await _get_team_db_check(team_id="new-team", prisma_client=MagicMock(), team_id_upsert=True)
 
     assert raised.value is refused
+    assert [
+        record.levelname
+        for record in caplog.records
+        if "new-team" in record.getMessage() and "org-default-missing not found" in record.getMessage()
+    ] == ["WARNING"]
 
 
 def _prisma_client_with_a_read_replica() -> MagicMock:
     return MagicMock(db=RoutingPrismaWrapper(writer=MagicMock(), reader=MagicMock()))
 
 
+async def _look_up_team_for_auth(team_id: str, prisma_client: MagicMock) -> LiteLLM_TeamTableCachedObj:
+    return await auth_checks.get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=UserApiKeyCache(),
+        for_auth=True,
+        auth_user_id="member",
+    )
+
+
+async def _create_team_on_upsert(team_id: str, prisma_client: MagicMock) -> None:
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(return_value={"team_id": team_id})
+    ):
+        await _get_team_db_check(team_id=team_id, prisma_client=prisma_client, team_id_upsert=True)
+
+
+async def _lose_the_create_race_to_another_worker(team_id: str, prisma_client: MagicMock) -> None:
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=_lost_create_race())
+    ):
+        await _get_team_db_check(team_id=team_id, prisma_client=prisma_client, team_id_upsert=True)
+
+
+async def _read_team_on_the_writer(team_id: str, prisma_client: MagicMock) -> None:
+    await auth_checks.get_team_object(
+        team_id=team_id, prisma_client=prisma_client, user_api_key_cache=UserApiKeyCache(), check_db_only=True
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_team_the_lagging_read_replica_has_not_received_yet_is_found_on_the_writer(
+@pytest.mark.parametrize(
+    ("team_id", "see_on_the_writer"),
+    [
+        ("team-this-worker-created", _create_team_on_upsert),
+        ("team-another-worker-created-first", _lose_the_create_race_to_another_worker),
+        ("team-a-member-was-just-added-to", _read_team_on_the_writer),
+    ],
+    ids=["created", "lost-create-race", "writer-read"],
+)
+async def test_a_team_this_worker_saw_on_the_writer_is_found_there_while_the_read_replica_lags(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str,
+    see_on_the_writer: Callable[[str, MagicMock], Awaitable[None]],
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=_team_json(team_id=team_id)),
+    )
+    prisma_client: Final = _prisma_client_with_a_read_replica()
+    await see_on_the_writer(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
+async def test_a_team_no_database_has_is_looked_up_only_on_the_read_replica(monkeypatch: pytest.MonkeyPatch):
+    reader: Final = AsyncMock(return_value=None)
+    writer: Final = AsyncMock(return_value=None)
+    _install_store(monkeypatch, RustTeamRepository, reader, writer)
+
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth("idp-group-that-is-not-a-team", _prisma_client_with_a_read_replica())
+
+    assert (reader.await_count, writer.await_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_team_the_read_replica_does_not_have_is_not_found_while_the_writer_is_down(
     monkeypatch: pytest.MonkeyPatch,
 ):
     _install_store(
         monkeypatch,
         RustTeamRepository,
         AsyncMock(return_value=None),
-        AsyncMock(return_value=_team_json(team_id="fresh-team")),
+        AsyncMock(side_effect=native_database_failure("unreachable")),
     )
 
-    team: Final = await auth_checks.get_team_object(
-        team_id="fresh-team",
-        prisma_client=_prisma_client_with_a_read_replica(),
-        user_api_key_cache=UserApiKeyCache(),
-        for_auth=True,
-        auth_user_id="member",
-    )
-
-    assert team.team_id == "fresh-team"
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth("idp-group-while-the-writer-is-down", _prisma_client_with_a_read_replica())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("read_replica", "reads"), [(False, (1, 0)), (True, (1, 1))], ids=["one-database", "replica"])
-async def test_a_team_no_database_has_is_not_found_after_one_read_of_each_database(
-    monkeypatch: pytest.MonkeyPatch, read_replica: bool, reads: tuple[int, int]
+@pytest.mark.parametrize(
+    ("team_id", "read_replica", "writer_reads_after_the_delete"),
+    [("team-deleted-on-one-database", False, 0), ("team-deleted-behind-a-read-replica", True, 1)],
+    ids=["one-database", "replica"],
+)
+async def test_a_team_deleted_since_this_worker_saw_it_on_the_writer_is_looked_up_there_at_most_once_more(
+    monkeypatch: pytest.MonkeyPatch, team_id: str, read_replica: bool, writer_reads_after_the_delete: int
 ):
     reader: Final = AsyncMock(return_value=None)
-    writer: Final = AsyncMock(return_value=None)
+    writer: Final = AsyncMock(side_effect=[_team_json(team_id=team_id), None, None])
     _install_store(monkeypatch, RustTeamRepository, reader, writer)
+    prisma_client: Final = _prisma_client_with_a_read_replica() if read_replica else MagicMock()
+    await _read_team_on_the_writer(team_id, prisma_client)
 
-    with pytest.raises(auth_checks.TeamNotFoundError):
-        await auth_checks.get_team_object(
-            team_id="no-such-team",
-            prisma_client=_prisma_client_with_a_read_replica() if read_replica else MagicMock(),
-            user_api_key_cache=UserApiKeyCache(),
-        )
+    for _ in range(2):
+        with pytest.raises(auth_checks.TeamNotFoundError):
+            await _look_up_team_for_auth(team_id, prisma_client)
 
-    assert (reader.await_count, writer.await_count) == reads
+    assert (reader.await_count, writer.await_count - 1) == (2, writer_reads_after_the_delete)
 
 
 @pytest.mark.asyncio

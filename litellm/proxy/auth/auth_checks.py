@@ -495,6 +495,9 @@ email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
 _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
 
+_TEAMS_SEEN_ON_THE_WRITER_MAX: Final = 10000
+_teams_seen_on_the_writer: Final = LimitedSizeOrderedDict(max_size=_TEAMS_SEEN_ON_THE_WRITER_MAX)
+
 
 class _TeamMembershipCacheMiss:
     __slots__ = ()
@@ -3794,19 +3797,35 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
+def _remember_whether_the_writer_has_team(team_id: str, on_writer: bool) -> None:
+    if on_writer == (team_id in _teams_seen_on_the_writer):
+        return
+    if on_writer:
+        _teams_seen_on_the_writer[team_id] = True
+        return
+    del _teams_seen_on_the_writer[team_id]
+
+
 async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
-    return await bounded_db_lookup(
+    stored: Final = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
     )
+    if use_writer:
+        _remember_whether_the_writer_has_team(team_id, stored is not None)
+    return stored
 
 
-async def _find_team_on_the_writer_when_the_replica_misses(
+def _the_replica_may_lag_on_a_team_the_writer_had(team_id: str, prisma_client: PrismaClient) -> bool:
+    return team_id in _teams_seen_on_the_writer and isinstance(prisma_client.db, RoutingPrismaWrapper)
+
+
+async def _find_team_on_the_writer_when_the_replica_misses_one_it_had(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
     stored: Final = await _find_team(team_id, prisma_client, use_writer=use_writer)
-    if stored is not None or use_writer or not isinstance(prisma_client.db, RoutingPrismaWrapper):
+    if stored is not None or use_writer or not _the_replica_may_lag_on_a_team_the_writer_had(team_id, prisma_client):
         return stored
     return await _find_team(team_id, prisma_client, use_writer=True)
 
@@ -3814,7 +3833,7 @@ async def _find_team_on_the_writer_when_the_replica_misses(
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    stored: Final = await _find_team_on_the_writer_when_the_replica_misses(
+    stored: Final = await _find_team_on_the_writer_when_the_replica_misses_one_it_had(
         team_id, prisma_client, use_writer=use_writer
     )
     if stored is not None or not team_id_upsert:
@@ -3833,11 +3852,13 @@ async def _create_team_or_read_it_from_the_writer(
             http_request=Request(scope={"type": "http"}),
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
-    except Exception:
+    except Exception as error:
         on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
         if on_writer is None:
+            verbose_proxy_logger.warning("Could not create claimed team %s: %s", team_id, error)
             raise
         return on_writer
+    _remember_whether_the_writer_has_team(team_id, True)
     return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
 
 
