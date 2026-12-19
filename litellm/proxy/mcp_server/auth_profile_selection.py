@@ -13,7 +13,7 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
+from litellm.proxy.mcp_server.auth.auth_profile_grants import OmittedCustomAuthGrants, caller_auth_profile_grants
 from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import (
@@ -28,7 +28,6 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CLEARED_BY_PROFILE: Final = MappingProxyType(
     {
-        "configured_token_url": None,
         "authorization_url": None,
         "configured_authorization_url": None,
         "registration_url": None,
@@ -178,6 +177,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": None,
                 "client_secret": None,
                 "token_url": None,
+                "configured_token_url": None,
                 "scopes": None,
                 "token_endpoint_auth_method": None,
             }
@@ -189,6 +189,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": _plain(profile.client_id),
                 "client_secret": _plain(profile.client_secret),
                 "token_url": profile.token_url,
+                "configured_token_url": profile.token_url,
                 "scopes": None if profile.scopes is None else list(profile.scopes),
                 "token_endpoint_auth_method": profile.token_endpoint_auth_method,
             }
@@ -343,9 +344,15 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile or not has_auth_profiles(server):
+    if server.uses_auth_profile:
         return server
-    carriers: Final = await _read_grants(caller, source)
+    # A key can still name a profile after the last one was removed.
+    grants: Final = await _read_grants(caller, source)
+    carriers: Final = (
+        grants.other_carriers
+        if isinstance(grants, OmittedCustomAuthGrants) and not has_auth_profiles(server)
+        else grants
+    )
     if isinstance(carriers, UnreadableGrants):
         return carriers
     selection: Final = select_auth_profile(server, carriers)

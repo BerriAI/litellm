@@ -206,6 +206,37 @@ async def test_a_key_naming_a_permission_row_that_cannot_be_found_has_unreadable
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_id, custom, virtual, configured",
+    [
+        (None, True, False, True),
+        ("other", True, False, True),
+        ("link", False, False, False),
+        ("link", True, True, False),
+        ("link", True, False, True),
+    ],
+)
+async def test_incomplete_key_permissions_stay_unreadable_without_a_database_client(
+    monkeypatch: pytest.MonkeyPatch, permission_id: str | None, custom: bool, virtual: bool, configured: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", configured)
+    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id=permission_id) if permission_id else None
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = custom
+    caller.via_virtual_key = virtual
+    assert await caller_auth_profile_grants(caller) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_permission_rows")
+async def test_custom_auth_with_database_reads_omitted_assignments_from_storage() -> None:
+    caller: Final = _caller(key=LiteLLM_ObjectPermissionTable(object_permission_id="perm-key"), team_id=None)
+    caller.authenticated_by_custom_auth = True
+    assert await caller_auth_profile_grants(caller) == ({"tickets": "bots"},)
+
+
+@pytest.mark.asyncio
 async def test_a_key_naming_a_permission_row_on_a_proxy_without_a_database_has_unreadable_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

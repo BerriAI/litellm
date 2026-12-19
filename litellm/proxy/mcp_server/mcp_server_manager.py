@@ -59,7 +59,7 @@ from mcp.types import (
     ResourceTemplate,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr, TypeAdapter, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Self, assert_never
 
 import litellm
@@ -117,6 +117,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
 from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
@@ -264,6 +265,7 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
+from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     MCPInfo,
@@ -447,6 +449,7 @@ class MCPServerConfig(TypedDict, total=False):
     whatever the admin wrote, and each read applies its own default."""
 
     server_id: ReadOnly[str]
+    additional_auth: ReadOnly[Sequence[Mapping[str, JsonValue]]]
     protocol_version: ReadOnly[MCPUpstreamProtocol]
     alias: str
     description: str
@@ -716,6 +719,51 @@ def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConf
     """
     for server_name in mcp_servers_config:
         validate_mcp_server_name(server_name)
+
+
+def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthProfile, ...]:
+    profiles: Final = parse_auth_profiles(name, config.get("additional_auth"))
+    if isinstance(profiles, InvalidAuthProfiles):
+        raise _invalid_profile_config(name, profiles.message)
+    if not profiles:
+        return ()
+    if _pinned_config_server_id(config.get("server_id"), name) is None:
+        raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
+    proxy_managed: Final = config.get("auth_type") == MCPAuth.oauth2 and not config.get("delegate_auth_to_upstream")
+    remote_mcp: Final = config.get("transport", MCPTransport.http) in (
+        MCPTransport.http,
+        MCPTransport.sse,
+    ) and not config.get("spec_path")
+    if not proxy_managed or not remote_mcp or _mapping_value(config, "is_byok", False):
+        raise _invalid_profile_config(name, "additional_auth requires proxy-managed OAuth over HTTP or SSE")
+    error: Final = profile_credentials_error(name, profiles)
+    if error is not None:
+        raise _invalid_profile_config(name, error.message)
+    for profile in profiles:
+        if not isinstance(profile, ClientCredentialsAuthProfile):
+            raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
+        if not _valid_profile_token_url(profile.token_url):
+            raise _invalid_profile_config(name, f"Profile '{profile.id}' has an invalid token_url")
+    return profiles
+
+
+def _invalid_profile_config(name: str, reason: str) -> ValueError:
+    return ValueError(f"Invalid config for MCP server '{name}': {reason}")
+
+
+def _valid_profile_token_url(value: str | None) -> bool:
+    if not value or any(ch.isspace() or ch in "#\\" for ch in value):
+        return False
+    try:
+        url: Final = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return (
+        url.scheme in ("http", "https")
+        and bool(url.host)
+        and not url.userinfo
+        and (url.port is None or 0 < url.port <= 65535)
+    )
 
 
 def _config_identifier_owners(
@@ -1809,6 +1857,7 @@ def _consumes_caller_authorization(server: MCPServer) -> bool:
 
 _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
+        "additional_auth",
         "authentication_token",
         "client_secret",
         "client_private_key",
@@ -3024,6 +3073,12 @@ class MCPServerManager:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
+        _validate_config_server_names(mcp_servers_config)
+        profiles: Final = {
+            name: _config_auth_profiles(name, config)
+            for name, config in mcp_servers_config.items()
+            if config.get("additional_auth") is not None
+        }
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
@@ -3033,7 +3088,6 @@ class MCPServerManager:
         # server_id -> the config server_name that claimed it, so a pinned id cannot silently
         # overwrite another server's entry in self.config_mcp_servers.
         assigned_server_ids: MutableMapping[str, str] = {}  # mutable-ok: per-load collision index
-        _validate_config_server_names(mcp_servers_config)
         identifier_owners: Final = _config_identifier_owners(mcp_servers_config, mcp_aliases)
 
         for server_name, raw_server_config in mcp_servers_config.items():
@@ -3346,6 +3400,7 @@ class MCPServerManager:
                 rpm=server_config.get("rpm", None),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
+                additional_auth=profiles.get(server_name) or None,
             )
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)

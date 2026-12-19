@@ -5,12 +5,15 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth_profile_selection import (
     AmbiguousProfile,
     IncompleteProfile,
@@ -35,6 +38,12 @@ from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer
+from tests.unit.proxy.rust_auth_stores import (
+    FakeTeamStore,
+    RustAuthStores,
+    RustStoreRows,
+    install_rust_auth_stores,
+)
 
 _BUILD: Final = {"id": "Build", "auth_type": "basic", "auth_value": "build-credential"}
 _OPS: Final = {
@@ -268,7 +277,11 @@ _DEFAULT_CREDENTIALS: Final = MappingProxyType(
     }
 )
 _CLEARED_BY_EVERY_PROFILE: Final = (
-    *(name for name in _DEFAULT_TEXT_FIELDS if name not in ("client_id", "client_secret", "token_url")),
+    *(
+        name
+        for name in _DEFAULT_TEXT_FIELDS
+        if name not in ("client_id", "client_secret", "token_url", "configured_token_url")
+    ),
     "env_vars",
 )
 
@@ -304,6 +317,7 @@ def test_a_static_profile_replaces_the_default_credential_and_clears_the_oauth_c
         "client_id",
         "client_secret",
         "token_url",
+        "configured_token_url",
         "scopes",
         "token_endpoint_auth_method",
     )
@@ -321,6 +335,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         applied.client_id,
         applied.client_secret,
         applied.effective_token_url,
+        applied.configured_token_url,
         applied.scopes,
         applied.token_endpoint_auth_method,
         applied.authentication_token,
@@ -331,6 +346,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         "client_credentials",
         "ops-client",
         "ops-secret",
+        "https://issuer.example/token",
         "https://issuer.example/token",
         ["read", "write"],
         "client_secret_basic",
@@ -444,16 +460,209 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_fail_only_the_servers_with_profiles(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
+async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_server(
+    monkeypatch: pytest.MonkeyPatch, supplied_id: str | None, fresh: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh)
+    plain: Final = _server("plain", profiles=())
+    with shared_grant_memo():
+        assert await resolve_effective_server(plain, caller) is plain
+        assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
+    assert isinstance(
+        await resolve_effective_server(plain.model_copy(update={"auth_profiles_unreadable": True}), caller),
+        UnreadableGrants,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other"])
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({"mcp_auth_profiles": None}, None),
+        ({"mcp_auth_profiles": {}}, None),
+        ({"mcp_auth_profiles": {"tickets": "Reader"}}, MissingProfile("tickets", "Reader")),
+        ({"mcp_auth_profiles": {"tickets": ["Reader"]}}, UnreadableGrants()),
+    ],
+)
+async def test_db_free_custom_auth_honors_explicit_assignments_on_a_plain_server(
+    monkeypatch: pytest.MonkeyPatch,
+    fields: Mapping[str, object],
+    expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str,
+    fresh: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, **fields)
+    plain: Final = _server(profiles=())
+    assert await resolve_effective_server(plain, caller) == (plain if expected is None else expected)
+
+
+@pytest.fixture
+def stored_permissions(monkeypatch: pytest.MonkeyPatch) -> RustStoreRows:
+    rows: Final = RustStoreRows()
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            team=FakeTeamStore(rows={"ops": {"team_id": "ops", "object_permission_id": "team-link"}}),
+            object_permission=rows,
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "database_url_configured", True)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    return rows
+
+
+def _permission(link: str, **fields: object) -> LiteLLM_ObjectPermissionTable:
+    return LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": link, **fields})
+
+
+def _custom_auth_caller(
+    *, supplied_id: str | None = "link", fresh: bool = False, team_id: str | None = None, **fields: object
+) -> UserAPIKeyAuth:
+    supplied: Final = None if supplied_id is None else _permission(supplied_id, **fields)
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=supplied, team_id=team_id)
+    caller.authenticated_by_custom_auth = True
+    caller.requires_fresh_policy = fresh
+    return caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        pytest.param(None, None, id="absent"),
+        pytest.param(_permission("link", mcp_auth_profiles=None), None, id="stored-without-a-profile"),
+        pytest.param(
+            _permission("link", mcp_auth_profiles={"tickets": "Reader"}),
+            MissingProfile("tickets", "Reader"),
+            id="stored-naming-a-profile",
+        ),
+        pytest.param(ConnectionError("database down"), UnreadableGrants(), id="lookup-fails"),
+        pytest.param(TimeoutError(), UnreadableGrants(), id="lookup-times-out"),
+    ],
+)
+async def test_custom_auth_with_a_database_is_refused_on_a_plain_server_only_for_a_named_or_unreadable_grant(
+    stored_permissions: RustStoreRows,
+    row: LiteLLM_ObjectPermissionTable | Exception | None,
+    expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str | None,
+    fresh: bool,
+) -> None:
+    if row is not None:
+        stored_permissions.seed("link", row)
+    plain: Final = _server(profiles=())
+    outcome: Final = await resolve_effective_server(plain, _custom_auth_caller(supplied_id=supplied_id, fresh=fresh))
+    assert outcome == (plain if expected is None else expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stored_permissions")
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
+async def test_custom_auth_with_an_absent_row_stays_refused_on_a_server_with_profiles(
+    supplied_id: str | None, fresh: bool
+) -> None:
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh)
+    assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stored_permissions")
+@pytest.mark.parametrize("has_database", [True, False])
+@pytest.mark.parametrize("grants", [{}, None, {"tickets": "Reader"}])
+async def test_grants_stated_under_another_id_stay_refused_on_a_server_with_profiles(
+    monkeypatch: pytest.MonkeyPatch, grants: Mapping[str, str] | None, has_database: bool
+) -> None:
+    if not has_database:
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    caller: Final = _custom_auth_caller(supplied_id="other", mcp_auth_profiles=grants)
+    assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stored_permissions")
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other"])
+async def test_custom_auth_with_an_absent_row_keeps_the_profile_its_handler_names(
+    supplied_id: str, fresh: bool
+) -> None:
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
+    assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Reader")
+
+
+@pytest.mark.asyncio
+async def test_custom_auth_that_states_its_grants_is_served_while_the_database_is_down(
+    stored_permissions: RustStoreRows,
+) -> None:
+    stored_permissions.seed("link", ConnectionError("database down"))
+    plain: Final = _server(profiles=())
+    assert await resolve_effective_server(plain, _custom_auth_caller(mcp_auth_profiles={})) is plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("supplied_id", "fresh"), [("link", True), ("other", True), ("other", False)])
+async def test_the_stored_grant_beats_a_supplied_one_on_a_fresh_read_or_under_another_id(
+    stored_permissions: RustStoreRows, supplied_id: str, fresh: bool
+) -> None:
+    stored_permissions.seed("link", _permission("link", mcp_auth_profiles={"tickets": "Writer"}))
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
+    assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Writer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
+@pytest.mark.parametrize(
+    ("team_row", "expected"),
+    [
+        pytest.param(
+            _permission("team-link", mcp_auth_profiles={"tickets": "Reader"}),
+            MissingProfile("tickets", "Reader"),
+            id="names-a-profile",
+        ),
+        pytest.param(_permission("team-link"), None, id="names-none"),
+        pytest.param(ConnectionError("database down"), UnreadableGrants(), id="unreadable"),
+    ],
+)
+async def test_custom_auth_with_an_absent_row_still_answers_to_its_teams_grant(
+    stored_permissions: RustStoreRows,
+    team_row: LiteLLM_ObjectPermissionTable | Exception,
+    expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str | None,
+) -> None:
+    stored_permissions.seed("team-link", team_row)
+    plain: Final = _server(profiles=())
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, team_id="ops")
+    assert await resolve_effective_server(plain, caller) == (plain if expected is None else expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stored_permissions")
+async def test_a_virtual_key_whose_permission_row_is_absent_stays_refused_on_a_plain_server() -> None:
+    caller: Final = _custom_auth_caller()
+    caller.via_virtual_key = True
+    assert await resolve_effective_server(_server(profiles=()), caller) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_grants_can_hide_a_required_profile_even_on_a_plain_server() -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
-        resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
-    assert resolutions.usable == (plain,)
-    assert resolutions.left_out == ((profiled, UnreadableGrants()),)
-    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "plain:" not in warnings[0] and "profiled:" in warnings[0]
+    resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
+    assert resolutions.usable == ()
+    assert resolutions.left_out == ((plain, UnreadableGrants()), (profiled, UnreadableGrants()))
+    assert source.calls == [None]
 
 
 @pytest.mark.asyncio
@@ -465,20 +674,16 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
         resolutions: Final = await resolve_effective_servers(servers, None, _Source(UnreadableGrants()))
     assert [resolution.server for resolution in resolutions.outcomes] == list(servers)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert (
-        len(warnings) == 1
-        and "plain:" not in warnings[0]
-        and all(f"{name}:" in warnings[0] for name in ("a", "b", "c"))
-    )
+    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_skips_grant_reads_and_uses_default() -> None:
+async def test_removing_the_last_profile_refuses_only_the_named_grant() -> None:
     server: Final = _server(profiles=())
-    assert (
-        await resolve_effective_server(server, UserAPIKeyAuth(user_id="first", agent_id="agent-1"), _ForbiddenSource())
-        is server
-    )
+    source: Final = _Source((_grants({"tickets": "Reader"}), _grants({"tickets": "default"})))
+    assert await resolve_effective_server(server, None, source) == MissingProfile("tickets", "Reader")
+    assert await resolve_effective_server(server, None, _Source(())) is server
+    assert await resolve_effective_server(server, None, _Source((_grants({"tickets": "default"}),))) is server
 
 
 @pytest.mark.asyncio
