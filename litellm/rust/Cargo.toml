@@ -19,6 +19,7 @@ litellm-redaction = { path = "crates/redaction" }
 litellm-spend-clickhouse = { path = "crates/spend-clickhouse" }
 litellm-storage-clickhouse = { path = "crates/storage-clickhouse" }
 litellm-inference = { path = "crates/inference" }
+litellm-ws-relay = { path = "crates/ws-relay" }
 litellm-inference-transcription = { path = "crates/inference-transcription" }
 litellm-inference-responses = { path = "crates/inference-responses" }
 litellm-inference-messages = { path = "crates/inference-messages" }
