@@ -274,15 +274,20 @@ def _without_forced_native_tool_search(
     )
 
 
-def _without_duplicate_bridge_cache(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def _with_one_cache_writer(kwargs: Mapping[str, object], bridged_call_type: str) -> Mapping[str, object]:
     cache: Final = litellm.cache
-    if cache is None or not cache.is_semantic_cache():
-        return kwargs
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     messages_cache: Final = logging_obj.llm_caching_handler if isinstance(logging_obj, LiteLLMLoggingObj) else None
-    if messages_cache is None or not messages_cache.should_store_result_in_cache(
-        original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+    if (
+        cache is None
+        or messages_cache is None
+        or not messages_cache.should_store_result_in_cache(
+            original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+        )
     ):
+        return kwargs
+    if not cache.is_semantic_cache():
+        messages_cache.leave_store_to_bridged_call(bridged_call_type)
         return kwargs
     return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
 
@@ -998,15 +1003,21 @@ def anthropic_messages_handler(
             request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
         )
         bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
-        bridged_kwargs: Final = _without_duplicate_bridge_cache(kwargs)
-        if kwargs.get("compaction") is None and _should_route_to_responses_api(
+        routes_to_responses_api: Final = kwargs.get("compaction") is None and _should_route_to_responses_api(
             custom_llm_provider,
             original_model,
             model,
             deployment_model_info,
             stop_sequences=stop_sequences,
             native_deferred_tools=native_deferred_tools,
-        ):
+        )
+        bridged_call_type: Final = (
+            (CallTypes.aresponses if is_async else CallTypes.responses)
+            if routes_to_responses_api
+            else (CallTypes.acompletion if is_async else CallTypes.completion)
+        )
+        bridged_kwargs: Final = _with_one_cache_writer(kwargs, bridged_call_type.value)
+        if routes_to_responses_api:
             responses_result: Final = LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
                 max_tokens=max_tokens,
                 messages=bridged_messages,

@@ -283,6 +283,13 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+def _cache_supports_call_type(call_type: str) -> bool:
+    if litellm.cache is None or litellm.cache.supported_call_types is None:
+        return False
+    covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
+    return any(name in litellm.cache.supported_call_types for name in covering_call_types)
+
+
 def _is_messages_entry(cached: Mapping[str, object]) -> bool:
     return (
         CACHED_STREAM_EVENTS_KEY in cached
@@ -295,9 +302,11 @@ def _cached_entry_does_not_fit(call_type: str, kwargs: Mapping[str, object], cac
     cached: Final = as_str_mapping(cached_result)
     if cached is None:
         return False
-    if call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
-        return _is_messages_entry(cached)
-    return not _is_messages_entry(cached)
+    if call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+        return not _is_messages_entry(cached)
+    if call_type in (CallTypes.completion.value, CallTypes.acompletion.value):
+        return _is_messages_entry(cached) or cached.get("object") == "response"
+    return _is_messages_entry(cached)
 
 
 def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
@@ -551,6 +560,7 @@ class LLMCachingHandler:
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self.bridged_call_stores_entry = False
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -1660,7 +1670,11 @@ class LLMCachingHandler:
             not _is_response_cache_excluded(model=model, kwargs=kwargs)
             and self._is_call_type_supported_by_cache(original_function=original_function)
             and no_store is not True
+            and not self.bridged_call_stores_entry
         )
+
+    def leave_store_to_bridged_call(self, bridged_call_type: str) -> None:
+        self.bridged_call_stores_entry = _cache_supports_call_type(bridged_call_type)
 
     _should_store_result_in_cache = should_store_result_in_cache
 
@@ -1698,11 +1712,7 @@ class LLMCachingHandler:
         Returns:
             bool: True if the call type is supported by the cache, False otherwise.
         """
-        if litellm.cache is None or litellm.cache.supported_call_types is None:
-            return False
-        call_type: Final = str(original_function.__name__)
-        covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
-        return any(name in litellm.cache.supported_call_types for name in covering_call_types)
+        return _cache_supports_call_type(str(original_function.__name__))
 
     async def add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:
         """

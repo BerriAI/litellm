@@ -17,6 +17,7 @@ import litellm
 from litellm._internal_context import in_post_response_phase
 from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -581,6 +582,75 @@ async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_mess
     assert cached["content"] == fresh["content"]
 
 
+class _WritesLandOnTheNextRead(InMemoryCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending_writes: List[tuple[str, object, Dict[str, object]]] = []
+
+    async def async_set_cache(self, key: str, value: object, **kwargs: object) -> None:
+        self.pending_writes.append((key, value, kwargs))
+
+    async def async_get_cache(self, key: str, **kwargs: object) -> object:
+        if self.pending_writes:
+            landed_key, landed_value, landed_kwargs = self.pending_writes.pop(0)
+            self.set_cache(key=landed_key, value=landed_value, **landed_kwargs)
+        return self.get_cache(key=key, **kwargs)
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_an_immediate_repeat_on_a_cache_with_slow_writes_is_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    slow_cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    slow_cache.cache = _WritesLandOnTheNextRead()
+    monkeypatch.setattr(litellm, "cache", slow_cache)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    repeat: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], repeat["type"]) == ("message", "message")
+    assert repeat["content"] == fresh["content"]
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_a_bridged_messages_call_is_cached_when_the_cache_skips_the_bridged_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages", "aanthropic_messages"]),
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cached: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], cached["type"]) == ("message", "message")
+    assert cached["content"] == fresh["content"]
+
+
 @pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
 @pytest.mark.asyncio
 async def test_bridged_model_keeps_its_own_response_cache_when_messages_calls_are_not_cached(
@@ -741,7 +811,7 @@ async def _sync_chat_call(cache_key: str) -> object:
 )
 @pytest.mark.usefixtures("local_cache")
 @pytest.mark.asyncio
-async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_other_endpoints(
+async def test_a_bridged_messages_call_serves_the_same_models_own_endpoint_under_the_caller_cache_key(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     caller_cache_key: str,
@@ -759,7 +829,61 @@ async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_o
     response: Final = await call_other_endpoint(caller_cache_key)
 
     assert getattr(response, "object", None) == upstream_body["object"]
-    assert upstream.call_count == 2
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "call_other_endpoint, upstream_url, upstream_body",
+    [
+        pytest.param(_responses_call, _RESPONSES_URL, _RESPONSES_BODY, id="responses"),
+        pytest.param(_chat_call, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
+        pytest.param(_sync_chat_call, _VLLM_CHAT_URL, _CHAT_BODY, id="sync-chat"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_other_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    call_other_endpoint: Callable[[str], Awaitable[object]],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    await _native_json_call(cache_key=caller_cache_key)
+
+    response: Final = await call_other_endpoint(caller_cache_key)
+
+    assert getattr(response, "object", None) == upstream_body["object"]
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("call_chat", [pytest.param(_chat_call, id="async"), pytest.param(_sync_chat_call, id="sync")])
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_responses_api_entry_under_the_caller_cache_key_is_a_cache_miss_for_a_chat_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    call_chat: Callable[[str], Awaitable[object]],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_RESPONSES_URL).mock(return_value=httpx.Response(200, json=dict(_RESPONSES_BODY)))
+    chat_upstream: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=dict(_CHAT_BODY))
+    )
+    await _responses_call(caller_cache_key)
+    await _await_cache_writes()
+
+    response: Final = await call_chat(caller_cache_key)
+
+    assert getattr(response, "object", None) == "chat.completion"
+    assert chat_upstream.call_count == 1
 
 
 @pytest.mark.usefixtures("local_cache")
