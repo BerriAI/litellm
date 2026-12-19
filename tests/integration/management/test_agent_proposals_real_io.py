@@ -49,9 +49,7 @@ def database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> str:
     return _migrated_database
 
 
-async def _propose(
-    client: PrismaClient, agent: str, snapshot: AgentSnapshot, made_from: int | None = None
-) -> Revision:
+async def _propose(client: PrismaClient, agent: str, snapshot: AgentSnapshot, made_from: int | None = None) -> Revision:
     async def propose(tx: PrismaTransaction) -> Revision:
         return await agent_history.propose(
             tx, agent_id=agent, made_from=made_from, team=_TEAM, author="alice", snapshot=snapshot

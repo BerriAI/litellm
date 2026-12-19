@@ -56,9 +56,7 @@ def _permissions(database: str, team: str) -> list[tuple[list[str]]]:
 
 
 async def _access(client: PrismaClient, team: str, author: str, agent: str, creating: bool) -> TeamAccess | Refused:
-    return await transaction(
-        client, lambda tx: team_grant.access_of_author(tx, team, author, agent, creating=creating)
-    )
+    return await transaction(client, lambda tx: team_grant.access_of_author(tx, team, author, agent, creating=creating))
 
 
 @pytest.mark.asyncio

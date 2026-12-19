@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Final
 import psycopg
 import pytest
 from fastapi import HTTPException
-from prisma.errors import DataError
 
 from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints import agent_commit, agent_history
@@ -297,6 +296,8 @@ async def test_a_save_that_loses_to_a_deletion_finds_no_agent(
 async def test_a_value_the_column_cannot_hold_is_not_reported_as_an_outage(
     agent_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from prisma.errors import DataError
+
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
     registry: Final = AgentRegistry()
     async with connected_proxy_prisma(agent_database) as client:
@@ -356,17 +357,20 @@ async def test_an_agent_history_cannot_hold_can_still_be_saved_and_is_recorded_o
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
     registry: Final = AgentRegistry()
-    too_deep: Final = {"extra_body": json.loads('{"a":' * 200 + "1" + "}" * 200)}
-    async with connected_proxy_prisma(agent_database) as client:
-        saved: Final = await registry.add_agent_to_db(
-            {"agent_name": "deep", "litellm_params": too_deep}, client, "alice"
+    too_deep: Final = '{"a":' * 200 + "1" + "}" * 200
+    with psycopg.connect(agent_database, autocommit=True) as db:
+        db.execute(
+            """INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, litellm_params,
+                   created_by, updated_by) VALUES ('deep', 'deep', '{}', %s, 'author', 'author')""",
+            (too_deep,),
         )
-        patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 5}, client, "bob")
-        assert (patched.version, patched.rpm_limit, patched.litellm_params) == (2, 5, saved.litellm_params)
-        repaired: Final = await registry.patch_agent_in_db(saved.agent_id, {"litellm_params": {}}, client, "bob")
-        assert (repaired.version, repaired.rpm_limit) == (3, 5)
-    with psycopg.connect(agent_database) as observer:
-        assert observer.execute(_HISTORY, (saved.agent_id,)).fetchall() == [(3, "admin_edit")]
+        async with connected_proxy_prisma(agent_database) as client:
+            patched: Final = await registry.patch_agent_in_db("deep", {"rpm_limit": 5}, client, "bob")
+            assert (patched.version, patched.rpm_limit, patched.litellm_params) == (1, 5, json.loads(too_deep))
+            assert db.execute(_HISTORY, ("deep",)).fetchall() == []
+            repaired: Final = await registry.patch_agent_in_db("deep", {"litellm_params": {}}, client, "bob")
+            assert (repaired.version, repaired.rpm_limit) == (2, 5)
+        assert db.execute(_HISTORY, ("deep",)).fetchall() == [(2, "admin_edit")]
 
 
 @pytest.mark.asyncio
@@ -397,7 +401,9 @@ async def test_a_reviewed_configuration_is_saved_exactly_or_not_at_all(
             "reviewed", agent_card_params={"description": "new"}, litellm_params={"api_key": "marker"}, rpm_limit=9
         )
 
-        async def deploy(made_from: int, snapshot: AgentSnapshot, refusing: bool = False) -> tuple[Saved, Revision] | Refused:
+        async def deploy(
+            made_from: int, snapshot: AgentSnapshot, refusing: bool = False
+        ) -> tuple[Saved, Revision] | Refused:
             async def record(tx: PrismaTransaction, version: int) -> Revision | Refused:
                 if refusing:
                     return undecided
