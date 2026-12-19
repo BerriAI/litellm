@@ -139,6 +139,8 @@ IGNORE_FUNCTIONS = [
     "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
     "shown",  # agent_fields: walks only a value _frozen built, so it never goes deeper than MAX_NESTING_DEPTH.
     "_walk",  # agent_fields: walks only a value _frozen built, so it never goes deeper than MAX_NESTING_DEPTH.
+    "_check_params",  # proposal_config: recurses once, into the OAuth section, whose own fields hold no further section.
+    "_merged",  # proposal_config: max depth set (_MAX_DEPTH=64); fails closed by refusing the change at the cap.
 ]
 
 

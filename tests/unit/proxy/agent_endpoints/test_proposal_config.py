@@ -1,0 +1,258 @@
+import json
+from typing import Final
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES
+from tests.unit.proxy.agent_endpoints.agent_examples import agent, card, edited
+
+MARKER: Final = REDACTED_BY_LITELM_STRING
+ADMIN_ONLY: Final = (
+    "kill_switch",
+    "enabled",
+    "execution_mode",
+    "identity_managed",
+    "identity",
+    "access_group_ids",
+    "agent_access_groups",
+    "object_permission",
+    "object_permission_id",
+    "rpm_limit",
+    "tpm_limit",
+    "session_rpm_limit",
+    "session_tpm_limit",
+    "version",
+    "spend",
+    "agent_id",
+    "created_by",
+    "updated_by",
+)
+
+
+def _with_params(**params: object) -> AgentSnapshot | Refused:
+    return edited(agent(), {"litellm_params": params})
+
+
+def _why(result: AgentSnapshot | Refused) -> tuple[str, str | None]:
+    assert isinstance(result, Refused), "The change was accepted"
+    return result.code, result.field
+
+
+def _stored(result: AgentSnapshot | Refused) -> dict[str, object]:
+    assert isinstance(result, AgentSnapshot), result
+    return json.loads(canonical_json_bytes(result))
+
+
+@pytest.mark.parametrize("field", ADMIN_ONLY)
+def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -> None:
+    assert _why(edited(agent(), {field: "x"})) == ("forbidden_field", field)
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("model", 3),
+        ("timeout", "5"),
+        ("timeout", -1),
+        ("timeout", True),
+        ("timeout", 10**400),
+        ("max_tokens", 1.5),
+        ("max_tokens", -1),
+        ("stream", 1),
+        ("guardrails", [""]),
+        ("extra_headers", {"X": 1}),
+        ("extra_body", []),
+        ("databricks_oauth", {"scope": 1}),
+    ],
+)
+def test_each_parameter_has_one_type(name: str, bad: object) -> None:
+    code, field = _why(_with_params(**{name: bad}))
+    assert code == "invalid_field" and field is not None and field.startswith(f"litellm_params.{name}")
+
+
+@pytest.mark.parametrize("reference", ["os.environ/SECRET", " oidc/provider", "aws_kms/key-1", "a\x00b"])
+def test_a_proposal_cannot_name_one_of_the_proxys_own_secrets(reference: str) -> None:
+    for change in (
+        {"litellm_params": {"api_key": reference}},
+        {"litellm_params": {"extra_body": {"deep": [reference]}}},
+        {"litellm_params": {"extra_body": {reference: 1}}},
+        {"static_headers": {"X-Auth": reference}},
+        {"extra_headers": [reference]},
+    ):
+        assert _why(edited(agent(), change))[0] == "invalid_field"
+
+
+def test_an_edit_changes_what_it_names_and_null_removes() -> None:
+    live: Final = agent(
+        agent_card_params=card(),
+        litellm_params={"model": "m", "api_key": "k", "timeout": 30, "extra_body": {"a": 1, "b": 2}},
+        static_headers={"X-Hidden": "h", "X-Gone": "v"},
+        extra_headers=["X-Forwarded"],
+        tpm_limit=1000,
+    )
+    change: Final = {
+        "agent_card_params": {"description": "New", "skills": []},
+        "litellm_params": {"timeout": 0, "extra_body": {"a": None, "c": ""}},
+        "static_headers": {"X-Gone": None, "X-Added": "v2"},
+    }
+    assert _stored(edited(live, change)) == {
+        **_stored(live),
+        "agent_card_params": card(description="New", skills=[]),
+        "litellm_params": {"model": "m", "api_key": "k", "timeout": 0, "extra_body": {"b": 2, "c": ""}},
+        "static_headers": {"X-Hidden": "h", "X-Added": "v2"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("live", "change", "refusal"),
+    [
+        (agent(), {}, ("invalid_field", "change")),
+        (agent(), {"agent_name": "renamed"}, ("forbidden_field", "agent_name")),
+        (agent(), {"agent_card_params": {"description": "d"}}, ("invalid_field", "agent_card_params")),
+        (agent(agent_card_params=card()), {"agent_card_params": {}}, ("invalid_field", "agent_card_params")),
+        (
+            agent(agent_card_params=card()),
+            {"agent_card_params": {"name": "n"}},
+            ("forbidden_field", "agent_card_params.name"),
+        ),
+        (agent(agent_card_params=card()), {"agent_card_params": {"url": None}}, ("invalid_field", "agent_card_params")),
+    ],
+)
+def test_a_mistake_in_an_edit_is_named(
+    live: AgentSnapshot, change: dict[str, object], refusal: tuple[str, str]
+) -> None:
+    assert _why(edited(live, change)) == refusal
+
+
+@given(st.dictionaries(st.sampled_from(("a", "b", "c")), st.integers() | st.text(alphabet="xyz"), max_size=3))
+def test_proposing_the_current_values_changes_nothing(body: dict[str, object]) -> None:
+    live: Final = agent(litellm_params={"extra_body": body, "timeout": 5})
+    same: Final = edited(live, {"litellm_params": {"extra_body": body}})
+    assert isinstance(same, AgentSnapshot) and same_configuration(same, live)
+
+
+@pytest.mark.parametrize(("extra", "accepted"), [(-1, True), (0, True), (1, False)])
+def test_a_configuration_may_fill_the_limit_exactly(extra: int, accepted: bool) -> None:
+    empty: Final = len(canonical_json_bytes(agent(litellm_params={"model": ""})))
+    change: Final = {"litellm_params": {"model": "a" * (MAX_CONFIG_BYTES - empty + extra)}}
+    result: Final = edited(agent(), change)
+    assert isinstance(result, AgentSnapshot) if accepted else _why(result) == ("config_too_large", "change")
+
+
+@pytest.mark.parametrize(("levels", "accepted"), [(60, True), (65, False), (400, False)])
+def test_a_deeply_nested_proposal_is_refused_without_a_recursion_error(levels: int, accepted: bool) -> None:
+    nested: object = 1
+    for _ in range(levels):
+        nested = {"n": nested}
+    assert isinstance(_with_params(extra_body={"root": nested}), AgentSnapshot if accepted else Refused)
+
+
+A: Final = "https://a.example.com/v1"
+B: Final = "https://b.example.com/v1"
+
+
+@pytest.mark.parametrize(
+    ("live", "change"),
+    [
+        (agent(litellm_params={"api_base": A, "api_key": "k"}), {"litellm_params": {"api_base": B}}),
+        (agent(litellm_params={"api_key": "k"}), {"litellm_params": {"api_base": B}}),
+        (
+            agent(litellm_params={"api_base": A, "extra_body": {"items": [{"any": "secret"}]}}),
+            {"litellm_params": {"api_base": B}},
+        ),
+        (agent(litellm_params={"api_base": A}, static_headers={"X": "h"}), {"litellm_params": {"api_base": B}}),
+        (
+            agent(agent_card_params=card(A), extra_headers=["X-Token"]),
+            {"agent_card_params": {"url": B}, "extra_headers": ["x-token"]},
+        ),
+        (
+            agent(agent_card_params=card(B), litellm_params={"api_base": A, "api_key": "k"}),
+            {"litellm_params": {"api_base": None}},
+        ),
+        (
+            agent(
+                litellm_params={
+                    "api_base": B,
+                    "databricks_oauth": {"client_secret": "s", "workspace_url": "https://a.example.com"},
+                }
+            ),
+            {"litellm_params": {"databricks_oauth": {"workspace_url": None}}},
+        ),
+        (
+            agent(litellm_params={"model": "openai/m", "api_key": "k"}),
+            {"litellm_params": {"model": "anthropic/m"}},
+        ),
+        (
+            agent(
+                agent_card_params=card(B),
+                litellm_params={
+                    "custom_llm_provider": "langgraph",
+                    "model": "langgraph/m",
+                    "api_base": A,
+                    "api_key": "k",
+                },
+            ),
+            {"litellm_params": {"custom_llm_provider": None}},
+        ),
+        (
+            agent(litellm_params={"api_base": A, "auth_mode": "cp4d", "api_key": "k"}),
+            {"litellm_params": {"auth_mode": "ibm_cloud"}},
+        ),
+    ],
+)
+def test_a_proposal_cannot_send_an_inherited_credential_somewhere_new(
+    live: AgentSnapshot, change: dict[str, object]
+) -> None:
+    assert _why(edited(live, change))[0] == "invalid_field"
+
+
+@pytest.mark.parametrize(
+    ("live", "change"),
+    [
+        (
+            agent(litellm_params={"api_base": A, "api_key": "k"}),
+            {"litellm_params": {"api_base": "https://a.example.com/v2"}},
+        ),
+        (agent(litellm_params={"api_base": A, "auth_mode": "oauth"}), {"litellm_params": {"api_base": B}}),
+        (
+            agent(litellm_params={"api_base": A, "api_key": "k"}, static_headers={"X": "h"}, extra_headers=["X-Token"]),
+            {
+                "litellm_params": {"api_base": B, "api_key": "new"},
+                "static_headers": {"X": "new"},
+                "extra_headers": None,
+            },
+        ),
+    ],
+)
+def test_an_agent_can_move_when_its_credentials_do_not_follow(live: AgentSnapshot, change: dict[str, object]) -> None:
+    assert isinstance(edited(live, change), AgentSnapshot)
+
+
+NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
+
+
+@pytest.mark.parametrize(
+    ("live", "params", "url", "refused"),
+    [
+        ({"custom_llm_provider": "langgraph"}, {"timeout": 5}, A, False),
+        ({"custom_llm_provider": "langgraph"}, {}, "https://a.example.com/v2", False),
+        ({"custom_llm_provider": "langgraph"}, {}, B, True),
+        ({"custom_llm_provider": "langgraph"}, {"api_key": "own"}, B, False),
+        ({"custom_llm_provider": "langgraph"}, {"custom_llm_provider": "azure_ai"}, A, True),
+        ({"custom_llm_provider": "langgraph", "api_key": "k"}, {"api_key": None}, A, True),
+        ({"model": "m"}, {"custom_llm_provider": "langgraph"}, A, True),
+    ],
+)
+def test_the_proxys_own_provider_key_never_goes_somewhere_a_member_chose(
+    live: dict[str, object], params: dict[str, object], url: str, refused: bool
+) -> None:
+    result: Final = edited(
+        agent(agent_card_params=card(A), litellm_params=live),
+        {"agent_card_params": {"url": url}, "litellm_params": params},
+    )
+    assert _why(result) == NEEDS_KEY if refused else isinstance(result, AgentSnapshot)
