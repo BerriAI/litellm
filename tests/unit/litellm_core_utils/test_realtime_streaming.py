@@ -5624,6 +5624,41 @@ async def test_dialogue_rejection_after_registration_reports_one_error_and_no_sp
     assert "private" not in client.close.await_args.kwargs["reason"]
 
 
+async def test_an_elevenlabs_failure_after_a_spoken_turn_still_bills_every_turn_the_client_was_told_about() -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class FailsMidTurn(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1011, ""), None)
+
+    upstream: Final = FailsMidTurn()
+    for frame in (
+        '{"audio":"AQI=","is_final_audio_for_turn":true}',
+        '{"audio":"AQI="}',
+        '{"error":"something_went_wrong","code":1011}',
+    ):
+        upstream.incoming.put_nowait(frame)
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        for request in (_dialogue_line("First a short turn. "), '{"type":"response.create"}', _dialogue_line("Next")):
+            for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+                await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    sent: Final = [json.loads(call.args[0]) for call in client.send_text.await_args_list]
+    told: Final = [event["response"]["usage"]["input_characters"] for event in sent if event["type"] == "response.done"]
+    (logged,) = session.logging.logged_sessions
+    billed: Final = [event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"]
+    assert told == [len("First a short turn. "), len("Next")]
+    assert billed == told
+    assert session.logging.logged_failures == ()
+
+
 class _PhraseGuardrail(CustomGuardrail):
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         from fastapi import HTTPException

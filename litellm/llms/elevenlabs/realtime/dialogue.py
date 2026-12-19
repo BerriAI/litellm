@@ -211,7 +211,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
-        self._completed_turn = False
+        self._billed_turn = False
         self._refusal: ElevenLabsException | None = None
         self._backend: ElevenLabsRealtimeBackend | None = None
 
@@ -406,7 +406,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             return
         self._characters = 0
         self._flushed.clear()
-        if not self._completed_turn and self._refusal is None:
+        if not self._billed_turn and self._refusal is None:
             self._refusal = error
 
     def _record_dialogue_event(self, message: str | Close) -> None:
@@ -553,7 +553,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             "item": self._response_item(status),
         }
         done: Final = self._done(characters, status)
-        self._completed_turn = status == "completed"
+        self._billed_turn = True
         self._received_audio = False
         started: Final = self._start_response()
         self._response_started = False

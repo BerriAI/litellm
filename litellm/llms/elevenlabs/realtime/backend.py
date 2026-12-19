@@ -26,6 +26,7 @@ RealtimeConnect: TypeAlias = Callable[[str, Mapping[str, str]], Awaitable[Realti
 OPEN_TIMEOUT_SECONDS: Final = 8.0
 KEEPALIVE_SECONDS: Final = 5.0
 DIALOGUE_MAX_IDLE_SECONDS: Final = 300.0
+DIALOGUE_PREWARM_MAX_AGE_SECONDS: Final = 15.0
 DIALOGUE_KEEP_ALIVE: Final = '{"keep_alive":true}'
 DIALOGUE_CLOSE: Final = '{"close_socket":true}'
 DIALOGUE_FLUSH: Final = '{"flush":true}'
@@ -121,6 +122,7 @@ class ElevenLabsRealtimeBackend:
         on_dialogue_event: Callable[[str | Close], None] | None = None,
         keepalive_seconds: float = KEEPALIVE_SECONDS,
         max_idle_seconds: float | None = None,
+        prewarm_max_age_seconds: float = DIALOGUE_PREWARM_MAX_AGE_SECONDS,
     ) -> None:
         self._url: Final = url
         self._headers: Final = headers
@@ -133,6 +135,8 @@ class ElevenLabsRealtimeBackend:
         self._receiving: asyncio.Future[str | bytes] | None = None
         self._keepalive_seconds: Final = keepalive_seconds
         self._max_idle_seconds: Final = max_idle_seconds
+        self._prewarm_max_age_seconds: Final = prewarm_max_age_seconds
+        self._prewarm_started_at: float = 0.0
         self._last_activity: float = 0.0
         self._ready: Final = asyncio.Event()
         self._activity: Final = asyncio.Event()
@@ -166,6 +170,15 @@ class ElevenLabsRealtimeBackend:
             self._connection_task = asyncio.create_task(self._connect_upstream(self._url))
             self._connection_task.add_done_callback(self._close_late_connection)
             self._prewarming = True
+            self._prewarm_started_at = asyncio.get_running_loop().time()
+
+    def _prewarm_went_stale(self) -> bool:
+        return (
+            self._prewarming
+            and self._connection_task is not None
+            and self._connection_task.done()
+            and asyncio.get_running_loop().time() - self._prewarm_started_at >= self._prewarm_max_age_seconds
+        )
 
     def _close_late_connection(self, task: asyncio.Task[RealtimeBackend | None]) -> None:
         if task.cancelled() or task.exception() is not None or not self._closed:
@@ -210,8 +223,19 @@ class ElevenLabsRealtimeBackend:
         self._upstream = opened
         return opened
 
+    async def _reconnect(self, url: str) -> RealtimeBackend | None:
+        stale: Final = self._upstream or self._connection_to_close(self._connection_task)
+        if stale is not None:
+            await stale.close()
+        self._upstream = None
+        self._failure = None
+        self._ready.clear()
+        self._connection_task = asyncio.create_task(self._connect_upstream(url))
+        self._connection_task.add_done_callback(self._close_late_connection)
+        return await self._ensure_upstream(url)
+
     async def _send_registration(self, message: str | bytes, url: str) -> RealtimeBackend | None:
-        upstream: Final = await self._ensure_upstream(url)
+        upstream: Final = await (self._reconnect(url) if self._prewarm_went_stale() else self._ensure_upstream(url))
         if upstream is None:
             return None
         try:
@@ -219,13 +243,7 @@ class ElevenLabsRealtimeBackend:
         except ConnectionClosed:
             if self._on_dialogue_event is None or self._closed:
                 raise
-            await upstream.close()
-            self._upstream = None
-            self._failure = None
-            self._ready.clear()
-            self._connection_task = asyncio.create_task(self._connect_upstream(url))
-            self._connection_task.add_done_callback(self._close_late_connection)
-            replacement: Final = await self._ensure_upstream(url)
+            replacement: Final = await self._reconnect(url)
             if replacement is None:
                 return None
             await replacement.send(message)

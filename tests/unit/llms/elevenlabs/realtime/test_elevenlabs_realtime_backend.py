@@ -65,6 +65,17 @@ class RecordingConnect:
         return self.upstream
 
 
+class ConnectSequence:
+    def __init__(self, *opened: FakeUpstream) -> None:
+        self.opened = opened
+        self.calls = 0
+
+    async def __call__(self, url: str, headers: Mapping[str, str]) -> FakeUpstream:
+        upstream: Final = self.opened[self.calls]
+        self.calls += 1
+        return upstream
+
+
 async def test_configure_opens_one_upstream_connection_with_the_query_and_auth_header():
     upstream: Final = FakeUpstream()
     connect: Final = RecordingConnect(upstream)
@@ -190,18 +201,7 @@ async def test_dialogue_prewarm_reconnects_when_idle_socket_closed_before_regist
 
     first: Final = ClosedAfterIdle()
     second: Final = FakeUpstream()
-    opened: Final = (first, second)
-
-    class ConnectSequence:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def __call__(self, url: str, headers: Mapping[str, str]) -> FakeUpstream:
-            upstream: Final = opened[self.calls]
-            self.calls += 1
-            return upstream
-
-    connect: Final = ConnectSequence()
+    connect: Final = ConnectSequence(first, second)
     backend: Final = ElevenLabsRealtimeBackend(URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None)
     backend.start_prewarm()
     for _ in range(10):
@@ -215,6 +215,26 @@ async def test_dialogue_prewarm_reconnects_when_idle_socket_closed_before_regist
     assert connect.calls == 2
     assert first.sent == []
     assert second.sent == ['{"voices":["speaker"]}']
+    await backend.close()
+
+
+async def test_dialogue_prewarm_registers_on_a_fresh_socket_once_elevenlabs_may_have_timed_out_the_first():
+    first: Final = FakeUpstream()
+    second: Final = FakeUpstream()
+    connect: Final = ConnectSequence(first, second)
+    backend: Final = ElevenLabsRealtimeBackend(
+        URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None, prewarm_max_age_seconds=0.01
+    )
+    backend.start_prewarm()
+    await asyncio.sleep(0.02)
+
+    await backend.send('{"voices":["speaker"]}')
+    await backend.send('{"inputs":[{"text":"Hello","voice_id":"speaker"}]}')
+
+    assert connect.calls == 2
+    assert first.closed
+    assert first.sent == []
+    assert second.sent == ['{"voices":["speaker"]}', '{"inputs":[{"text":"Hello","voice_id":"speaker"}]}']
     await backend.close()
 
 
