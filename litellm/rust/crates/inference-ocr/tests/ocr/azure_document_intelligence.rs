@@ -112,6 +112,43 @@ async fn invalid_pages_features_and_format_are_rejected_before_sending(
 }
 
 #[rstest]
+#[case::negative_page(
+    json!({"pages": [-1], "features": ["languages"], "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::injected_pages(
+    json!({"pages": "1&&features=bad", "features": "languages", "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::numeric_features(json!({"pages": [0], "features": [1], "drop_params": true}), [Some("1"), None])]
+#[case::injected_features(
+    json!({"pages": [0], "features": "languages&pages=9", "drop_params": true}),
+    [Some("1"), None]
+)]
+#[tokio::test]
+async fn drop_params_sends_the_call_without_only_the_invalid_pages_or_features(
+    #[case] options: Value,
+    #[case] expected: [Option<&str>; 2],
+) {
+    let upstream = upstream([json_response(json!({
+        "status": "succeeded",
+        "analyzeResult": {"pages": [{"pageNumber": 1, "lines": [{"content": "hello"}]}]}
+    }))])
+    .await;
+
+    perform(read_request(&upstream.uri(), options))
+        .await
+        .unwrap();
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(
+        ["pages", "features"].map(|name| sent.query(name)),
+        expected.map(|value| value.map(String::from))
+    );
+    assert_eq!(sent.query("drop_params"), None);
+}
+
+#[rstest]
 #[case::no_options(json!({}))]
 #[case::litellm_format(json!({"req_format": "litellm"}))]
 #[tokio::test]

@@ -280,16 +280,22 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
                 non_default_params,
                 PAGES_PARAM,
                 |pages| normalize_pages_param(pages, PageNumbering::Azure),
-                normalize_pages_param(
-                    non_default_params.get(PAGES_PARAM),
-                    PageNumbering::ZeroBasedIndex,
+                drop_if_invalid(
+                    non_default_params,
+                    normalize_pages_param(
+                        non_default_params.get(PAGES_PARAM),
+                        PageNumbering::ZeroBasedIndex,
+                    ),
                 )?,
             )?,
             features: resolve_query_option(
                 non_default_params,
                 FEATURES_PARAM,
                 normalize_features_param,
-                normalize_features_param(non_default_params.get(FEATURES_PARAM))?,
+                drop_if_invalid(
+                    non_default_params,
+                    normalize_features_param(non_default_params.get(FEATURES_PARAM)),
+                )?,
             )?,
             output_content_format,
             string_index_type: query_option(
@@ -454,32 +460,35 @@ fn normalize_pages_param(
             return Err(Error::Pages(PagesFault::Shape));
         }
     };
-    if !normalized.split(',').all(valid_page_token) {
-        return Err(Error::Pages(PagesFault::Range));
-    }
-    if normalized
-        .split([',', '-'])
-        .any(|page| page.chars().all(|digit| digit == '0'))
-    {
-        return Err(Error::Pages(PagesFault::BelowFirstPage));
-    }
-    Ok(Some(normalized))
+    normalized
+        .split(',')
+        .map(normalize_page_token)
+        .collect::<Result<Vec<_>, _>>()
+        .map(|tokens| Some(tokens.join(",")))
 }
 
-fn valid_page_token(token: &str) -> bool {
-    let mut parts = token.split('-');
-    let start = parts.next().unwrap_or_default();
-    if start.is_empty() || !start.chars().all(|character| character.is_ascii_digit()) {
-        return false;
+fn normalize_page_token(token: &str) -> Result<String, Error> {
+    let Some((start, end)) = token.split_once('-') else {
+        return page_number(token).map(str::to_owned);
+    };
+    let (start, end) = (start.trim(), end.trim());
+    if start.is_empty() && end.is_empty() {
+        return Err(Error::Pages(PagesFault::Range));
     }
-    match parts.next() {
-        None => true,
-        Some(end) => {
-            !end.is_empty()
-                && end.chars().all(|character| character.is_ascii_digit())
-                && parts.next().is_none()
-        }
+    for bound in [start, end].into_iter().filter(|bound| !bound.is_empty()) {
+        page_number(bound)?;
     }
+    Ok(format!("{start}-{end}"))
+}
+
+fn page_number(token: &str) -> Result<&str, Error> {
+    if token.is_empty() || !token.chars().all(|character| character.is_ascii_digit()) {
+        return Err(Error::Pages(PagesFault::Range));
+    }
+    if token.chars().all(|digit| digit == '0') {
+        return Err(Error::Pages(PagesFault::BelowFirstPage));
+    }
+    Ok(token)
 }
 
 fn normalize_features_param(features: Option<&Value>) -> Result<Option<String>, Error> {
@@ -524,15 +533,25 @@ fn resolve_query_option<T>(
     }
 }
 
+fn drop_if_invalid<T>(
+    arguments: &CallArguments,
+    parsed: Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    match parsed {
+        Err(_) if drops_unsupported_params(arguments) => Ok(None),
+        parsed => parsed,
+    }
+}
+
 fn query_option<T>(
     arguments: &CallArguments,
     name: &str,
     parse: impl Fn(Option<&Value>, &str) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
-    let top_level_value = match parse(arguments.get(name).filter(|value| !is_unset(value)), name) {
-        Err(_) if drops_unsupported_params(arguments) => Ok(None),
-        parsed => parsed,
-    }?;
+    let top_level_value = drop_if_invalid(
+        arguments,
+        parse(arguments.get(name).filter(|value| !is_unset(value)), name),
+    )?;
     resolve_query_option(
         arguments,
         name,
@@ -1240,8 +1259,27 @@ mod tests {
     #[case(json!([null]))]
     #[case(json!([[1]]))]
     #[case(json!(5))]
+    #[case::bare_hyphen(json!("-"))]
+    #[case::open_range_from_zero(json!("0-"))]
+    #[case::open_range_to_zero(json!("-0"))]
+    #[case::double_range(json!("1-2-3"))]
     fn page_mapping_rejects_invalid_shapes_and_overflow(#[case] input: Value) {
         assert!(map(json!({"pages": input})).is_err());
+    }
+
+    #[rstest]
+    #[case::open_end(json!("27-"), "27-")]
+    #[case::open_start(json!("-2"), "-2")]
+    #[case::spaced_range(json!("1 - 3"), "1-3")]
+    #[case::spaced_open_end(json!(["2", "28 -"]), "2,28-")]
+    fn open_and_spaced_page_ranges_reach_azure_as_it_reads_them(
+        #[case] input: Value,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            map(json!({"pages": input})).unwrap().pages.as_deref(),
+            Some(expected)
+        );
     }
 
     #[rstest]
@@ -1462,6 +1500,11 @@ mod tests {
     }
 
     #[rstest]
+    #[case::negative_page(json!({"drop_params": true, "pages": [-1]}))]
+    #[case::bad_range(json!({"drop_params": true, "pages": "abc"}))]
+    #[case::zero_page(json!({"drop_params": true, "pages": "0"}))]
+    #[case::bad_features(json!({"drop_params": true, "features": [1]}))]
+    #[case::injected_features(json!({"drop_params": true, "features": "languages&pages=9"}))]
     #[case::bad_locale(json!({"drop_params": true, "locale": 5}))]
     #[case::locale_list(json!({"drop_params": true, "locale": ["en-US", "fr-FR"]}))]
     #[case::bad_query_fields(json!({"drop_params": true, "queryFields": "Total,,Vendor"}))]
