@@ -3025,6 +3025,63 @@ async def test_configured_upstream_revision_is_offered_and_checked(revision, acc
             await client.list_tools(raise_on_error=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", ["auto", "2025-06-18"])
+async def test_downstream_ui_extension_is_offered_upstream(revision):
+    from mcp.types import JSONRPCRequest
+    from mcp_types.version import LATEST_HANDSHAKE_VERSION
+
+    offered = LATEST_HANDSHAKE_VERSION if revision == "auto" else revision
+    ui_extension = {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}
+    seen_capabilities = []
+
+    def respond(request):
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        if payload.method == "initialize":
+            seen_capabilities.append(payload.params["capabilities"])
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {
+                        "protocolVersion": offered,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                    },
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload.id,
+                "result": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+            },
+        )
+
+    apps_client = _MockTransportClient(
+        respond,
+        server_url="https://example.com/mcp",
+        protocol_version=revision,
+        client_extensions=ui_extension,
+    )
+    plain_client = _MockTransportClient(
+        respond,
+        server_url="https://example.com/mcp",
+        protocol_version=revision,
+    )
+    assert [tool.name for tool in await apps_client.list_tools(raise_on_error=True)] == ["echo"]
+    assert [tool.name for tool in await plain_client.list_tools(raise_on_error=True)] == ["echo"]
+    assert seen_capabilities[0]["extensions"] == ui_extension
+    assert "extensions" not in seen_capabilities[1]
+    assert await apps_client.discovery_auth_fingerprint() != await plain_client.discovery_auth_fingerprint()
+
+
 @pytest.mark.parametrize("revision", ["unknown", "", None])
 def test_upstream_protocol_configuration_rejects_unavailable_modes(revision):
     from pydantic import ValidationError
