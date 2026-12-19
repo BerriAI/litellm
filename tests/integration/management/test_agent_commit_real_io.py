@@ -236,7 +236,9 @@ _SAVES: Final[Mapping[str, Save]] = {
 }
 
 
-async def _race(database: str, registry: AgentRegistry, client: PrismaClient, agent: str, save: Save, first: str) -> None:
+async def _race(
+    database: str, registry: AgentRegistry, client: PrismaClient, agent: str, save: Save, first: str
+) -> None:
     """Start ``save`` and let ``first`` commit after it has read the agent but before it can write."""
     with psycopg.connect(database) as winner, psycopg.connect(database, autocommit=True) as observer:
         winner.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', (agent,))

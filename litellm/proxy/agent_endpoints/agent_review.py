@@ -24,9 +24,7 @@ from litellm.proxy.agent_endpoints.change_refusal import Refused
 
 _HALF_CREDENTIALS: Final = frozenset(("client_id", "username", "auth_mode"))
 _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
-_UPSTREAM_ADDRESSES: Final = frozenset(
-    (("agent_card_params", "url"), ("agent_card_params", "additionalInterfaces"))
-)
+_UPSTREAM_ADDRESSES: Final = frozenset((("agent_card_params", "url"), ("agent_card_params", "additionalInterfaces")))
 _PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "extra_headers"))
 
 
