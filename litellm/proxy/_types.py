@@ -575,6 +575,18 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    # Cloud agent discovery — control-plane. Separate from agent_management_routes, which
+    # keys limited to llm_api_routes can reach.
+    agent_discovery_routes = (
+        "/v1/agents/discovery/sources",
+        "/v1/agents/discovery/sources/{source_id}",
+        "/v1/agents/discovery/sources/{source_id}/sync",
+        "/v1/agents/discovery/sources/{source_id}/resolve-wait",
+        "/v1/agents/discovery/stop",
+        "/v1/agents/discovery/resume",
+        "/v1/agents/discovery/inventory",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
     agent_routes = agent_inference_routes + agent_management_routes
@@ -773,6 +785,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_discovery_routes)
         + list(skill_hub_routes)
     )
 
@@ -1036,6 +1049,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_discovery_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
