@@ -215,6 +215,9 @@
 :global(.dark) .reader {
   --passage-color: var(--foreground);
 }
+.reader :global(::highlight(litellm-artifact-comment)) {
+  background-color: color-mix(in srgb, #facc15 40%, transparent);
+}
 .reader :global(::highlight(litellm-artifact-passage)) {
   background-color: color-mix(in srgb, var(--passage-color, #0117be) 32%, transparent);
   color: var(--foreground);

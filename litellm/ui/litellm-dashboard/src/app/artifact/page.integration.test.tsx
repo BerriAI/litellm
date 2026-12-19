@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -88,7 +88,7 @@ describe("Artifact viewer page", () => {
     expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice@example.com");
     expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
-    expect(asked).toEqual(["/artifact/art-1"]);
+    await waitFor(() => expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]));
   });
 
   it("requires the active inner frame and pins the confirmed URL to the first allowed request", async () => {
@@ -329,7 +329,7 @@ describe("Artifact viewer page", () => {
 
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
     expect(askedWhileLoading).toEqual([]);
-    expect(asked).toEqual(["/artifact/art-1"]);
+    await waitFor(() => expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]));
   });
 
   it("opens a public artifact for a visitor who is not signed in, through the public route", async () => {
@@ -378,5 +378,49 @@ describe("Artifact viewer page", () => {
 
     expect(await screen.findByText("This link has no artifact in it.")).toBeInTheDocument();
     expect(asked).toEqual([]);
+  });
+  it("lets a signed-in viewer read a teammate's thread, comment on the page, and resolve the thread", async () => {
+    const thread = {
+      comment_id: "c-1",
+      artifact_id: "art-1",
+      parent_id: null,
+      author_user_id: "bob",
+      author_email: "bob@example.com",
+      body: "Use the Q3 baseline",
+      anchor: null,
+      resolved: false,
+      resolved_by: null,
+      created_at: "2026-12-01T00:00:00+00:00",
+      can_delete: false,
+    };
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["GET /artifact/art-1/comments"] = { status: 200, body: { comments: [thread] } };
+    answers["POST /artifact/art-1/comments"] = { status: 200, body: { ...thread, comment_id: "c-2" } };
+    answers["PATCH /artifact/art-1/comments/c-1"] = { status: 200, body: { ...thread, resolved: true } };
+    const posted: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => {
+        if (request.method === "POST") posted.push(JSON.parse(await request.clone().text()));
+        return respond(request);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "1 open comment" }));
+
+    const panel = screen.getByRole("complementary", { name: "Comments" });
+    expect(await within(panel).findByRole("listitem", { name: "Comment by bob@example.com" })).toHaveTextContent(
+      "Use the Q3 baseline",
+    );
+    fireEvent.change(within(panel).getByRole("textbox", { name: /whole page/ }), {
+      target: { value: "Shorten the summary" },
+    });
+    await user.click(within(panel).getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(posted).toEqual([{ body: "Shorten the summary", anchor: null }]));
+
+    await user.click(within(panel).getByRole("button", { name: "Resolve" }));
+    await waitFor(() => expect(patched).toEqual([{ path: "/artifact/art-1/comments/c-1", body: { resolved: true } }]));
   });
 });

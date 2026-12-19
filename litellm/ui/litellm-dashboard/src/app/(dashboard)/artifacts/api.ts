@@ -53,6 +53,43 @@ export const deleteArtifact = async (artifactId: string): Promise<void> => {
   await fetchClient.DELETE("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } });
 };
 
+export type ArtifactComment = components["schemas"]["ArtifactComment"];
+export type CommentAnchor = components["schemas"]["CommentAnchor"];
+export type NewComment = components["schemas"]["NewComment"];
+
+export const fetchArtifactComments = async (artifactId: string): Promise<ArtifactComment[]> => {
+  const { data } = await backgroundFetchClient.GET("/artifact/{artifact_id}/comments", {
+    params: { path: { artifact_id: artifactId } },
+  });
+  return [...(data?.comments ?? [])];
+};
+
+export const addArtifactComment = async (artifactId: string, body: NewComment): Promise<ArtifactComment> => {
+  const { data } = await fetchClient.POST("/artifact/{artifact_id}/comments", {
+    params: { path: { artifact_id: artifactId } },
+    body,
+  });
+  return data as ArtifactComment;
+};
+
+export const resolveArtifactComment = async (
+  artifactId: string,
+  commentId: string,
+  resolved: boolean,
+): Promise<ArtifactComment> => {
+  const { data } = await fetchClient.PATCH("/artifact/{artifact_id}/comments/{comment_id}", {
+    params: { path: { artifact_id: artifactId, comment_id: commentId } },
+    body: { resolved },
+  });
+  return data as ArtifactComment;
+};
+
+export const deleteArtifactComment = async (artifactId: string, commentId: string): Promise<void> => {
+  await fetchClient.DELETE("/artifact/{artifact_id}/comments/{comment_id}", {
+    params: { path: { artifact_id: artifactId, comment_id: commentId } },
+  });
+};
+
 export type ArtifactDomains = components["schemas"]["ArtifactDomains"];
 
 export async function saveArtifactDomains(changes: Partial<ArtifactDomains>) {

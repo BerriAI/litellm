@@ -32,7 +32,37 @@ import { getRequestBaseUrl } from "@/lib/http/runtime";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
+import { ArtifactComments } from "./ArtifactComments";
 import { MarkdownReader } from "./MarkdownReader";
+import { CommentCoach, CommentsButton, useArtifactComments, type ArtifactCommentsState } from "./ArtifactCommentsState";
+
+const MARKDOWN_PANEL = "fixed right-0 top-12 bottom-0 z-sticky";
+const HTML_PANEL = "min-h-0";
+
+function CommentsPanel({
+  artifact,
+  state,
+  className,
+}: {
+  artifact: OpenedArtifact;
+  state: ArtifactCommentsState;
+  className: string;
+}) {
+  if (!state.open) return null;
+  return (
+    <ArtifactComments
+      artifactId={artifact.artifact_id}
+      fingerprint={artifact.content_hash}
+      comments={state.comments}
+      draftAnchor={state.draftAnchor}
+      canAnchor={artifact.source.format === "markdown"}
+      className={className}
+      onDraftDone={state.clearDraft}
+      onJump={state.jumpTo}
+      onClose={state.closePanel}
+    />
+  );
+}
 
 function Message({ title, body }: { title: string; body?: string }) {
   const { t } = useTranslation();
@@ -110,11 +140,17 @@ function ArtifactFrameView({
     return () => window.removeEventListener("message", receive);
   }, [artifact.source.format, policy, requestLink]);
 
-  const share = artifact.can_edit && (
-    <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
-      <Share2 />
-      {t("artifacts.table.actions.share")}
-    </Button>
+  const comments = useArtifactComments(artifact, signedIn);
+  const share = (
+    <div className="flex flex-none items-center gap-2">
+      {signedIn && <CommentsButton state={comments} />}
+      {artifact.can_edit && (
+        <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
+          <Share2 />
+          {t("artifacts.table.actions.share")}
+        </Button>
+      )}
+    </div>
   );
   const owner = artifact.owner_user_email || artifact.owner_user_id;
   const viewers: Record<OpenedArtifact["source"]["format"], (content: string) => ReactNode> = {
@@ -128,6 +164,9 @@ function ArtifactFrameView({
         share={share}
         policy={policy}
         requestLink={requestLink}
+        highlights={comments.highlights}
+        asideOpen={comments.open}
+        onComment={signedIn ? comments.commentOn : undefined}
       />
     ),
     html: (content) => (
@@ -139,20 +178,27 @@ function ArtifactFrameView({
           <span>{t("artifacts.viewer.notice", { owner })}</span>
           {share}
         </div>
-        <iframe
-          ref={frame}
-          title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
-          className="min-h-0 w-full flex-1 border-0"
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          srcDoc={artifactFrameDocument(content, policy)}
-        />
+        <div className="flex min-h-0 flex-1">
+          <iframe
+            ref={frame}
+            title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
+            className="min-h-0 min-w-0 flex-1 border-0"
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={artifactFrameDocument(content, policy)}
+          />
+          <CommentsPanel artifact={artifact} state={comments} className={HTML_PANEL} />
+        </div>
       </div>
     ),
   };
   return (
     <>
       {viewers[artifact.source.format](artifact.source.content)}
+      {artifact.source.format === "markdown" && (
+        <CommentsPanel artifact={artifact} state={comments} className={MARKDOWN_PANEL} />
+      )}
+      {comments.showCoach && <CommentCoach state={comments} />}
       {destination && (
         <Dialog
           open

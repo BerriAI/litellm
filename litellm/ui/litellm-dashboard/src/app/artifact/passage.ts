@@ -1,12 +1,23 @@
 const PASSAGE = /^#passage-([a-f0-9]{64})-(\d+)-(\d+)$/;
 
-export function passageFragment(article: HTMLElement, range: Range, fingerprint: string): string | undefined {
+export type PassageOffsets = { start: number; end: number };
+
+export function passageOffsets(article: HTMLElement, range: Range): PassageOffsets | undefined {
   if (range.collapsed || !article.contains(range.commonAncestorContainer) || !range.toString().trim()) return;
   const prefix = range.cloneRange();
   prefix.selectNodeContents(article);
   prefix.setEnd(range.startContainer, range.startOffset);
   const start = prefix.toString().length;
-  return `#passage-${fingerprint}-${start}-${start + range.toString().length}`;
+  return { start, end: start + range.toString().length };
+}
+
+export function passageHash(fingerprint: string, { start, end }: PassageOffsets): string {
+  return `#passage-${fingerprint}-${start}-${end}`;
+}
+
+export function passageFragment(article: HTMLElement, range: Range, fingerprint: string): string | undefined {
+  const offsets = passageOffsets(article, range);
+  return offsets && passageHash(fingerprint, offsets);
 }
 
 export function passageRange(article: HTMLElement, hash: string, fingerprint: string): Range | "stale" | undefined {

@@ -1,5 +1,6 @@
 "use client";
 
+import { MessageSquarePlus } from "lucide-react";
 import Image from "next/image";
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,10 +16,12 @@ import { productNames } from "@/i18n/untranslated/productNames";
 import { toast } from "@/lib/toast";
 import { uiHref } from "@/utils/uiHref";
 import { markdownSections } from "./markdownSections";
-import { passageFragment, passageRange, revealSection } from "./passage";
+import { passageHash, passageOffsets, passageRange, revealSection, type PassageOffsets } from "./passage";
 import styles from "./reader.module.css";
 
 const passageHighlight = "litellm-artifact-passage";
+const commentHighlight = "litellm-artifact-comment";
+const noHighlights: readonly PassageOffsets[] = [];
 
 type Destinations = {
   policy: ArtifactDomains | null | undefined;
@@ -76,7 +79,8 @@ const Document = memo(function Document({ source, ...destinations }: { source: s
 });
 
 type Heading = { id: string; label: string; level: number };
-type SelectionAction = { fragment: string; top: number; left: number };
+type SelectionAction = { offsets: PassageOffsets; quote: string; top: number; left: number };
+export type SelectedPassage = PassageOffsets & { quote: string };
 
 export function MarkdownReader({
   source,
@@ -86,12 +90,18 @@ export function MarkdownReader({
   share,
   policy,
   requestLink,
+  highlights = noHighlights,
+  asideOpen = false,
+  onComment,
 }: Destinations & {
   source: string;
   fingerprint: string;
   title: string;
   notice: string;
   share?: ReactNode;
+  highlights?: readonly PassageOffsets[];
+  asideOpen?: boolean;
+  onComment?: (passage: SelectedPassage) => void;
 }) {
   const { t } = useTranslation();
   const article = useRef<HTMLElement>(null);
@@ -164,17 +174,19 @@ export function MarkdownReader({
         return;
       }
       const range = selected.getRangeAt(0);
-      const fragment = passageFragment(body, range, fingerprint);
-      if (!fragment) {
+      const offsets = passageOffsets(body, range);
+      if (!offsets) {
         setSelection(undefined);
         return;
       }
       const rect = range.getBoundingClientRect();
-      setSelection({
-        fragment,
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - 160)),
+      const action: SelectionAction = {
+        offsets,
+        quote: range.toString().trim(),
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - 260)),
         top: rect.top > 92 ? rect.top - 38 : rect.bottom + 6,
-      });
+      };
+      setSelection(action);
     }
     const onScroll = () => {
       setSelection(undefined);
@@ -192,6 +204,19 @@ export function MarkdownReader({
     };
   }, [source, fingerprint]);
 
+  useEffect(() => {
+    const body = article.current;
+    if (!body || !window.CSS?.highlights || typeof Highlight === "undefined") return;
+    const ranges = highlights.flatMap((offsets) => {
+      const range = passageRange(body, passageHash(fingerprint, offsets), fingerprint);
+      return range instanceof Range ? [range] : [];
+    });
+    CSS.highlights.set(commentHighlight, new Highlight(...ranges));
+    return () => {
+      CSS.highlights.delete(commentHighlight);
+    };
+  }, [highlights, source, fingerprint]);
+
   function jumpToSection(id: string) {
     const section = document.getElementById(id);
     if (section) {
@@ -201,9 +226,16 @@ export function MarkdownReader({
     setOutlineOpen(false);
   }
 
+  function commentOnSelection() {
+    if (!selection || !onComment) return;
+    onComment({ ...selection.offsets, quote: selection.quote });
+    window.getSelection()?.removeAllRanges();
+    setSelection(undefined);
+  }
+
   async function linkSelection() {
     if (!selection) return;
-    window.location.hash = selection.fragment;
+    window.location.hash = passageHash(fingerprint, selection.offsets);
     window.getSelection()?.removeAllRanges();
     setSelection(undefined);
     try {
@@ -248,23 +280,30 @@ export function MarkdownReader({
         </span>
         {share}
       </header>
-      <main className={styles.reader}>
-        <h1 className={styles.fallback}>{title}</h1>
-        <article ref={article}>
-          <Document source={source} policy={policy} requestLink={requestLink} />
-        </article>
-      </main>
+      <div className={asideOpen ? "md:pe-[22rem]" : undefined}>
+        <main className={styles.reader}>
+          <h1 className={styles.fallback}>{title}</h1>
+          <article ref={article}>
+            <Document source={source} policy={policy} requestLink={requestLink} />
+          </article>
+        </main>
+      </div>
       {selection && (
-        <Button
-          className="fixed z-floating shadow-md"
-          variant="outline"
-          size="sm"
+        <div
+          className="fixed z-floating flex gap-1 rounded-md bg-background shadow-md"
           style={{ left: selection.left, top: selection.top }}
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => void linkSelection()}
         >
-          {t("artifacts.reader.linkSelection")}
-        </Button>
+          {onComment && (
+            <Button size="sm" onClick={commentOnSelection}>
+              <MessageSquarePlus />
+              {t("artifacts.comments.onSelection")}
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => void linkSelection()}>
+            {t("artifacts.reader.linkSelection")}
+          </Button>
+        </div>
       )}
       {stale && (
         <div role="status" className={styles.status}>
