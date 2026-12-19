@@ -40505,6 +40505,8 @@ export interface components {
             openai_identity_token_file?: string | null;
             /** Openai Service Account Id */
             openai_service_account_id?: string | null;
+            /** Openrouter Discovery Output Modalities */
+            openrouter_discovery_output_modalities?: string | null;
             /** Organization */
             organization?: string | null;
             /** Otpm */
@@ -58671,6 +58673,8 @@ export interface components {
             openai_identity_token_file?: string | null;
             /** Openai Service Account Id */
             openai_service_account_id?: string | null;
+            /** Openrouter Discovery Output Modalities */
+            openrouter_discovery_output_modalities?: string | null;
             /** Organization */
             organization?: string | null;
             /** Otpm */
