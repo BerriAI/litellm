@@ -119,12 +119,19 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import (
+    current_messages_key_hash_stamp,
+    is_reasoning_auto_summary_enabled,
+    request_base_model,
+)
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.bedrock.chat.inference_profile_pricing import ApplicationProfilePricing, application_profile_pricing
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
+    bedrock_capability_model,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -413,7 +420,13 @@ def body_params(
     own tool dicts in place."""
     fields: Final = _body_fields(request)
     if shapes_invoke_tools:
-        _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
+        _shape_bedrock_tools(
+            fields.get("tools"),
+            bedrock_capability_model(
+                str(request["model"]).removeprefix("bedrock/"),
+                request_base_model(request.get("base_model"), request.get("model_info")),
+            ),
+        )
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
         return {**fields, "messages": request["messages"]} if hooked else fields
     messages, system, tools = _prompt_cached(request, asynchronous, hooked)
@@ -1744,21 +1757,76 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     )
 
 
+def _priced_another_way(request: Mapping[str, object]) -> bool:
+    return (
+        request.get("model_id") is not None
+        or use_custom_pricing_for_model(litellm_params=request)
+        or router_pricing_provider(request) is not None
+    )
+
+
+def _configured_base_model(request: Mapping[str, object]) -> str | None:
+    return get_base_model_from_metadata(model_call_details={"litellm_params": request})
+
+
+def _bedrock_profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
+    model: Final = str(request["model"])
+    if _resolved_provider(request) != "bedrock" or BedrockModelInfo.get_bedrock_route(model) not in (
+        "invoke",
+        "converse",
+    ):
+        return None
+    client: Final = request.get("client")
+    return application_profile_pricing(
+        model,
+        request,
+        request,
+        optional_str(request.get("api_key")),
+        client if isinstance(client, AsyncHTTPHandler) else None,
+    )
+
+
+def _with_named_credential(request: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    name: Final = request.get("litellm_credential_name")
+    return {**CredentialAccessor.get_credential_values(name), **request} if isinstance(name, str) and name else request
+
+
+async def look_up_bedrock_profile(request: Mapping[str, object]) -> None:
+    if (
+        request.get("mock_response") is not None
+        or _priced_another_way(request)
+        or _configured_base_model(request) is not None
+    ):
+        return
+    pricing: Final = _bedrock_profile_pricing(_with_named_credential(request))
+    if pricing is not None:
+        await pricing.amodel_id()
+
+
+def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> str | None:
+    pricing: Final = _bedrock_profile_pricing(request)
+    model_id: Final = None if pricing is None else pricing.settled_model_id()
+    if model_id is not None:
+        logger.price_as_base_model(model_id)
+    return model_id
+
+
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
     pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
     routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
-    if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
-        return None
-    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
+    if not isinstance(logger, LiteLLMLoggingObj) or _priced_another_way(request):
         return None
     provider: Final = _resolved_provider(request)
     data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
+    configured_base_model: Final = _configured_base_model(request)
     return PricingIdentity(
         deployment_id=priced_router_model_id(request),
-        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        base_model=configured_base_model if configured_base_model is not None else _profile_model(request, logger),
         region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
         or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(

@@ -20,8 +20,8 @@ use litellm_auth_aws::{
     resolve_bedrock_region,
 };
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
-use litellm_llms_types::providers::bedrock::{split_bedrock_region_path, without_provider_spec};
 use litellm_llms_types::providers::bedrock::{INVOKE_PATH, INVOKE_STREAM_PATH};
+use litellm_llms_types::providers::bedrock::{split_bedrock_region_path, without_provider_spec};
 use litellm_router_types::LitellmParams;
 use serde_json::{Map, Value};
 
@@ -44,12 +44,13 @@ use crate::bedrock::{
         GUARDRAIL_CONFIG_PARAM, bedrock_invoke_guardrail_headers,
     },
     common_utils::{
+        bedrock_service_error, bedrock_service_error_type,
         structured_output::{
             NATIVE_OUTPUT_UNSUPPORTED, bedrock_native_output_format,
             bedrock_native_output_retry_requested, is_bedrock_native_output_rejection,
             requested_output_format, sent_output_config_format,
         },
-        bedrock_service_error, bedrock_service_error_type, validated_region,
+        validated_region,
     },
     request_metadata::{bedrock_request_metadata_headers, merge_bedrock_invoke_headers},
 };

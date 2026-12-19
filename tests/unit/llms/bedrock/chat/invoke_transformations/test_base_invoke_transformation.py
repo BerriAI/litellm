@@ -724,8 +724,8 @@ def _sent_llama_prompt(respx_mock: respx.Router, model: str, **kwargs: object) -
     litellm.completion(
         model=model,
         messages=[dict(message) for message in _MULTI_TURN],
-        aws_access_key_id="AKIAEXAMPLEKEY",
-        aws_secret_access_key="example-secret-key",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
         aws_region_name="us-west-2",
         client=HTTPHandler(),
         **kwargs,
@@ -736,8 +736,12 @@ def _sent_llama_prompt(respx_mock: respx.Router, model: str, **kwargs: object) -
 
 @pytest.mark.parametrize(
     "model",
-    [f"bedrock/invoke/{_IMPORTED_LLAMA_ARN}", f"bedrock/invoke/meta/{_IMPORTED_LLAMA_ARN}"],
-    ids=["bare-arn", "provider-in-model-string"],
+    [
+        f"bedrock/invoke/{_IMPORTED_LLAMA_ARN}",
+        f"bedrock/invoke/meta/{_IMPORTED_LLAMA_ARN}",
+        f"bedrock/invoke/us-west-2/{_IMPORTED_LLAMA_ARN}",
+    ],
+    ids=["bare-arn", "provider-in-model-string", "region-in-model-string"],
 )
 def test_an_arn_with_a_llama_base_model_gets_the_prompt_that_model_gets(respx_mock: respx.Router, model: str) -> None:
     expected: Final = _sent_llama_prompt(respx_mock, f"bedrock/invoke/{_LLAMA_BASE_MODEL}")

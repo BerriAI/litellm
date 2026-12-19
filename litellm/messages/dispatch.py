@@ -285,6 +285,18 @@ def anthropic_messages_handler(
     )
 
 
+async def _native_acall_priced(
+    hook: Callable[[NativeCall], Awaitable[MessagesResult]],
+    call: NativeCall,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> MessagesResult:
+    from litellm.rust_bridge.host.routes.messages import look_up_bedrock_profile
+
+    await look_up_bedrock_profile(call.resolved)
+    return await native_acall_hook(hook, call, args, kwargs)
+
+
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
@@ -293,7 +305,7 @@ async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:
         call_kwargs,
         python=_python_anthropic_messages,
         binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
+        native=_native_acall_priced,
     )
 
 

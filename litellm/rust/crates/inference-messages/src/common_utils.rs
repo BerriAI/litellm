@@ -226,7 +226,11 @@ mod tests {
         Some("bedrock")
     )]
     #[case::arn_without_a_base_model("invoke/{arn}", None, None)]
-    #[case::arn_with_a_non_claude_base_model("invoke/{arn}", Some("us.meta.llama4-maverick-17b-instruct-v1:0"), None)]
+    #[case::arn_with_a_non_claude_base_model(
+        "invoke/{arn}",
+        Some("us.meta.llama4-maverick-17b-instruct-v1:0"),
+        None
+    )]
     #[case::meta_spec_arn("invoke/meta/{arn}", Some(CLAUDE_BASE_MODEL), None)]
     #[case::arn_off_the_invoke_route("{arn}", Some(CLAUDE_BASE_MODEL), None)]
     #[case::converse_arn("converse/{arn}", Some(CLAUDE_BASE_MODEL), None)]

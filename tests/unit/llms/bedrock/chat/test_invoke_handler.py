@@ -3862,6 +3862,30 @@ def test_base_model_prices_an_application_profile_arn_without_a_lookup(
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(is_async: bool) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    runtime: Final = _bedrock_runtime(arn)
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+    lookup_hosts: Final[list[str]] = []  # mutable-ok: the transport records which host each lookup reached
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.startswith("/inference-profiles/"):
+            return runtime(request)
+        lookup_hosts.append(request.url.host)
+        return profile(request)
+
+    deployment: Final = {
+        **_chat(f"bedrock/converse/{arn}"),
+        "aws_bedrock_control_plane_endpoint": "https://bedrock-vpce.example.internal",
+    }
+    cost: Final = _cost(deployment, httpx.MockTransport(route), is_async)
+
+    assert lookup_hosts == ["bedrock-vpce.example.internal"]
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", _PROFILE_MODEL))
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_costs(is_async: bool) -> None:
     arn: Final = _fresh_application_profile_arn()
     transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")))

@@ -24,7 +24,13 @@ from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
-from tests.test_litellm_rust.support.recording_server import RecordedRequest, RecordingServer, ResponseSpec, relaxed
+from tests.test_litellm_rust.support.recording_server import (
+    RecordedRequest,
+    RecordingServer,
+    ResponseSpec,
+    recording_service,
+    relaxed,
+)
 from tests.test_litellm_rust.support.routing import assert_served_natively
 
 pytestmark = pytest.mark.requires_rust_extension
@@ -427,6 +433,86 @@ async def test_bedrock_invoke_arn_of_a_claude_base_model_sends_what_the_model_id
     assert by_arn.path == f"/model/{quote(_PROFILE_ARN, safe='')}/{action}"
     assert (by_arn.path, by_arn.body) == (by_model_id.path, by_model_id.body)
     assert_served_natively(server, count=2)
+
+
+_PROFILE_MODEL: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+def _fresh_profile_arn() -> str:
+    return f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{uuid.uuid4().hex}"
+
+
+def _profile_running(model_id: str) -> ResponseSpec:
+    return ResponseSpec(
+        body={
+            "models": [{"modelArn": f"arn:aws:bedrock:us-east-1::foundation-model/{model_id}"}],
+            "type": "APPLICATION",
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
+async def test_bedrock_invoke_profile_arn_without_base_model_costs_what_its_model_costs(
+    server: RecordingServer, stream: bool
+) -> None:
+    server.default_response = ResponseSpec(
+        body=b"".join(_aws_frame(event) for event in _EVENTS) if stream else MESSAGES_RESPONSE
+    )
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+
+    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+        control_plane.expected_requests = None
+        control_plane.default_response = _profile_running(_PROFILE_MODEL)
+        by_arn: Final = {
+            "model": f"bedrock/invoke/anthropic/{arn}",
+            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
+        }
+        await _answer(server, stream, **by_arn)
+        await _answer(server, stream, **by_arn)
+        await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await billing.wait_for(3)
+        lookups: Final = [sent.path for sent in control_plane.requests]
+
+    first, again, by_model_id = (float(str(billed["response_cost"])) for billed in billing.billed)
+    assert by_model_id > 0
+    assert math.isclose(first, by_model_id)
+    assert math.isclose(again, by_model_id)
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert_served_natively(server, count=3)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_anthropic_arn_without_base_model_keeps_the_1h_cache_ttl_chat_keeps(
+    server: RecordingServer,
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    model: Final = f"bedrock/invoke/anthropic/{_fresh_profile_arn()}"
+    cached: Final = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        }
+    ]
+    deployment: Final = {
+        "model": model,
+        "messages": cached,
+        "max_tokens": 64,
+        "api_base": server.base_url,
+        **AWS,
+    }
+
+    with recording_service() as denied_control_plane:
+        denied_control_plane.expected_requests = None
+        denied_control_plane.default_response = ResponseSpec(body={"message": "not authorized"}, status=403)
+        control_plane: Final = {"aws_bedrock_control_plane_endpoint": denied_control_plane.base_url}
+        await litellm.acompletion(**deployment, **control_plane)
+        await _rust(server, **deployment, **control_plane)
+
+    by_chat, by_messages = (_OBJECT.validate_python(sent.body) for sent in server.requests)
+    assert by_messages["messages"] == by_chat["messages"] == cached
+    assert by_messages.get("anthropic_beta") == by_chat.get("anthropic_beta")
 
 
 @pytest.mark.asyncio

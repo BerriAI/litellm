@@ -178,7 +178,8 @@ fn effort_used(params: &Body, model: &str, capabilities: &MessagesModelCapabilit
     if params.is_empty() || capabilities.bedrock.supports_adaptive_thinking {
         return false;
     }
-    let opus_4_5_effort = (capabilities.bedrock.opus_4_5_effort || names_opus_4_5_effort_model(model))
+    let opus_4_5_effort = (capabilities.bedrock.opus_4_5_effort
+        || names_opus_4_5_effort_model(model))
         && params
             .get("reasoning_effort")
             .and_then(Value::as_str)

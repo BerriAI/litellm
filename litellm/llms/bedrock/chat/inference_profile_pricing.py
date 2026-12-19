@@ -183,6 +183,11 @@ class InferenceProfileModels:
         except concurrent.futures.TimeoutError:
             return None
 
+    def settled_model_id(self, arn: str) -> str | None:
+        with self._lock:
+            known: Final = self._lookups.get(arn)
+        return _model_id_of(known.result()) if known is not None and known.done() else None
+
     async def amodel_id(self, arn: str, lookup: Callable[[], Coroutine[object, object, ProfileLookup]]) -> str | None:
         pending, owner = self._claim(arn)
         if owner:
@@ -223,10 +228,15 @@ class ApplicationProfilePricing:
     client: HTTPHandler | AsyncHTTPHandler | None
     models: InferenceProfileModels
 
+    def _control_plane_endpoint(self) -> object:
+        return self.request_params.get("aws_bedrock_control_plane_endpoint") or self.litellm_params.get(
+            "aws_bedrock_control_plane_endpoint"
+        )
+
     def _signed_lookup(self) -> _SignedLookup:
         bearer_token: Final = bedrock_bearer_token(self.api_key)
         base_url: Final = bedrock_control_plane_base_url(
-            None if bearer_token is not None else self.request_params.get("aws_bedrock_control_plane_endpoint"),
+            None if bearer_token is not None else self._control_plane_endpoint(),
             self.profile_region,
         )
         url: Final = f"{base_url}/inference-profiles/{quote(self.arn, safe='')}"
@@ -283,6 +293,12 @@ class ApplicationProfilePricing:
             return ProfileLookupFailure(repr(error))
         return profile_lookup_from_response(response)
 
+    async def amodel_id(self) -> str | None:
+        return await self.models.amodel_id(self.arn, self._alookup)
+
+    def settled_model_id(self) -> str | None:
+        return self.models.settled_model_id(self.arn)
+
     def price(self, logging: PricedLogging) -> None:
         model_id: Final = self.models.model_id(self.arn, self._lookup)
         if model_id is not None:
@@ -292,7 +308,7 @@ class ApplicationProfilePricing:
         self, logging: PricedLogging, dispatched: Coroutine[object, object, _Dispatched]
     ) -> _Dispatched:
         try:
-            model_id: Final = await self.models.amodel_id(self.arn, self._alookup)
+            model_id: Final = await self.amodel_id()
         except BaseException:
             dispatched.close()
             raise

@@ -307,8 +307,8 @@ async fn bedrock_invoke_answering_200_with_a_service_error_fails_as_a_502_naming
         api_base: Some(upstream.uri()),
         litellm_params: litellm_router_types::LitellmParams {
             aws: litellm_auth::AwsParams {
-                aws_access_key_id: Some("test-access".into()),
-                aws_secret_access_key: Some("test-secret".into()),
+                aws_access_key_id: Some("<AWS_ACCESS_KEY_ID>".into()),
+                aws_secret_access_key: Some("<AWS_SECRET_ACCESS_KEY>".into()),
                 aws_region_name: Some("us-east-1".into()),
                 ..Default::default()
             },

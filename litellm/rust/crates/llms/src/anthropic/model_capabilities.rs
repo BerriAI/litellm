@@ -225,12 +225,13 @@ pub fn bedrock_model_capabilities(
             .and_then(|info| info.get("bedrock_output_config_effort_ceiling"))
             .and_then(|ceiling| EffortLevel::deserialize(ceiling).ok()),
         supports_output_config: probe.factory(OUTPUT_CONFIG),
-        supports_prompt_cache_ttl: [model, bedrock_base_model(model)].iter().any(|name| {
-            catalog
-                .get(name)
-                .and_then(|fields| fields.get(PROMPT_CACHE_TTL_PRICE))
-                .is_some_and(|price| !price.is_null())
-        }),
+        supports_prompt_cache_ttl: bedrock_arn_reads_base_model(model)
+            || [model, bedrock_base_model(model)].iter().any(|name| {
+                catalog
+                    .get(name)
+                    .and_then(|fields| fields.get(PROMPT_CACHE_TTL_PRICE))
+                    .is_some_and(|price| !price.is_null())
+            }),
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
@@ -812,6 +813,7 @@ mod tests {
     const FOUNDATION: &str = "bedrock/invoke/arn:aws:bedrock:us-east-1:123456789012:foundation-model/anthropic.claude-opus-4-8";
     const APPLICATION: &str =
         "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+    const INVOKE_APPLICATION: &str = "bedrock/invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
 
     #[rstest]
     #[case::us("bedrock/us.anthropic.claude-opus-4-8", (XHIGH, [true, true, true, true, true, true, true, false]))]
@@ -834,7 +836,8 @@ mod tests {
     #[case::opt_in_only("bedrock/anthropic.claude-sonnet-5", (XHIGH, [true, true, true, true, false, true, false, false]))]
     #[case::unmapped_claude_version("bedrock/anthropic.claude-opus-9-9-v1:0", (None, [false, false, true, true, false, false, false, false]))]
     #[case::unmapped_claude("bedrock/anthropic.claude-newthing", (None, [false; 8]))]
-    #[case::application_profile(APPLICATION, (None, [false; 8]))]
+    #[case::application_profile(APPLICATION, (None, [false, true, false, false, false, false, false, false]))]
+    #[case::invoke_application_profile_spec(INVOKE_APPLICATION, (None, [false, true, false, false, false, false, false, false]))]
     #[case::other_family("bedrock/amazon.nova-pro-v1:0", (None, [false; 8]))]
     #[case::unknown("bedrock/unknown-model", (None, [false; 8]))]
     fn bedrock_capabilities_match_python(

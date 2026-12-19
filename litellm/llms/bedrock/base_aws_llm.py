@@ -597,7 +597,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if model.startswith("invoke/"):
             model = model.replace("invoke/", "", 1)
 
-        spec_provider: Final = BaseAWSLLM._get_provider_from_model_path(model)
+        from litellm.llms.bedrock.common_utils import bedrock_model_id_without_region
+
+        spec_provider: Final = BaseAWSLLM._get_provider_from_model_path(bedrock_model_id_without_region(model))
         if spec_provider is not None and not (spec_provider == "amazon" and "nova" in model.lower()):
             return spec_provider
 

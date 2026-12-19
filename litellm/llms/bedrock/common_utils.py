@@ -1353,14 +1353,17 @@ def bedrock_arn_names_no_model(model: str) -> bool:
     return any(resource in model for resource in _BEDROCK_ARN_RESOURCES_NAMING_NO_MODEL)
 
 
+def bedrock_arn_reads_base_model(model: str) -> bool:
+    return is_bedrock_application_inference_profile_arn(model) or (
+        bedrock_arn_names_no_model(model) and model.removeprefix("bedrock/").startswith("invoke/")
+    )
+
+
 def bedrock_capability_model(model: str, base_model: object) -> str:
     """The model id to look capabilities up by: the deployment's ``base_model`` for an
     application inference profile ARN on any route, or for any ARN whose resource id names
     no model under an ``invoke/`` route, else ``model``."""
-    names_no_model: Final = is_bedrock_application_inference_profile_arn(model) or (
-        bedrock_arn_names_no_model(model) and model.removeprefix("bedrock/").startswith("invoke/")
-    )
-    if isinstance(base_model, str) and base_model and names_no_model:
+    if isinstance(base_model, str) and base_model and bedrock_arn_reads_base_model(model):
         return strip_bedrock_routing_prefix(base_model)
     return model
 
@@ -1394,14 +1397,16 @@ def _invoke_arn_routed_by_base_model(model: str, model_id: str) -> bool:
 def invoke_model_with_base_model_provider(model: str, base_model: object) -> str:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    model_id: Final = model.removeprefix("bedrock/").removeprefix("invoke/")
+    routed_id: Final = model.removeprefix("bedrock/").removeprefix("invoke/")
+    model_id: Final = bedrock_model_id_without_region(routed_id)
     if not isinstance(base_model, str) or not _invoke_arn_routed_by_base_model(model, model_id):
         return model
     base_model_id: Final = strip_bedrock_routing_prefix(base_model)
     provider: Final = BaseAWSLLM.get_bedrock_invoke_provider(base_model_id) or (
         "anthropic" if "claude" in base_model_id.lower() else None
     )
-    return model if provider is None else f"invoke/{provider}/{model_id}"
+    region_path: Final = routed_id.removesuffix(model_id)
+    return model if provider is None else f"invoke/{region_path}{provider}/{model_id}"
 
 
 def with_prompt_template_for_routed_model(
@@ -2371,14 +2376,14 @@ def bedrock_model_supports_regex_lookaround(model: str, litellm_params: Mapping[
     return not all(bedrock_model_is_unknown(split_bedrock_region_path(candidate)[1]) for candidate in candidates)
 
 
-def _bedrock_model_id_without_region(model: str) -> str:
+def bedrock_model_id_without_region(model: str) -> str:
     routed_id: Final = model.removeprefix("bedrock/")
     region, separator, regional_id = routed_id.partition("/")
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
 def bedrock_model_is_in_catalog(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     base: Final = get_bedrock_base_model(model_id)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
     return any(
@@ -2387,7 +2392,7 @@ def bedrock_model_is_in_catalog(model: str) -> bool:
 
 
 def bedrock_model_is_unknown(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     if "/" in model_id or bedrock_model_is_in_catalog(model_id):
         return False
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -2398,7 +2403,7 @@ def bedrock_model_is_unknown(model: str) -> bool:
 def _names_no_invoke_provider(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    model_id: Final = _bedrock_model_id_without_region(model)
+    model_id: Final = bedrock_model_id_without_region(model)
     names_one_model: Final = bool(model_id) and ("/" not in model_id or model_id.startswith("arn:"))
     return names_one_model and BaseAWSLLM.get_bedrock_invoke_provider(model) is None
 
