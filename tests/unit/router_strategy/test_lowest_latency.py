@@ -4,6 +4,7 @@
 #    the ModelResponse branch, so the raw timedelta used to leak into the
 #    latency list and break the Redis cache sync). Issue #33169.
 
+import asyncio
 import copy
 import json
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+import respx
 from fakeredis import FakeRedis as FakeSyncRedis
 from fakeredis import FakeServer
 from fakeredis.aioredis import FakeRedis as FakeAsyncRedis
@@ -23,10 +25,12 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.router import RouterErrors
 
 DEPLOYMENT_ID = "9876"
 KWARGS = {
@@ -1972,6 +1976,105 @@ async def test_failed_calls_on_another_worker_do_not_count_against_limits(
     assert await _picked(routing, _capped_deployments({"rpm": 2}), sync_mode=False) == FAST_CAPPED_ID
 
 
+def _billed_failure(deployment_id: str, total_tokens: int) -> Mapping[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": CAPPED_GROUP, "deployment": "openai/fast"}},
+        "standard_logging_object": {
+            "model_group": CAPPED_GROUP,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("shared", [True, False], ids=["another-worker", "same-worker"])
+@pytest.mark.parametrize(
+    ("limits", "billed_tokens", "expected"),
+    [
+        ({"rpm": 2}, 1, SLOW_SPARE_ID),
+        ({"tpm": SUCCESS_TOKENS + 99}, 100, SLOW_SPARE_ID),
+        ({"tpm": SUCCESS_TOKENS + 100}, 100, FAST_CAPPED_ID),
+        ({"rpm": 2}, 0, FAST_CAPPED_ID),
+    ],
+    ids=["billed-request-fills-rpm", "billed-tokens-fill-tpm", "billed-tokens-at-tpm", "unbilled-counts-nothing"],
+)
+async def test_a_billed_failure_counts_against_its_deployment_limits(
+    router_redis: tuple[RedisCache, object],
+    sync_mode: bool,
+    shared: bool,
+    limits: Mapping[str, int],
+    billed_tokens: int,
+    expected: str,
+) -> None:
+    clock: Final = _MinuteClock(CAPPED_MINUTE)
+    routing: Final = _worker(router_redis[0] if shared else None, clock)
+    failing: Final = _worker(router_redis[0], clock) if shared else routing
+    await _log_successes(routing, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(routing, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode)
+    failure: Final = _billed_failure(FAST_CAPPED_ID, billed_tokens)
+
+    if sync_mode:
+        failing.log_failure_event(failure, None, 0.0, 3.0)
+    else:
+        await failing.async_log_failure_event(failure, None, 0.0, 3.0)
+
+    assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+def _gemini_image_deployment(name: str, tpm: int | None) -> Mapping[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "gemini/gemini-3.1-flash-image",
+            "api_key": "test-key",
+            "api_base": f"https://{name}.invalid/v1",
+            **({} if tpm is None else {"tpm": tpm}),
+        },
+        "model_info": {"id": name},
+    }
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+async def test_latency_routing_counts_an_image_refusal_from_a_fallback_after_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[_gemini_image_deployment("outage", None), _gemini_image_deployment("image", 1000)],
+        fallbacks=[{"outage": ["image"]}],
+        routing_strategy="latency-based-routing",
+        num_retries=0,
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="outage",
+        prompt="a single small red dot",
+        litellm_call_id="latency-image-refusal-from-a-fallback",
+    )
+    refusal: Final = {"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}
+    billed: Final = {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110}
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://outage.invalid").mock(
+            return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
+        )
+        refusing: Final = upstream.post(url__startswith="https://image.invalid").mock(
+            return_value=httpx.Response(200, json={"candidates": [refusal], "usageMetadata": billed})
+        )
+        with pytest.raises(litellm.ContentPolicyViolationError):
+            await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
+            await router.aimage_generation(model="image", prompt="a single small red dot")
+
+    assert refusing.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_shared_counts_start_over_when_the_minute_rolls(router_redis: tuple[RedisCache, object]) -> None:
     clock: Final = _MinuteClock(CAPPED_MINUTE)
@@ -2092,3 +2195,66 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+_USAGE_READING_30_OF_50_TOKENS_FROM_CACHE: Final = {
+    "prompt_tokens": 45,
+    "completion_tokens": 5,
+    "total_tokens": 50,
+    "prompt_tokens_details": {"cached_tokens": 30},
+}
+
+
+def _billed_failure_reading_30_of_50_tokens_from_cache(setting: Mapping[str, bool]) -> Mapping[str, object]:
+    model_info: Final = {"id": DEPLOYMENT_ID, **setting}
+    return {
+        "litellm_params": {
+            "metadata": {**KWARGS["litellm_params"]["metadata"], "model_info": model_info},
+            "model_info": model_info,
+        },
+        "standard_logging_object": {
+            "model_group": KWARGS["litellm_params"]["metadata"]["model_group"],
+            "model_id": DEPLOYMENT_ID,
+            "total_tokens": 50,
+            "metadata": {"usage_object": _USAGE_READING_30_OF_50_TOKENS_FROM_CACHE},
+        },
+    }
+
+
+def _counted_minutes(cache: DualCache) -> list[object]:
+    minutes: Final = (cache.get_cache(key="gemini-embedding-001_map") or {})[DEPLOYMENT_ID]
+    return [minute for name, minute in minutes.items() if name not in ("latency_normalized", "latency")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_billed_failure_counts_the_cache_reads_an_identical_success_would_toward_latency_routing_tpm(
+    setting: Mapping[str, bool], minute_tokens: int, sync_mode: bool
+) -> None:
+    failed: Final = DualCache()
+    succeeded: Final = DualCache()
+    failure: Final = _billed_failure_reading_30_of_50_tokens_from_cache(setting)
+    success: Final = {
+        "kwargs": {"litellm_params": {**KWARGS["litellm_params"], "model_info": {"id": DEPLOYMENT_ID, **setting}}},
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if sync_mode:
+        LowestLatencyLoggingHandler(router_cache=failed).log_failure_event(failure, None, 0.0, 3.0)
+        LowestLatencyLoggingHandler(router_cache=succeeded).log_success_event(**success)
+    else:
+        await LowestLatencyLoggingHandler(router_cache=failed).async_log_failure_event(failure, None, 0.0, 3.0)
+        await LowestLatencyLoggingHandler(router_cache=succeeded).async_log_success_event(**success)
+
+    assert _counted_minutes(failed) == _counted_minutes(succeeded)
+    assert _counted_minutes(failed) == [{"tpm": minute_tokens, "rpm": 1}]

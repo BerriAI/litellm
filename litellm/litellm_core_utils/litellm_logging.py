@@ -1697,7 +1697,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
-        self._failure_logged_cost_owed_on_success: float = 0.0
+        self._failure_logged_owed_on_success: FailureLoggedCost = FailureLoggedCost(0.0)
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
@@ -4170,7 +4170,10 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
         if failure_logged:
-            self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
+            self._failure_logged_owed_on_success = FailureLoggedCost(
+                self._failure_logged_owed_on_success.cost + attempt[1],
+                (*self._failure_logged_owed_on_success.usages, attempt[0]),
+            )
 
     def _carry_parked_success(self) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
@@ -4219,7 +4222,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if not isinstance(own_cost, (int, float)):
             return combined_usage
         self.model_call_details["response_cost"] = own_cost + partial_cost
-        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
+        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
+            partial_cost, (partial_usage,)
+        )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
                 total_cost=own_cost + partial_cost,
@@ -4247,9 +4252,14 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
+        continued_partial: Final = (
+            continued_partial_logged
+            if isinstance(continued_partial_logged, FailureLoggedCost)
+            else FailureLoggedCost(0.0)
+        )
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
-            self._failure_logged_cost_owed_on_success
-            + (continued_partial_logged.cost if isinstance(continued_partial_logged, FailureLoggedCost) else 0.0)
+            self._failure_logged_owed_on_success.cost + continued_partial.cost,
+            (*self._failure_logged_owed_on_success.usages, *continued_partial.usages),
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = _with_failed_attempts_cost(self.cost_breakdown, own_cost, failed_attempts_cost)
@@ -6691,6 +6701,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
             self.mark_logging_complete(event_type="sync_failure")
+            if not for_async_request:
+                self._stash_failure_logged = True
             run: Final = _FailureRun(
                 exception=exception,
                 traceback_exception=traceback_exception,
@@ -6948,7 +6960,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 await callback.async_log_failure_event(
                     kwargs=redacted_model_call_details_for_custom_logger(
                         model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                            model_call_details=self.model_call_details
+                            model_call_details=(
+                                self._model_call_details_with_request_messages()
+                                if callback.exempt_from_message_redaction()
+                                else self.model_call_details
+                            )
                         ),
                         custom_logger=callback,
                     ),
@@ -7091,7 +7107,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return self.model_call_details
 
     def _model_call_details_with_request_messages(self) -> dict[str, object]:  # mutable-ok: loggers take a dict
-        """The success-event payload with the request messages put back where `turn_off_message_logging`
+        """The success or failure event payload with the request messages put back where `turn_off_message_logging`
         redacted them in place, for a callback that routes on the request and never logs it."""
         request_messages: Final = cast(object, self.messages)  # cast-ok: the request messages are only put back as-is
         standard_logging_object: Final = self.model_call_details.get("standard_logging_object")
