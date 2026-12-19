@@ -1,11 +1,12 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from typing import Final, TypeVar
+from typing import ClassVar, Final, TypeVar
 
 from litellm.constants import (
     PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     PROXY_DB_LOOKUP_MAX_CONCURRENCY,
+    PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS,
 )
 
 LookupT = TypeVar("LookupT")
@@ -28,29 +29,68 @@ class LoopBoundSemaphore:
 
 
 class DBLookupDeadlineExceeded(asyncio.TimeoutError):
+    _message: ClassVar[str] = "{lookup} lookup did not answer within {deadline_seconds:g}s"
+
     def __init__(self, lookup: str, deadline_seconds: float) -> None:
-        super().__init__(f"{lookup} lookup did not answer within {deadline_seconds:g}s")
+        super().__init__(self._message.format(lookup=lookup, deadline_seconds=deadline_seconds))
         self.lookup: Final = lookup
         self.deadline_seconds: Final = deadline_seconds
 
 
-class DBLookupStallTracker:
-    __slots__ = ("_clock", "_last_hit")
+class DBLookupRefusedDuringStall(DBLookupDeadlineExceeded):
+    _message: ClassVar[str] = (
+        "{lookup} lookup was not started: an earlier lookup did not answer, "
+        "and 1 lookup at a time tries the database again"
+    )
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+
+class DBLookupStallTracker:
+    __slots__ = ("_clock", "_last_hit", "_last_no_answer", "_turn", "_window_seconds")
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        window_seconds: float = PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS,
+    ) -> None:
         self._clock: Final = clock
+        self._window_seconds: Final = window_seconds
         self._last_hit: float | None = None
+        self._last_no_answer: float | None = None
+        self._turn: object | None = None
 
     def record_hit(self) -> None:
-        self._last_hit = self._clock()
+        now: Final = self._clock()
+        self._last_hit = now
+        self._last_no_answer = now
+
+    def record_answer(self) -> None:
+        self._last_no_answer = None
 
     def clear(self) -> None:
         self._last_hit = None
+        self._last_no_answer = None
+        self._turn = None
 
     def stalled_within(self, window_seconds: float) -> bool:
         if self._last_hit is None:
             return False
         return self._clock() - self._last_hit < window_seconds
+
+    def admit(self, call: object) -> bool:
+        if self._last_no_answer is None:
+            return True
+        if self._turn is not None:
+            return False
+        if self._clock() - self._last_no_answer < self._window_seconds:
+            self._turn = call
+        return True
+
+    def release(self, call: object) -> None:
+        if self._turn is not call:
+            return
+        self._turn = None
+        if self._last_no_answer is not None:
+            self._last_no_answer = self._clock()
 
 
 db_lookup_gate: Final = LoopBoundSemaphore(PROXY_DB_LOOKUP_MAX_CONCURRENCY)
@@ -70,21 +110,31 @@ async def bounded_db_lookup(
     tracker: DBLookupStallTracker = db_lookup_stall_tracker,
 ) -> LookupT:
     timeout: Final = PROXY_DB_LOOKUP_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
-    task: Final = asyncio.ensure_future(lookup)
+    call: Final = object()
+    if not tracker.admit(call):
+        if asyncio.iscoroutine(lookup):
+            lookup.close()
+        raise DBLookupRefusedDuringStall(name, timeout)
     try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        raise
-    if task not in done:
-        task.cancel()
-        task.add_done_callback(_consume_abandoned_lookup)
-        tracker.record_hit()
-        raise DBLookupDeadlineExceeded(name, timeout)
-    try:
-        return task.result()
-    except DBLookupDeadlineExceeded:
-        raise
-    except asyncio.TimeoutError as e:
-        tracker.record_hit()
-        raise DBLookupDeadlineExceeded(name, timeout) from e
+        task: Final = asyncio.ensure_future(lookup)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task not in done:
+            task.cancel()
+            task.add_done_callback(_consume_abandoned_lookup)
+            tracker.record_hit()
+            raise DBLookupDeadlineExceeded(name, timeout)
+        try:
+            result: Final = task.result()
+        except DBLookupDeadlineExceeded:
+            raise
+        except asyncio.TimeoutError as e:
+            tracker.record_hit()
+            raise DBLookupDeadlineExceeded(name, timeout) from e
+        tracker.record_answer()
+        return result
+    finally:
+        tracker.release(call)

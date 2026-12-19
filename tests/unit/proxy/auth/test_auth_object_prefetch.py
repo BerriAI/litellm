@@ -1,6 +1,9 @@
 """Counts the Redis round trips and DB queries auth object reads cost per cache regime, and checks that the
 per-object getters still enforce on their own when the prefetch cannot help."""
 
+import asyncio
+from collections.abc import Iterator
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -22,6 +25,12 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_object_prefetch import AuthObjectRefs, prefetch_auth_objects, prefetch_identity_keys
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_lookup_gate import (
+    DBLookupDeadlineExceeded,
+    DBLookupStallTracker,
+    bounded_db_lookup,
+    db_lookup_stall_tracker,
+)
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.proxy.rust_auth_stores import FakeKeyOwnersStore, RustAuthStores, install_rust_auth_stores
@@ -82,6 +91,13 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
 @pytest.fixture
 def owners(stores: RustAuthStores) -> FakeKeyOwnersStore:
     return stores.key_owners
+
+
+@pytest.fixture
+def stall_tracker() -> Iterator[DBLookupStallTracker]:
+    db_lookup_stall_tracker.clear()
+    yield db_lookup_stall_tracker
+    db_lookup_stall_tracker.clear()
 
 
 def _prisma() -> MagicMock:
@@ -317,6 +333,61 @@ async def test_no_redis_goes_straight_to_one_query(owners: FakeKeyOwnersStore):
 
     assert len(owners.lookups) == 1
     assert cache.get_local(AuthObject.team_membership_reservation(user_id=USER_ID, team_id=TEAM_ID)) is not None
+
+
+class _StalledKeyOwnersStore(FakeKeyOwnersStore):
+    async def find(
+        self,
+        *,
+        user_id: str | None,
+        team_id: str | None,
+        membership_user_id: str | None,
+        organization_id: str | None,
+        project_id: str | None,
+    ) -> str:
+        await asyncio.Event().wait()
+        return "{}"
+
+
+@pytest.mark.asyncio
+async def test_a_key_owners_read_that_never_answers_ends_at_the_db_lookup_deadline_instead_of_parking_the_request(
+    stall_tracker: DBLookupStallTracker, monkeypatch: pytest.MonkeyPatch
+):
+    install_rust_auth_stores(monkeypatch, RustAuthStores(key_owners=_StalledKeyOwnersStore()))
+    monkeypatch.setattr("litellm.proxy.db.db_lookup_gate.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05)
+    cache: Final = _cache(FakeAuthCache())
+
+    await asyncio.wait_for(
+        prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma()), timeout=2
+    )
+
+    assert stall_tracker.stalled_within(60), "readiness was not told that the key owners read stalled"
+    assert cache.get_local(AuthObject.user(USER_ID)) is None
+
+
+@pytest.mark.asyncio
+async def test_the_key_owners_read_is_refused_unstarted_while_another_lookup_retries_a_stalled_database(
+    stores: RustAuthStores, stall_tracker: DBLookupStallTracker
+):
+    with pytest.raises(DBLookupDeadlineExceeded):
+        await bounded_db_lookup(asyncio.Event().wait(), name="stalled", deadline_seconds=0.05, tracker=stall_tracker)
+    release: Final = asyncio.Event()
+    retrying: Final = asyncio.create_task(
+        bounded_db_lookup(release.wait(), name="retry", deadline_seconds=5, tracker=stall_tracker)
+    )
+    await asyncio.sleep(0)
+    prisma: Final = _prisma()
+    cache: Final = _cache(FakeAuthCache())
+
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=prisma)
+
+    assert stores.key_owners.lookups == [], "the prefetch read the key owners while another lookup had the turn"
+    release.set()
+    assert await retrying is True
+    with pytest.raises(HTTPException) as exc:
+        await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+    assert exc.value.status_code == 404
+    assert stores.team.lookups == [(TEAM_ID, False)]
 
 
 @pytest.mark.asyncio
