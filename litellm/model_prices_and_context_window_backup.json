@@ -2259,6 +2259,7 @@
         }
     },
     "anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
         "cache_read_input_token_cost": 1e-06,
@@ -2320,6 +2321,7 @@
         }
     },
     "anthropic.claude-fable-5-1": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
         "cache_read_input_token_cost": 2.5e-07,
@@ -2373,6 +2375,7 @@
         }
     },
     "global.anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
         "cache_read_input_token_cost": 1e-06,
@@ -2434,6 +2437,7 @@
         }
     },
     "global.anthropic.claude-fable-5-1": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
         "cache_read_input_token_cost": 2.5e-07,
@@ -2492,6 +2496,7 @@
         "alias_of": "global.anthropic.claude-fable-5-2"
     },
     "us.anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.375e-05,
         "cache_creation_input_token_cost_above_1hr": 2.2e-05,
         "cache_read_input_token_cost": 1.1e-06,
@@ -2553,6 +2558,7 @@
         }
     },
     "us.anthropic.claude-fable-5-1": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.375e-05,
         "cache_creation_input_token_cost_above_1hr": 2.2e-05,
         "cache_read_input_token_cost": 2.75e-07,
@@ -2608,6 +2614,7 @@
         }
     },
     "eu.anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.375e-05,
         "cache_creation_input_token_cost_above_1hr": 2.2e-05,
         "cache_read_input_token_cost": 1.1e-06,
@@ -2659,6 +2666,7 @@
         }
     },
     "eu.anthropic.claude-fable-5-1": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.375e-05,
         "cache_creation_input_token_cost_above_1hr": 2.2e-05,
         "cache_read_input_token_cost": 2.75e-07,
@@ -62152,6 +62160,7 @@
         }
     },
     "us-gov.anthropic.claude-fable-5-1": {
+        "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 1.5e-05,
         "cache_creation_input_token_cost_above_1hr": 2.4e-05,
         "cache_read_input_token_cost": 3e-07,
@@ -93109,6 +93118,7 @@
         }
     },
     "apac.anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -93155,6 +93165,7 @@
         }
     },
     "au.anthropic.claude-fable-5": {
+        "bedrock_converse_supports_strict_tools": false,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -108212,6 +108223,7 @@
         "supports_tool_choice": true
     },
     "anthropic.claude-fable-5-2": {
+        "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_1hr": 1.6e-05,
@@ -108307,6 +108319,7 @@
         }
     },
     "eu.anthropic.claude-fable-5-2": {
+        "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_1hr": 1.76e-05,
@@ -108407,6 +108420,7 @@
         }
     },
     "global.anthropic.claude-fable-5-2": {
+        "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_1hr": 1.6e-05,
@@ -108504,6 +108518,7 @@
         }
     },
     "us-gov.anthropic.claude-fable-5-2": {
+        "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 1.2e-05,
         "cache_creation_input_token_cost_above_1hr": 1.92e-05,
@@ -108602,6 +108617,7 @@
         }
     },
     "us.anthropic.claude-fable-5-2": {
+        "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_1hr": 1.76e-05,
