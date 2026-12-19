@@ -30,13 +30,14 @@ import { TeamGuardrailsTab } from "./TeamGuardrailsTab";
 interface GuardrailsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  isViewOnly?: boolean;
 }
 
 interface GuardrailsResponse {
   guardrails: Guardrail[];
 }
 
-const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole }) => {
+const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole, isViewOnly }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const [activeTab, setActiveTab] = useState("guardrails");
@@ -172,6 +173,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
                   }}
                   accessToken={accessToken}
                   isAdmin={isAdmin}
+                  isViewOnly={isViewOnly}
                 />
               ) : (
                 <GuardrailTable
