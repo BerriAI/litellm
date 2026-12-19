@@ -131,11 +131,11 @@ class MCPUpstreamAuthError(Exception):
         )
         challenge: Final = (
             gateway_challenge
-            if self.managed_reauth
+            if self.managed_reauth and not self.local_challenge
             else f"{gateway_challenge}, {self.www_authenticate.removeprefix('Bearer ')}"
             if self.local_challenge
             and gateway_challenge is not None
-            and not (request_path and request_path.startswith("/mcp-rest"))
+            and (self.managed_reauth or not (request_path and request_path.startswith("/mcp-rest")))
             and self.www_authenticate is not None
             and self.www_authenticate.startswith("Bearer ")
             else self.www_authenticate
