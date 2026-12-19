@@ -5,6 +5,7 @@
 category_name: "prompt_injection_sql"
 description: "Detects SQL injection attempts embedded in prompts"
 default_action: "BLOCK"
+match_whole_words: true
 
 # IDENTIFIER WORDS - SQL keywords that could be used in injection
 # When combined with block words, triggers blocking
