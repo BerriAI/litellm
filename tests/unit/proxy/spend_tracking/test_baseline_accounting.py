@@ -5,7 +5,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.llms.anthropic.cost_calculation import cost_per_token
+from litellm.cost.chat.providers.anthropic import cost_per_token
 from litellm.llms.anthropic.prompt_cache_prediction import CountedBreakpoint, CountedPromptCachePlan
 from litellm.proxy.spend_tracking.baseline_accounting import (
     BaselineEstimate,

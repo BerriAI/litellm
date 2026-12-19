@@ -293,7 +293,7 @@ def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_r
     ("model", "answer"),
     [
         ("bedrock/stability.sd3-5-large-v1:0", {"images": ["aW1n"], "seeds": [1], "finish_reasons": [None]}),
-        ("bedrock/amazon.nova-canvas-v1:0", {"images": ["aW1n"]}),
+        ("bedrock/amazon.titan-image-generator-v1", {"images": ["aW1n"]}),
     ],
 )
 def test_image_generation_keeps_deployment_prompt_management_params_out_of_the_bedrock_body(
@@ -904,3 +904,127 @@ def test_custom_image_handler_is_not_handed_additional_drop_params(
         litellm.image_generation(**request)
 
     assert _caller_params(custom_image_params.get_nowait()) == {"n": 2, "size": "1024x1536", "quality": "low"}
+
+
+@pytest.mark.parametrize("wrong_typed", ["organization", "base_model"])
+def test_image_generation_ignores_a_non_string_organization_or_base_model(
+    wrong_typed: str, respx_mock: respx.MockRouter
+) -> None:
+    api_base: Final = "http://localhost:12350/v1"
+    mock_route: Final = respx_mock.post(url__regex=rf"{api_base}/images/generations.*").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    response: Final = litellm.image_generation(
+        model="openai/gpt-image-1",
+        prompt="a red circle",
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        **{wrong_typed: 123},
+    )
+
+    assert mock_route.called
+    request: Final = respx_mock.calls[0].request
+    assert json.loads(request.content)["model"] == "gpt-image-1"
+    assert "openai-organization" not in request.headers, request.headers
+    assert response.data[0].b64_json == "aW1n"
+
+
+def test_image_edit_logs_no_call_id_when_the_caller_passes_one_that_is_not_a_string(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/images/edits").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})
+    )
+    logging_obj: Final = Logging(
+        model="openai/gpt-image-2.5-sunburst",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="caller-made-logging-object",
+        function_id="image-edit-call-id",
+    )
+
+    litellm.image_edit(
+        model="openai/gpt-image-2.5-sunburst",
+        image=b"\x89PNG\r\n\x1a\nfakepng",
+        prompt="make the circle blue",
+        api_key="sk-test",
+        litellm_call_id=123,
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert logging_obj.model_call_details["litellm_params"]["litellm_call_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_azure_image_generation_sends_the_request_when_the_token_provider_is_not_callable() -> None:
+    expected_body: Final = json.loads(
+        (Path(__file__).parent / "request_payloads" / "azure_gpt_image_1.json").read_text()
+    )
+
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+        new_callable=AsyncMock,
+        side_effect=Exception("stop at the provider request"),
+    ) as provider_post:
+        with pytest.raises(litellm.APIConnectionError, match="stop at the provider request"):
+            await litellm.aimage_generation(
+                model="azure/gpt-image-1",
+                prompt="test prompt",
+                api_base="https://example.azure.com",
+                api_key="test-key",
+                api_version="2025-04-01-preview",
+                azure_ad_token_provider="not-callable",
+            )
+
+    assert provider_post.call_args.kwargs["json"] == expected_body
+
+
+_PNG_B64: Final = base64.b64encode(b"\x89PNG\r\n\x1a\nfakepng").decode()
+_GEMINI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {
+    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_B64}}]}}]
+}
+_OPENAI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {"created": 1700000000, "data": [{"b64_json": _PNG_B64}]}
+
+
+def _image_request_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, **timeout: str
+) -> dict[str, float | None]:
+    answer: Final = _GEMINI_IMAGE_ANSWER if model.startswith("gemini/") else _OPENAI_IMAGE_ANSWER
+    route: Final = respx_mock.post(url__regex=r"https://.*").mock(return_value=httpx.Response(200, json=answer))
+    response: Final = (
+        litellm.image_generation(model=model, prompt="a red dot", api_key="synthetic-image-key", **timeout)
+        if operation == "generation"
+        else litellm.image_edit(
+            model=model,
+            image=b"\x89PNG\r\n\x1a\nfakepng",
+            prompt="make the dot blue",
+            api_key="synthetic-image-key",
+            **timeout,
+        )
+    )
+    assert response.data[0].b64_json == _PNG_B64
+    return route.calls.last.request.extensions["timeout"]
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+def test_image_request_with_a_numeric_string_timeout_is_sent_with_that_many_seconds(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str
+) -> None:
+    sent: Final = _image_request_timeout(respx_mock, operation, model, timeout="300")
+
+    assert sent == {"connect": 300.0, "read": 300.0, "write": 300.0, "pool": 300.0}
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+@pytest.mark.parametrize("not_a_duration", ("", "   ", "abc", "-5", "nan", "inf"))
+def test_image_request_with_a_text_timeout_that_is_no_duration_is_sent_like_one_with_no_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, not_a_duration: str
+) -> None:
+    unset: Final = _image_request_timeout(respx_mock, operation, model)
+
+    assert _image_request_timeout(respx_mock, operation, model, timeout=not_a_duration) == unset

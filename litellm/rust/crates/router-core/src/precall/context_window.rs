@@ -48,7 +48,10 @@ pub(super) fn overflow(deployment: &Deployment, facts: &PreCallFacts) -> Option<
 }
 
 /// The error for a group every candidate was dropped from, naming each overflow back to back.
-pub(super) fn exceeded<'a>(model: &str, overflows: impl Iterator<Item = &'a Overflow>) -> Error {
+pub(super) fn context_window_error<'a>(
+    model: &str,
+    overflows: impl Iterator<Item = &'a Overflow>,
+) -> Error {
     Error::ContextWindowExceeded {
         model: model.to_owned(),
         detail: overflows.map(Overflow::detail).collect(),
@@ -57,7 +60,7 @@ pub(super) fn exceeded<'a>(model: &str, overflows: impl Iterator<Item = &'a Over
 }
 
 /// The deployment's `base_model` from its `model_info`, then its params, else its model.
-fn named_model(deployment: &Deployment) -> String {
+pub(crate) fn named_model(deployment: &Deployment) -> String {
     let base_model = |section: &serde_json::Map<String, Value>| {
         section
             .get("base_model")

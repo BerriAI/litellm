@@ -7,7 +7,8 @@ import asyncio
 import hmac
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import (
     Final,
@@ -876,6 +877,40 @@ def attach_github_copilot_user_session(
     )
     kwargs[GITHUB_COPILOT_USER_SESSION_KWARG_KEY] = session  # rebind-ok: kwargs is the request mutation channel
     _strip_caller_authorization(kwargs)
+
+
+# /v1/messages ignores a caller-supplied api_base so the Copilot token never goes to a caller-chosen URL
+_ANTHROPIC_MESSAGES_CALL_TYPE: Final = "anthropic_messages"
+
+
+def _uses_shared_login_endpoint_lookup(kwargs: Mapping[str, object], model: object, call_type: str | None) -> bool:
+    from .app_auth import app_config
+
+    is_github_copilot: Final = kwargs.get("custom_llm_provider") == _LLM_PROVIDER or (
+        isinstance(model, str) and model.startswith(f"{_LLM_PROVIDER}/")
+    )
+    return (
+        is_github_copilot
+        and (call_type == _ANTHROPIC_MESSAGES_CALL_TYPE or not (kwargs.get("api_base") or kwargs.get("base_url")))
+        and app_config(kwargs) is None
+        and not github_copilot_auth_mode(
+            kwargs.get("litellm_credential_name"), kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY)
+        )
+    )
+
+
+@asynccontextmanager
+async def github_copilot_shared_login_api_base(
+    kwargs: Mapping[str, object], model: object, call_type: str | None = None
+) -> AsyncGenerator[None, None]:
+    """Resolve the shared login's Copilot endpoint off the event loop for the enclosed call."""
+    if not _uses_shared_login_endpoint_lookup(kwargs, model if model is not None else kwargs.get("model"), call_type):
+        yield
+        return
+    from .authenticator import Authenticator
+
+    async with Authenticator().apinned_api_base():
+        yield
 
 
 async def aattach_github_copilot_user_session(

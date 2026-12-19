@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
 
 from pydantic import BaseModel
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER, EMPTY_MAPPING
@@ -65,6 +66,14 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
     re.MULTILINE,
 )
 
+_TEXT_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "input_text", "output_text"})
+
+
+class _TruncatedPayloadFields(TypedDict, total=False):
+    error_str: ReadOnly[str]
+    messages: ReadOnly[str]
+    response: ReadOnly[str]
+
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
     logs_every_failed_attempt: ClassVar[bool] = False
@@ -94,6 +103,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     rewrite would read as a redaction and ship embedded in the record. Only the leaf class is
     consulted, so a subclass that does not override ``async_pre_call_hook`` inherits nothing.
     """
+
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return self.logs_every_failed_attempt
 
     def __init__(
         self,
@@ -690,7 +702,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     # AGENTIC LOOP HOOKS (for litellm.messages + future completion support)
     #########################################################
 
-    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str) -> bool:
+    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
         return False
 
     async def async_should_run_agentic_loop(
@@ -941,12 +953,19 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         the original fields.
         """
         max_str_length: Final = 10_000
-        candidates: Final = {
-            field: self._truncate_field(field_value=standard_logging_object.get(field), max_length=max_str_length)
-            for field in ("error_str", "messages", "response")
-        }
-        truncated_fields: Final = {field: text for field, text in candidates.items() if text is not None}
-        return {**standard_logging_object, **truncated_fields}
+        error_str: Final = self._truncate_field(
+            field_value=standard_logging_object.get("error_str"), max_length=max_str_length
+        )
+        messages: Final = self._truncate_field(
+            field_value=standard_logging_object.get("messages"), max_length=max_str_length
+        )
+        response: Final = self._truncate_field(
+            field_value=standard_logging_object.get("response"), max_length=max_str_length
+        )
+        truncated_error_str: Final[_TruncatedPayloadFields] = {"error_str": error_str} if error_str is not None else {}
+        truncated_messages: Final[_TruncatedPayloadFields] = {"messages": messages} if messages is not None else {}
+        truncated_response: Final[_TruncatedPayloadFields] = {"response": response} if response is not None else {}
+        return {**standard_logging_object, **truncated_error_str, **truncated_messages, **truncated_response}
 
     def _truncate_field(self, field_value: object, max_length: int) -> str | None:
         """
@@ -984,12 +1003,17 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     def redacts_messages_itself(self) -> bool:
         return False
 
+    def reads_messages_before_masking(self, call_type: str) -> bool:
+        return False
+
     def exempt_from_message_redaction(self) -> bool:
         """Router pre-call checks that key routing off the request and never log it return True, so
         `turn_off_message_logging` leaves the success event they receive unredacted."""
         return False
 
-    def redact_standard_logging_payload_from_model_call_details(self, model_call_details: dict) -> dict[str, object]:
+    def redact_standard_logging_payload_from_model_call_details(
+        self, model_call_details: dict[str, object]
+    ) -> dict[str, object]:
         """
         Redacts or excludes fields from StandardLoggingPayload before callbacks receive it.
 
@@ -1006,6 +1030,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         from litellm.litellm_core_utils.classifier_logging import CLASSIFIER_AUDIT_FIELDS
         from litellm.litellm_core_utils.redact_messages import (
             redacted_litellm_params,
+            redacted_rerank_request_entries,
             redacted_standard_logging_payload,
         )
 
@@ -1018,29 +1043,35 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
         params: Final = model_call_details.get("litellm_params")
         redacted_params: Final = (
-            MappingProxyType({"litellm_params": redacted_litellm_params(params)})
+            MappingProxyType(
+                {"litellm_params": redacted_litellm_params(params, call_type=model_call_details.get("call_type"))}
+            )
             if turn_off_message_logging and isinstance(params, Mapping)
             else EMPTY_MAPPING
         )
+        redacted_rerank_request: Final = (
+            redacted_rerank_request_entries(model_call_details) if turn_off_message_logging else EMPTY_MAPPING
+        )
         standard_logging_object: Final = model_call_details.get("standard_logging_object")
-        if standard_logging_object is None:
-            return {**model_call_details, **redacted_params}
+        if not isinstance(standard_logging_object, Mapping):
+            return {**model_call_details, **redacted_rerank_request, **redacted_params}
 
-        # Make a copy of just the standard_logging_object to avoid modifying the original
-        standard_logging_object_copy: Final = {
-            key: value
-            for key, value in standard_logging_object.items()
-            if key not in (excluded_fields or ()) and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
-        }
+        redacted_standard_logging_object: Final = (
+            redacted_standard_logging_payload(standard_logging_object)
+            if turn_off_message_logging and not self.redacts_messages_itself()
+            else standard_logging_object
+        )
 
         return {
             **model_call_details,
+            **redacted_rerank_request,
             **redacted_params,
-            "standard_logging_object": (
-                redacted_standard_logging_payload(standard_logging_object_copy)
-                if turn_off_message_logging and not self.redacts_messages_itself()
-                else standard_logging_object_copy
-            ),
+            "standard_logging_object": {
+                key: value
+                for key, value in redacted_standard_logging_object.items()
+                if key not in (excluded_fields or ())
+                and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
+            },
         }
 
     async def get_proxy_server_request_from_cold_storage_with_object_key(
@@ -1099,7 +1130,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:
@@ -1131,7 +1162,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         verbose_logger.debug("[CustomLogger] Stripping base64 from %s messages", len(messages))
 
         if messages:
-            payload["messages"] = self._process_messages(messages=messages, max_depth=max_depth)
+            payload["messages"] = [*self._process_messages(messages=messages, max_depth=max_depth)]
 
         total_items = 0
         for m in payload.get("messages", []) or []:
@@ -1175,7 +1206,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         if "file" in content:
             return False
         ctype: Final = content.get("type")
-        return not (isinstance(ctype, str) and ctype != "text")
+        return not (isinstance(ctype, str) and ctype not in _TEXT_CONTENT_TYPES)
 
     def _process_messages(
         self,

@@ -8,7 +8,7 @@ import litellm
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -36,6 +36,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_native_output_retry_requested,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     deployment_model_info,
     get_anthropic_beta_from_headers,
@@ -290,6 +291,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the base signature's bare dict
                 model=model,
                 provider="bedrock_invoke",
+                supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
             )
         )
 
@@ -309,6 +311,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             drop_params=litellm_params.get("drop_params"),
             model=model,
             provider="bedrock_invoke",
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         return {key: stripped[key] for key in unguarded if key in stripped}
 

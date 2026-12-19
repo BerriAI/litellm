@@ -3,7 +3,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from io import BufferedReader, BytesIO
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import httpx
 from httpx._types import RequestFiles
@@ -12,7 +12,14 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.images.fan_out import image_request_count
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
+from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_edit_references import (
+    async_transform_with_image_references,
+    image_reference_parts,
+    image_reference_urls,
+)
 from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_base_url,
@@ -35,11 +42,13 @@ from litellm.types.llms.vertex_ai import (
     GenerateContentResponseBody,
     HttpxContentType,
     HttpxPartType,
+    PartType,
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import FileTypes, ImageObject, ImageResponse
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+_DEAD_REFERENCE_LINK: Final = "Cannot fetch content from the provided URL"
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -74,6 +83,7 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         "aspect_ratio",
         "imageSize",
         "image_size",
+        "images",
     ]
 
     def __init__(self) -> None:
@@ -82,6 +92,9 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
@@ -93,7 +106,20 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model)
-        return {**({"n": params["n"]} if "n" in params else {}), **image_params}
+        references: Final = image_reference_urls(params, drop_params)
+        if isinstance(references, UnsupportedImageParam):
+            raise_unsupported_image_param(references, model)
+        return {
+            **({"n": params["n"]} if "n" in params else {}),
+            **image_params,
+            **({"images": references} if references else {}),
+        }
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        dead_reference_link: Final = status_code == 404 and _DEAD_REFERENCE_LINK in error_message
+        return super().get_error_class(error_message, 400 if dead_reference_link else status_code, headers)
 
     def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
         return image_request_count(image_edit_optional_request_params.get("n"), model=model, llm_provider="vertex_ai")
@@ -127,12 +153,12 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
     def validate_environment(
         self,
-        headers: dict[str, str],
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         litellm_params: dict[str, object] | None = None,
         api_base: str | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         headers = headers or {}
         litellm_params = litellm_params or {}
 
@@ -191,12 +217,15 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
         image: FileTypes | Sequence[FileTypes | None] | None,
         image_edit_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict[str, str],
-    ) -> tuple[dict[str, object], RequestFiles | None]:
+        headers: dict[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
         for name in caller_labels_header_names(headers):
             del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
-        if not inline_parts:
+        reference_parts: Final = image_reference_parts(
+            image_edit_optional_request_params, model=model, custom_llm_provider="vertex_ai"
+        )
+        if not inline_parts and not reference_parts:
             raise litellm.BadRequestError(
                 message="Vertex AI Gemini image edit requires at least one image.",
                 model=model,
@@ -204,8 +233,10 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
             )
 
         # Build parts list with image and prompt (if provided)
-        text_parts: Final[list[HttpxPartType]] = [{"text": prompt}] if prompt is not None and prompt != "" else []
-        parts: Final[list[HttpxPartType]] = [*inline_parts, *text_parts]
+        text_parts: Final[tuple[HttpxPartType, ...]] = (
+            ({"text": prompt},) if prompt is not None and prompt != "" else ()
+        )
+        parts: Final[tuple[HttpxPartType | PartType, ...]] = (*inline_parts, *reference_parts, *text_parts)
 
         # Correct format for Vertex AI Gemini image editing
         contents: Final[dict[str, object]] = {"role": "USER", "parts": parts}
@@ -229,7 +260,29 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
         payload: Final = json.dumps(request_body)
         empty_files: Final = cast(RequestFiles, [])
-        return cast(tuple[dict[str, object], RequestFiles | None], (payload, empty_files))
+        return cast(tuple[dict[str, object], RequestFiles], (payload, empty_files))
+
+    async def async_transform_image_edit_request(
+        self,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
+        return await async_transform_with_image_references(
+            image_edit_optional_request_params,
+            "vertex_ai",
+            lambda params: self.transform_image_edit_request(
+                model=model,
+                prompt=prompt,
+                image=image,
+                image_edit_optional_request_params=dict(params),
+                litellm_params=litellm_params,
+                headers=dict(headers),
+            ),
+        )
 
     def transform_image_edit_response(
         self,
@@ -259,13 +312,16 @@ class VertexAIGeminiImageEditConfig(BaseImageEditConfig, VertexLLM):
 
         usage_metadata: Final = _JSON_DICT.validate_python(response_json.get("usageMetadata") or {})
         traffic_type: Final = usage_metadata.get("trafficType") if usage_metadata else None
-        return ImageResponse(
+        model_response: Final = ImageResponse(
             data=data_list,
             usage=transform_gemini_image_usage(usage_metadata) if usage_metadata else None,
             hidden_params={"provider_specific_fields": {"traffic_type": traffic_type}}
             if isinstance(traffic_type, str) and traffic_type
             else {},
         )
+        if not data_list:
+            raise empty_image_response_error(response_json, model, "vertex_ai", raw_response, model_response)
+        return model_response
 
     def _prepare_inline_image_parts(self, image: FileTypes | Sequence[FileTypes | None]) -> list[HttpxPartType]:
         images: Final[Sequence[object]] = image if isinstance(image, list) else [image]

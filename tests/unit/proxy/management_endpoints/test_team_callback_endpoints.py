@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     LitellmTableNames,
     LitellmUserRoles,
@@ -1897,3 +1898,19 @@ def test_add_team_callback_rejects_non_string_destination_callback_vars(callback
     with pytest.raises(ValidationError) as exc:
         AddTeamCallback(callback_name="newrelic", callback_vars=callback_vars)
     assert f"{callback_var} must be a string, got {type(value).__name__}" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", [123, True, ["a", "b"], {"x": 1}], ids=["int", "bool", "list", "dict"])
+def test_add_team_callback_rejects_a_non_string_arize_project_name(value: object) -> None:
+    callback_vars: Final = cast("dict[str, str]", {"arize_project_name": value})
+    with pytest.raises(ValidationError) as exc:
+        AddTeamCallback(callback_name="arize", callback_type="success", callback_vars=callback_vars)
+    assert f"arize_project_name must be a string, got {type(value).__name__}" in str(exc.value)
+
+
+def test_a_stored_null_arize_project_name_keeps_its_entry_as_unset() -> None:
+    stored: Final = AddTeamCallback.model_validate(
+        {"callback_name": "arize", "callback_type": "success", "callback_vars": {"arize_project_name": None}},
+        context={STORED_CALLBACK_ENTRY: True},
+    )
+    assert stored.callback_vars == {"arize_project_name": "None"}

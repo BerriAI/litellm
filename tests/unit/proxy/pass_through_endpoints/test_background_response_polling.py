@@ -115,9 +115,7 @@ class _Row:
     poll_lease_expires_at: datetime | None = None
 
 
-def _row(
-    creator: BackgroundResponseCreator, created_at: datetime = RESUMED_AT, lease: datetime | None = None
-) -> _Row:
+def _row(creator: BackgroundResponseCreator, created_at: datetime = RESUMED_AT, lease: datetime | None = None) -> _Row:
     return _Row(creator.response_id, creator.upstream_url, creator.context.model_dump(mode="json"), created_at, lease)
 
 
@@ -188,6 +186,7 @@ async def _swept(
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=poll_headers,
+        resumes=lambda creator: True,
     )
     await asyncio.gather(*polls)
     return len(polls)
@@ -620,3 +619,157 @@ async def test_a_read_refused_for_another_reason_keeps_its_credential(status_cod
 
     assert outcome == StopPolling(status_code=status_code)
     assert len(provider.requests) == 1
+
+
+VERTEX_INTERACTIONS_URL: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/qa-project/locations/global/interactions"
+)
+GEMINI_INTERACTIONS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
+INTERACTION_ID: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
+COMPLETED_INTERACTION: Final = {"id": INTERACTION_ID, "status": "completed", "usage": {"total_tokens": 41}}
+
+
+@pytest.mark.asyncio
+async def test_an_interaction_read_whose_google_token_expired_reads_again_with_a_token_for_that_url():
+    provider: Final = _Provider((httpx.Response(401), httpx.Response(200, json=COMPLETED_INTERACTION)))
+    client: Final = httpx.AsyncClient(transport=httpx.MockTransport(provider.handle))
+    asked_for: Final[list[str]] = []
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        asked_for.append(str(url))
+        return {"authorization": "Bearer fresh-google-token"}
+
+    outcome: Final = await HttpxBackgroundResponseFetch(
+        client=lambda: client, current_credential=_failed_token_exchange, interaction_credential=google_credential
+    )(
+        BackgroundResponsePollRequest(
+            url=httpx.URL(f"{VERTEX_INTERACTIONS_URL}/{INTERACTION_ID}"),
+            headers=(("Authorization", "Bearer expired-google-token"), ("x-goog-user-project", "qa-project")),
+        )
+    )
+
+    assert outcome == Fetched(body=COMPLETED_INTERACTION)
+    assert asked_for == [f"{VERTEX_INTERACTIONS_URL}/{INTERACTION_ID}"]
+    assert [read.headers["authorization"] for read in provider.requests] == [
+        "Bearer expired-google-token",
+        "Bearer fresh-google-token",
+    ]
+    assert provider.requests[1].headers["x-goog-user-project"] == "qa-project"
+
+
+@pytest.mark.asyncio
+async def test_a_restart_resumes_interactions_with_their_own_credential_and_openai_rows_with_the_openai_one():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator()),
+        _row(_creator("vertex-interaction", VERTEX_INTERACTIONS_URL)),
+        _row(_creator("gemini-interaction", GEMINI_INTERACTIONS_URL)),
+        _row(_creator("uncredentialed", "https://europe-west1-aiplatform.googleapis.com/v1/interactions")),
+        _row(_creator("broken-credential", "https://us-east5-aiplatform.googleapis.com/v1/interactions")),
+    )
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        if url.host == "europe-west1-aiplatform.googleapis.com":
+            return None
+        if url.host == "us-east5-aiplatform.googleapis.com":
+            raise RuntimeError("token exchange failed for this project")
+        return (
+            {"x-goog-api-key": "resumed-gemini-key"}
+            if url.host.startswith("generativelanguage")
+            else {"authorization": "Bearer resumed-google-token"}
+        )
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(table),
+        poller=provider.poller(),
+        settle=settled,
+        api_base="https://api.openai.com/",
+        poll_headers=_credential,
+        resumes=lambda creator: True,
+        interaction_poll_headers=google_credential,
+    )
+    await asyncio.gather(*polls)
+
+    assert {
+        str(request.url): request.headers.get("authorization") or request.headers.get("x-goog-api-key")
+        for request in provider.requests
+    } == {
+        f"{RESPONSES_URL}/{RESPONSE_ID}": "Bearer resumed-openai-key",
+        f"{VERTEX_INTERACTIONS_URL}/vertex-interaction": "Bearer resumed-google-token",
+        f"{GEMINI_INTERACTIONS_URL}/gemini-interaction": "resumed-gemini-key",
+    }
+    assert table.rows["uncredentialed"].poll_lease_expires_at is None
+    assert table.rows["broken-credential"].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_interactions_without_a_credential_do_not_use_up_a_sweeps_poll_slots():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED_INTERACTION),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator("uncredentialed", "https://europe-west1-aiplatform.googleapis.com/v1/interactions")),
+        _row(_creator(INTERACTION_ID, VERTEX_INTERACTIONS_URL)),
+    )
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        return None if url.host.startswith("europe-west1") else {"authorization": "Bearer resumed-google-token"}
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(table),
+        poller=provider.poller(max_active_polls=1),
+        settle=settled,
+        api_base="https://api.openai.com/",
+        poll_headers=_credential,
+        resumes=lambda creator: True,
+        interaction_poll_headers=google_credential,
+    )
+    await asyncio.gather(*polls)
+
+    assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_does_not_resume_interactions_leaves_them_for_the_sweep_that_does():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
+    table: Final = _CreatorTable(_row(_creator()), _row(_creator(INTERACTION_ID, VERTEX_INTERACTIONS_URL)))
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        return {"authorization": "Bearer resumed-google-token"}
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(table),
+        poller=provider.poller(),
+        settle=_Settled(),
+        api_base="https://api.openai.com/",
+        poll_headers=_credential,
+        resumes=lambda creator: True,
+        interaction_poll_headers=google_credential,
+        resumes_interactions=False,
+    )
+    await asyncio.gather(*polls)
+
+    assert [str(request.url) for request in provider.requests] == [f"{RESPONSES_URL}/{RESPONSE_ID}"]
+    assert table.rows[INTERACTION_ID].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_restart_with_only_interactions_to_resume_reads_no_openai_credential():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED_INTERACTION),))
+    settled: Final = _Settled()
+
+    async def google_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        return {"authorization": "Bearer resumed-google-token"}
+
+    polls: Final = await sweep_background_response_polls(
+        creators=_store(_CreatorTable(_row(_creator(INTERACTION_ID, VERTEX_INTERACTIONS_URL)))),
+        poller=provider.poller(),
+        settle=settled,
+        api_base="https://api.openai.com/",
+        poll_headers=_failed_token_exchange,
+        resumes=lambda creator: True,
+        interaction_poll_headers=google_credential,
+    )
+    await asyncio.gather(*polls)
+
+    assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]

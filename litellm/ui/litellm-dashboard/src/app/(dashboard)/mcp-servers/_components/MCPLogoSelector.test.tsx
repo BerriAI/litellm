@@ -1,10 +1,51 @@
 import React from "react";
 import { render, screen } from "@testing-library/react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import userEvent from "@testing-library/user-event";
 import MCPLogoSelector from "./MCPLogoSelector";
 
 describe("MCPLogoSelector", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("previews a resized upload without putting the image data in the URL field", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const bitmap = { width: 240, height: 120, close: vi.fn() };
+    const drawImage = vi.fn();
+    const url = "data:image/png;base64,aWNvbg==";
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(bitmap));
+    const createElement = document.createElement.bind(document);
+    const canvas = Object.assign(createElement("canvas"), {
+      getContext: () => ({ drawImage }),
+      toDataURL: () => url,
+    });
+    vi.spyOn(document, "createElement").mockImplementation((tagName, options) =>
+      tagName === "canvas" ? canvas : createElement(tagName, options),
+    );
+    const { rerender } = render(<MCPLogoSelector onChange={onChange} />);
+    await user.upload(screen.getByLabelText("Upload image"), new File(["icon"], "icon.jpg", { type: "image/jpeg" }));
+    expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 64, 32);
+    expect(onChange).toHaveBeenCalledWith(url);
+    rerender(<MCPLogoSelector value={url} onChange={onChange} />);
+    expect(screen.getByAltText("Selected logo")).toHaveAttribute("src", url);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: /GitHub/i }));
+    expect(onChange).toHaveBeenLastCalledWith("/ui/assets/logos/github.svg");
+  });
+
+  it("keeps the previous selection if an image cannot be decoded", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn().mockRejectedValue(new Error("Invalid image")));
+    render(<MCPLogoSelector value="/ui/assets/logos/github.svg" onChange={onChange} />);
+    await user.upload(screen.getByLabelText("Upload image"), new File(["broken"], "icon.png", { type: "image/png" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load this image");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
   });

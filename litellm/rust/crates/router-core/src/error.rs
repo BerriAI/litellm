@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
     #[error("the host does not answer {step}")]
-    Unanswered { step: &'static str },
+    NoResponse { step: &'static str },
     #[error("deployment `{model_name}` has invalid litellm_params")]
     InvalidDeployment {
         model_name: String,
@@ -143,13 +143,49 @@ impl From<AttemptError> for Error {
 
 impl Error {
     /// The refusal behind this error, when a pre-call check turned the picked deployment away.
-    pub fn refused(&self) -> Option<&Refused> {
+    pub fn as_refused(&self) -> Option<&Refused> {
         match self {
             Self::Attempt {
                 raised_by: RaisedBy::PreCallCheck(refused),
                 ..
             } => Some(refused),
             _ => None,
+        }
+    }
+
+    /// A callback filter turned the group's candidates away: the group is served, so the failure
+    /// is the caller's answer and never a missing deployment.
+    pub fn is_callback_filter_refusal(&self) -> bool {
+        match self {
+            Self::Attempt { raised_by, .. } => match raised_by {
+                RaisedBy::CallbackFilter => true,
+                RaisedBy::Host(_) | RaisedBy::PreCallCheck(_) | RaisedBy::Core => false,
+            },
+            Self::Config(_)
+            | Self::Refused(_)
+            | Self::UnknownModel { .. }
+            | Self::NoHealthyDeployments { .. }
+            | Self::Cache(_)
+            | Self::Retired
+            | Self::Paused { .. }
+            | Self::NotPassThrough { .. }
+            | Self::NoPassThroughDeployments { .. }
+            | Self::OnlyMarkers { .. }
+            | Self::EndpointNotSupported { .. }
+            | Self::PtuReserved { .. }
+            | Self::MultipleTeams { .. }
+            | Self::MultipleModelGroups { .. }
+            | Self::Reserved { .. }
+            | Self::ContextWindowExceeded { .. }
+            | Self::UnsupportedParams { .. }
+            | Self::RoutingPluginsLeftNothing { .. }
+            | Self::InvalidRouterWeights
+            | Self::NonNumericWeight { .. }
+            | Self::RoutingPluginsNeedAsync
+            | Self::MissingRoutingGroup { .. }
+            | Self::DefaultDeploymentRaises { .. }
+            | Self::IndexOutOfRange { .. }
+            | Self::ModelInfo { .. } => false,
         }
     }
 
@@ -355,7 +391,7 @@ pub enum FailureKind {
     #[strum(serialize = "GuardrailIntervention")]
     GuardrailIntervention,
     /// litellm rejected the request before calling the deployment (`MalformedRequestFieldError`,
-    /// `UnsupportedEndpointError`): never cools the deployment down.
+    /// `UnsupportedEndpointError`, `DocumentFetchError`): never cools the deployment down.
     #[strum(serialize = "Declined")]
     Declined,
     /// The caller's own stored credential was rejected, not the deployment's
@@ -410,6 +446,9 @@ pub enum RaisedBy {
     /// (`async_routing_strategy_pre_call_checks`): the deployment cools down for the router's
     /// `cooldown_time` and nothing else is recorded.
     PreCallCheck(Box<Refused>),
+    /// A deployment filter callback (`async_filter_deployments`) refused the group's candidates,
+    /// before any deployment was picked.
+    CallbackFilter,
     /// The core with no host error behind it, or a failure handed in from outside the call.
     Core,
 }
@@ -441,7 +480,7 @@ pub struct AttemptError {
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
-    pub classes: Vec<Arc<str>>,
+    pub classes: Box<[Arc<str>]>,
     /// The host already recorded what this failure does to the deployment's health (a routing
     /// pre-call check's failure, which Python's attempt handles itself: a rate limit cools the
     /// deployment down, anything else records nothing), or no failure callback runs for it (it
@@ -455,6 +494,9 @@ pub struct AttemptError {
     /// (`is_agentic_followup_failure`): never retried, since a retry reruns every paid round. The
     /// failure keeps its own class, which decides its fallbacks and cooldown as for any failure.
     pub agentic_followup: bool,
+    /// A file or batch create the provider may already hold (`is_create_that_may_already_exist`):
+    /// neither retried nor sent to a fallback, since either sends the create again.
+    pub create_may_exist: bool,
     /// One of `deployment_callback_on_failure`'s early exits holds: the failure says nothing about
     /// the deployment, so it is neither counted nor cooled down (a failed request still counts
     /// against the minute's requests, which `async_deployment_callback_on_failure` does apart).
@@ -468,6 +510,7 @@ pub struct AttemptError {
     /// The failure counts against no per-minute requests: `async_deployment_callback_on_failure`
     /// does not run for a sync call, and returns at once for a batch retrieve.
     pub uncounted_request: bool,
+    pub billed_response_tokens: u32,
 }
 
 impl AttemptError {
@@ -479,14 +522,16 @@ impl AttemptError {
             num_retries: None,
             failed_deployment_id: None,
             detail: None,
-            classes: Vec::new(),
+            classes: Box::default(),
             recorded: false,
             names_provider: false,
             agentic_followup: false,
+            create_may_exist: false,
             outside_deployment: false,
             caller_scoped: false,
             status_absent: false,
             uncounted_request: false,
+            billed_response_tokens: 0,
         }
     }
 
@@ -513,12 +558,31 @@ impl AttemptError {
         self.class_names().contains(&name)
     }
 
+    pub fn is_retried_refusal(&self) -> bool {
+        self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
+    }
+
     /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
-    /// over it, and a queue rejection ends the request. Its fallbacks still run, except a queue
-    /// rejection's.
+    /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
+    /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
+    /// provider answered without an image is not sent again, since the provider bills each answer.
+    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
     pub fn ends_retries(&self) -> bool {
-        self.agentic_followup || self.is_a("RequestOverDeploymentTpmError") || self.queue_rejected()
+        self.agentic_followup
+            || self.is_a("RequestOverDeploymentTpmError")
+            || self.is_a("UnresolvablePreviousResponseError")
+            || self.is_a("ImageRefusalError")
+            || self.is_a("UnservedImageError")
+            || self.invalid_as_sent()
+            || self.queue_rejected()
+    }
+
+    /// The request itself is invalid as sent: a follow-up to a response no provider holds, or a
+    /// Responses message without a role, which OpenAI's API refuses too. A lenient deployment
+    /// would answer what the error refused, so neither a retry nor a fallback runs.
+    pub fn invalid_as_sent(&self) -> bool {
+        self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.

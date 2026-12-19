@@ -1,18 +1,15 @@
-//! The rows main tries when it prices a call, in its order: `select_model_name_for_cost_calc` and the candidate loop
+//! The rows Python tries when it prices a call, in its order: `select_model_name_for_cost_calc` and the candidate loop
 //! of `completion_cost` in `litellm/cost_calculator.py` and the key normalisation of `cost_per_token`, for the
-//! providers of a `/v1/messages` call. Any call main would price another way is `Deferred`, so its pricing stays in
+//! providers of a `/v1/messages` call. Any call Python would price another way is `Deferred`, so its pricing stays in
 //! Python. The table is reached only through `CandidateTable`, which a catalog implements
 
-pub mod bedrock;
 mod pricing;
 
 pub use pricing::*;
 
 use std::str::FromStr;
 
-use bedrock::is_bedrock_cross_region_profile_of;
-
-/// Model names main prices by another path: an Azure Model Router fee, Together AI categories, Replicate run time
+/// Model names Python prices by another path: an Azure Model Router fee, Together AI categories, Replicate run time
 const OTHER_PATHS: [&str; 5] = [
     "model-router",
     "model_router",
@@ -49,7 +46,7 @@ pub struct CallIdentity {
     pub deployment_id: Option<String>,
     /// The Bedrock Mantle region, from `_resolve_mantle_region_for_cost`
     pub region: Option<String>,
-    /// Bedrock's `model_id` param, an inference profile main prices from
+    /// Bedrock's `model_id` param, an inference profile Python prices from
     pub invoked_model_id: Option<String>,
     /// `_hidden_params["provider_response_model"]`
     pub provider_response_model: Option<String>,
@@ -64,7 +61,7 @@ pub struct CandidateRows {
     pub then: AfterRows,
 }
 
-/// A row main tries, with the model name it hands `cost_per_token` for it, which keys the discount
+/// A row Python tries, with the model name it hands `cost_per_token` for it, which keys the discount
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tried {
     pub model: String,
@@ -73,9 +70,9 @@ pub struct Tried {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AfterRows {
-    /// Main raises once every row failed
+    /// Python raises once every row failed
     Exhausted,
-    /// Main prices the call by a path not ported here, once every row before failed
+    /// Python prices the call by a path not ported here, once every row before failed
     Deferred(RustRefusal),
 }
 
@@ -84,15 +81,15 @@ pub enum AfterRows {
 pub enum RustRefusal {
     /// A provider other than the `/v1/messages` Claude providers
     Provider,
-    /// A model name main prices by another path, or renames before its lookup
+    /// A model name Python prices by another path, or renames before its lookup
     ModelName,
     /// A Bedrock inference profile or a `register_model` price on a Bedrock row, read by `_bedrock_pricing_info`
     BedrockPricing,
     /// A `base_model` whose own provider's row would price it
     BaseModelProvider,
-    /// A hidden response model or region main reads off the response
+    /// A hidden response model or region Python reads off the response
     HiddenParams,
-    /// A model only a `fallback_generalizations` rule knows, which main bills from the rule
+    /// A model only a `fallback_generalizations` rule knows, which Python bills from the rule
     Generalization,
 }
 
@@ -132,7 +129,7 @@ pub trait CandidateTable {
     fn contains(&self, key: &str) -> bool;
     /// `get_model_info(model, provider)`'s lookup
     fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup;
-    /// The row under exactly `key` declares a rate (`_cost_map_entry_prices_anything`)
+    /// The row under exactly `key` declares a rate (`cost_map_entry_prices_anything`)
     fn prices_anything(&self, key: &str) -> bool;
     /// What `register_model` wrote onto the row under exactly `key`
     fn registration(&self, key: &str) -> Registration;
@@ -141,6 +138,9 @@ pub trait CandidateTable {
     fn is_provider(&self, name: &str) -> bool;
     /// `get_model_info` renames `name` before its lookup
     fn is_renamed_model(&self, name: &str) -> bool;
+    /// `requested` is a cross-region profile, such as `us.anthropic.claude-x`, of `served`
+    /// (`_is_bedrock_cross_region_profile_of`, for a `bedrock` call)
+    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool;
 }
 
 /// Where a row came from. A `Registered` row is a deployment's row as the router registered it under its id
@@ -165,7 +165,7 @@ enum Step {
     Defer(RustRefusal),
 }
 
-/// The rows main would try to price `call` with, in its order
+/// The rows Python would try to price `call` with, in its order
 pub fn candidates<T: CandidateTable + ?Sized>(table: &T, call: &CallIdentity) -> CandidateRows {
     Walk { table }.candidates(call)
 }
@@ -184,7 +184,7 @@ pub fn deployment_row<T: CandidateTable + ?Sized>(
 }
 
 /// The row `cost_per_token(model, custom_llm_provider=provider, region_name=region)` prices with, for a caller that
-/// names one model. `Err` when main prices it by another path
+/// names one model. `Err` when Python prices it by another path
 pub fn priced_row<T: CandidateTable + ?Sized>(
     table: &T,
     model: &str,
@@ -307,7 +307,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     }
 
     /// The row `cost_per_token(model, custom_llm_provider=provider, region_name=region)` prices with, for a caller that
-    /// names one model. `Err` when main prices it by another path
+    /// names one model. `Err` when Python prices it by another path
     fn priced_row(
         &self,
         model: &str,
@@ -385,8 +385,9 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         if served == requested || served == requested_tail {
             return served;
         }
-        let profile_of_served = provider == "bedrock"
-            && is_bedrock_cross_region_profile_of(requested_model, served_model);
+        let profile_of_served =
+            self.table
+                .is_cross_region_profile_of(requested_model, served_model, provider);
         if profile_of_served && self.resolves_to_rates(&requested, provider) {
             return requested;
         }
@@ -517,8 +518,8 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     }
 
     /// Port of `_bedrock_cost_registration` with no inference profile: the first row `model` names whose
-    /// `register_model` fields price anything, which main bills whatever the candidate. A registration that writes
-    /// only cache rates is deferred, since main's server-derived cache field list is not ported
+    /// `register_model` fields price anything, which Python bills whatever the candidate. A registration that writes
+    /// only cache rates is deferred, since Python's server-derived cache field list is not ported
     fn bedrock_registration(&self, model: &str) -> Result<Option<String>, RustRefusal> {
         let forms = self.table.name_forms(model, "bedrock");
         let split = forms.split_model.as_deref().unwrap_or(model);

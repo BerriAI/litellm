@@ -7,6 +7,7 @@ use litellm_cache_memory::InMemoryCache;
 use litellm_cache_response::{
     CacheKeyInput, ResponseCache, ResponseCacheConfig, ResponseCacheRequest, ResponseCacheService,
 };
+use litellm_gateway_inference::ResponseCaching;
 use rstest::rstest;
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -15,7 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 #[case::complete(false)]
 #[case::stream(true)]
 #[tokio::test]
-async fn messages_share_native_cache(
+async fn messages_share_rust_cache(
     #[case] stream: bool,
     #[values("s-maxage", "s-max-age")] max_age: &str,
 ) {
@@ -44,7 +45,14 @@ async fn messages_share_native_cache(
             max_entry_bytes: 4096,
         }),
     );
-    let app = support::app_with_cache(model, &upstream.uri(), cache.clone());
+    let app = support::app_with_cache(
+        model,
+        &upstream.uri(),
+        ResponseCaching {
+            service: cache.clone(),
+            max_messages: None,
+        },
+    );
     let request = json!({"model":"public/model", "messages":[{"role":"user","content":"hello"}], "max_tokens":16, "stream":stream, "cache":{(max_age):600}});
     let first = support::post(app.clone(), path, request.clone()).await;
     assert_eq!(first.status(), 200);
@@ -108,4 +116,47 @@ async fn messages_share_native_cache(
         Some(&cache_key)
     );
     assert_eq!(to_bytes(restored.into_body(), 4096).await.unwrap(), second);
+}
+
+#[rstest]
+#[case::under_the_limit(3, 1)]
+#[case::at_the_limit(4, 1)]
+#[case::over_the_limit(5, 2)]
+#[tokio::test]
+async fn a_call_with_more_messages_than_max_messages_is_never_cached(
+    #[case] sent: usize,
+    #[case] provider_calls: u64,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"message-1", "model":"test-model", "type":"message", "role":"assistant", "content":[{"type":"text","text":"hello"}], "stop_reason":"end_turn", "usage":{"input_tokens":1,"output_tokens":1}})))
+        .expect(provider_calls)
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_cache(
+        "anthropic/test-model",
+        &upstream.uri(),
+        ResponseCaching {
+            service: Arc::new(ResponseCache::new(Arc::new(InMemoryCache::new(
+                Some(100),
+                Some(Duration::from_secs(60)),
+            )))),
+            max_messages: Some(4),
+        },
+    );
+    let messages: Vec<Value> =
+        std::iter::repeat_n(json!({"role":"user","content":"hello"}), sent).collect();
+    let request = json!({"model":"public/model", "messages": messages, "max_tokens":16});
+
+    let first = support::post(app.clone(), "/v1/messages", request.clone()).await;
+    let second = support::post(app, "/v1/messages", request).await;
+
+    assert_eq!(
+        (first.status().as_u16(), second.status().as_u16()),
+        (200, 200)
+    );
+    assert_eq!(
+        second.headers().contains_key("x-litellm-cache-key"),
+        provider_calls == 1
+    );
 }
