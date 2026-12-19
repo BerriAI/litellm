@@ -93,28 +93,30 @@ def test_ensure_local_proxy_fails_with_uvx_hint_when_cli_only() -> None:
         )
 
 
-def test_ensure_local_proxy_spawns_and_waits_for_readiness() -> None:
+def test_ensure_local_proxy_spawns_and_waits_for_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
     checks = iter([False, False, True])
+    rendezvous_tokens = iter([None, None, "rendezvous-token-from-child"])
     fake_proc = MagicMock()
     fake_proc.poll.return_value = None
-    captured_env: dict[str, str] = {}
+    captured_env: list[object] = []
 
     def _fake_popen(cmd: list[str], **kwargs: object) -> MagicMock:
-        env = kwargs.get("env")
-        if isinstance(env, dict):
-            captured_env.update(env)
+        captured_env.append(kwargs.get("env"))
         return fake_proc
 
     url, token, proc = ensure_local_proxy(
         port=4000,
         poll_interval_s=0.0,
         is_running=lambda _: next(checks),
-        verify_token=lambda _u, tok: tok == captured_env.get("LITELLM_MASTER_KEY"),
+        resolve_token=lambda _explicit, _port: next(rendezvous_tokens),
+        verify_token=lambda _u, tok: tok == "rendezvous-token-from-child",
         has_proxy_runtime=lambda: True,
         popen=_fake_popen,
     )
     assert url == local_proxy_url(4000)
-    assert token == captured_env["LITELLM_MASTER_KEY"]
+    assert token == "rendezvous-token-from-child"
+    assert captured_env == [None]
     assert proc is fake_proc
 
 

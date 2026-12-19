@@ -4,7 +4,6 @@ import atexit
 import importlib
 import importlib.util
 import os
-import ssl
 import stat
 import subprocess
 import sys
@@ -103,10 +102,6 @@ def proxy_runtime_installed() -> bool:
 def _start_command_hint(port: int) -> str:
     port_flag: Final = f" --port {port}" if port != DEFAULT_LOCAL_PORT else ""
     return f"uvx 'litellm[proxy]' --local{port_flag}"
-
-
-def _generate_ephemeral_token() -> str:
-    return "".join(("sk", "-local-", ssl.RAND_bytes(24).hex()))
 
 
 def local_proxy_rendezvous_path(port: int, environ: Mapping[str, str] | None = None) -> Path:
@@ -216,12 +211,14 @@ def ensure_local_proxy(
             f"environment. Start one in another terminal with:\n  {_start_command_hint(port)}"
         )
 
-    spawn_token: Final = (
+    configured_token: Final = (
         explicit_api_key.strip()
         if explicit_api_key and explicit_api_key.strip()
-        else os.environ.get("LITELLM_MASTER_KEY", "").strip() or _generate_ephemeral_token()
+        else os.environ.get("LITELLM_MASTER_KEY", "").strip() or None
     )
-    spawn_env: Final = {**os.environ, "LITELLM_MASTER_KEY": spawn_token}
+    spawn_env: Final[dict[str, str] | None] = (
+        {**os.environ, "LITELLM_MASTER_KEY": configured_token} if configured_token is not None else None
+    )
     cmd: Final = [sys.executable, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
     with tempfile.TemporaryFile() as stderr_log:
         proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env)
@@ -243,8 +240,9 @@ def ensure_local_proxy(
                 stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
                 detail = f"\n{stderr_text}" if stderr_text else ""
                 raise LocalProxyError(f"Local LiteLLM proxy exited early (code {exit_code}).{detail}")
-            if is_running(base_url) and verify_token(base_url, spawn_token):
-                return base_url, spawn_token, proc
+            candidate_token = configured_token or token_resolver(None, port)
+            if is_running(base_url) and candidate_token and verify_token(base_url, candidate_token):
+                return base_url, candidate_token, proc
             time.sleep(poll_interval_s)
 
         stop_local_proxy(proc)
