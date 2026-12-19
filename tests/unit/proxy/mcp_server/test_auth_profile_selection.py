@@ -592,6 +592,20 @@ async def test_custom_auth_with_an_absent_row_stays_refused_on_a_server_with_pro
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("stored_permissions")
+@pytest.mark.parametrize("has_database", [True, False])
+@pytest.mark.parametrize("grants", [{}, None, {"tickets": "Reader"}])
+async def test_grants_stated_under_another_id_stay_refused_on_a_server_with_profiles(
+    monkeypatch: pytest.MonkeyPatch, grants: Mapping[str, str] | None, has_database: bool
+) -> None:
+    if not has_database:
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    caller: Final = _custom_auth_caller(supplied_id="other", mcp_auth_profiles=grants)
+    assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stored_permissions")
 @pytest.mark.parametrize("fresh", [False, True])
 @pytest.mark.parametrize("supplied_id", ["link", "other"])
 async def test_custom_auth_with_an_absent_row_keeps_the_profile_its_handler_names(
