@@ -2385,6 +2385,8 @@
       "coachBody": "Select text to comment on it, or leave a comment on the whole page. Everyone who can open this page sees comments as they come in. When you are done, ask the agent to apply them.",
       "coachAction": "Add a comment",
       "coachDismiss": "Got it",
+      "tooLong": "Comments can be at most {{max}} characters ({{count}} / {{max}}).",
+      "quoteTooLong": "Selected text can be at most {{max}} characters.",
       "failed": "Could not save the comment: {{error}}"
     }
   },

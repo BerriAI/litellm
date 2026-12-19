@@ -1,5 +1,8 @@
 import type { ArtifactComment } from "@/app/(dashboard)/artifacts/api";
 
+export const MAX_COMMENT_CHARACTERS = 4000;
+export const MAX_QUOTE_CHARACTERS = 2000;
+
 export type CommentThread = { first: ArtifactComment; replies: ArtifactComment[] };
 
 export function commentThreads(comments: readonly ArtifactComment[], showResolved: boolean): CommentThread[] {

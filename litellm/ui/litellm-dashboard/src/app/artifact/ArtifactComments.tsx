@@ -18,9 +18,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { cn } from "@/lib/cva.config";
 import { toast } from "@/lib/toast";
-import { agentPrompt, authorColor, authorName, commentThreads, initials, type CommentThread } from "./commentThreads";
+import {
+  agentPrompt,
+  authorColor,
+  authorName,
+  commentThreads,
+  initials,
+  MAX_COMMENT_CHARACTERS,
+  MAX_QUOTE_CHARACTERS,
+  type CommentThread,
+} from "./commentThreads";
 
-export const commentsQueryKey = (artifactId: string) => ["artifact-comments", artifactId] as const;
+export const commentsQueryKey = (scope: string, artifactId: string) =>
+  ["artifact-comments", scope, artifactId] as const;
 
 export function AuthorAvatar({ userId, name, className }: { userId: string; name: string; className?: string }) {
   return (
@@ -43,6 +53,7 @@ function Composer({
   submitLabel,
   autoFocus,
   pending,
+  quoteTooLong = false,
   onSubmit,
   onCancel,
 }: {
@@ -50,16 +61,25 @@ function Composer({
   submitLabel: string;
   autoFocus?: boolean;
   pending: boolean;
+  quoteTooLong?: boolean;
   onSubmit: (body: string) => Promise<unknown>;
   onCancel?: () => void;
 }) {
   const { t } = useTranslation();
   const [body, setBody] = useState("");
+  const trimmedLength = body.trim().length;
+  const bodyTooLong = trimmedLength > MAX_COMMENT_CHARACTERS;
+  const invalid = bodyTooLong || quoteTooLong;
+  const blocked = pending || !trimmedLength || invalid;
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!body.trim()) return;
-    await onSubmit(body);
-    setBody("");
+    if (blocked) return;
+    try {
+      await onSubmit(body);
+      setBody("");
+    } catch {
+      return;
+    }
   }
   return (
     <form className="flex flex-col gap-2" onSubmit={(event) => void submit(event)}>
@@ -68,6 +88,7 @@ function Composer({
         autoFocus={autoFocus}
         placeholder={placeholder}
         aria-label={placeholder}
+        aria-invalid={bodyTooLong || quoteTooLong || undefined}
         className="min-h-14 text-sm"
         onChange={(event) => setBody(event.target.value)}
         onKeyDown={(event) => {
@@ -75,13 +96,20 @@ function Composer({
           if (event.key === "Escape") onCancel?.();
         }}
       />
+      {(quoteTooLong || bodyTooLong) && (
+        <p role="alert" className="text-xs text-destructive">
+          {quoteTooLong
+            ? t("artifacts.comments.quoteTooLong", { max: MAX_QUOTE_CHARACTERS })
+            : t("artifacts.comments.tooLong", { count: trimmedLength, max: MAX_COMMENT_CHARACTERS })}
+        </p>
+      )}
       <div className="flex justify-end gap-2">
         {onCancel && (
           <Button type="button" variant="ghost" size="xs" onClick={onCancel}>
             {t("artifacts.comments.cancel")}
           </Button>
         )}
-        <Button type="submit" size="xs" disabled={!body.trim() || pending}>
+        <Button type="submit" size="xs" disabled={blocked}>
           {submitLabel}
         </Button>
       </div>
@@ -206,6 +234,7 @@ function Thread({
 
 export function ArtifactComments({
   artifactId,
+  scope,
   fingerprint,
   comments,
   draftAnchor,
@@ -216,6 +245,7 @@ export function ArtifactComments({
   onClose,
 }: {
   artifactId: string;
+  scope: string;
   fingerprint: string;
   comments: ArtifactComment[];
   draftAnchor?: CommentAnchor;
@@ -228,7 +258,8 @@ export function ArtifactComments({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [showResolved, setShowResolved] = useState(false);
-  const refresh = () => queryClient.invalidateQueries({ queryKey: commentsQueryKey(artifactId) });
+  const refresh = () => queryClient.invalidateQueries({ queryKey: commentsQueryKey(scope, artifactId) });
+  const quoteTooLong = (draftAnchor?.quote.length ?? 0) > MAX_QUOTE_CHARACTERS;
   const onError = (error: Error) => toast.error(t("artifacts.comments.failed", { error: error.message }));
   const add = useMutation({
     mutationFn: (comment: NewComment) => addArtifactComment(artifactId, comment),
@@ -293,6 +324,7 @@ export function ArtifactComments({
           key={draftAnchor ? `${draftAnchor.start}-${draftAnchor.end}` : "page"}
           autoFocus={!!draftAnchor}
           pending={add.isPending}
+          quoteTooLong={quoteTooLong}
           placeholder={draftAnchor ? t("artifacts.comments.placeholderQuote") : t("artifacts.comments.placeholder")}
           submitLabel={t("artifacts.comments.submit")}
           onSubmit={async (body) => {

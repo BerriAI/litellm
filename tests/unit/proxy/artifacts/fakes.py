@@ -394,6 +394,7 @@ class FakeTransaction:
 
     def __init__(self, database: SimpleNamespace, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = database.litellm_artifacttable
+        self.litellm_artifactcommenttable = database.litellm_artifactcommenttable
         self.litellm_config = database.litellm_config
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership

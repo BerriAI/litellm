@@ -15,6 +15,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { productNames } from "@/i18n/untranslated/productNames";
 import { toast } from "@/lib/toast";
 import { uiHref } from "@/utils/uiHref";
+import { MAX_QUOTE_CHARACTERS } from "./commentThreads";
 import { markdownSections } from "./markdownSections";
 import { passageHash, passageOffsets, passageRange, revealSection, type PassageOffsets } from "./passage";
 import styles from "./reader.module.css";
@@ -228,6 +229,10 @@ export function MarkdownReader({
 
   function commentOnSelection() {
     if (!selection || !onComment) return;
+    if (selection.quote.length > MAX_QUOTE_CHARACTERS) {
+      toast.error(t("artifacts.comments.quoteTooLong", { max: MAX_QUOTE_CHARACTERS }));
+      return;
+    }
     onComment({ ...selection.offsets, quote: selection.quote });
     window.getSelection()?.removeAllRanges();
     setSelection(undefined);

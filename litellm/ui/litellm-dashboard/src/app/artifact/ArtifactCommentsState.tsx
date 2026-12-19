@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { CommentAnchor, fetchArtifactComments, OpenedArtifact } from "@/app/(dashboard)/artifacts/api";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/contexts/AuthContext";
+import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { AuthorAvatar, commentsQueryKey } from "./ArtifactComments";
 import { authorName, commentedPassages, openThreadCount } from "./commentThreads";
 import type { SelectedPassage } from "./MarkdownReader";
@@ -18,7 +19,7 @@ const COACH_DISMISSED_KEY = "litellm-artifact-comments-coach-dismissed";
 const MAX_AVATARS = 4;
 
 function coachDismissed(): boolean {
-  return typeof window === "undefined" || window.localStorage.getItem(COACH_DISMISSED_KEY) === "1";
+  return typeof window === "undefined" || getLocalStorageItem(COACH_DISMISSED_KEY) === "1";
 }
 
 function revealPassage(anchor: CommentAnchor) {
@@ -27,10 +28,10 @@ function revealPassage(anchor: CommentAnchor) {
   else window.location.hash = hash;
 }
 
-export function useArtifactComments(artifact: OpenedArtifact, signedIn: boolean) {
+export function useArtifactComments(artifact: OpenedArtifact, signedIn: boolean, scope: string) {
   const { userID } = useAuth();
   const polling = {
-    queryKey: commentsQueryKey(artifact.artifact_id),
+    queryKey: commentsQueryKey(scope, artifact.artifact_id),
     queryFn: () => fetchArtifactComments(artifact.artifact_id),
     enabled: signedIn,
     refetchInterval: COMMENT_SYNC_MS,
@@ -41,7 +42,7 @@ export function useArtifactComments(artifact: OpenedArtifact, signedIn: boolean)
   const [draftAnchor, setDraftAnchor] = useState<CommentAnchor>();
   const [dismissed, setDismissed] = useState(coachDismissed);
   const dismissCoach = useCallback(() => {
-    window.localStorage.setItem(COACH_DISMISSED_KEY, "1");
+    setLocalStorageItem(COACH_DISMISSED_KEY, "1");
     setDismissed(true);
   }, []);
   const openPanel = useCallback(() => {

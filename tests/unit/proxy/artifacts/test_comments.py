@@ -166,6 +166,24 @@ async def test_an_artifact_refuses_comments_past_its_limit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_comments_at_the_limit_cannot_exceed_the_cap(monkeypatch):
+    monkeypatch.setattr(comments, "MAX_COMMENTS_PER_ARTIFACT", 2)
+    prisma = fake_prisma()
+    artifact_id = await _published(prisma)
+    await _comment(prisma, OWNER, artifact_id)
+
+    async def other_request() -> None:
+        await _comment(prisma, MATE, artifact_id, body="second")
+
+    prisma.db.litellm_artifacttable.before_write = other_request
+
+    refused = await comments.add_comment(prisma, db_settings(), OWNER, artifact_id, NewComment(body="third"))
+
+    assert refused == comments.TOO_MANY_COMMENTS
+    assert len(prisma.db.litellm_artifactcommenttable.rows) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_key_without_a_gateway_user_cannot_comment():
     prisma = fake_prisma()
     artifact_id = await _published(prisma, visibility="everyone")

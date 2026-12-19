@@ -4,6 +4,7 @@ Whoever can open an artifact can read its comments, add one, reply, and resolve 
 by its author and by whoever can edit the artifact. A thread's first comment may quote the passage of a Markdown
 artifact it is about, with the offsets and content hash the reader uses for passage links."""
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Annotated, Final
 
@@ -30,6 +31,12 @@ TOO_MANY_COMMENTS: Final = Refused(f"An artifact can have at most {MAX_COMMENTS_
 NEEDS_USER: Final = Refused(service.NO_USER)
 
 _WITH_AUTHOR: Final = {"author": True}
+_ARTIFACT_LOCK_SQL: Final = 'SELECT artifact_id FROM "LiteLLM_ArtifactTable" WHERE artifact_id = $1 FOR UPDATE'
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenTransaction:
+    db: object
 
 
 class CommentAnchor(BaseModel):
@@ -141,11 +148,13 @@ async def list_comments(
     return tuple(_as_comment(row, artifact, viewer) for row in rows)
 
 
-async def _reply_refused(prisma_client: "PrismaClient", artifact_id: str, parent_id: str | None) -> Refused | None:
+async def _reply_refused(
+    table: TableActions["prisma_models.LiteLLM_ArtifactCommentTable"], artifact_id: str, parent_id: str | None
+) -> Refused | None:
     if parent_id is None:
         return None
-    parent: Final = await _comment_in(prisma_client, artifact_id, parent_id)
-    if parent is None:
+    parent: Final = await table.find_unique(where={"comment_id": parent_id}, include=_WITH_AUTHOR)
+    if parent is None or parent.artifact_id != artifact_id:
         return COMMENT_NOT_FOUND
     return REPLY_TO_THREAD if parent.parent_id is not None else None
 
@@ -158,28 +167,33 @@ async def add_comment(
     artifact: Final = await service.visible_to(prisma_client, settings, viewer, artifact_id)
     if artifact is None:
         return NOT_FOUND
-    refused: Final = await _reply_refused(prisma_client, artifact_id, comment.parent_id)
-    if refused is not None:
-        return refused
-    if await _table(prisma_client).count(where={"artifact_id": artifact_id}) >= MAX_COMMENTS_PER_ARTIFACT:
-        return TOO_MANY_COMMENTS
     from prisma.errors import ForeignKeyViolationError
 
     anchor: Final = comment.anchor
     try:
-        row: Final = await _table(prisma_client).create(
-            data={
-                "artifact_id": artifact_id,
-                "user_id": viewer.user_id,
-                "body": comment.body,
-                "parent_id": comment.parent_id,
-                "quote": anchor.quote if anchor else None,
-                "quote_start": anchor.start if anchor else None,
-                "quote_end": anchor.end if anchor else None,
-                "content_hash": anchor.content_hash if anchor else None,
-            },
-            include=_WITH_AUTHOR,
-        )
+        async with prisma_client.tx() as tx:
+            locked: Final = await tx.query_raw(_ARTIFACT_LOCK_SQL, artifact_id)
+            if not locked:
+                return NOT_FOUND
+            table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
+            refused: Final = await _reply_refused(table, artifact_id, comment.parent_id)
+            if refused is not None:
+                return refused
+            if await table.count(where={"artifact_id": artifact_id}) >= MAX_COMMENTS_PER_ARTIFACT:
+                return TOO_MANY_COMMENTS
+            row: Final = await table.create(
+                data={
+                    "artifact_id": artifact_id,
+                    "user_id": viewer.user_id,
+                    "body": comment.body,
+                    "parent_id": comment.parent_id,
+                    "quote": anchor.quote if anchor else None,
+                    "quote_start": anchor.start if anchor else None,
+                    "quote_end": anchor.end if anchor else None,
+                    "content_hash": anchor.content_hash if anchor else None,
+                },
+                include=_WITH_AUTHOR,
+            )
     except ForeignKeyViolationError:
         return COMMENT_NOT_FOUND if comment.parent_id is not None else NOT_FOUND
     return _as_comment(row, artifact, viewer)

@@ -423,4 +423,68 @@ describe("Artifact viewer page", () => {
     await user.click(within(panel).getByRole("button", { name: "Resolve" }));
     await waitFor(() => expect(patched).toEqual([{ path: "/artifact/art-1/comments/c-1", body: { resolved: true } }]));
   });
+
+  it("opens comments even when browser storage throws and blocks overlong comments before sending", async () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["GET /artifact/art-1/comments"] = { status: 200, body: { comments: [] } };
+    const user = userEvent.setup();
+
+    try {
+      renderWithProviders(<ArtifactPage />);
+      await user.click(await screen.findByRole("button", { name: "Comment" }));
+
+      const panel = screen.getByRole("complementary", { name: "Comments" });
+      fireEvent.change(within(panel).getByRole("textbox", { name: /whole page/ }), {
+        target: { value: "x".repeat(4001) },
+      });
+
+      expect(within(panel).getByRole("alert")).toHaveTextContent("Comments can be at most 4000 characters");
+      expect(within(panel).getByRole("button", { name: "Comment" })).toBeDisabled();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("ignores duplicate Ctrl+Enter submits while a save is pending and keeps the draft when a save fails", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["GET /artifact/art-1/comments"] = { status: 200, body: { comments: [] } };
+    let finishPost: ((response: Response) => void) | undefined;
+    let postCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((request: Request) => {
+        if (request.method === "POST") {
+          postCount += 1;
+          return new Promise<Response>((resolve) => {
+            finishPost = resolve;
+          });
+        }
+        return respond(request);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Comment" }));
+
+    const panel = screen.getByRole("complementary", { name: "Comments" });
+    const input = within(panel).getByRole("textbox", { name: /whole page/ });
+    fireEvent.change(input, { target: { value: "Keep this draft" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(postCount).toBe(1));
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(postCount).toBe(1);
+
+    finishPost?.(
+      new Response(JSON.stringify({ detail: "Temporary failure" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "Comment" })).toBeEnabled());
+    expect(input).toHaveValue("Keep this draft");
+  });
 });

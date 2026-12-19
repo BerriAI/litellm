@@ -757,11 +757,18 @@ def _run_resolve_comments(
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
+    async def resolve_one(comment_id: str) -> CallToolResult | None:
+        refused: Final = await comments.set_resolved(
+            prisma_client, settings, viewer, call.artifact_id, comment_id, True
+        )
+        if isinstance(refused, Refused):
+            return _result(f"{comment_id}: {refused.reason}", is_error=True)
+        return None
+
     async def resolve() -> CallToolResult | None:
         for comment_id in call.comment_ids:
-            refused = await comments.set_resolved(prisma_client, settings, viewer, call.artifact_id, comment_id, True)
-            if isinstance(refused, Refused):
-                return _result(f"{comment_id}: {refused.reason}", is_error=True)
+            if (error := await resolve_one(comment_id)) is not None:
+                return error
         return None
 
     return GatewayNativeToolRun(

@@ -41,10 +41,12 @@ const HTML_PANEL = "min-h-0";
 
 function CommentsPanel({
   artifact,
+  scope,
   state,
   className,
 }: {
   artifact: OpenedArtifact;
+  scope: string;
   state: ArtifactCommentsState;
   className: string;
 }) {
@@ -52,6 +54,7 @@ function CommentsPanel({
   return (
     <ArtifactComments
       artifactId={artifact.artifact_id}
+      scope={scope}
       fingerprint={artifact.content_hash}
       comments={state.comments}
       draftAnchor={state.draftAnchor}
@@ -140,7 +143,7 @@ function ArtifactFrameView({
     return () => window.removeEventListener("message", receive);
   }, [artifact.source.format, policy, requestLink]);
 
-  const comments = useArtifactComments(artifact, signedIn);
+  const comments = useArtifactComments(artifact, signedIn, scope);
   const share = (
     <div className="flex flex-none items-center gap-2">
       {signedIn && <CommentsButton state={comments} />}
@@ -187,7 +190,7 @@ function ArtifactFrameView({
             referrerPolicy="no-referrer"
             srcDoc={artifactFrameDocument(content, policy)}
           />
-          <CommentsPanel artifact={artifact} state={comments} className={HTML_PANEL} />
+          <CommentsPanel artifact={artifact} scope={scope} state={comments} className={HTML_PANEL} />
         </div>
       </div>
     ),
@@ -196,7 +199,7 @@ function ArtifactFrameView({
     <>
       {viewers[artifact.source.format](artifact.source.content)}
       {artifact.source.format === "markdown" && (
-        <CommentsPanel artifact={artifact} state={comments} className={MARKDOWN_PANEL} />
+        <CommentsPanel artifact={artifact} scope={scope} state={comments} className={MARKDOWN_PANEL} />
       )}
       {comments.showCoach && <CommentCoach state={comments} />}
       {destination && (
