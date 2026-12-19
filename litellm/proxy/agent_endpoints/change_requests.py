@@ -5,8 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationInfo, field_validator
-from pydantic_core import PydanticCustomError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationInfo, field_validator
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints import agent_commit, agent_history, proposal_config, team_grant
@@ -15,7 +14,7 @@ from litellm.proxy.agent_endpoints.agent_destinations import check_destinations,
 from litellm.proxy.agent_endpoints.agent_history import Revision, TeamIdentity, Version
 from litellm.proxy.agent_endpoints.agent_review import restored
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, same_configuration
-from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
+from litellm.proxy.agent_endpoints.change_refusal import Refused, explain, stale, storable
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, detail
 from litellm.proxy.agent_endpoints.team_grant import TEAM_CHANGED, TeamAccess
 from litellm.proxy.utils import PrismaClient
@@ -29,19 +28,15 @@ _ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already 
 _REVIEW_REQUIRED: Final = Refused("review_required", "The reviewed configuration is no longer valid. Review it again.")
 _WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
 _INVALID_SOURCE: Final = Refused("invalid_source", "Select an earlier deployed configuration.", "version")
-# The message of an error of this type is shown to the caller.
-EXPLAINED: Final = "explained"
 
-
-def _explain(message: str) -> PydanticCustomError:
-    return PydanticCustomError(EXPLAINED, "{reason}", {"reason": message})
+Text: TypeAlias = Annotated[StrictStr, AfterValidator(storable)]
 
 
 class Submit(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     resource_type: Literal["agent"]
-    team_id: StrictStr
-    resource_id: StrictStr | None = None
+    team_id: Text
+    resource_id: Text | None = None
     made_from: Annotated[Version | None, Field(validate_default=True)] = None
     change: Mapping[str, object] = Field(repr=False)
 
@@ -49,36 +44,36 @@ class Submit(BaseModel):
     @classmethod
     def _named_team(cls, value: str) -> str:
         if not value.strip():
-            raise _explain("Select a team.")
+            raise explain("Select a team.")
         return value
 
     @field_validator("resource_id")
     @classmethod
     def _named_agent(cls, value: str | None) -> str | None:
         if not (value or "").strip():
-            raise _explain("Select an agent.")
+            raise explain("Select an agent.")
         return value
 
     @field_validator("made_from")
     @classmethod
     def _base_of_edit(cls, value: int | None, info: ValidationInfo) -> int | None:
         if info.data.get("resource_id") is None and value is not None:
-            raise _explain("Creates have no base version.")
+            raise explain("Creates have no base version.")
         if info.data.get("resource_id") is not None and value is None:
-            raise _explain("Specify the version you reviewed.")
+            raise explain("Specify the version you reviewed.")
         return value
 
 
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     deploy: StrictBool
-    note: Annotated[StrictStr | None, Field(max_length=2000, validate_default=True)] = None
+    note: Annotated[Text | None, Field(max_length=2000, validate_default=True)] = None
 
     @field_validator("note")
     @classmethod
     def _reason(cls, value: str | None, info: ValidationInfo) -> str | None:
         if info.data.get("deploy") is False and not (value or "").strip():
-            raise _explain("Enter a reason for rejection.")
+            raise explain("Enter a reason for rejection.")
         return value
 
 

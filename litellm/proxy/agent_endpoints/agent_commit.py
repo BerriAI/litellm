@@ -21,9 +21,11 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     same_configuration,
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -44,9 +46,13 @@ _STATEMENT_TIMEOUT_MS: Final = 10_000
 _TRANSACTION_TIMEOUT: Final = timedelta(seconds=15)
 _DEADLINE_SECONDS: Final = 20
 _UNIQUE_VIOLATION: Final = "23505"
+_DATA_EXCEPTION, _INTEGRITY_VIOLATION = "22", "23"
 _AGENT: Final = '"LiteLLM_AgentsTable"'
 _STATE: Final = f"SELECT version, identity_managed, object_permission_id FROM {_AGENT} WHERE agent_id = $1"
-_CLAIM: Final = f"UPDATE {_AGENT} SET version = version + 1 WHERE agent_id = $1 AND version = $2 RETURNING version"
+_CLAIM: Final = (
+    f"UPDATE {_AGENT} SET version = version + 1 "
+    "WHERE agent_id = $1 AND version = COALESCE($2::int, version) RETURNING version"
+)
 _LOCK_KEYS: Final = (
     'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 ORDER BY token COLLATE "C" FOR UPDATE'
 )
@@ -123,7 +129,8 @@ class Saved:
         await _attempt("identity eviction", evict_cached_bindings(user_api_key_cache, self.stale_bindings))
         if team_cache_keys:
             await _attempt("team eviction", evict_and_broadcast(team_cache_keys, user_api_key_cache))
-        await _attempt("registry refresh", registry.apply_committed_agent(client, self.agent_id))
+        committed: Final = self.row if isinstance(self.row, AgentResponse) else None
+        await _attempt("registry refresh", registry.apply_committed_agent(client, self.agent_id, committed))
 
 
 async def _attempt(step: str, effect: Awaitable[object]) -> None:
@@ -161,11 +168,21 @@ def is_contention(error: Exception) -> bool:
     return PrismaDBExceptionHandler.is_deadlock_error(error) or PrismaDBExceptionHandler.is_lock_timeout_error(error)
 
 
+def _is_bad_value(error: Exception) -> bool:
+    """The database works but rejected what it was sent, such as a number too large for its column."""
+    state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
+    if state is not None:
+        return state[:2] in (_DATA_EXCEPTION, _INTEGRITY_VIOLATION)
+    return PrismaDBExceptionHandler.is_prisma_data_error(
+        error
+    ) and not PrismaDBExceptionHandler.is_database_transport_error(error)
+
+
 def is_outage(error: Exception) -> bool:
     return (
         isinstance(error, asyncio.TimeoutError)
-        or PrismaDBExceptionHandler.is_prisma_error(error)
         or PrismaDBExceptionHandler.is_database_infrastructure_error(error)
+        or (PrismaDBExceptionHandler.is_prisma_error(error) and not _is_bad_value(error))
     )
 
 
@@ -208,22 +225,35 @@ async def read_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
     return None if row is None else LiveAgent(_VERSION.validate_python(row["version"]), _snapshot_of(row))
 
 
-async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int) -> Refused | None:
-    """Advance an agent past ``version``. Everyone else who read that version is now stale."""
-    if await tx.query_first(_CLAIM, agent_id, version):
-        return None
+async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | None) -> int | Refused:
+    """Advance an agent past ``version``, or past whichever it has when that is None. Returns the new version."""
+    claimed: Final = await tx.query_first(_CLAIM, agent_id, version)
+    if claimed is not None:
+        return _VERSION.validate_python(claimed["version"])
     current: Final = await tx.query_first(_STATE, agent_id)
     return stale(None if current is None else _VERSION.validate_python(current["version"]))
 
 
-async def _record_baseline(tx: PrismaTransaction, agent_id: str) -> None:
-    """Keep the configuration an agent had before history existed, so its first change can be undone."""
+def _skips_history() -> bool:
+    """History is encrypted. A proxy without a key saves agents as it always has, unless change requests are on."""
+    return not get_salt_key() and not change_requests_enabled()
+
+
+async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -> None:
+    """Keep what an agent was before this change, if it is older than history or was saved without a key."""
+    if _skips_history() or await agent_history.is_recorded(tx, agent_id, version):
+        return
     row: Final = await tx.litellm_agentstable.find_unique(where={"agent_id": agent_id})
     if row is None:
         raise UnreadableRevision("The agent disappeared while its version was locked.")
-    author: Final = row.created_by if row.created_by.strip() else agent_history.BASELINE_ACTOR
+    actor: Final = row.updated_by if version else row.created_by
     await agent_history.record(
-        tx, agent_id=agent_id, kind="baseline", version=0, actor=author, snapshot=_snapshot_of(row.model_dump())
+        tx,
+        agent_id=agent_id,
+        kind="admin_edit" if version else "baseline",
+        version=version,
+        actor=actor if actor.strip() else agent_history.BASELINE_ACTOR,
+        snapshot=_snapshot_of(row.model_dump()),
     )
 
 
@@ -239,12 +269,17 @@ async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete | Rev
         await tx.query_raw(_LOCK_KEYS, change.agent_id)
     if isinstance(change, (Replace, Patch)) and change.agent.get("object_permission") is not None:
         await tx.query_raw(_LOCK_PERMISSION, state["object_permission_id"])
-    conflict: Final = await _claim_version(tx, change.agent_id, version)
-    if conflict is not None:
-        return conflict
-    if version == 0:
-        await _record_baseline(tx, change.agent_id)
-    return version + 1
+    # A deletion builds on nothing it read, so a save that lands first does not stand in its way.
+    claimed: Final = await _claim_version(tx, change.agent_id, None if isinstance(change, Delete) else version)
+    if isinstance(claimed, Refused):
+        return claimed
+    try:
+        await _record_previous(tx, change.agent_id, claimed - 1)
+    except UnreadableRevision:
+        if not isinstance(change, Delete):
+            raise
+        verbose_proxy_logger.warning("Deleting an agent whose stored configuration cannot be read")
+    return claimed
 
 
 async def _write_reviewed(tx: PrismaTransaction, reviewed: Reviewed, actor: str) -> AgentResponse:
@@ -278,7 +313,8 @@ async def _write_reviewed(tx: PrismaTransaction, reviewed: Reviewed, actor: str)
 
 async def _create(tx: PrismaTransaction, registry: AgentRegistry, change: Create, actor: str) -> Saved | Refused:
     row, bindings = await registry.add_agent_in_transaction(change.agent, tx, actor, change.agent_id)
-    return await _claim_version(tx, change.agent_id, 0) or Saved(change.agent_id, 1, row, bindings)
+    version: Final = await _claim_version(tx, change.agent_id, 0)
+    return version if isinstance(version, Refused) else Saved(change.agent_id, version, row, bindings)
 
 
 async def _delete(tx: PrismaTransaction, registry: AgentRegistry, change: Delete) -> Saved | Refused:
@@ -332,7 +368,7 @@ async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminCha
 
     async def save(tx: PrismaTransaction) -> Saved | Refused:
         kind, saved = await _save(tx, registry, change, actor)
-        if isinstance(saved, Saved):
+        if isinstance(saved, Saved) and not _skips_history():
             snapshot: Final = _snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None
             await agent_history.record(
                 tx, agent_id=saved.agent_id, kind=kind, version=saved.version, actor=actor, snapshot=snapshot
@@ -340,13 +376,13 @@ async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminCha
         return saved
 
     first: Final = await transaction(client, save)
-    # A patch names only the fields it changes, so it applies to a newer version just as well.
-    retry: Final = isinstance(change, Patch) and isinstance(first, Refused) and first.code == "stale_version"
-    outcome: Final = await transaction(client, save) if retry else first
+    # An administrator's save applies to a newer version just as well, so losing one race is not a conflict.
+    raced: Final = isinstance(first, Refused) and first.code == "stale_version"
+    outcome: Final = await transaction(client, save) if raced else first
     if isinstance(outcome, Saved):
         await outcome.publish(client, registry)
         return _versioned(outcome)
-    if retry and outcome.code == "stale_version":
+    if raced and outcome.code == "stale_version":
         return Refused(
             "save_conflict", "This agent changed again. Reload and retry.", current_version=outcome.current_version
         )
@@ -364,9 +400,9 @@ async def deploy(
         return version
     row: Final = await _write_reviewed(tx, reviewed, actor)
     if reviewed.made_from is None:
-        conflict: Final = await _claim_version(tx, reviewed.agent_id, 0)
-        if conflict is not None:
-            return conflict
+        claimed: Final = await _claim_version(tx, reviewed.agent_id, 0)
+        if isinstance(claimed, Refused):
+            return claimed
     if not same_configuration(_snapshot_of(row), reviewed.snapshot):
         return Refused("review_required", "The saved configuration would differ. Submit it for review again.")
     revision: Final = await record(tx, version)

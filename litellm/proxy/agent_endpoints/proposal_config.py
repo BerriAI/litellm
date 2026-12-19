@@ -13,8 +13,8 @@ from pydantic import (
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.a2a.agent_card import merge_agent_card, normalize_protocol_version
-from litellm.proxy.agent_endpoints.agent_destinations import check_destinations
-from litellm.proxy.agent_endpoints.agent_fields import CARD_FIELDS, OAUTH_PARAMS, PARAMS, ParamKind
+from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key
+from litellm.proxy.agent_endpoints.agent_fields import ADMIN_PARAMS, CARD_FIELDS, OAUTH_PARAMS, PARAMS, ParamKind
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue, canonical_json_bytes
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.types.agents import AgentCard
@@ -31,7 +31,7 @@ _EDITABLE: Final = frozenset(("agent_card_params", "litellm_params", "static_hea
 _ADMIN_ONLY: Final = frozenset(
     "agent_name kill_switch enabled execution_mode identity_managed identity access_group_ids agent_access_groups "
     "object_permission object_permission_id rpm_limit tpm_limit session_rpm_limit session_tpm_limit "
-    "version spend agent_id created_by updated_by make_public is_public".split()
+    "version spend agent_id created_by updated_by".split()
 )
 _EDITABLE_CARD: Final = frozenset(("description", "url", "skills"))
 _REQUIRED_CARD: Final = frozenset(
@@ -94,7 +94,7 @@ def _check_names(given: Mapping[str, object], allowed: frozenset[str], admin_onl
 
 def _check_params(value: object, kinds: Mapping[str, ParamKind], path: str) -> None:
     params: Final = _object(value, path)
-    _check_names(params, frozenset(kinds), _ADMIN_ONLY, f"{path}.")
+    _check_names(params, frozenset(kinds), _ADMIN_ONLY | ADMIN_PARAMS, f"{path}.")
     for name, item in params.items():
         if item is None:
             continue
@@ -201,7 +201,7 @@ def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> Agent
 def _accepted(live: AgentSnapshot | None, candidate: AgentSnapshot) -> AgentSnapshot | Refused:
     if len(canonical_json_bytes(candidate)) > MAX_CONFIG_BYTES:
         return Refused("config_too_large", "Reduce the proposed configuration to 256 KiB or less.", "change")
-    return check_destinations(live, candidate) or candidate
+    return check_destinations(live, candidate) or check_own_key(live, candidate) or candidate
 
 
 def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:

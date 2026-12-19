@@ -525,17 +525,30 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
-    async def apply_committed_agent(self, prisma_client: PrismaClient, agent_id: str) -> None:
-        # Commit acknowledgements can arrive out of order, including after a delete.
+    async def apply_committed_agent(
+        self, prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
+    ) -> None:
+        # Commit acknowledgements can arrive out of order, including after a delete, so the newest row wins.
         async with AGENT_RECONCILE_LOCK:
-            row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
-                where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
-            )
+            row: Final = await self._newest_agent(prisma_client, agent_id, committed)
             current: Final = self.get_agent_by_id(agent_id)
             if current is not None and current.agent_name in self.db_agent_names:
                 self.deregister_agent(current.agent_name)
             if row is not None:
-                self.register_agent_from_db(row.model_dump())
+                self.register_agent_from_db(row)
+
+    @staticmethod
+    async def _newest_agent(
+        prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
+    ) -> Mapping[str, object] | None:
+        try:
+            row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
+                where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
+            )
+        except Exception as exc:  # noqa: BLE001  # what this worker just saved still beats what it served before
+            verbose_proxy_logger.warning("Agent reload after a save failed: %s", type(exc).__name__)
+            return None if committed is None else committed.model_dump()
+        return None if row is None else row.model_dump()
 
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
@@ -728,16 +741,8 @@ class AgentRegistry:
         agent: AgentConfig,
         tx: "PrismaTransaction",
         created_by: str,
-        agent_id: str | None = None,
+        agent_id: str,
     ) -> tuple[AgentResponse, BindingKeys]:
-        """
-        Add an agent to the database.
-
-        If ``agent_id`` is provided, it is used as the primary key for the new
-        row (otherwise the DB generates a UUID). Callers pass an explicit ID
-        when the agent_card_params must reference the agent's own URL before
-        the row exists, e.g. the A2A merge in ``create_agent``.
-        """
         try:
             agent_name: Final = agent.get("agent_name")
 
@@ -767,6 +772,7 @@ class AgentRegistry:
             access_group_ids_val: Final = agent.get("access_group_ids")
 
             create_data: Final[dict[str, object]] = {
+                "agent_id": agent_id,
                 "agent_name": agent_name,
                 "litellm_params": litellm_params,
                 "agent_card_params": agent_card_params,
@@ -776,8 +782,6 @@ class AgentRegistry:
                 "created_at": datetime.now(timezone.utc),
                 "updated_at": datetime.now(timezone.utc),
             }
-            if agent_id is not None:
-                create_data["agent_id"] = agent_id
             if static_headers_val is not None:
                 create_data["static_headers"] = static_headers_val
             if extra_headers_val is not None:

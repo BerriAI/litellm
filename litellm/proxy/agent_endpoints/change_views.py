@@ -8,19 +8,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Final, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.proxy.agent_endpoints import agent_history
 from litellm.proxy.agent_endpoints.agent_commit import read_live
 from litellm.proxy.agent_endpoints.agent_history import AgentChangeSummary, QueuePosition, Revision, Status, Version
-from litellm.proxy.agent_endpoints.agent_review import displayed, review_diff, suggested_change
+from litellm.proxy.agent_endpoints.agent_review import displayed, displayed_to_author, review_diff, suggested_change
 from litellm.proxy.agent_endpoints.agent_snapshot import (
     FrozenJsonObject,
     HistoryKeyUnavailable,
     UnreadableRevision,
     canonical_json_bytes,
 )
-from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.change_refusal import Refused, storable
 from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ class AgentChangePage:
 class Filters(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     status: Status | None = None
-    resource_id: Annotated[str, Field(min_length=1)] | None = None
+    resource_id: Annotated[str, Field(min_length=1), AfterValidator(storable)] | None = None
     limit: Annotated[int, Field(ge=1, le=100)] = 50
     cursor: Annotated[str, Field(min_length=1, max_length=2048)] | None = None
 
@@ -114,14 +114,17 @@ async def detail(tx: PrismaTransaction, actor: Actor, revision: Revision) -> Age
     revisable: Final = (
         revision.is_proposal and revision.created_by == actor.user_id and (revision.status == "rejected" or outdated)
     )
-    # A deletion is never a proposal, so a snapshot to compare exists exactly when there is something to show.
-    compared: Final = snapshot if revision.is_proposal and (actor.admin or revisable) else None
+    # Only administrators see a change that is not a proposal, and only a proposal has something to compare with.
+    compared: Final = snapshot if revision.is_proposal else None
     base: Final = None if compared is None else await _base(tx, revision, live)
+    config: Final = (
+        None if snapshot is None else displayed(snapshot) if actor.admin else displayed_to_author(base, snapshot)
+    )
     return _DETAIL.validate_python(
         {
             **{column.name: getattr(revision, column.name) for column in fields(AgentChangeSummary)},
             "note": revision.note,
-            "config": _plain(None if snapshot is None else displayed(snapshot)),
+            "config": _plain(config),
             "diff": _plain(review_diff(base, compared)) if compared and actor.admin else None,
             "suggested_change": _plain(suggested_change(base, compared)) if compared and revisable else None,
             "current_version": current_version,

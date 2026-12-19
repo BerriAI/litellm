@@ -416,18 +416,15 @@ def _decide(world: World, case: Case) -> Seen:
     with fault:
         response: Final = call(site)
     if variation == "after_commit_error":
-        _assert_refreshed(world, 4)
+        _assert_refreshed(world)
     return Seen(before, response, note)
 
 
-def _assert_refreshed(world: World, version: int) -> None:
-    eventually(
-        lambda: JSON_OBJECT.validate_json(world.send("reviewer", "GET", f"/v1/agents/{world.agent}").content)[
-            "version"
-        ],
-        lambda seen: seen == version,
-        seconds=20,
-    )
+def _assert_refreshed(world: World) -> None:
+    """The card a caller gets comes from the proxy's memory, so this fails until that holds the saved agent."""
+    card_path: Final = f"/a2a/{world.agent}/.well-known/agent-card.json"
+    served: Final = JSON_OBJECT.validate_json(world.send("owner", "GET", card_path).content)
+    assert served["description"] == object_value(world.live()["agent_card_params"])["description"]
 
 
 def _permission_of_team(world: World) -> str:
@@ -698,7 +695,7 @@ def _rollback(world: World, case: Case) -> Seen:
     with fault:
         response: Final = call()
     if variation == "after_commit_error":
-        _assert_refreshed(world, 4)
+        _assert_refreshed(world)
     return Seen(before, response)
 
 
@@ -759,8 +756,6 @@ def _admin(world: World, case: Case) -> Seen:
     }
     with faults[variation or fault_name]():
         response: Final = call()
-    if variation == "refresh_failed":
-        _assert_refreshed(world, 4)
     return Seen(before, response)
 
 

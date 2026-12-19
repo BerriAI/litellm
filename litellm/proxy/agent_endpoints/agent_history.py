@@ -202,6 +202,13 @@ async def hold(tx: PrismaTransaction, revision_id: str, *, author: str | None) -
     return _loaded(await tx.query_first(f"{_lookup(author)} FOR UPDATE", revision_id, *scope))
 
 
+async def is_recorded(tx: PrismaTransaction, agent_id: str, version: int) -> bool:
+    return (
+        await tx.query_first(f"SELECT 1 FROM {_TABLE} WHERE {_OF_AGENT} AND version = $2", agent_id, version)
+        is not None
+    )
+
+
 async def deployed(tx: PrismaTransaction, agent_id: str, version: int) -> Revision | None:
     return _loaded(
         await tx.query_first(f"SELECT {_COLUMNS} FROM {_TABLE} WHERE {_OF_AGENT} AND version = $2", agent_id, version)

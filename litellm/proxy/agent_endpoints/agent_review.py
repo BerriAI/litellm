@@ -5,6 +5,7 @@ from typing import Final
 
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, destinations
 from litellm.proxy.agent_endpoints.agent_fields import (
+    ADMIN_PARAMS,
     PROXY_CARD_FIELDS,
     Leaf,
     Path,
@@ -21,8 +22,11 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
-_ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
 _HALF_CREDENTIALS: Final = frozenset(("client_id", "username", "auth_mode"))
+_ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
+_UPSTREAM_ADDRESSES: Final = frozenset(
+    (("agent_card_params", "url"), ("agent_card_params", "additionalInterfaces"))
+)
 _PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "extra_headers"))
 
 
@@ -39,6 +43,16 @@ def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
 def displayed(snapshot: AgentSnapshot) -> FrozenJsonObject:
     """The whole configuration with a marker in place of each value that may not be shown."""
     return _nested({path: leaf.display for path, leaf in leaves(snapshot).items()})
+
+
+def displayed_to_author(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
+    """``displayed``, without what the agents API keeps from members unless this proposal is where it came from."""
+    own: Final = frozenset(path for path, _, _ in _changes(base, proposed))
+
+    def visible(path: Path) -> bool:
+        return path in own or not (path[0] in _ADMIN_COLUMNS or path[:2] in _UPSTREAM_ADDRESSES)
+
+    return _nested({path: leaf.display for path, leaf in leaves(proposed).items() if visible(path)})
 
 
 def _same(old: FrozenJsonValue, new: FrozenJsonValue) -> bool:
@@ -128,7 +142,7 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False
-        if path[1:2] and path[1] in (_ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
+        if path[1:2] and path[1] in (ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
             return False
         if not is_public(path) or (leaf is not None and leaf.hides_something):
             return False
@@ -147,7 +161,7 @@ def _survives_restore(path: Path) -> bool:
     """A credential cannot be shown for review, so a restore keeps the live one and the account it belongs to."""
     if path[0] != "litellm_params" or len(path) == 1:
         return not is_public(path)
-    return not is_public(path) or path[1] in _ADMIN_PARAMS or path[-1] in _HALF_CREDENTIALS
+    return not is_public(path) or path[1] in ADMIN_PARAMS or path[-1] in _HALF_CREDENTIALS
 
 
 def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refused:

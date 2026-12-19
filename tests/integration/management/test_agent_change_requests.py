@@ -25,6 +25,7 @@ from tests.integration._support.client import (
     object_value,
     string_value,
 )
+from tests.integration._support.database import write_rows
 from tests.integration._support.generation import LIFECYCLE_SETTINGS, bounded_http_requests
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
@@ -250,6 +251,45 @@ def test_management_reads_return_the_config_and_version_together(review: Review)
     assert response.status_code == 200, response.status_code
     assert JSON_OBJECT.validate_json(response.content)["version"] == 4
     read(4, "updated")
+
+
+def test_a_managed_agents_last_sign_in_keeps_its_time_zone(review: Review) -> None:
+    write_rows(
+        """INSERT INTO "LiteLLM_AgentIdentity" (agent_id, provider, issuer, tenant_id, client_id, revision,
+                                                last_authenticated_at)
+           VALUES (%s, 'microsoft_entra', 'https://issuer.example.com', %s, 'client', 'r', '2026-01-02 03:04:05.678')""",
+        (review.agent, review.team),
+        database_url=review.proxy.database_url,
+    )
+    detail: Final = review.proxy.request("GET", f"/v1/agents/{review.agent}", key=review.admin)
+    identity: Final = object_value(JSON_OBJECT.validate_json(detail.content)["identity"])
+    assert (identity["client_id"], identity["last_authenticated_at"]) == ("client", "2026-01-02T03:04:05.678000Z")
+
+
+def test_a_nul_character_is_the_callers_mistake_and_not_an_outage(review: Review) -> None:
+    for method, path, body in (
+        ("GET", f"{_ROOT}/a%00b", None),
+        ("POST", f"{_ROOT}/a%00b/withdraw", None),
+        ("POST", "/v1/agents/a%00b/rollback", {"version": 1, "expected_version": 2}),
+    ):
+        assert review.proxy.request(method, path, body, key=review.admin).status_code == 404
+    edit: Final[dict[str, JsonValue]] = {
+        "resource_type": "agent",
+        "team_id": review.team,
+        "resource_id": review.agent,
+        "made_from": 3,
+        "change": {"agent_card_params": {"description": "d"}},
+    }
+    pending: Final = review.propose(review.owner, "pending")
+    for path, sent, field_name in (
+        (_ROOT, {**edit, "team_id": "a\x00b"}, "team_id"),
+        (_ROOT, {**edit, "resource_id": "a\x00b"}, "resource_id"),
+        (f"{pending}/decide", {"deploy": False, "note": "a\x00b"}, "note"),
+    ):
+        refused = review.proxy.request("POST", path, sent, key=review.admin if "note" in sent else review.owner)
+        assert (refused.status_code, refused.json()["detail"]["field"]) == (400, field_name)
+    listing: Final = review.proxy.request("GET", _ROOT, params={"resource_id": "a\x00b"}, key=review.owner)
+    assert (listing.status_code, listing.json()["detail"]["field"]) == (400, "resource_id")
 
 
 def test_queue_pages_merge_tied_creates_and_edits_without_crossing_owners(review: Review) -> None:

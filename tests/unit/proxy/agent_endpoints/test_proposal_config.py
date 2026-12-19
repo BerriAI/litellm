@@ -90,6 +90,11 @@ def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -
         ({"agent_name": "a", "bogus": 1}, ("invalid_field", "bogus")),
         ({"agent_name": "a", "litellm_params": {"bogus": 1}}, ("invalid_field", "litellm_params.bogus")),
         ({"agent_name": "a", "litellm_params": {"is_public": True}}, ("forbidden_field", "litellm_params.is_public")),
+        # Google's credential formats can name a file or an address for the proxy to read.
+        (
+            {"agent_name": "a", "litellm_params": {"vertex_credentials": "{}"}},
+            ("invalid_field", "litellm_params.vertex_credentials"),
+        ),
         (
             {"agent_name": "a", "litellm_params": {"databricks_oauth": {"bogus": "1"}}},
             ("invalid_field", "litellm_params.databricks_oauth.bogus"),
@@ -337,3 +342,43 @@ def test_a_proposal_cannot_send_an_inherited_credential_somewhere_new(
 )
 def test_an_agent_can_move_when_its_credentials_do_not_follow(live: AgentSnapshot, change: dict[str, object]) -> None:
     assert isinstance(edited(live, change), AgentSnapshot)
+
+
+NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
+AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/agent"
+
+
+@pytest.mark.parametrize(
+    ("live", "params", "url", "refused"),
+    [
+        (None, {"custom_llm_provider": "langgraph"}, A, True),
+        (None, {"custom_llm_provider": "langgraph", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "langgraph", "api_key": "own"}, A, False),
+        (None, {"custom_llm_provider": "pydantic_ai_agents"}, A, False),
+        (None, {"custom_llm_provider": "databricks", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks", "client_id": "i", "client_secret": "s"}, A, False),
+        (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE}, A, False),
+        (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE, "api_base": B}, A, True),
+        (None, {"custom_llm_provider": "bedrock", "model": "nova"}, A, True),
+        (None, {"model": "m"}, A, False),
+        ({"custom_llm_provider": "langgraph"}, {"timeout": 5}, A, False),
+        ({"custom_llm_provider": "langgraph"}, {}, "https://a.example.com/v2", False),
+        ({"custom_llm_provider": "langgraph"}, {}, B, True),
+        ({"custom_llm_provider": "langgraph"}, {"api_key": "own"}, B, False),
+        ({"custom_llm_provider": "langgraph"}, {"custom_llm_provider": "azure_ai"}, A, True),
+        ({"custom_llm_provider": "langgraph", "api_key": "k"}, {"api_key": None}, A, True),
+        ({"model": "m"}, {"custom_llm_provider": "langgraph"}, A, True),
+    ],
+)
+def test_the_proxys_own_provider_key_never_goes_somewhere_a_member_chose(
+    live: dict[str, object] | None, params: dict[str, object], url: str, refused: bool
+) -> None:
+    result: Final = (
+        _create({"agent_name": "a", "agent_card_params": card(url), "litellm_params": params})
+        if live is None
+        else edited(
+            agent(agent_card_params=card(A), litellm_params=live),
+            {"agent_card_params": {"url": url}, "litellm_params": params},
+        )
+    )
+    assert _why(result) == NEEDS_KEY if refused else isinstance(result, AgentSnapshot)

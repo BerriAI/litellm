@@ -241,3 +241,18 @@ def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() ->
         proxy_server.general_settings = previous_store
         proxy_server.app.openapi_schema = previous_schema
         proxy_server.app.state._change_requests_enabled = previous_flag
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.asyncio
+async def test_the_route_listing_only_names_routes_that_exist(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.change_request_routes import router
+
+    listed_app: Final = FastAPI()
+    listed_app.include_router(router)
+    monkeypatch.setattr(proxy_server, "app", listed_app)
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", enabled)
+    listed: Final = {route["path"] for route in (await proxy_server.get_routes())["routes"]}
+    assert "/openapi.json" in listed
+    assert ("/v1/agents/{agent_id}/rollback" in listed, "/v1/change_requests" in listed) == (enabled, enabled)

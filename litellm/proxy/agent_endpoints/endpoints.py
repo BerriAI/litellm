@@ -169,14 +169,16 @@ def _managed_agent(row: Mapping[str, object]) -> AgentResponse:
 
 
 async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse]:
-    # Read the reviewed fields and version in one snapshot. Prisma ignores version on the A2A path.
-    rows: Final = await client.db.query_raw(
+    # An editor sends this version back with their change, so a replica that lags behind would make it stale.
+    rows: Final = await client.writer_db.query_raw(
         """SELECT a.agent_id, a.version, a.agent_name, a.litellm_params, a.agent_card_params,
                   a.static_headers, a.extra_headers, a.kill_switch, a.agent_access_groups, a.access_group_ids,
                   a.object_permission_id, a.spend, a.identity_managed, a.enabled, a.execution_mode,
                   a.tpm_limit, a.rpm_limit, a.session_tpm_limit, a.session_rpm_limit,
                   a.created_at, a.created_by, a.updated_at, a.updated_by,
-                  to_jsonb(p) AS object_permission, to_jsonb(i) AS identity
+                  to_jsonb(p) AS object_permission,
+                  to_jsonb(i) || jsonb_build_object(
+                    'last_authenticated_at', i.last_authenticated_at AT TIME ZONE 'UTC') AS identity
              FROM "LiteLLM_AgentsTable" a
              LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id=a.object_permission_id
              LEFT JOIN "LiteLLM_AgentIdentity" i ON i.agent_id=a.agent_id

@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Iterator, Mapping
-from ipaddress import IPv6Address, ip_address
+from ipaddress import ip_address
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -9,9 +9,11 @@ from urllib.parse import urlsplit
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.a2a_protocol.providers.config_manager import is_bedrock_agentcore
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
     async_validate_outbound_url,
+    is_blocked_ip,
     is_local_host,
     is_url_destination_allowed_by_host,
 )
@@ -21,7 +23,7 @@ from litellm.proxy.agent_endpoints.change_refusal import Refused
 
 _RESOLVE_SECONDS: Final = 5
 _HOSTS: Final = TypeAdapter(list[str])
-_AZURE_PLATFORM_ADDRESS: Final = "168.63.129.16"
+_PROVIDERS_WITHOUT_KEYS: Final = frozenset(("pydantic_ai_agents",))
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
 
@@ -32,15 +34,8 @@ def _embedded_url(model: FrozenJsonValue) -> str | None:
     return model[model.partition("://")[0].rfind("/") + 1 :]
 
 
-def _more_interfaces(card: Mapping[str, FrozenJsonValue]) -> Iterator[tuple[str, FrozenJsonValue]]:
-    interfaces: Final = card.get("additionalInterfaces")
-    for index, interface in enumerate(interfaces if isinstance(interfaces, tuple) else ()):
-        if isinstance(interface, Mapping):
-            yield f"agent_card_params.additionalInterfaces[{index}].url", interface.get("url")
-
-
 def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
-    """Every address an agent makes the proxy call. ``supportedInterfaces`` holds the proxy's own address instead."""
+    """Every address an agent makes the proxy call. The proxy never calls the interfaces a card lists."""
     if snapshot is None:
         return MappingProxyType({})
     params, card = snapshot.litellm_params or {}, snapshot.agent_card_params or {}
@@ -48,7 +43,6 @@ def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
     uses_oauth: Final = bool(params.get("client_id") or params.get("client_secret"))
     found: Final = (
         ("agent_card_params.url", card.get("url")),
-        *_more_interfaces(card),
         ("litellm_params.api_base", base),
         ("litellm_params.base_url", params.get("base_url")),
         ("litellm_params.cp4d_host", params.get("cp4d_host")),
@@ -77,16 +71,10 @@ def _origin(url: str) -> tuple[str, str, int] | None:
 
 def _is_internal(host: str) -> bool:
     try:
-        address: Final = ip_address(host)
+        ip_address(host)
     except ValueError:
         return is_local_host(host) or all(part.isdigit() or part.startswith("0x") for part in host.split("."))
-    effective: Final = (address.ipv4_mapped or address) if isinstance(address, IPv6Address) else address
-    return (
-        not effective.is_global
-        or effective.is_multicast
-        or str(effective) == _AZURE_PLATFORM_ADDRESS
-        or str(effective).startswith("192.0.0.")
-    )
+    return is_blocked_ip(host)
 
 
 def _is_allowed(url: str) -> bool:
@@ -127,10 +115,15 @@ def _sent_credentials(snapshot: AgentSnapshot) -> frozenset[tuple[Path, str]]:
     return forwarded | frozenset((leaf.path, text) for leaf in sent for text in _strings(leaf.value))
 
 
+def _moved(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Mapping[str, str]:
+    old: Final = destinations(live)
+    return MappingProxyType({field: url for field, url in destinations(candidate).items() if url != old.get(field)})
+
+
 def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Refuse a new address the proxy must not call, or one that would receive credentials meant for another."""
     old, new = destinations(live), destinations(candidate)
-    moved: Final = {field: url for field, url in new.items() if url != old.get(field)}
+    moved: Final = _moved(live, candidate)
     blocked: Final = next((field for field, url in moved.items() if not _is_allowed(url)), None)
     if blocked is not None:
         return Refused("invalid_field", "Destination not allowed.", blocked)
@@ -147,14 +140,32 @@ def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> 
     return None
 
 
+def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJsonValue, tuple[str, str, int] | None]]:
+    """Where the proxy sends its own provider key, because the agent brings none."""
+    params: Final = (agent.litellm_params if agent else None) or {}
+    provider: Final = params.get("custom_llm_provider")
+    if not provider or provider in _PROVIDERS_WITHOUT_KEYS or params.get("api_key"):
+        return frozenset()
+    oauth: Final = params.get("databricks_oauth") or params
+    if provider == "databricks" and isinstance(oauth, Mapping) and oauth.get("client_id") and oauth.get("client_secret"):
+        return frozenset()
+    # AgentCore takes its address from the model unless the parameters name one.
+    unused: Final = "agent_card_params.url" if is_bedrock_agentcore(provider, params.get("model")) else None
+    return frozenset((provider, _origin(url)) for field, url in destinations(agent).items() if field != unused)
+
+
+def check_own_key(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
+    """Refuse a proposal that would send the proxy's own provider key somewhere new."""
+    if _receives_proxy_key(candidate) <= _receives_proxy_key(live):
+        return None
+    return Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")
+
+
 async def check_resolution(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Resolve each new address. This can take seconds, so never call it inside a transaction."""
-    old: Final = destinations(live)
 
     async def resolve() -> Refused | None:
-        for field, url in destinations(candidate).items():
-            if old.get(field) == url:
-                continue
+        for field, url in _moved(live, candidate).items():
             try:
                 await async_validate_outbound_url(url)
             except (SSRFError, ValueError):

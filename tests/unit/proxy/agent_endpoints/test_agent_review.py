@@ -8,7 +8,13 @@ from hypothesis import strategies as st
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_destinations import destinations
 from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, public_url, shown
-from litellm.proxy.agent_endpoints.agent_review import displayed, restored, review_diff, suggested_change
+from litellm.proxy.agent_endpoints.agent_review import (
+    displayed,
+    displayed_to_author,
+    restored,
+    review_diff,
+    suggested_change,
+)
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.proposal_config import edited
@@ -19,7 +25,12 @@ MARKER: Final = REDACTED_BY_LITELM_STRING
 
 @given(st.none() | agents, agents)
 def test_no_hidden_value_is_ever_shown(base: AgentSnapshot | None, proposed: AgentSnapshot) -> None:
-    for output in (displayed(proposed), review_diff(base, proposed), suggested_change(base, proposed)):
+    for output in (
+        displayed(proposed),
+        displayed_to_author(base, proposed),
+        review_diff(base, proposed),
+        suggested_change(base, proposed),
+    ):
         assert [text for text in strings(output) if SECRET in text] == []
 
 
@@ -227,11 +238,45 @@ def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(tex
     assert shown(text) == expected
 
 
+def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from_members() -> None:
+    live: Final = agent(
+        agent_card_params=card(
+            "https://upstream.example.com/a", additionalInterfaces=[{"url": "https://upstream.example.com/b"}]
+        ),
+        litellm_params={"model": "m", "api_key": "k"},
+        static_headers={"X-Internal": "v"},
+        extra_headers=["X-Forwarded"],
+        kill_switch={"url": "https://stop.example.com"},
+    )
+    described: Final = edited(live, {"agent_card_params": {"description": "New"}})
+    assert isinstance(described, AgentSnapshot)
+    seen: Final = json.loads(canonical_json_bytes(displayed_to_author(live, described)))
+    assert seen["agent_card_params"] == {
+        name: value for name, value in card(description="New").items() if name != "url"
+    }
+    assert seen["litellm_params"] == {"model": "m", "api_key": MARKER}
+    assert not {"static_headers", "extra_headers", "kill_switch"} & seen.keys()
+
+    moved: Final = edited(
+        live,
+        {
+            "agent_card_params": {"url": "https://new.example.com/a"},
+            "litellm_params": {"api_key": "new"},
+            "static_headers": {"X-Internal": None, "X-Mine": "v"},
+            "extra_headers": ["X-Mine-Too"],
+        },
+    )
+    assert isinstance(moved, AgentSnapshot)
+    own: Final = json.loads(canonical_json_bytes(displayed_to_author(live, moved)))
+    assert own["agent_card_params"]["url"] == "https://new.example.com/a"
+    assert (own["static_headers"], own["extra_headers"]) == ({"X-Mine": MARKER}, ["X-Mine-Too"])
+
+
 def test_every_destination_is_shown_without_credentials() -> None:
     snapshot: Final = agent(
         agent_card_params=card(
             "https://u:p@card.example.com/a",
-            additionalInterfaces=[{"url": "https://more.example.com/b", "transport": "JSONRPC"}],
+            additionalInterfaces=[{"url": "https://unused.example.com/b", "transport": "JSONRPC"}],
             supportedInterfaces=[{"url": "http://127.0.0.1:4000/a2a/id"}],
         ),
         litellm_params={
@@ -243,7 +288,6 @@ def test_every_destination_is_shown_without_credentials() -> None:
     )
     assert {field: public_url(url) for field, url in destinations(snapshot).items()} == {
         "agent_card_params.url": f"https://card.example.com/a?{MARKER}",
-        "agent_card_params.additionalInterfaces[0].url": "https://more.example.com/b",
         "litellm_params.api_base": "https://base.example.com/d",
         "litellm_params.workspace_url": "https://base.example.com/d",
         "litellm_params.databricks_oauth.workspace_url": "https://base.example.com/d",

@@ -11,10 +11,10 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import change_requests, change_views
 from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
-from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.change_refusal import EXPLAINED, Refused
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
-from litellm.proxy.agent_endpoints.change_requests import EXPLAINED, Decision, Restore, Submit
-from litellm.proxy.agent_endpoints.change_views import Actor, AgentChangeDetail, AgentChangePage, Filters
+from litellm.proxy.agent_endpoints.change_requests import Decision, Restore, Submit
+from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, AgentChangePage, Filters
 from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, check_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
@@ -65,6 +65,8 @@ async def _caller(
     if not auth.user_id or not auth.user_id.strip():
         proposing: Final = request.method == "POST" and request.url.path.rstrip("/").endswith(_ROOT)
         _refuse(MEMBERSHIP_REQUIRED if proposing else _FORBIDDEN)
+    if "\x00" in request.url.path:
+        _refuse(NOT_FOUND)  # no stored ID can hold one
     if prisma_client is None:
         _refuse(Refused("store_unavailable", "Change requests require a database."))
     return _Caller(prisma_client, auth, Actor(auth.user_id, auth.user_role == LitellmUserRoles.PROXY_ADMIN))

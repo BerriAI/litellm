@@ -41,7 +41,8 @@ def strings(value: FrozenJsonValue) -> Iterator[str]:
             yield from strings(item)
 
 
-_secrets: Final = st.integers(0, 10**9).map(lambda n: f"{SECRET}{n}")
+# An apostrophe may stand in a URL, so a secret in one does not end there.
+_secrets: Final = st.integers(0, 10**9).map(lambda n: f"it's-{SECRET}{n}")
 _words: Final = st.sampled_from(("alpha", "beta", "gamma"))
 _urls: Final = st.builds(
     lambda host, user, query: f"https://{user}{host}.example.com/v1{query}",

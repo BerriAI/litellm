@@ -21,7 +21,7 @@ PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
         ),
         **dict.fromkeys("api_base base_url workspace_url cp4d_host".split(), "url"),
         **dict.fromkeys(
-            "api_key client_secret aws_access_key_id aws_secret_access_key aws_session_token vertex_credentials".split(),
+            "api_key client_secret aws_access_key_id aws_secret_access_key aws_session_token".split(),
             "secret",
         ),
         **dict.fromkeys(
@@ -45,9 +45,9 @@ OAUTH_PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
 CARD_FIELDS: Final = frozenset(AgentCard.__annotations__) | {"supportedInterfaces"}
 PROXY_CARD_FIELDS: Final = frozenset(("supportedInterfaces", "securitySchemes", "security"))
 _HIDDEN_KINDS: Final = frozenset(("secret", "headers", "values"))
-_ADMIN_FLAGS: Final = frozenset(("is_public", "make_public"))
+ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
 _HIDDEN_COLUMNS: Final = frozenset(("static_headers", "kill_switch"))
-_URL_END: Final = frozenset(" \t\r\n\"'<>")
+_URL_END: Final = frozenset(' \t\r\n"<>')
 Path: TypeAlias = tuple[str, ...]
 
 
@@ -59,7 +59,7 @@ def is_public(path: Path) -> bool:
         case ("litellm_params", "databricks_oauth", name, *_):
             return OAUTH_PARAMS.get(name, "secret") not in _HIDDEN_KINDS
         case ("litellm_params", name, *_):
-            return name in _ADMIN_FLAGS or PARAMS.get(name, "secret") not in _HIDDEN_KINDS
+            return name in ADMIN_PARAMS or PARAMS.get(name, "secret") not in _HIDDEN_KINDS
         case (column, *_):
             return column not in _HIDDEN_COLUMNS
         case _:

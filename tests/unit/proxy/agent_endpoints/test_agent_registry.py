@@ -1916,7 +1916,7 @@ async def test_caller_can_defer_team_cache_eviction_until_its_transaction_commit
     incoming: Final[AgentConfig] = {"agent_name": "Agent", "agent_card_params": AgentCard()}
 
     async with client.db.tx() as tx:
-        saved, bindings = await registry.add_agent_in_transaction(incoming, tx, "admin")
+        saved, bindings = await registry.add_agent_in_transaction(incoming, tx, "admin", "agent-123")
         assert saved.agent_id == "agent-123"
         assert cache.get_cache(team) == "cached changed team"
 

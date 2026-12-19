@@ -23286,10 +23286,11 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
+    from litellm.proxy.agent_endpoints.change_request_flag import documented_routes
     from litellm.proxy.common_utils.get_routes import GetRoutes
 
     routes: Final = []
-    for route in app.routes:
+    for route in documented_routes(app.routes):
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
             routes.extend(
