@@ -53,6 +53,18 @@ def local_proxy_url(port: int = DEFAULT_LOCAL_PORT) -> str:
     return f"http://{DEFAULT_LOCAL_HOST}:{port}"
 
 
+def _loopback_get(
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 1.0,
+) -> requests.Response:
+    """GET a loopback URL directly without honoring HTTP_PROXY/ALL_PROXY environment variables."""
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, headers=headers, timeout=timeout)
+
+
 def _is_models_list_response(response: requests.Response) -> bool:
     if response.status_code != 200:
         return False
@@ -67,7 +79,7 @@ def is_local_proxy_running(
     base_url: str,
     *,
     timeout_s: float = 1.0,
-    get: Callable[..., requests.Response] = requests.get,
+    get: Callable[..., requests.Response] = _loopback_get,
 ) -> bool:
     url: Final = base_url.rstrip("/")
     try:
@@ -158,7 +170,7 @@ def verify_local_proxy_token(
     api_key: str,
     *,
     timeout_s: float = 1.0,
-    get: Callable[..., requests.Response] = requests.get,
+    get: Callable[..., requests.Response] = _loopback_get,
 ) -> bool:
     url: Final = f"{base_url.rstrip('/')}/v1/models"
     try:
@@ -258,7 +270,7 @@ def fetch_local_models(
     api_key: str = LOCAL_API_KEY,
     *,
     timeout_s: float = 3.0,
-    get: Callable[..., requests.Response] = requests.get,
+    get: Callable[..., requests.Response] = _loopback_get,
 ) -> tuple[str, ...]:
     try:
         response: Final = get(

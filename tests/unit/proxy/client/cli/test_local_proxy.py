@@ -314,6 +314,32 @@ def test_explicit_cli_api_key_ignores_stored_remote_login_and_env() -> None:
     assert explicit_cli_api_key(cli_ctx) == "explicit-flag-token"
 
 
+def test_loopback_get_disables_env_proxies() -> None:
+    from litellm.proxy.client.cli.commands.local_proxy import _loopback_get
+
+    seen_trust_env: list[bool] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.trust_env = True
+
+        def __enter__(self) -> "_FakeSession":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, *, headers: object = None, timeout: float = 1.0) -> MagicMock:
+            seen_trust_env.append(self.trust_env)
+            return _response(200, {"object": "list", "data": []})
+
+    with patch("litellm.proxy.client.cli.commands.local_proxy.requests.Session", return_value=_FakeSession()):
+        resp = _loopback_get("http://127.0.0.1:4000/v1/models", headers={"Authorization": "Bearer test"})
+
+    assert resp.status_code == 200
+    assert seen_trust_env == [False]
+
+
 def test_run_agent_overlays_saved_remote_claude_proxy_for_local_launch(tmp_path: object) -> None:
     import json
     from pathlib import Path
