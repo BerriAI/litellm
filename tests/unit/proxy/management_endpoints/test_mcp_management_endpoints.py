@@ -9256,6 +9256,7 @@ class TestPinMCPServerTools:
                         general_settings={},
                         current_general_settings=dict,
                         llm_router=None,
+                        premium_user=False,
                     )
                 },
             ),

@@ -939,6 +939,11 @@ def _readable_mcp_servers(
         yield table
 
 
+def readable_mcp_server(row: "prisma_db_models.LiteLLM_MCPServerTable") -> LiteLLM_MCPServerTable | None:
+    """A database row as the typed server, or None when its stored secrets no longer decrypt."""
+    return next(iter(_readable_mcp_servers((row,))), None)
+
+
 async def get_all_mcp_servers(
     prisma_client: PrismaClient,
     approval_status: str | None = None,
