@@ -18,6 +18,8 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.db.health_check_latest import LatestHealthCheckRow
 from litellm.proxy.health_check import (
+    _perform_health_check,
+    _run_model_health_check,
     _same_health_check_model,
     perform_health_check,
     public_wildcard_children,
@@ -28,10 +30,12 @@ from litellm.proxy.health_endpoints._health_endpoints import (
     _aggregate_health_check_results,
     _build_model_param_to_info_mapping,
     _perform_health_check_and_save,
-    save_background_health_checks_to_db,
     _save_health_check_results_if_changed,
     _save_health_check_to_db,
     latest_health_checks_endpoint,
+    save_background_health_checks_to_db,
+)
+from litellm.proxy.health_endpoints._health_endpoints import (
     test_model_connection as probe_model_connection,
 )
 from litellm.proxy.utils import PrismaClient
@@ -289,6 +293,7 @@ async def test_save_health_check_results_if_changed_status_changed():
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
     }
 
@@ -330,6 +335,7 @@ async def test_save_health_check_results_if_changed_status_unchanged_recent():
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
     }
 
@@ -368,6 +374,7 @@ async def test_save_health_check_results_if_changed_status_unchanged_old():
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
     }
 
@@ -406,6 +413,7 @@ async def test_save_health_check_results_if_changed_no_previous_check():
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
     }
 
@@ -474,6 +482,7 @@ def _two_model_results():
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
         ("model-2", "gpt-4o"): {
             "model_name": "gpt-4o",
@@ -481,6 +490,7 @@ def _two_model_results():
             "healthy_count": 0,
             "unhealthy_count": 1,
             "error_message": "boom",
+            "response_time_ms": None,
         },
     }
 
@@ -522,6 +532,7 @@ async def test_save_health_check_results_if_changed_reports_success_when_nothing
             "healthy_count": 1,
             "unhealthy_count": 0,
             "error_message": None,
+            "response_time_ms": None,
         },
     }
     latest_checks_map = {
@@ -1455,6 +1466,179 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
     assert routing == ("healthy", deployment)
     assert routing[1] is deployment
     assert children == (child,)
+
+
+def test_aggregate_health_check_results_carries_max_response_time():
+    """Aggregated rows carry each deployment's slowest measured probe latency, or None when unmeasured."""
+    model_param_to_info = {
+        "openai/fast": [
+            {"model_name": "fast-group", "model_id": "dep-fast"},
+        ],
+        "openai/slow": [
+            {"model_name": "slow-group", "model_id": "dep-slow"},
+        ],
+        "openai/plain": [
+            {"model_name": "plain-group", "model_id": "dep-plain"},
+        ],
+    }
+    healthy_endpoints = [
+        {"model": "openai/fast", "model_id": "dep-fast", "response_time_ms": 50.0},
+        {"model": "openai/slow", "model_id": "dep-slow", "response_time_ms": 4000.0},
+    ]
+    unhealthy_endpoints = [
+        {"model": "openai/fast", "model_id": "dep-fast", "error": "boom", "response_time_ms": 120.0},
+        {"model": "openai/plain", "model_id": "dep-plain", "error": "boom"},
+    ]
+
+    result = _aggregate_health_check_results(model_param_to_info, healthy_endpoints, unhealthy_endpoints)
+
+    assert result[("dep-fast", "fast-group")]["response_time_ms"] == 120.0
+    assert result[("dep-slow", "slow-group")]["response_time_ms"] == 4000.0
+    assert result[("dep-plain", "plain-group")]["response_time_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_save_health_check_results_writes_measured_latency():
+    """Saved rows carry the aggregated probe latency, not a duration derived from the save start time."""
+    mock_prisma = MagicMock()
+    mock_prisma.save_health_check_result = AsyncMock()
+
+    model_list = [
+        {"model_name": "fast-group", "litellm_params": {"model": "openai/fast"}, "model_info": {"id": "dep-fast"}},
+        {"model_name": "slow-group", "litellm_params": {"model": "openai/slow"}, "model_info": {"id": "dep-slow"}},
+        {"model_name": "plain-group", "litellm_params": {"model": "openai/plain"}, "model_info": {"id": "dep-plain"}},
+    ]
+    healthy_endpoints = [
+        {"model": "openai/fast", "model_id": "dep-fast", "response_time_ms": 50.0},
+        {"model": "openai/slow", "model_id": "dep-slow", "response_time_ms": 4000.0},
+    ]
+    unhealthy_endpoints = [
+        {"model": "openai/plain", "model_id": "dep-plain", "error": "boom"},
+    ]
+    model_results = _aggregate_health_check_results(
+        _build_model_param_to_info_mapping(model_list), healthy_endpoints, unhealthy_endpoints
+    )
+
+    await _save_health_check_results_if_changed(mock_prisma, model_results, {}, 1234567890.0, "background_health_check")
+
+    written = {
+        call.kwargs["model_id"]: call.kwargs["response_time_ms"]
+        for call in mock_prisma.save_health_check_result.await_args_list
+    }
+    assert written == {"dep-fast": 50.0, "dep-slow": 4000.0, "dep-plain": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_id,expected_response_time_ms",
+    [
+        ("dep-fast", 42.0),
+        (None, 4000.0),
+    ],
+)
+async def test_save_health_check_to_db_writes_measured_latency(model_id, expected_response_time_ms):
+    """The /health?model= save writes the requested deployment's measured latency, or the slowest of the request."""
+    mock_client = MagicMock()
+    mock_client.save_health_check_result = AsyncMock()
+
+    healthy_endpoints = [
+        {"model": "openai/fast", "model_id": "dep-fast", "response_time_ms": 42.0},
+        {"model": "openai/slow", "model_id": "dep-slow", "response_time_ms": 4000.0},
+    ]
+
+    await _save_health_check_to_db(
+        mock_client, "test-model", healthy_endpoints, [], 1234567890.0, "test-user", model_id
+    )
+
+    call_kwargs = mock_client.save_health_check_result.call_args[1]
+    assert call_kwargs["response_time_ms"] == expected_response_time_ms
+
+
+@pytest.mark.asyncio
+async def test_save_health_check_to_db_writes_null_without_measured_latency():
+    """Without a measured probe latency the row writes null instead of a save-path duration."""
+    mock_client = MagicMock()
+    mock_client.save_health_check_result = AsyncMock()
+
+    await _save_health_check_to_db(
+        mock_client,
+        "test-model",
+        [{"model": "openai/fast", "model_id": "dep-fast"}],
+        [],
+        1234567890.0,
+        "test-user",
+        "dep-fast",
+    )
+
+    call_kwargs = mock_client.save_health_check_result.call_args[1]
+    assert call_kwargs["response_time_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_perform_health_check_carries_probe_latency_and_omits_it_for_failed_probes():
+    """A probe's measured latency survives cleaning onto the healthy endpoint; a failed probe carries none."""
+
+    async def fake_ahealth_check(params, **kwargs):
+        if params.get("model") == "openai/fast":
+            await asyncio.sleep(0.005)
+            return {"model": "openai/fast"}
+        raise RuntimeError("upstream down")
+
+    model_list = [
+        {
+            "model_name": "fast-group",
+            "litellm_params": {"model": "openai/fast"},
+            "model_info": {"id": "dep-fast", "mode": "chat"},
+        },
+        {
+            "model_name": "slow-group",
+            "litellm_params": {"model": "openai/slow"},
+            "model_info": {"id": "dep-slow", "mode": "chat"},
+        },
+    ]
+
+    with patch.object(litellm, "ahealth_check", new=fake_ahealth_check):
+        healthy_endpoints, unhealthy_endpoints, _ = await _perform_health_check(model_list)
+
+    assert len(healthy_endpoints) == 1
+    assert len(unhealthy_endpoints) == 1
+    latency = healthy_endpoints[0].get("response_time_ms")
+    assert isinstance(latency, float) and latency >= 0
+    assert "response_time_ms" not in unhealthy_endpoints[0]
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_omits_response_time_on_timeout():
+    """A probe cut off by its timeout has no known latency, so no value is attached."""
+
+    async def slow_ahealth_check(params, **kwargs):
+        await asyncio.sleep(0.5)
+        return {"model": "openai/slow"}
+
+    model = {
+        "model_name": "slow-group",
+        "litellm_params": {"model": "openai/slow"},
+        "model_info": {"id": "dep-slow", "mode": "chat", "health_check_timeout": 0.05},
+    }
+
+    with patch.object(litellm, "ahealth_check", new=slow_ahealth_check):
+        result = await _run_model_health_check(model)
+
+    assert result.get("error") == "Timeout exceeded"
+    assert "response_time_ms" not in result
+
+
+@pytest.mark.asyncio
+async def test_get_health_check_history_filters_by_model_id(mock_prisma):
+    """get_health_check_history passes model_id into the where clause, and omits it when not given."""
+    await mock_prisma.get_health_check_history(model_name="fast-group", model_id="dep-fast", limit=50)
+    await mock_prisma.get_health_check_history(model_name="fast-group", limit=50)
+
+    where_clauses = [call.kwargs["where"] for call in mock_prisma.db.litellm_healthchecktable.find_many.await_args_list]
+    assert where_clauses == [
+        {"model_name": "fast-group", "model_id": "dep-fast"},
+        {"model_name": "fast-group"},
+    ]
 
 
 if __name__ == "__main__":
