@@ -23,6 +23,7 @@ from litellm.proxy.spend_tracking.key_metadata_recovery import (
     recover_double_hashed_key_metadata,
     recover_key_metadata_from_spend_logs,
     recover_key_owner_from_daily_spend,
+    recover_personal_access_token_metadata,
 )
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.proxy.utils import PrismaClient
@@ -543,13 +544,18 @@ class _ProxyDailyActivityReads:
         from_session_keys: Final = await recover_cli_session_key_metadata(
             self.prisma_client, api_keys - frozenset(result)
         )
-        still_missing: Final = api_keys - frozenset(result) - frozenset(from_session_keys)
+        from_tokens: Final = await recover_personal_access_token_metadata(
+            self.prisma_client, api_keys - frozenset(result) - frozenset(from_session_keys)
+        )
+        still_missing: Final = api_keys - frozenset(result) - frozenset(from_session_keys) - frozenset(from_tokens)
         from_reverse_hash: Final[Mapping[str, KeyMetadataDict]] = (
             await recover_double_hashed_key_metadata(self.prisma_client, still_missing)
             if still_missing
             else MappingProxyType({})
         )
-        after_token_recovery: Final = MappingProxyType({**result, **from_session_keys, **from_reverse_hash})
+        after_token_recovery: Final = MappingProxyType(
+            {**result, **from_session_keys, **from_tokens, **from_reverse_hash}
+        )
         unresolved: Final = api_keys - frozenset(after_token_recovery)
         from_spend_logs: Final[Mapping[str, KeyMetadataDict]] = (
             await recover_key_metadata_from_spend_logs(self.prisma_client, unresolved, window)

@@ -175,6 +175,8 @@ from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
+from litellm.proxy.auth.v2 import bridge as personal_access_tokens
+from litellm.proxy.auth.v2.token import is_personal_access_token
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -2575,8 +2577,7 @@ async def user_api_key_auth_builder(
         if isinstance(custom, UserAPIKeyAuth):
             return await _custom_auth_identity(custom, request, request_data, route, parent_otel_span)
         handed_key: Final = isinstance(custom, str)
-        if isinstance(custom, str):
-            api_key = custom  # rebind-ok: custom auth handed back the key to authenticate with
+        api_key = custom if isinstance(custom, str) else api_key  # rebind-ok: custom auth handed back the key
         rust_host: Final = _python_host(request, request_data, route, parent_otel_span, start_time, api_key)
         auth_request: Final = _auth_request(
             api_key,
@@ -2610,6 +2611,13 @@ async def user_api_key_auth_builder(
             case RustPlan.PassThroughOpen:
                 return UserAPIKeyAuth()
             case RustPlan() as admitted_plan:
+                token_caller: Final = (
+                    await personal_access_tokens.authenticate_request(api_key, request, rust_host)
+                    if admitted_plan == RustPlan.Key and is_personal_access_token(api_key)
+                    else None
+                )
+                if token_caller is not None:
+                    return token_caller
                 outcome: Final = await _core_outcome(
                     admitted_plan,
                     auth_request,
@@ -3260,7 +3268,9 @@ async def run_centralized_common_checks(
             _team_obj_from_token(user_api_key_auth_obj) if user_api_key_auth_obj.team_id == UI_TEAM_ID else team_result
         )
 
-    user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    user_object: LiteLLM_UserTable | None = personal_access_tokens.owner_as_checked(
+        request, user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
