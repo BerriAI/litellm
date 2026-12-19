@@ -696,6 +696,36 @@ class TestRewriteResponseIds:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "route"),
+        [
+            ("openai", "/openai/v1/responses/resp_bg/cancel"),
+            ("azure", "/azure/openai/responses/resp_bg/cancel"),
+        ],
+    )
+    async def test_response_cancel_returns_the_managed_id_the_client_sent(self, provider: str, route: str):
+        managed_id: Final = new_managed_id(provider, "resp_bg")
+        existing_row: Final = MagicMock()
+        existing_row.unified_object_id = managed_id
+        existing_row.created_by = "user-1"
+        existing_row.team_id = "team-1"
+        pc: Final = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=existing_row)
+
+        result: Final = await rewrite_response_ids(
+            provider=provider,
+            method="POST",
+            route=route,
+            body={"id": "resp_bg", "object": "response", "status": "cancelled"},
+            user_api_key_dict=_user_passthrough_managed("user-1", "team-1"),
+            prisma_client=pc,
+            managed_files_hook=None,
+        )
+
+        assert result["id"] == managed_id, result
+        pc.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_no_map_entry_returns_body_unchanged(self):
         pc = _prisma_client_passthrough_managed()
         hook = _managed_files_hook()
