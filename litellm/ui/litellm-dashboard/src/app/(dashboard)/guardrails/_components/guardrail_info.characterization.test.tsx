@@ -1,5 +1,6 @@
 import * as networking from "@/components/networking";
-import { render, screen, waitFor } from "@testing-library/react";
+import { toast } from "@/lib/toast";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
@@ -98,6 +99,26 @@ describe("GuardrailInfoView update payload characterization", () => {
     vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
       guardrail({ guardrailIdentifier: "gr-abc", api_key: "sk-old" }),
     );
+  });
+
+  it.each([422, 500])("shows only validation details when the update returns %i", async (status) => {
+    const client = await vi.importActual<typeof networking>("@/components/networking");
+    vi.mocked(networking.updateGuardrailCall).mockImplementationOnce(client.updateGuardrailCall);
+    const detail = "The sampling rate must be positive";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ detail }, { status })));
+    try {
+      const user = userEvent.setup({ delay: null });
+      renderView();
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Guardrail Name"), { target: { value: "Draft" } });
+      await saveChanges(user);
+
+      const expected = status === 422 ? expect.objectContaining({ message: detail }) : "Failed to update guardrail";
+      await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expected));
+      expect(screen.getByLabelText("Guardrail Name")).toHaveValue("Draft");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("sends nothing at all when the user saves without touching a field", async () => {

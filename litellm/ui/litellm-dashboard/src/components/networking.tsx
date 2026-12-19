@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -5919,8 +5920,11 @@ export const updateGuardrailCall = async (
     });
 
     if (!response.ok) {
-      const errorData = await response.text();
+      const errorData = response.status === 422 ? await response.json().catch(() => null) : await response.text();
       handleError(errorData);
+      if (typeof errorData?.detail === "string" && errorData.detail.trim()) {
+        throw new ApiError(errorData.detail, response.status, errorData);
+      }
       throw new Error("Failed to update guardrail");
     }
 
