@@ -87,7 +87,12 @@ class SpendLogRow(LiteLLMBaseModel):
         if value is None:
             return SpendLogMetadata()
         if isinstance(value, str):
-            return json.loads(value) if value else SpendLogMetadata()
+            if not value:
+                return SpendLogMetadata()
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError:
+                return SpendLogMetadata()
         return value
 
     @property
