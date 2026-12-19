@@ -146,4 +146,8 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
             credentials_error: Final = aws_credentials_error(e)
             if credentials_error is not None:
                 raise credentials_error from e
-            raise BedrockError(status_code=500, message=f"bedrock-mantle count_tokens processing error: {e}")
+            raise BedrockError(
+                status_code=500,
+                message=f"bedrock-mantle count_tokens processing error: {e}",
+                status_code_is_synthesized=True,
+            )

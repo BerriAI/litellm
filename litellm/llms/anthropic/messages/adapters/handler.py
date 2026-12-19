@@ -1147,6 +1147,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         tools: Sequence[Mapping[str, object]] | None,
         request_options: Mapping[str, object],
         output_format: object,
+        messages: Sequence[Mapping[str, object]] | None = None,
     ) -> Mapping[str, object] | None:
         model: Final = litellm_params.get("model")
         if not isinstance(model, str):
@@ -1158,7 +1159,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         try:
             completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
                 max_tokens=1,
-                messages=[{"role": "user", "content": "."}],
+                messages=[{"role": "user", "content": "."}] if messages is None else [dict(turn) for turn in messages],
                 model=model,
                 thinking=None if thinking is None else dict(thinking),
                 tool_choice=None if tool_choice is None else dict(tool_choice),
