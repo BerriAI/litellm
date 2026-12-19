@@ -64,6 +64,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_call_text_offsets,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_speech_style,
@@ -191,10 +192,22 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             *(_server_tool_call_input(call) for _, call in server_tool_call_tasks),
             *(call for _, call in legacy_function_call_tasks),
         ]
+        all_tool_call_message_indices: Final = (
+            *(msg_idx for msg_idx, _ in tool_call_task_mappings),
+            *(msg_idx for (msg_idx, _), _ in server_tool_call_tasks),
+            *(msg_idx for msg_idx, _ in legacy_function_call_tasks),
+        )
 
         # Step 2: Apply guardrail to all texts and tool calls in batch
         if texts_to_check or tool_calls_with_server_calls:
-            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
+            inputs: Final = (
+                GenericGuardrailAPIInputs(
+                    texts=texts_to_check,
+                    tool_call_text_offsets=tool_call_text_offsets(text_task_mappings, all_tool_call_message_indices),
+                )
+                if tool_calls_with_server_calls
+                else GenericGuardrailAPIInputs(texts=texts_to_check)
+            )
             if images_to_check:
                 inputs["images"] = images_to_check
             if tool_calls_with_server_calls:
@@ -1726,6 +1739,7 @@ def _function_call_of(message: object) -> object:
 def _legacy_function_call_tasks(
     messages: Iterable[object],
 ) -> tuple[tuple[int, dict[str, object]], ...]:  # mutable-ok: the dict shape guardrail tool_calls inputs take
+    """The deprecated `function_call` of each message, paired with its message index."""
     calls: Final = ((msg_idx, _function_call_of(message)) for msg_idx, message in enumerate(messages))
     return tuple((msg_idx, {"type": "function", "function": call}) for msg_idx, call in calls if call)
 
