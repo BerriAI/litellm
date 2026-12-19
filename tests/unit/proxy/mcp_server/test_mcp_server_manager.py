@@ -99,7 +99,6 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
     resolve_openapi_tool_auth,
     should_strip_caller_authorization,
 )
-from litellm.proxy.mcp_server.memory_tools import MEMORY_ID
 from litellm.proxy.mcp_server.operations import apply_display_name_overrides
 from litellm.proxy.mcp_server.tool_catalog_guard import apply_description_overrides
 from litellm.proxy.mcp_server.tool_outcome import TextResult
@@ -19773,7 +19772,7 @@ async def test_catalog_pins_one_snapshot_and_next_operation_reads_current_rows(m
         async with manager.catalog.operation():
             assert await manager.catalog.resolve("initial") is initial
             listed = await manager.catalog.list()
-            assert set(listed) == {"catalog-server", ARTIFACTS_MCP_ID, MEMORY_ID}
+            assert set(listed) == {"catalog-server", ARTIFACTS_MCP_ID}
             assert listed["catalog-server"] is initial
         read_rows.assert_awaited_once()
     async with manager.catalog.operation():
@@ -19933,7 +19932,7 @@ async def test_catalog_cancellation_releases_refresh_lock(monkeypatch):
     read_rows.side_effect = None
     read_rows.return_value = [_catalog_row()]
     snapshot = await asyncio.wait_for(manager.catalog.list(), timeout=1)
-    assert set(snapshot) == {"catalog-server", ARTIFACTS_MCP_ID, MEMORY_ID}
+    assert set(snapshot) == {"catalog-server", ARTIFACTS_MCP_ID}
     assert manager.catalog.current() is None
 
 
@@ -19985,7 +19984,7 @@ async def test_catalog_delete_drops_derived_tool_mapping(monkeypatch):
     await manager.catalog.list()
     manager.tool_name_to_mcp_server_name_mapping = {"initial-echo": "initial"}
     read_rows.return_value = []
-    assert set(await manager.catalog.list()) == {ARTIFACTS_MCP_ID, MEMORY_ID}
+    assert set(await manager.catalog.list()) == {ARTIFACTS_MCP_ID}
     assert "initial-echo" not in manager.tool_name_to_mcp_server_name_mapping
 
 

@@ -34,6 +34,19 @@ describe("Memory page access by role", () => {
     vi.stubGlobal("fetch", fetchMock);
   });
 
+  it("shows how to enable the beta while legacy memory remains available", async () => {
+    fetchMock.mockImplementation(async (input: Request | string) => {
+      const path = typeof input === "string" ? input : input.url;
+      return Response.json(path.endsWith("/memory/settings") ? { enabled: false } : { memories: [], total: 0 });
+    });
+    renderAs("Admin");
+    expect(await screen.findByText(/memory_v2_enabled/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Share feedback on GitHub" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/discussions/"),
+    );
+  });
+
   it.each([
     [{}, "Keyword search", "No embedding model or S3 bucket is required."],
     [{ embedding_model: "memory-embeddings" }, "memory-embeddings", "PostgreSQL"],
@@ -46,7 +59,7 @@ describe("Memory page access by role", () => {
     fetchMock.mockImplementation(async (input: Request | string) => {
       const path = typeof input === "string" ? input : input.url;
       return Response.json(
-        path.endsWith("/v2/memory/settings") ? { version: 2, ...settings } : { memories: [], total: 0 },
+        path.endsWith("/memory/settings") ? { enabled: true, ...settings } : { memories: [], total: 0 },
       );
     });
     renderAs("Admin");

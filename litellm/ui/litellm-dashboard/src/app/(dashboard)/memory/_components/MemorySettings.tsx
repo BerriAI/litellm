@@ -20,11 +20,29 @@ export function MemorySettings() {
   const { t } = useTranslation();
   const { data: settings } = useQuery({
     queryKey: ["memory", "settings"],
-    queryFn: async () => (await backgroundFetchClient.GET("/v2/memory/settings")).data ?? null,
+    queryFn: async () => (await backgroundFetchClient.GET("/memory/settings")).data ?? null,
     retry: false,
     gcTime: 0,
   });
-  if (!settings || settings.version !== 2) return null;
+  if (!settings) return null;
+  if (!settings.enabled) {
+    return (
+      <aside className="rounded-md border bg-muted/30 px-4 py-3 text-sm">
+        <p className="font-medium">{t("memory.settings.beta")}</p>
+        <p className="mt-1 text-muted-foreground">
+          {t("memory.settings.enable")}{" "}
+          <a
+            className="underline"
+            href="https://github.com/BerriAI/litellm/discussions/new?category=ideas&title=Scoped+memory+feedback"
+            target="_blank"
+            rel="noreferrer"
+          >
+            {t("memory.settings.feedback")}
+          </a>
+        </p>
+      </aside>
+    );
+  }
   const { embedding_model: model, s3_vector_index: index } = settings;
   return (
     <Dialog>
@@ -64,7 +82,7 @@ export function MemorySettings() {
           )}
         </dl>
         {!model && <p className="text-sm">{index ? t("memory.settings.incomplete") : t("memory.settings.default")}</p>}
-        <p className="text-sm text-muted-foreground">{t("memory.settings.guidance")}</p>
+        {!model && <p className="text-sm text-muted-foreground">{t("memory.settings.guidance")}</p>}
       </DialogContent>
     </Dialog>
   );

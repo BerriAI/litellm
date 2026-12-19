@@ -11480,6 +11480,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Memory Settings
+         * @description Show the configured search model and vector index to a gateway administrator.
+         */
+        get: operations["memory_settings_memory_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/milvus/{endpoint}": {
         parameters: {
             query?: never;
@@ -26291,78 +26311,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v2/memory": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Search Knowledge
-         * @description Search visible facts, or omit query to list recent facts and available scopes.
-         */
-        get: operations["search_knowledge_v2_memory_get"];
-        put?: never;
-        /**
-         * Save Knowledge
-         * @description Save a fact privately unless the caller explicitly selects a team or organization.
-         */
-        post: operations["save_knowledge_v2_memory_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/memory/settings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Memory Settings
-         * @description Show the configured embedding deployment and vector index to a gateway administrator.
-         */
-        get: operations["memory_settings_v2_memory_settings_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/memory/{memory_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Knowledge
-         * @description Read one fact if its audience still includes the caller.
-         */
-        get: operations["get_knowledge_v2_memory__memory_id__get"];
-        put?: never;
-        post?: never;
-        /**
-         * Delete Knowledge
-         * @description Remove a fact as its author or a current administrator of its scope.
-         */
-        delete: operations["delete_knowledge_v2_memory__memory_id__delete"];
-        options?: never;
-        head?: never;
-        /**
-         * Update Knowledge
-         * @description Correct a fact without changing its audience.
-         */
-        patch: operations["update_knowledge_v2_memory__memory_id__patch"];
-        trace?: never;
-    };
     "/v2/model/info": {
         parameters: {
             query?: never;
@@ -32749,17 +32697,6 @@ export interface components {
             /** Upper Threshold */
             upper_threshold: number | null;
         };
-        /** Change */
-        Change: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "remembered" | "updated" | "forgotten";
-            /** Id */
-            id: string;
-            space: components["schemas"]["Space"];
-        };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
             /** Current Password */
@@ -36657,8 +36594,8 @@ export interface components {
              */
             type?: "message";
         };
-        /** EditMemory */
-        EditMemory: {
+        /** EditKnowledge */
+        EditKnowledge: {
             /** Content */
             content: string;
         };
@@ -37046,29 +36983,6 @@ export interface components {
             data: string[];
             links: components["schemas"]["PageLinks"];
             meta: components["schemas"]["PageMeta"];
-        };
-        /** Fact */
-        Fact: {
-            /** Can Edit */
-            can_edit: boolean;
-            /** Content */
-            content: string;
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * Scope
-             * @enum {string}
-             */
-            scope: "personal" | "team" | "org";
-            /** Scope Id */
-            scope_id: string;
-            /**
-             * Updated At
-             * Format: date-time
-             */
-            updated_at: string;
         };
         /**
          * FailedKeyUpdate
@@ -38824,6 +38738,44 @@ export interface components {
              * @description Tier to route to when this rule matches: a built-in tier name, or with tier_definitions set, one of the defined tier names
              */
             tier: string;
+        };
+        /** KnowledgeList */
+        KnowledgeList: {
+            /** Memories */
+            memories: components["schemas"]["KnowledgeRow"][];
+            /** Spaces */
+            spaces: components["schemas"]["Space"][];
+            /** Total */
+            total: number;
+        };
+        /** KnowledgeRow */
+        KnowledgeRow: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Key */
+            key: string;
+            /** Memory Id */
+            memory_id: string;
+            /** Metadata */
+            metadata?: unknown | null;
+            /** Scope */
+            scope: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** User Id */
+            user_id?: string | null;
+            /** Value */
+            value: string;
         };
         /** KubernetesPodsResponse */
         KubernetesPodsResponse: {
@@ -43694,14 +43646,10 @@ export interface components {
         MemorySettings: {
             /** Embedding Model */
             embedding_model: string | null;
+            /** Enabled */
+            enabled: boolean;
             /** S3 Vector Index */
             s3_vector_index: string | null;
-            /**
-             * Version
-             * @default 2
-             * @constant
-             */
-            version: 2;
         };
         /** MemoryUpdateRequest */
         MemoryUpdateRequest: {
@@ -46249,15 +46197,6 @@ export interface components {
             type: "tool_search_output";
         } & {
             [key: string]: unknown;
-        };
-        /** Page */
-        Page: {
-            /** Entries */
-            entries: components["schemas"]["Fact"][];
-            /** Next Offset */
-            next_offset: number | null;
-            /** Spaces */
-            spaces: components["schemas"]["Space"][];
         };
         /**
          * PageLinks
@@ -76622,6 +76561,26 @@ export interface operations {
             };
         };
     };
+    memory_settings_memory_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettings"];
+                };
+            };
+        };
+    };
     milvus_proxy_route_milvus__endpoint__get: {
         parameters: {
             query?: never;
@@ -94474,6 +94433,12 @@ export interface operations {
                 key_prefix?: string | null;
                 /** @description Match entries whose key starts with this value or whose memory_id equals it. Takes precedence over `key_prefix` and `key` when provided. */
                 search?: string | null;
+                /** @description Search scoped memory by content. Use an empty query for recent memories. */
+                query?: string | null;
+                scope?: ("personal" | "team" | "org" | "all") | null;
+                scope_id?: string | null;
+                /** @description Include semantic matches when an embedding model is configured. */
+                semantic?: boolean | null;
                 page?: number;
                 page_size?: number;
             };
@@ -94489,7 +94454,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MemoryListResponse"];
+                    "application/json": components["schemas"]["KnowledgeList"] | components["schemas"]["MemoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -94512,7 +94477,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryCreateRequest"];
+                "application/json": components["schemas"]["Remember"] | components["schemas"]["MemoryCreateRequest"];
             };
         };
         responses: {
@@ -94522,7 +94487,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["KnowledgeRow"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94553,7 +94518,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["KnowledgeRow"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94578,7 +94543,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryUpdateRequest"];
+                "application/json": components["schemas"]["EditKnowledge"] | components["schemas"]["MemoryUpdateRequest"];
             };
         };
         responses: {
@@ -94588,7 +94553,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["KnowledgeRow"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -98173,194 +98138,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-        };
-    };
-    search_knowledge_v2_memory_get: {
-        parameters: {
-            query?: {
-                query?: string;
-                /** @description Use all unless the user explicitly limits the search. */
-                scope?: "all" | "personal" | "team" | "org";
-                /** @description Include related meanings when embeddings are configured. */
-                semantic?: boolean;
-                scope_id?: string | null;
-                offset?: number;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Page"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    save_knowledge_v2_memory_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["Remember"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Change"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    memory_settings_v2_memory_settings_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MemorySettings"];
-                };
-            };
-        };
-    };
-    get_knowledge_v2_memory__memory_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                memory_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Fact"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_knowledge_v2_memory__memory_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                memory_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Change"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_knowledge_v2_memory__memory_id__patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                memory_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EditMemory"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Change"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

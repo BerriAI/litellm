@@ -19,9 +19,9 @@ Scoping:
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -34,7 +34,8 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
-from litellm.proxy.memory.v2 import router as v2_router
+from litellm.proxy.memory import knowledge
+from litellm.proxy.memory.scoped import Forget, Remember, Search, Update
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import MemoryRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -52,7 +53,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
-router.include_router(v2_router)
 
 
 def _memory_table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_MemoryTable"]:
@@ -288,13 +288,17 @@ def _resolve_scope(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=knowledge.KnowledgeRow | LiteLLM_MemoryRow,
 )
 async def create_memory(
-    body: MemoryCreateRequest,
+    request: Request,
+    body: Remember | MemoryCreateRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Create a new memory entry for the caller (or, for admins, any scope)."""
+    if isinstance(body, Remember):
+        return await knowledge.change(user_api_key_dict, body)
+    knowledge.require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     user_id, team_id = _resolve_scope(user_api_key_dict, body.user_id, body.team_id)
 
@@ -334,9 +338,10 @@ async def create_memory(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=MemoryListResponse,
+    response_model=knowledge.KnowledgeList | MemoryListResponse,
 )
 async def list_memory(
+    request: Request,
     key: str | None = Query(None, description="Filter by exact key match."),
     key_prefix: str | None = Query(
         None,
@@ -352,11 +357,34 @@ async def list_memory(
             "Takes precedence over `key_prefix` and `key` when provided."
         ),
     ),
+    query: str | None = Query(
+        None, max_length=300, description="Search scoped memory by content. Use an empty query for recent memories."
+    ),
+    scope: Literal["personal", "team", "org", "all"] | None = None,
+    scope_id: str | None = Query(None, min_length=1, max_length=256),
+    semantic: bool | None = Query(None, description="Include semantic matches when an embedding model is configured."),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """List memory entries visible to the caller."""
+    if any(value is not None for value in (query, scope, scope_id, semantic)):
+        if any(value is not None for value in (key, key_prefix, search)):
+            raise HTTPException(400, "Use query for content search or search for key lookup.")
+        if (page - 1) * page_size > 2147483647:
+            raise HTTPException(400, "Page offset is too large.")
+        return await knowledge.search(
+            user_api_key_dict,
+            Search(
+                query=query or "",
+                scope=scope or "all",
+                scope_id=scope_id,
+                semantic=semantic is not False,
+                offset=(page - 1) * page_size,
+                limit=page_size,
+            ),
+        )
+    knowledge.require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
     # AND the key filter with the visibility filter via an explicit top-level
@@ -410,13 +438,18 @@ async def _find_visible_memory_or_none(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=knowledge.KnowledgeRow | LiteLLM_MemoryRow,
 )
 async def get_memory(
+    request: Request,
     key: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Get a single memory entry by key, scoped to the caller."""
+    scoped: Final = await knowledge.lookup(key, user_api_key_dict)
+    if scoped is not None:
+        return scoped
+    knowledge.require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
     return _row_to_model(row)
@@ -426,11 +459,12 @@ async def get_memory(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=knowledge.KnowledgeRow | LiteLLM_MemoryRow,
 )
 async def upsert_memory(
+    request: Request,
     key: str,
-    body: MemoryUpdateRequest,
+    body: knowledge.EditKnowledge | MemoryUpdateRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -439,6 +473,12 @@ async def upsert_memory(
     If no row exists for (key, caller.user_id, caller.team_id), create one.
     If one exists, update the value/metadata fields that were provided.
     """
+    if isinstance(body, knowledge.EditKnowledge):
+        scoped: Final = await knowledge.lookup(key, user_api_key_dict)
+        if scoped is None:
+            raise HTTPException(404, "Memory not found.")
+        return await knowledge.change(user_api_key_dict, Update(id=scoped.memory_id, content=body.content))
+    knowledge.require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
     # `metadata` is a `Json?` column. prisma-client-python has no
@@ -540,10 +580,16 @@ async def upsert_memory(
     response_model=MemoryDeleteResponse,
 )
 async def delete_memory(
+    request: Request,
     key: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Delete a memory entry by key, scoped to the caller."""
+    scoped: Final = await knowledge.lookup(key, user_api_key_dict)
+    if scoped is not None:
+        await knowledge.change(user_api_key_dict, Forget(id=scoped.memory_id))
+        return MemoryDeleteResponse(key=key, deleted=True)
+    knowledge.require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
     # Visibility != write authority — see the upsert handler for the rationale.

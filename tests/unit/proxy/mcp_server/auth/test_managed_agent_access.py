@@ -329,7 +329,6 @@ async def test_explicit_grants_never_fall_back_to_open_servers_on_resolution_fai
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import db
     from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
-    from litellm.proxy.mcp_server.memory_tools import MEMORY_ID
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
@@ -343,7 +342,7 @@ async def test_explicit_grants_never_fall_back_to_open_servers_on_resolution_fai
         patcher.setattr(MCPRequestHandler, "get_mcp_server_access", AsyncMock(side_effect=RuntimeError("unavailable")))
         assert await manager.get_allowed_mcp_servers(auth) == []
         auth.mcp_explicit_grants_only = False
-        assert set(await manager.get_allowed_mcp_servers(auth)) == {"slack", ARTIFACTS_MCP_ID, MEMORY_ID}
+        assert set(await manager.get_allowed_mcp_servers(auth)) == {"slack", ARTIFACTS_MCP_ID}
 
 
 @pytest.mark.asyncio

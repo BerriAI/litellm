@@ -200,7 +200,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ accessToken }) => {
             />
           </PageHeaderDescription>
           <PageHeaderControls>
-            {accessToken && <MemorySettings />}
             <Button onClick={() => setIsCreateOpen(true)}>
               <Plus />
               {t("memory.view.newMemory")}
@@ -208,6 +207,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ accessToken }) => {
           </PageHeaderControls>
         </PageHeader>
 
+        {accessToken && <MemorySettings />}
         <MemoryTable
           data={rows}
           isLoading={isLoading}

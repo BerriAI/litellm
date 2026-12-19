@@ -22,8 +22,8 @@ from integration._support.client import (
 )
 from integration._support.database import read_rows, scratch_database
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
-    NATIVE_TOOL_NAMES,
     EntryPoint,
     JsonRpc,
     McpCaller,
@@ -122,8 +122,8 @@ def test_subject_grant_lists_only_reachable_tools_and_denies_the_rest(
             if subject in ("toolset", "allowed_tools")
             else {_name(entry, granted_alias, tool) for tool in ("add", "multiply", "fail")}
         )
-        native: Final = NATIVE_TOOL_NAMES if subject == "user" and entry in ("mcp", "root", "sse") else frozenset()
-        assert _without_foreign_open_servers(listed.tools, open_aliases) == expected | native, listed.tools
+        artifacts: Final = ARTIFACT_TOOL_NAMES if subject == "user" and entry in ("mcp", "root", "sse") else frozenset()
+        assert _without_foreign_open_servers(listed.tools, open_aliases) == expected | artifacts, listed.tools
         for tool, arguments in CALLABLE.items():
             name: Final = _name(entry, granted_alias, tool)
             if name not in listed.tools:

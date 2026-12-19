@@ -7,7 +7,7 @@ from typing import Annotated, Final, Literal, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 import litellm
 from litellm._uuid import uuid
@@ -45,14 +45,15 @@ class Search(Request):
     semantic: bool = Field(default=True, description="Include related meanings when embeddings are configured.")
     scope_id: Identifier | None = None
     offset: int = Field(default=0, ge=0, le=2147483647)
-    limit: int = Field(default=20, ge=1, le=100)
+    limit: int = Field(default=20, ge=1, le=500)
 
 
 class Forget(Request):
     id: Identifier
 
 
-class Update(Forget):
+class Update(Request):
+    id: Identifier
     content: Content
 
 
@@ -73,6 +74,7 @@ class Page(BaseModel, frozen=True):
     spaces: tuple[Space, ...]
     entries: tuple[Fact, ...]
     next_offset: int | None
+    total: int
 
 
 class Refused(BaseModel, frozen=True):
@@ -101,28 +103,40 @@ WITH caller AS (
 _SEARCH: Final = (
     _SPACES
     + """
-, scored AS MATERIALIZED (
+, visible AS NOT MATERIALIZED (
     SELECT m.memory_id AS id, m.value AS content, s.scope, s.scope_id, s.name,
            m.updated_at AT TIME ZONE 'UTC' AS updated_at, s.admin OR m.created_by=$1 AS can_edit,
-           strpos(lower(m.value), lower($4)) > 0 AS phrase,
-           (SELECT count(DISTINCT word) FROM unnest(string_to_array(lower($4), ' ')) word
-             WHERE strpos(lower(m.value), word) > 0) AS matches,
-           CASE WHEN m.vector_key IS NOT NULL THEN ($9::text::jsonb ->> m.vector_key)::float8
-                WHEN m.embedding_model=$7 AND cardinality(m.embedding)=cardinality($8::text::float8[])
-                THEN (SELECT sum(x*y) FROM unnest(m.embedding, $8::text::float8[]) AS pair(x,y))
-           END AS similarity
+           m.embedding, m.embedding_model, m.vector_key
     FROM spaces s JOIN "LiteLLM_MemoryTable" m USING(scope, scope_id)
-    WHERE ($2='all' OR s.scope=$2) AND ($3::text IS NULL OR s.scope_id=$3)
+    WHERE m.scope IS NOT NULL AND ($2='all' OR s.scope=$2) AND ($3::text IS NULL OR s.scope_id=$3)
+), keywords AS (
+    SELECT id, ts_rank_cd(to_tsvector('english', content), q) AS score
+    FROM visible, plainto_tsquery('english', $4) q
+    WHERE $4 <> '' AND to_tsvector('english', content) @@ q
+    ORDER BY score DESC, updated_at DESC, id LIMIT 20
+), vectors AS (
+    SELECT id, (SELECT sum(x*y) FROM unnest(embedding, $8::text::float8[]) AS pair(x,y)) AS score
+    FROM visible
+    WHERE $7::text IS NOT NULL AND embedding_model=$7 AND cardinality(embedding)=cardinality($8::text::float8[])
+    UNION ALL
+    SELECT v.id, hit.value::float8 FROM jsonb_each_text($9::text::jsonb) hit
+    JOIN visible v ON v.vector_key=hit.key
+    ORDER BY score DESC, id LIMIT 20
+), ranks AS (
+    SELECT id, rank() OVER (ORDER BY score DESC) AS position FROM keywords
+    UNION ALL
+    SELECT id, rank() OVER (ORDER BY score DESC) FROM vectors
+    UNION ALL
+    SELECT id, 1 FROM visible WHERE $4 = ''
 ), ranked AS (
-    SELECT *,
-      CASE WHEN matches > 0 THEN 1.0 / (60 + rank() OVER (ORDER BY phrase DESC, matches DESC)) ELSE 0 END AS lexical,
-      CASE WHEN similarity >= 0.3 THEN 1.0 / (60 + rank() OVER (ORDER BY similarity DESC NULLS LAST)) ELSE 0 END AS semantic
-    FROM scored
+    SELECT id, sum(1.0 / (60 + position)) AS score FROM ranks GROUP BY id
+), page AS (
+    SELECT id, content, scope, scope_id, name, updated_at, can_edit, score
+    FROM ranked JOIN visible USING(id)
+    ORDER BY score DESC, updated_at DESC, id LIMIT $5 OFFSET $6
 )
-SELECT id, content, scope, scope_id, name, updated_at, can_edit FROM ranked
-WHERE $4 = '' OR lexical + semantic > 0
-ORDER BY phrase DESC, lexical + semantic DESC, updated_at DESC, id
-LIMIT $5 OFFSET $6
+SELECT page.*, totals.total FROM (SELECT count(*) AS total FROM ranked) totals
+LEFT JOIN page ON true ORDER BY score DESC, updated_at DESC, id
 """
 )
 
@@ -230,16 +244,18 @@ class Memories:
             request.scope,
             request.scope_id,
             query,
-            request.limit + 1,
+            request.limit,
             request.offset,
             model if not self.index else None,
             _local(vector) if not self.index else "{}",
             scores,
         )
+        total: Final = TypeAdapter(int).validate_python(rows[0]["total"]) if rows else 0
         return Page(
             spaces=spaces,
-            entries=tuple(Fact.model_validate(row) for row in rows[: request.limit]),
-            next_offset=request.offset + request.limit if len(rows) > request.limit else None,
+            entries=tuple(Fact.model_validate(row) for row in rows if row["id"] is not None),
+            next_offset=request.offset + request.limit if total > request.offset + request.limit else None,
+            total=total,
         )
 
     async def get(self, memory_id: str) -> Fact | None:

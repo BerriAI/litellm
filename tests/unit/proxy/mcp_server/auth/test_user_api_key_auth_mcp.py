@@ -7074,7 +7074,6 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
-    from litellm.proxy.mcp_server.memory_tools import MEMORY_ID
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -7120,7 +7119,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID, MEMORY_ID}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -13734,11 +13733,9 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
     )
 
     from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
-    from litellm.proxy.mcp_server.memory_tools import MEMORY_ID
 
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
-        ARTIFACTS_MCP_ID,
-        MEMORY_ID,
+        ARTIFACTS_MCP_ID
     }
 
 

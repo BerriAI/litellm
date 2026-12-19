@@ -259,6 +259,23 @@ class TestMemoryEndpoints:
     def setup_method(self):
         self.prisma = _make_prisma()
 
+    def test_mixed_scope_and_legacy_fields_cannot_silently_publish_personal_content(self) -> None:
+        client = _make_client(_user_auth())
+        with _patch_prisma(self.prisma):
+            for extra in ({"scope": "personal"}, {"content": "personal note"}, {"scope_id": "engineering"}):
+                body = {"key": "notes", "value": "personal note", **extra}
+                assert client.post("/v1/memory", json=body).status_code == 422
+                assert client.put("/v1/memory/notes", json=body).status_code == 422
+            assert client.get("/v1/memory").json() == {"memories": [], "total": 0}
+
+    def test_settings_remains_a_valid_legacy_key(self) -> None:
+        client = _make_client(_admin_auth())
+        with _patch_prisma(self.prisma):
+            assert client.post("/v1/memory", json={"key": "settings", "value": "legacy"}).status_code == 200
+            assert client.get("/v1/memory/settings").json()["value"] == "legacy"
+            assert client.get("/v1/memory", params={"search": "set"}).json()["total"] == 1
+            assert client.get("/v1/memory", params={"search": "leg"}).json()["total"] == 0
+
     def test_create_memory_defaults_scope_to_caller(self):
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):

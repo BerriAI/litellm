@@ -25,9 +25,9 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, generat
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
     INITIALIZE,
-    NATIVE_TOOL_NAMES,
     EntryPoint,
     JsonRpcFailure,
     McpCaller,
@@ -1265,7 +1265,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
-            *NATIVE_TOOL_NAMES,
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1475,7 +1475,7 @@ def test_rotated_session_refresh_token_cannot_be_replayed_after_revocation(gatew
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
-            *NATIVE_TOOL_NAMES,
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
