@@ -1113,6 +1113,70 @@ async def test_gemini_upload_from_a_client_that_hangs_up_answers_client_disconne
 
 
 @pytest.mark.asyncio
+async def test_chunked_gemini_upload_over_the_size_limit_answers_413_without_a_failure_log(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import Request, Response
+
+    from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import gemini_proxy_route
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+    recorder: Final = _upload_failure_recorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    async def upload_route(scope: dict, receive: object, send: object) -> None:
+        await gemini_proxy_route(
+            endpoint="upload/v1beta/files", request=Request(scope, receive), fastapi_response=Response()
+        )
+
+    chunks: Final = iter((_TWO_LINE_JSONL * 64, _TWO_LINE_JSONL * 64))
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": next(chunks), "more_body": True}
+
+    status: Final = asyncio.get_running_loop().create_future()
+
+    async def send(message: dict) -> None:
+        if message["type"] == "http.response.start":
+            status.set_result(message["status"])
+
+    await RequestSizeLimitMiddleware(
+        upload_route,
+        get_max_request_size_mb=lambda: len(_TWO_LINE_JSONL * 64) / (1024 * 1024),
+        is_request_size_limit_enabled=lambda: True,
+    )(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/gemini/upload/v1beta/files",
+            "raw_path": b"/gemini/upload/v1beta/files",
+            "root_path": "",
+            "query_string": f"key={_CALLER_KEY}&uploadType=media".encode(),
+            "headers": [(b"content-type", b"application/jsonl")],
+            "client": ("127.0.0.1", 51234),
+            "server": ("proxy.local", 4000),
+            "state": {},
+        },
+        receive,
+        send,
+    )
+
+    assert status.result() == 413
+    assert (recorder.failures, recorder.logged_call_types) == ((), ())
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content_type", "body", "status"),
     [

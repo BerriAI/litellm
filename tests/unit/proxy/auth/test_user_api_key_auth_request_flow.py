@@ -12633,8 +12633,16 @@ async def test_rate_limited_upload_chunk_reaches_failure_callbacks_without_the_c
     ],
     ids=["raw-upload", "resumable-start", "resumable-chunk"],
 )
+@pytest.mark.parametrize(
+    "general_settings, premium_user",
+    [({}, False), ({"max_request_size_mb": 1}, True)],
+    ids=["no-size-limit", "size-limit"],
+)
 async def test_gemini_upload_caller_hanging_up_during_auth_is_admitted_without_a_failure_log(
-    query_string: bytes, headers: tuple[tuple[bytes, bytes], ...]
+    query_string: bytes,
+    headers: tuple[tuple[bytes, bytes], ...],
+    general_settings: dict[str, int],
+    premium_user: bool,
 ) -> None:
     from litellm.proxy.utils import hash_token
 
@@ -12666,7 +12674,8 @@ async def test_gemini_upload_caller_hanging_up_during_auth_is_admitted_without_a
         receive=receive,
     )
     with (
-        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.general_settings", general_settings),
+        patch("litellm.proxy.proxy_server.premium_user", premium_user),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
         patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),

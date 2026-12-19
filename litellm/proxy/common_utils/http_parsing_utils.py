@@ -862,6 +862,12 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
 _read_request_body: Final = read_request_body
 
 
+def is_gemini_upload_route(route: str) -> bool:
+    """A Gemini upload's body is a file, and the upload handler reads it itself so a caller hanging up mid-upload
+    gets its quiet 499."""
+    return route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/")
+
+
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith(

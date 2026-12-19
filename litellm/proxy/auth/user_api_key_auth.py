@@ -35,7 +35,6 @@ from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CALLER_SESSION_ID_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
-    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
@@ -187,6 +186,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     dispatched_url_model,
     get_tags_from_request_body,
     is_form_served_from_parsed_body,
+    is_gemini_upload_route,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -3564,9 +3564,7 @@ async def _apply_key_end_user_default_budget_to_token(
 
 
 def _reservation_reads_raw_body(route: str) -> bool:
-    """A Gemini upload's body is a file, and the upload handler reads it itself so a caller hanging up mid-upload
-    gets its quiet 499."""
-    return route != _PERSISTENT_CHAT_TURN_ROUTE and not route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/")
+    return route != _PERSISTENT_CHAT_TURN_ROUTE and not is_gemini_upload_route(route)
 
 
 async def _reserve_budget_after_common_checks(

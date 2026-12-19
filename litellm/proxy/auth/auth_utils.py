@@ -59,6 +59,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
+    is_gemini_upload_route,
     read_request_path_params,
     resolve_inference_model,
     safe_get_request_parsed_body,
@@ -1462,7 +1463,7 @@ async def pre_db_read_auth_checks(
     from litellm.proxy.proxy_server import general_settings, llm_router
 
     # Check 1. request size
-    await check_if_request_size_is_safe(request=request)
+    await check_if_request_size_is_safe(request=request, read_body=not is_gemini_upload_route(route))
 
     # Check 2. Request body is safe
     defer_model_checks: Final = (
@@ -1726,13 +1727,14 @@ def normalize_request_route(route: str) -> str:
 MAX_REQUEST_SIZE_MB_SETTING: Final = TypeAdapter[int | float | None](int | float | None)
 
 
-async def check_if_request_size_is_safe(request: Request) -> bool:
+async def check_if_request_size_is_safe(request: Request, *, read_body: bool = True) -> bool:
     """
     Enterprise Only:
         - Checks if the request size is within the limit
 
     Args:
         request (Request): The incoming request.
+        read_body (bool): Whether a request without Content-Length is read here to measure it.
 
     Returns:
         bool: True if the request size is within the limit
@@ -1769,7 +1771,7 @@ async def check_if_request_size_is_safe(request: Request) -> bool:
                     code=400,
                     param="content-length",
                 )
-        else:
+        elif read_body:
             # If Content-Length is not available, read the body
             body: Final = await request.body()
             body_size: Final = len(body)

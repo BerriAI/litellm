@@ -179,6 +179,7 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.middleware.request_size_limit_middleware import RequestEntityTooLarge
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -962,7 +963,7 @@ async def gemini_proxy_route(
         try:
             await _prepare_gemini_upload(request, base_url, updated_url, merged_params)
         except Exception as e:
-            if not is_proxy_client_disconnect(e):
+            if not is_proxy_client_disconnect(e) and not isinstance(e, RequestEntityTooLarge):
                 await log_refused_builtin_provider_request(
                     e, user_api_key_dict, get_request_route(request), updated_url, "gemini"
                 )
