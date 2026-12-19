@@ -33,6 +33,8 @@ impl Overflow {
     }
 }
 
+/// Whether the prompt exceeds the deployment's aggregate embedding token limit
+/// or individual context window, using the counts supplied by the host.
 pub(super) fn overflow(deployment: &Deployment, facts: &PreCallFacts) -> Option<Overflow> {
     if !facts.countable {
         return None;

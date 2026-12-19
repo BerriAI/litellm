@@ -371,7 +371,11 @@ class ModelInfo(MirroredPricingParams):
     internal_router_model: bool | None = None
 
     max_embedding_batch_size: Annotated[int, Field(gt=0)] | None = None
+
+    # Total tokens across all embedding inputs, independent of max_input_tokens.
+    # Enforced by pre-call checks when a reliable token count is available.
     max_embedding_request_tokens: Annotated[int, Field(gt=0)] | None = None
+
     batch_enqueued_token_limit: Annotated[int, Field(gt=0)] | None = None
 
     # deployments that set the same value share one provider encryption boundary, so encrypted reasoning
