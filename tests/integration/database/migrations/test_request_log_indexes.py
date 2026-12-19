@@ -2004,6 +2004,75 @@ def sql_ascii_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
             conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
+class _SearchPathRecordingConnection(psycopg.Connection[tuple[object, ...]]):
+    """Reports the session search path it would hand back to a pooler when it closes."""
+
+    left_behind: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+
+    def close(self) -> None:
+        if not self.closed:
+            row: Final = self.execute("SHOW search_path").fetchone()
+            assert row is not None
+            self.left_behind.put(str(row[0]))
+        super().close()
+
+
+@pytest.fixture
+def tenant_schema_database() -> Iterator[str]:
+    """A current deployment whose tables all live in the `tenant_a` schema."""
+    admin_url: Final = _base_url()
+    name: Final = f"tenant_schema_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(admin_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    database_url: Final = f"{admin_url.rsplit('/', 1)[0]}/{name}"
+    try:
+        deployed: Final = _migrate_deploy(f"{database_url}?schema=tenant_a", PACKAGE / "schema.prisma")
+        assert deployed.returncode == 0, deployed.stderr
+        yield database_url
+    finally:
+        with psycopg.connect(admin_url, autocommit=True) as conn:
+            conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@requires_db
+def test_a_deployment_in_its_own_schema_gets_its_delivery_indexes_without_changing_the_session_search_path(
+    tenant_schema_database: str,
+) -> None:
+    """Behind a transaction pooler a session level search path is not there for the next
+    statement and stays on the server connection for other clients, so the build must
+    neither need one nor leave one behind."""
+    schema: Final = "tenant_a"
+    table: Final = "LiteLLM_SpendLogDelivery"
+    indexes: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.table == table)
+    by_hand: Final = next(index for index in indexes if index.name.endswith("retry_due_idx"))
+    oid_of: Final = sql.SQL("SELECT to_regclass({})::oid").format(sql.Literal(f'"{schema}"."{by_hand.name}"'))
+    with psycopg.connect(tenant_schema_database, autocommit=True) as conn:
+        default_search_path: Final = conn.execute("SHOW search_path").fetchone()
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        conn.execute(
+            sql.SQL("CREATE INDEX retry_due_by_hand ON {} {}").format(
+                sql.Identifier(table), sql.SQL(by_hand.definition)
+            )
+        )
+        original: Final = conn.execute("SELECT 'retry_due_by_hand'::regclass::oid").fetchone()
+
+    def connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
+        return _SearchPathRecordingConnection.connect(database_url, autocommit=True)
+
+    assert ensure_request_log_indexes(tenant_schema_database, schema, indexes, connect) is True
+
+    assert default_search_path is not None
+    assert _SearchPathRecordingConnection.left_behind.get_nowait() == default_search_path[0]
+    with psycopg.connect(tenant_schema_database) as conn:
+        assert conn.execute(oid_of).fetchone() == original
+        valid: Final = conn.execute(
+            "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s AND i.indisvalid AND c.relname = ANY(%s)",
+            (schema, [index.name for index in indexes]),
+        ).fetchall()
+    assert sorted(name for (name,) in valid) == sorted(index.name for index in indexes)
+
+
 @requires_db
 @RESOLVERS
 def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_indexes(
