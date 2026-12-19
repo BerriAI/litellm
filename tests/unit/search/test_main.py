@@ -33,6 +33,11 @@ def _local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def _octen_default_host(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OCTEN_API_BASE", raising=False)
+
+
+@pytest.fixture
 def _search_mode_prices(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     for model, price in SEARCH_MODE_PRICES.items():
         monkeypatch.setitem(
@@ -365,6 +370,72 @@ def test_seltz_catalog_records_the_published_tier_prices() -> None:
     assert catalog["seltz/search-base"]["input_cost_per_query"] == pytest.approx(0.003)
     assert catalog["seltz/search"]["litellm_provider"] == "seltz"
     assert catalog["seltz/search"]["source"] == "https://docs.seltz.ai/pricing"
+
+
+def test_octen_catalog_records_the_published_web_search_price() -> None:
+    catalog: Final = GetModelCostMap.load_local_model_cost_map()
+    # https://docs.octen.ai/overview/pricing read 2026-12-09. Web Search is $1 per 1,000 calls.
+    assert catalog["octen/search"]["input_cost_per_query"] == pytest.approx(0.001)
+    assert catalog["octen/search"]["litellm_provider"] == "octen"
+    assert catalog["octen/search"]["source"] == "https://docs.octen.ai/overview/pricing"
+    # Same page: Web Search Premier is $3.75 per 1,000 calls.
+    assert catalog["octen/search-premier"]["input_cost_per_query"] == pytest.approx(0.00375)
+    assert catalog["octen/search-premier"]["litellm_provider"] == "octen"
+    assert catalog["octen/search-premier"]["source"] == "https://docs.octen.ai/overview/pricing"
+
+
+@pytest.mark.usefixtures("_octen_default_host")
+def test_sync_octen_search_reports_the_catalog_price(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.octen.ai/search").respond(json={"code": 0, "data": {"results": []}})
+    response: Final = litellm.search(query="litellm release notes", search_provider="octen", api_key="test-octen-key")
+    assert response.hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["octen/search"]["input_cost_per_query"]
+    )
+
+
+@pytest.mark.usefixtures("_octen_default_host")
+@pytest.mark.parametrize(
+    ("tool_params", "url", "priced_as"),
+    [
+        ({}, "https://api.octen.ai/search", "octen/search"),
+        ({"tier": "premier"}, "https://api.octen.ai/search-premier", "octen/search-premier"),
+    ],
+)
+async def test_router_octen_tool_reports_the_price_of_its_tier(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_params: Mapping[str, object],
+    url: str,
+    priced_as: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url).respond(json={"code": 0, "data": {"results": []}})
+    router: Final = litellm.Router(
+        model_list=[],
+        search_tools=[
+            {
+                "search_tool_name": "octen-tool",
+                "litellm_params": {"search_provider": "octen", "api_key": "test-octen-key", **tool_params},
+            }
+        ],
+        num_retries=0,
+    )
+    response: Final = await router.asearch(search_tool_name="octen-tool", query="litellm release notes")
+    assert response.hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost[priced_as]["input_cost_per_query"]
+    )
+
+
+@pytest.mark.usefixtures("_octen_default_host")
+def test_sync_octen_premier_search_reports_the_premier_price(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.octen.ai/search-premier").respond(json={"code": 0, "data": {"results": []}})
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="octen", api_key="test-octen-key", tier="premier"
+    )
+    assert response.hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["octen/search-premier"]["input_cost_per_query"]
+    )
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
