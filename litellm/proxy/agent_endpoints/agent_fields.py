@@ -85,9 +85,7 @@ def public_url(url: str) -> str:
 
 
 def _scheme_start(text: str, begin: int, end: int) -> int:
-    return next(
-        (i + 1 for i in range(end - 1, begin - 1, -1) if not text[i].isalnum() and text[i] not in "+-."), begin
-    )
+    return next((i + 1 for i in range(end - 1, begin - 1, -1) if not text[i].isalnum() and text[i] not in "+-."), begin)
 
 
 def _url_end(text: str, begin: int) -> int:
@@ -109,7 +107,7 @@ def _public_pieces(text: str) -> Iterator[str]:
         start, end = _scheme_start(text, done, separator.start()), _url_end(text, separator.end())
         yield text[done:start]
         yield public_url(text[start:end])
-        done = end  # rebind-ok: see above
+        done = end
     yield text[done:]
 
 
