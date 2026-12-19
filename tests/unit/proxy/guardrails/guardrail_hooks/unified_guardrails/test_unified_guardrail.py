@@ -2581,6 +2581,11 @@ class _NewestMarkerTaggingGuardrail(_NewestMarkerGuardrail):
         return f"[reviewed] {text}"
 
 
+class _LaterNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("Fetching\n\nnow.", "Fetching now.") if "Still" in text else text
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3146,12 +3151,21 @@ class TestStreamingScanDedup:
             (_NewestMarkerGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
             (_NewestMarkerMaskingGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\nStill [masked]."),
             (_NewestMarkerTaggingGuardrail, "Fetching now.", "Still fetching.", "[reviewed] Fetching now.\n\nStill fetching."),
+            (_LaterNoteJoiningGuardrail, "Fetching\n\nnow.", "Still fetching.", "Fetching\n\nnow.\n\nStill fetching."),
+            (
+                _LaterNoteJoiningGuardrail,
+                "Fetching\n\nnow.",
+                "Still\n\nfetching.",
+                "Fetching\n\nnow.\n\nStill\n\nfetching.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
             "note-after-the-answer-started",
             "word-masked-in-a-later-note",
             "sent-note-rewritten-again-by-a-later-scan",
+            "sent-note-joined-by-a-later-scan",
+            "sent-note-joined-by-a-later-scan-before-a-two-paragraph-note",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(

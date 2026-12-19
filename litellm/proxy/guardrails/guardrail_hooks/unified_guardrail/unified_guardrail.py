@@ -11,7 +11,7 @@ import contextlib
 import copy
 import functools
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
@@ -357,7 +357,7 @@ def _choice_releases_held_notes(choice: object, content_is_notes: bool) -> bool:
 def _choice_notes(items: Sequence[object]) -> Iterator[tuple[object, str]]:
     for item in items:
         for index, note in chunk_notes(item).items():
-            if note is not None:
+            if note:
                 yield index, note
 
 
@@ -371,29 +371,31 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
     )
 
 
-def _unsent_note(scanned: str, sent: str) -> str:
-    if scanned == sent:
-        return ""
-    paragraphs: Final = scanned.split("\n\n")
-    sent_count: Final = len(sent.split("\n\n")) if sent else 0
-    return "\n\n".join(paragraphs[sent_count:]) if len(paragraphs) > sent_count else scanned
+def _unsent_note(scanned: str, sent: str, held: str) -> str:
+    if scanned.startswith(sent):
+        return scanned[len(sent) :].removeprefix("\n\n")
+    return "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
 
 
-def _release_scanned_notes(item: object, scanned: Sequence[object], sent: Sequence[object]) -> None:
-    noted_choices: Final = tuple(
-        choice for choice in _chunk_choices(item) if message_commentary(stream_item_field(choice, "delta")) is not None
-    )
-    if not noted_choices:
-        return
+def _noted_deltas(items: Sequence[object], index: object) -> Iterator[object]:
+    for item in items:
+        for choice in _chunk_choices(item):
+            if stream_item_field(choice, "index") == index:
+                yield stream_item_field(choice, "delta")
+
+
+def _write_note_once(deltas: Iterable[object], note: str) -> None:
+    for position, delta in enumerate(delta for delta in deltas if message_commentary(delta) is not None):
+        write_message_commentary(delta, note if position == 0 else "")
+
+
+def _release_scanned_notes(held: Sequence[object], scanned: Sequence[object], sent: Sequence[object]) -> None:
     scanned_notes: Final = _joined_notes(scanned)
     sent_notes: Final = _joined_notes(sent)
-    for choice in noted_choices:
-        write_message_commentary(
-            stream_item_field(choice, "delta"),
-            _unsent_note(
-                scanned_notes.get(stream_item_field(choice, "index"), ""),
-                sent_notes.get(stream_item_field(choice, "index"), ""),
-            ),
+    for index, note in _joined_notes(held).items():
+        _write_note_once(
+            _noted_deltas(held, index),
+            _unsent_note(scanned_notes.get(index, ""), sent_notes.get(index, ""), note),
         )
 
 
@@ -1741,8 +1743,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                         )
                         withheld_items[:] = original_items
                         continue
+                    _release_scanned_notes(original_items, responses_so_far, responses_yielded)
                     for original_item in original_items:
-                        _release_scanned_notes(original_item, responses_so_far, responses_yielded)
                         chunks_yielded = True
                         responses_yielded.append(original_item)
                         yield original_item
