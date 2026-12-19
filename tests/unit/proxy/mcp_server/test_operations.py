@@ -3777,7 +3777,7 @@ async def test_first_call_reports_a_missing_tool_for_every_other_listing_fault(
 
     with pytest.raises(HTTPException) as unscoped:
         await _call_cold_tool(manager, server, "billing-charge", None)
-    with pytest.raises(ValueError, match="^Tool charge not found$"):
+    with pytest.raises(ValueError, match=r"^Tool charge not found$"):
         await _call_cold_tool(manager, server, "charge", "billing-id")
 
     assert (unscoped.value.status_code, unscoped.value.detail) == (404, "Tool 'charge' not found")
