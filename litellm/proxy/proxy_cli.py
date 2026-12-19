@@ -1639,6 +1639,7 @@ def run_server(
         from litellm.proxy.local_mode import (
             DEFAULT_LOCAL_HOST,
             LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_DB_ENV_VARS,
             LocalModeError,
             discover_local_providers,
             format_local_banner,
@@ -1660,8 +1661,8 @@ def run_server(
         if is_loopback_host(host) and not (master_key_env and master_key_env.strip()):
             os.environ.setdefault("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
         if config is None:
-            os.environ.pop("DATABASE_URL", None)
-            os.environ.pop("DIRECT_URL", None)
+            for db_env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
+                os.environ.pop(db_env_var, None)
             try:
                 discovery: Final = discover_local_providers(os.environ)
                 config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config

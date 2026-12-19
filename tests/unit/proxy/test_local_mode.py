@@ -13,6 +13,7 @@ import yaml
 from litellm.proxy.local_mode import (
     DEFAULT_OLLAMA_API_BASE,
     LOCAL_MODE_ENV_VAR,
+    LOCAL_MODE_IGNORED_DB_ENV_VARS,
     LocalDiscoveryResult,
     LocalModeError,
     build_local_config,
@@ -208,3 +209,19 @@ def test_proxy_model_not_found_error_uses_local_hint_when_local_mode_enabled(mon
     assert "openai/*" in expected
     assert "ollama/llama3.2:latest" in expected
     assert "lite claude --local" in expected
+
+
+def test_ignored_db_env_vars_prevent_database_url_reconstruction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.utils import construct_database_url_from_env_vars
+
+    monkeypatch.setenv("DATABASE_HOST", "db.example.test:5432")
+    monkeypatch.setenv("DATABASE_USERNAME", "postgres")
+    monkeypatch.setenv("DATABASE_PASSWORD", "placeholder-password")
+    monkeypatch.setenv("DATABASE_NAME", "litellm")
+    monkeypatch.setenv("DATABASE_SCHEMA", "public")
+    assert construct_database_url_from_env_vars() is not None
+
+    for env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert construct_database_url_from_env_vars() is None

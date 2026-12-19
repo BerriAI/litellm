@@ -24,6 +24,16 @@ LOCAL_MODE_ENV_VAR: Final = "LITELLM_LOCAL_MODE"
 DEFAULT_LOCAL_HOST: Final = "127.0.0.1"
 DEFAULT_OLLAMA_API_BASE: Final = "http://127.0.0.1:11434"
 LOCAL_PLACEHOLDER_API_KEY: Final = "litellm-local"
+LOCAL_MODE_IGNORED_DB_ENV_VARS: Final[tuple[str, ...]] = (
+    "DATABASE_URL",
+    "DIRECT_URL",
+    "DATABASE_URL_READ_REPLICA",
+    "DATABASE_HOST",
+    "DATABASE_USERNAME",
+    "DATABASE_PASSWORD",
+    "DATABASE_NAME",
+    "DATABASE_SCHEMA",
+)
 
 
 class _OllamaTagModel(BaseModel, frozen=True):
