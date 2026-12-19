@@ -759,6 +759,7 @@ class ProxyInitializationHelpers:
         """
         from granian import Granian
         from granian.constants import Interfaces
+        from granian.server import MPServer  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
 
         print_startup_message(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Granian\033[0m\n")
         if max_requests_before_restart is not None:
@@ -789,11 +790,16 @@ class ProxyInitializationHelpers:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
         server: Final = Granian(**kwargs)  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
+        if isinstance(server, MPServer):
+            start_query_engine_reaper()
 
-        def replace_workers_that_exit() -> None:
-            server.respawn_failed_workers = True
+        def turn_respawn(enabled: bool) -> None:
+            server.respawn_failed_workers = enabled
 
-        with respawn_after_startup(replace_workers_that_exit, workers=max(1, num_workers)):
+        def workers_to_start() -> int:
+            return server.workers  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # granian is not type-checked
+
+        with respawn_after_startup(turn_respawn, workers_to_start):
             server.serve()
 
     _init_granian_server = init_granian_server
@@ -2302,7 +2308,6 @@ def run_server(
                 ciphers=ciphers,
             )
         elif run_granian is True:
-            start_query_engine_reaper()
             ProxyInitializationHelpers.init_granian_server(
                 host=host,
                 port=port,

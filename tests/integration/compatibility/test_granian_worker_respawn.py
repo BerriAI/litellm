@@ -17,6 +17,34 @@ from tests.integration._support.process import kill_stray_process, paused, stop_
 WORKERS: Final = 2
 MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
 CALLBACK_TYPO_CONFIG: Final = "litellm_settings:\n  callbacks: custom_callbacks_typo.proxy_handler_instance\n"
+STARTUP_SWITCH_CONFIG: Final = "litellm_settings:\n  callbacks: startup_switch.proxy_handler_instance\n"
+FAILS_ONCE_BROKEN_CALLBACK: Final = """\
+import time
+from pathlib import Path
+
+from litellm.integrations.custom_logger import CustomLogger
+
+if Path(__file__).with_name("broken").exists():
+    time.sleep(7)
+    raise RuntimeError("the config broke after every worker started")
+
+proxy_handler_instance = CustomLogger()
+"""
+ONLY_THE_FIRST_WORKER_STARTS_CALLBACK: Final = """\
+import os
+import time
+from pathlib import Path
+
+from litellm.integrations.custom_logger import CustomLogger
+
+try:
+    os.close(os.open(Path(__file__).with_name("first_worker"), os.O_CREAT | os.O_EXCL))
+except FileExistsError:
+    Path(__file__).with_name("slow_worker").write_text(str(os.getpid()))
+    time.sleep(600)
+
+proxy_handler_instance = CustomLogger()
+"""
 
 
 def _start_proxy(
@@ -62,6 +90,12 @@ def _query_engine_pids(worker: psutil.Process) -> frozenset[int]:
     with suppress(psutil.NoSuchProcess):
         return frozenset(child.pid for child in worker.children() if child.name().startswith("query-engine"))
     return frozenset()
+
+
+def _recorded_pid(path: Path) -> int | None:
+    with suppress(FileNotFoundError, ValueError):
+        return int(path.read_text())
+    return None
 
 
 def _console(log: Path) -> str:
@@ -168,3 +202,51 @@ def test_granian_stops_instead_of_retrying_workers_that_fail_their_startup(tmp_p
         stop_child(proxy)
     assert proxy.returncode == 1
     assert "Respawning worker" not in _console(log)
+
+
+def test_granian_stops_when_a_replacement_worker_fails_its_startup(tmp_path: Path) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(FAILS_ONCE_BROKEN_CALLBACK)
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
+    try:
+        _wait_until_replacing_workers(log, port)
+        (tmp_path / "broken").touch()
+        kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting after a replacement worker failed its startup",
+            timeout_s=120,
+            interval_s=0.5,
+        )
+    finally:
+        stop_child(proxy)
+    assert proxy.returncode == 1
+
+
+def test_granian_stops_when_a_worker_dies_before_every_worker_started(tmp_path: Path) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(ONLY_THE_FIRST_WORKER_STARTS_CALLBACK)
+    slow_worker: Final = tmp_path / "slow_worker"
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
+    try:
+        wait_until(
+            lambda: _serves(port) and _recorded_pid(slow_worker) is not None,
+            message="one worker serving while the other is still starting",
+            timeout_s=300,
+            interval_s=0.5,
+        )
+        starting: Final = _recorded_pid(slow_worker)
+        assert starting is not None
+        kill_stray_process(starting)
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting after a worker died before every worker started",
+            timeout_s=60,
+            interval_s=0.5,
+        )
+    finally:
+        stop_child(proxy)
+    assert proxy.returncode == 1
+    assert "a worker that exits is now replaced" not in _console(log)

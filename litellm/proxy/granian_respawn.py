@@ -1,60 +1,115 @@
-"""Turn on Granian's worker respawn only once every worker has finished its startup.
+"""Replace a Granian worker that exits only while every worker's startup succeeds.
 
 Granian either replaces every worker that exits or stops the whole server on the first exit. Replacing from boot
-restarts workers that fail their startup, say from a config error, for minutes on end, so each worker marks itself
-ready in a directory the main process created, and the main process turns respawn on once every worker has.
+restarts workers that fail their startup, say from a config error, for minutes on end, so each worker reports in a
+directory the main process created whether its startup finished or failed. The main process turns respawn on once
+every worker has started, and back off before a worker that failed its startup exits, so that exit stops the
+instance with exit code 1 like uvicorn's supervisor does.
 """
 
+import asyncio
 import os
 import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
 from litellm._logging import print_startup_message, print_startup_warning
 
-READY_DIRECTORY_ENV: Final = "LITELLM_GRANIAN_READY_DIR"
+STARTUP_REPORTS_ENV: Final = "LITELLM_GRANIAN_STARTUP_REPORTS_DIR"
 _POLL_SECONDS: Final = 0.1
+_ACKNOWLEDGE_POLLS: Final = 20
+_STARTED: Final = "started-"
+_FAILED: Final = "failed-"
 
 
-def mark_worker_ready() -> None:
-    directory: Final = os.environ.get(READY_DIRECTORY_ENV)
+def _report(outcome: str) -> Path | None:
+    directory: Final = os.environ.get(STARTUP_REPORTS_ENV)
     if directory is None:
+        return None
+    report: Final = Path(directory, f"{outcome}{uuid4().hex}")
+    try:
+        report.touch()
+    except OSError:
+        return None
+    return report
+
+
+def report_worker_started() -> None:
+    _ = _report(_STARTED)
+
+
+async def report_worker_failed() -> None:
+    report: Final = _report(_FAILED)
+    if report is None:
         return
-    with suppress(OSError):
-        Path(directory, uuid4().hex).touch()
-
-
-def _respawn_once_ready(
-    turn_on_respawn: Callable[[], None], directory: Path, workers: int, stopped: threading.Event
-) -> None:
-    while not stopped.wait(_POLL_SECONDS):
-        if sum(1 for _ in directory.iterdir()) >= workers:
-            shutil.rmtree(directory, ignore_errors=True)
-            turn_on_respawn()
-            print_startup_message(
-                f"LiteLLM Proxy: all {workers} Granian workers started, so a worker that exits is now replaced"
-            )
+    for _ in range(_ACKNOWLEDGE_POLLS):
+        if not report.exists():
             return
+        await asyncio.sleep(_POLL_SECONDS)
+
+
+def _turn_off_on_failure(turn_respawn: Callable[[bool], None], directory: Path) -> bool:
+    failures: Final = tuple(directory.glob(f"{_FAILED}*"))
+    if not failures:
+        return False
+    turn_respawn(False)
+    for failure in failures:
+        failure.unlink(missing_ok=True)
+    return True
+
+
+def _every_worker_started(
+    turn_respawn: Callable[[bool], None], directory: Path, workers: Callable[[], int], stopped: threading.Event
+) -> bool:
+    while not stopped.wait(_POLL_SECONDS):
+        if _turn_off_on_failure(turn_respawn, directory):
+            return False
+        if sum(1 for _ in directory.glob(f"{_STARTED}*")) >= workers():
+            return True
+    return False
+
+
+def _a_replacement_failed(turn_respawn: Callable[[bool], None], directory: Path, stopped: threading.Event) -> bool:
+    while not stopped.wait(_POLL_SECONDS):
+        if _turn_off_on_failure(turn_respawn, directory):
+            return True
+    return False
+
+
+def _supervise(
+    turn_respawn: Callable[[bool], None], directory: Path, workers: Callable[[], int], stopped: threading.Event
+) -> None:
+    if _every_worker_started(turn_respawn, directory, workers, stopped):
+        turn_respawn(True)
+        print_startup_message("LiteLLM Proxy: every Granian worker started, so a worker that exits is now replaced")
+        if _a_replacement_failed(turn_respawn, directory, stopped):
+            print_startup_warning(
+                "LiteLLM Proxy: a replacement Granian worker failed its startup, so the proxy stops\n"
+            )
+    while not stopped.wait(_POLL_SECONDS):
+        _ = _turn_off_on_failure(turn_respawn, directory)
 
 
 @contextmanager
-def respawn_after_startup(turn_on_respawn: Callable[[], None], workers: int) -> Generator[None, None, None]:
+def respawn_after_startup(
+    turn_respawn: Callable[[bool], None], workers: Callable[[], int], temp_root: str | None = None
+) -> Generator[None, None, None]:
     try:
-        directory: Final = Path(tempfile.mkdtemp(prefix="litellm_granian_ready_"))
+        directory: Final = Path(tempfile.mkdtemp(prefix="litellm_granian_startup_", dir=temp_root))
     except FileNotFoundError:
         print_startup_warning("LiteLLM: no usable temp directory, so Granian stops every worker when one exits\n")
         yield
         return
-    os.environ[READY_DIRECTORY_ENV] = str(directory)
+    os.environ[STARTUP_REPORTS_ENV] = str(directory)
     stopped: Final = threading.Event()
     watcher: Final = threading.Thread(
-        target=_respawn_once_ready,
-        args=(turn_on_respawn, directory, workers, stopped),
+        target=_supervise,
+        args=(turn_respawn, directory, workers, stopped),
         name="granian-respawn",
         daemon=True,
     )
@@ -64,5 +119,5 @@ def respawn_after_startup(turn_on_respawn: Callable[[], None], workers: int) -> 
     finally:
         stopped.set()
         watcher.join()
-        _ = os.environ.pop(READY_DIRECTORY_ENV, None)
+        _ = os.environ.pop(STARTUP_REPORTS_ENV, None)
         shutil.rmtree(directory, ignore_errors=True)

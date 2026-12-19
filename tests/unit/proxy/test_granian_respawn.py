@@ -1,47 +1,85 @@
+import asyncio
 import os
-import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
 import pytest
 
-from litellm.proxy.granian_respawn import READY_DIRECTORY_ENV, mark_worker_ready, respawn_after_startup
+from litellm.proxy.granian_respawn import (
+    STARTUP_REPORTS_ENV,
+    report_worker_failed,
+    report_worker_started,
+    respawn_after_startup,
+)
 
 
-def test_respawn_turns_on_once_every_worker_is_ready() -> None:
-    respawn: Final = threading.Event()
-    with respawn_after_startup(respawn.set, workers=2):
-        directory: Final = Path(os.environ[READY_DIRECTORY_ENV])
-        mark_worker_ready()
-        mark_worker_ready()
-        assert respawn.wait(timeout=10)
-        assert not directory.exists()
+def _switch(on: threading.Event, off: threading.Event) -> Callable[[bool], None]:
+    def turn(enabled: bool) -> None:
+        (on if enabled else off).set()
+
+    return turn
+
+
+def test_respawn_turns_on_once_every_worker_started() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+        report_worker_started()
+        report_worker_started()
+        assert on.wait(timeout=10)
+    assert not off.is_set()
 
 
 def test_respawn_stays_off_while_a_worker_is_still_starting() -> None:
-    respawn: Final = threading.Event()
-    with respawn_after_startup(respawn.set, workers=2):
-        directory: Final = Path(os.environ[READY_DIRECTORY_ENV])
-        mark_worker_ready()
-        assert not respawn.wait(timeout=0.5)
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+        directory: Final = Path(os.environ[STARTUP_REPORTS_ENV])
+        report_worker_started()
+        assert not on.wait(timeout=0.5)
     assert not directory.exists()
-    assert READY_DIRECTORY_ENV not in os.environ
+    assert STARTUP_REPORTS_ENV not in os.environ
 
 
-def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(
+def test_respawn_waits_for_the_worker_count_granian_settles_on() -> None:
+    on, off = threading.Event(), threading.Event()
+    settled: Final = threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1 if settled.is_set() else 2):
+        report_worker_started()
+        assert not on.wait(timeout=0.5)
+        settled.set()
+        assert on.wait(timeout=10)
+
+
+def test_a_replacement_that_fails_its_startup_turns_respawn_off_before_it_exits() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1):
+        report_worker_started()
+        assert on.wait(timeout=10)
+        asyncio.run(report_worker_failed())
+        assert off.is_set()
+
+
+def test_respawn_never_turns_on_after_a_worker_fails_while_the_others_start() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+        report_worker_started()
+        asyncio.run(report_worker_failed())
+        report_worker_started()
+        assert not on.wait(timeout=0.5)
+
+
+def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1, temp_root=str(tmp_path / "missing")):
+        report_worker_started()
+    assert not on.is_set()
+
+
+def test_a_worker_reports_its_startup_after_the_reports_directory_was_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
-    respawn: Final = threading.Event()
-    with respawn_after_startup(respawn.set, workers=1):
-        mark_worker_ready()
-    assert not respawn.is_set()
-
-
-def test_a_worker_still_starts_after_the_ready_directory_was_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(READY_DIRECTORY_ENV, str(tmp_path / "removed"))
-    mark_worker_ready()
+    monkeypatch.setenv(STARTUP_REPORTS_ENV, str(tmp_path / "removed"))
+    report_worker_started()
+    asyncio.run(asyncio.wait_for(report_worker_failed(), timeout=1))
     assert not (tmp_path / "removed").exists()
