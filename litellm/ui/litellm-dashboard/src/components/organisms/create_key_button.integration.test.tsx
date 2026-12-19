@@ -2,7 +2,14 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
 import type { Team } from "../key_team_helpers/key_list";
-import { keyCreateCall, keyCreateServiceAccountCall, modelAvailableCall, userFilterUICall } from "../networking";
+import {
+  keyCreateCall,
+  keyCreateServiceAccountCall,
+  modelAvailableCall,
+  userFilterUICall,
+  userGetInfoV2,
+  type UserInfoV2Response,
+} from "../networking";
 import { toast } from "@/lib/toast";
 import CreateKey from "./create_key_button";
 
@@ -93,6 +100,7 @@ vi.mock("../networking", async (importOriginal) => {
     keyCreateCall: vi.fn().mockResolvedValue({ key: "sk-created", soft_budget: null }),
     keyCreateServiceAccountCall: vi.fn().mockResolvedValue({ key: "sk-service-account", soft_budget: null }),
     modelAvailableCall: vi.fn().mockResolvedValue({ data: [{ id: "gpt-4" }] }),
+    userGetInfoV2: vi.fn(),
     getGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [] }),
     getPoliciesList: vi.fn().mockResolvedValue({ policies: [] }),
     getPromptsList: vi.fn().mockResolvedValue({ prompts: [] }),
@@ -111,6 +119,23 @@ vi.mock("../networking", async (importOriginal) => {
     listMCPTools: vi.fn().mockResolvedValue(emptyMcpTools),
     getRouterSettingsCall: vi.fn().mockResolvedValue({ router_settings: {} }),
   };
+});
+
+const userInfoWithModels = (models: string[]): UserInfoV2Response => ({
+  user_id: "test-user-id",
+  user_email: null,
+  user_alias: null,
+  user_role: null,
+  spend: 0,
+  max_budget: null,
+  models,
+  budget_duration: null,
+  budget_reset_at: null,
+  metadata: null,
+  created_at: null,
+  updated_at: null,
+  sso_user_id: null,
+  teams: [],
 });
 
 const OPENAPI_SCHEMA = {
@@ -289,6 +314,7 @@ describe("CreateKey", () => {
     vi.mocked(modelAvailableCall)
       .mockClear()
       .mockResolvedValue({ data: [{ id: "gpt-4" }] });
+    vi.mocked(userGetInfoV2).mockClear().mockResolvedValue(userInfoWithModels([]));
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -1834,13 +1860,35 @@ describe("CreateKey", () => {
     });
 
     it("registers no Optional Settings field while a team choice is still required", async () => {
-      vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "no-default-models" }] });
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "team-model" }] });
+      vi.mocked(userGetInfoV2).mockResolvedValue(userInfoWithModels(["no-default-models"]));
       renderCreateKey();
       await userEvent.click(screen.getByTestId("create-key-button"));
 
       expect(await screen.findByText(/Please select a team to continue/)).toBeInTheDocument();
       expect(screen.queryByLabelText(/Key Name/)).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Optional Settings/i })).not.toBeInTheDocument();
+    });
+
+    it("keeps Create Key disabled while a non-admin's own model grant is still loading", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      vi.mocked(userGetInfoV2).mockReturnValue(new Promise<UserInfoV2Response>(() => {}));
+      renderCreateKey();
+      await userEvent.click(screen.getByTestId("create-key-button"));
+
+      expect(await screen.findByLabelText(/Key Name/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create Key" })).toBeDisabled();
+    });
+
+    it("lets a proxy admin with no default models create a key without a team", async () => {
+      vi.mocked(userGetInfoV2).mockResolvedValue(userInfoWithModels(["no-default-models"]));
+      renderCreateKey();
+      await userEvent.click(screen.getByTestId("create-key-button"));
+
+      expect(await screen.findByLabelText(/Key Name/)).toBeInTheDocument();
+      expect(screen.queryByText(/Please select a team to continue/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create Key" })).toBeEnabled();
     });
   });
 
