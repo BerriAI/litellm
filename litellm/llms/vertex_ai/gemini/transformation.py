@@ -92,6 +92,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
+    defs_inlining_errors_as_context_window_errors,
     gemini_fetches_url_itself,
     gemini_media_capability,
     gemini_row_flag,
@@ -1712,15 +1713,16 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
 
 
 def _tools_fit_for_caller_tool_config(
-    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str
 ) -> Tools:
     if tool_config is None:
         return tools
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
-    fitted: Final = with_integer_enums_that_fit(
-        partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-    )
+    with defs_inlining_errors_as_context_window_errors(model, custom_llm_provider):
+        fitted: Final = with_integer_enums_that_fit(
+            partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
+            gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+        )
     return cast(Tools, fitted)  # cast-ok: same shape back
 
 

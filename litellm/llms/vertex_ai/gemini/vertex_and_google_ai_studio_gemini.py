@@ -129,6 +129,7 @@ from ..common_utils import (
     build_json_schema,
     build_vertex_schema,
     build_vertex_schema_within,
+    defs_inlining_errors_as_context_window_errors,
     enums_fit,
     gemini_media_capability,
     gemini_row_flag,
@@ -1787,6 +1788,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     built_parameters, merge_budget = build_vertex_schema_within(
                         _openai_function_object["parameters"],
                         merge_budget,
+                        f"tool '{_openai_function_object['name']}'",
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
                     )
@@ -2513,13 +2515,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
             raise candidate_count
-        pins_fit: Final = self._schema_pins_fit(
-            typed_request_params,
-            model,
-            allow_integer_enums,
-            allow_parameters_json_schema,
-            keeps_search_tools_with_functions,
-        )
+        with defs_inlining_errors_as_context_window_errors(model, self._route):
+            pins_fit: Final = self._schema_pins_fit(
+                typed_request_params,
+                model,
+                allow_integer_enums,
+                allow_parameters_json_schema,
+                keeps_search_tools_with_functions,
+            )
         for param, value in request_params.items():
             if param in ("temperature", "top_p", "top_k") and not supports_sampling_params:
                 continue
@@ -2569,13 +2572,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             elif param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["max_output_tokens"] = value
             elif param == "response_format" and isinstance(value, dict):
-                self.apply_response_schema_transformation(
-                    value=value,
-                    optional_params=optional_params,
-                    model=model,
-                    allow_integer_enums=allow_integer_enums,
-                    pin_consts=pins_fit,
-                )
+                with defs_inlining_errors_as_context_window_errors(model, self._route):
+                    self.apply_response_schema_transformation(
+                        value=value,
+                        optional_params=optional_params,
+                        model=model,
+                        allow_integer_enums=allow_integer_enums,
+                        pin_consts=pins_fit,
+                    )
             elif param == "frequency_penalty":
                 if self._supports_penalty_parameters(model):
                     optional_params["frequency_penalty"] = value
@@ -2588,18 +2592,19 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["logprobs"] = value
             elif (param == "tools" or param == "functions") and isinstance(value, list) and value:
                 # Pass optional_params so _map_function can add toolConfig if needed
-                mapped_tools = with_enums_that_fit(
-                    self._tools_builder(
-                        param,
-                        typed_request_params,
-                        optional_params,
-                        allow_parameters_json_schema,
-                        keep_search_tools_with_functions=keeps_search_tools_with_functions,
-                    ),
-                    allow_integer_enums
-                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
-                    pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
-                )
+                with defs_inlining_errors_as_context_window_errors(model, self._route):
+                    mapped_tools = with_enums_that_fit(
+                        self._tools_builder(
+                            param,
+                            typed_request_params,
+                            optional_params,
+                            allow_parameters_json_schema,
+                            keep_search_tools_with_functions=keeps_search_tools_with_functions,
+                        ),
+                        allow_integer_enums
+                        and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
+                        pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
+                    )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))
             elif param == "tool_choice" and (isinstance(value, str) or isinstance(value, dict)):
                 _tool_choice_value = self.map_tool_choice_values(

@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
@@ -552,6 +553,68 @@ def test_vertex_ai_response_schema_defs():
         "required": ["steps", "final_answer"],
         "propertyOrdering": ["steps", "final_answer"],
     }
+
+
+_NOTE_BYTES: Final = 1_000_000
+
+
+def _schema_inlining_past(inlined_bytes: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(inlined_bytes // _NOTE_BYTES + 1)},
+        "$defs": {"Note": {"type": "string", "description": "x" * _NOTE_BYTES}},
+    }
+
+
+def _function_tool(name: str, parameters: dict[str, object]) -> dict[str, object]:
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_tools_whose_defs_inline_past_the_shared_budget_get_a_context_window_error_naming_the_tool(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    alone: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("second", _schema_inlining_past(DEFS_MAX_INLINED_BYTES // 2))]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+    assert "$defs" not in json.dumps(alone["tools"])
+
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool(name, _schema_inlining_past(DEFS_MAX_INLINED_BYTES // 2))
+                    for name in ("first", "second")
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert raised.value.status_code == 400
+    assert "tool 'second'" in raised.value.message
+
+
+def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
+    with pytest.raises(litellm.ContextWindowExceededError, match="the response schema"):
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "notes", "schema": _schema_inlining_past(DEFS_MAX_INLINED_BYTES)},
+                }
+            },
+            optional_params={},
+            model="gemini-1.5-flash",
+            drop_params=False,
+        )
 
 
 def test_vertex_ai_response_json_schema_preserves_refs_for_gemini_2():

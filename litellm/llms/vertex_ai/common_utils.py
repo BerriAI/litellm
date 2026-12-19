@@ -1,7 +1,8 @@
 import json
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -24,7 +25,11 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
-from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    DEFS_MAX_INLINED_BYTES,
+    DefsInliningBudgetExceededError,
+    unpack_defs,
+)
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.common_utils import (
@@ -919,9 +924,18 @@ class AnyOfMergeBudget:
     may_copy_enums: bool = True
     copied_enums: bool = False
     skipped_a_merge: bool = False
+    inlined_defs_bytes_left: int = DEFS_MAX_INLINED_BYTES
 
 
 _FULL_MERGE_BUDGET: Final = AnyOfMergeBudget()
+
+
+@contextmanager
+def defs_inlining_errors_as_context_window_errors(model: str, llm_provider: str) -> Generator[None, None, None]:
+    try:
+        yield
+    except DefsInliningBudgetExceededError as error:
+        raise litellm.ContextWindowExceededError(message=str(error), model=model, llm_provider=llm_provider) from error
 
 
 def with_integer_enums_that_fit(
@@ -1257,6 +1271,7 @@ def build_vertex_schema(
         lambda may_copy_enums: build_vertex_schema_within(
             deepcopy(parameters),
             AnyOfMergeBudget(may_copy_enums=may_copy_enums),
+            "the response schema",
             add_property_ordering=add_property_ordering,
             send_integer_enums=send_integer_enums,
             pin_consts=pin_consts,
@@ -1267,6 +1282,7 @@ def build_vertex_schema(
 def build_vertex_schema_within(
     parameters: dict[str, object],
     merge_budget: AnyOfMergeBudget,
+    schema_name: str,
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
@@ -1279,7 +1295,18 @@ def build_vertex_schema_within(
     # Note: We don't pre-flatten defs as that causes exponential memory growth
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
-    unpack_defs(parameters, defs if isinstance(defs, dict) else {})
+    try:
+        inlined_bytes: Final = unpack_defs(
+            parameters,
+            defs if isinstance(defs, dict) else {},
+            max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
+        )
+    except DefsInliningBudgetExceededError as error:
+        raise DefsInliningBudgetExceededError(
+            f"Inlining the $ref definitions of {schema_name} copies more than {DEFS_MAX_INLINED_BYTES:,} bytes of "
+            "definitions across the request's schemas, more than a model context window holds. "
+            "Reference shared $defs less often or flatten the schema."
+        ) from error
     _replace_boolean_subschemas(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
     )
@@ -1289,7 +1316,10 @@ def build_vertex_schema_within(
             pins_empty_string=False,
         )
 
-    converted, budget_left = _convert_schema_types(parameters, merge_budget)
+    converted, budget_left = _convert_schema_types(
+        parameters,
+        replace(merge_budget, inlined_defs_bytes_left=merge_budget.inlined_defs_bytes_left - inlined_bytes),
+    )
     converted_parameters: Final = dict(converted)
 
     # 5. Nullable fields:
@@ -1398,11 +1428,11 @@ def _forces(function_calling_config: JsonValue, name: JsonValue) -> bool:
 
 
 def _vertex_parameters(
-    json_schema: Mapping[str, JsonValue], send_integer_enums: bool, merge_budget: AnyOfMergeBudget
+    json_schema: Mapping[str, JsonValue], schema_name: str, send_integer_enums: bool, merge_budget: AnyOfMergeBudget
 ) -> tuple[Mapping[str, JsonValue], AnyOfMergeBudget]:
     stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
     built, budget_left = build_vertex_schema_within(
-        {**stripped}, merge_budget, send_integer_enums=send_integer_enums, pin_consts=False
+        {**stripped}, merge_budget, schema_name, send_integer_enums=send_integer_enums, pin_consts=False
     )
     return _JSON_SCHEMA.validate_python(built), budget_left
 
@@ -1421,7 +1451,9 @@ def _declaration_for(
     if not _forces(function_calling_config, declaration.get("name")):
         return declaration, merge_budget
     kept: Final = {key: value for key, value in declaration.items() if key != "parametersJsonSchema"}
-    parameters, budget_left = _vertex_parameters(json_schema, send_integer_enums, merge_budget)
+    parameters, budget_left = _vertex_parameters(
+        json_schema, f"tool '{declaration.get('name')}'", send_integer_enums, merge_budget
+    )
     return {**kept, "parameters": dict(parameters)}, budget_left
 
 

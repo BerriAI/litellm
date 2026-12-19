@@ -15,6 +15,7 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
+    defs_inlining_errors_as_context_window_errors,
     gemini_row_flag,
     has_const,
     supports_response_json_schema,
@@ -341,16 +342,17 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         else:
             if json_schema_key is not None:
                 generate_content_config_dict.pop(json_schema_key)
-            generate_content_config_dict[schema_key] = with_enums_that_fit(
-                lambda send_integer_enums, pin_consts: build_vertex_schema(
-                    parameters=deepcopy(value),
-                    add_property_ordering=True,
-                    send_integer_enums=send_integer_enums,
-                    pin_consts=pin_consts,
-                ),
-                gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-                has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
-            )
+            with defs_inlining_errors_as_context_window_errors(model, custom_llm_provider or "gemini"):
+                generate_content_config_dict[schema_key] = with_enums_that_fit(
+                    lambda send_integer_enums, pin_consts: build_vertex_schema(
+                        parameters=deepcopy(value),
+                        add_property_ordering=True,
+                        send_integer_enums=send_integer_enums,
+                        pin_consts=pin_consts,
+                    ),
+                    gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+                    has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
+                )
 
     def transform_generate_content_request(
         self,

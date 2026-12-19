@@ -8,6 +8,7 @@ from respx import MockRouter
 
 import litellm
 from litellm.google_genai import agenerate_content_stream
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.common_utils import GEMINI_MAX_ENUM_BYTES
 
@@ -331,3 +332,20 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
         if integer_enum_sent
         else {"type": "integer"}
     )
+
+
+def test_normalize_response_schema_answers_a_context_window_error_when_defs_inline_past_the_budget() -> None:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    config_dict: Final = {
+        "responseSchema": {
+            "type": "object",
+            "properties": notes,
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        }
+    }
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="the response schema") as raised:
+        GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-1.5-flash")
+
+    assert raised.value.llm_provider == "gemini"

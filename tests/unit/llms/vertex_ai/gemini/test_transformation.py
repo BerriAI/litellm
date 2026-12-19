@@ -17,6 +17,7 @@ import respx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
@@ -1199,6 +1200,45 @@ def test_a_tool_call_forced_through_extra_body_keeps_a_bare_root_union_tool_as_t
     assert "parameters" in forced_lookup and "parametersJsonSchema" in free_lookup
     assert lookup == (forced_lookup if forced else free_lookup)
     assert weather == forced_weather
+
+
+def test_a_forced_bare_root_union_tool_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    union_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {
+                "anyOf": [
+                    {"type": "object", "properties": notes},
+                    {"type": "object", "properties": {"b": {"type": "string"}}},
+                ],
+                "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+            },
+        },
+    }
+    optional_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [union_tool], "tool_choice": "auto"},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'lookup'") as raised:
+        transformation.transform_request_body(
+            messages=[{"role": "user", "content": "Find the record named Atlas"}],
+            model="gemini-2.5-flash",
+            optional_params={
+                **optional_params,
+                "extra_body": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+            },
+            custom_llm_provider="gemini",
+            litellm_params={},
+            cached_content=None,
+        )
+
+    assert raised.value.llm_provider == "gemini"
 
 
 @pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
