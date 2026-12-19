@@ -5557,11 +5557,8 @@ def _fold_repeated_bedrock_tool_results(
         if tool_result["content"] in first.outputs:
             continue
         if _mixes_search_results([*first.sent["content"], *tool_result["content"]]):
-            verbose_logger.warning(
-                "Bedrock Converse: dropping repeated toolResult for toolUseId=%s, search results cannot share a "
-                "toolResult with other content.",
-                tool_result["toolUseId"],
-            )
+            if all(sent.get("toolResult") is not first.sent for sent in kept):
+                kept.append(block)
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
