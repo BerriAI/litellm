@@ -56073,6 +56073,11 @@ export interface components {
         UiDiscoveryEndpoints: {
             /** Admin Ui Disabled */
             admin_ui_disabled: boolean;
+            /**
+             * Agent Discovery Enabled
+             * @default false
+             */
+            agent_discovery_enabled: boolean;
             /** Auto Redirect To Sso */
             auto_redirect_to_sso: boolean;
             /**

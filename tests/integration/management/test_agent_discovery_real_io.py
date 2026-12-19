@@ -196,6 +196,108 @@ async def test_stalled_first_statement_is_abandoned(store: Store, monkeypatch: p
             task.cancel()
 
 
+async def test_discovery_reconnects_with_the_current_prisma_url(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.agent_discovery.scheduler import lifespan
+
+    app: Final = FastAPI()
+    settings: Final = {"discovery_installation_id": str(store.installation), "discovery_identities": store.identities}
+    url: Final = os.environ["DATABASE_URL"]
+    prefix: Final = url + ("&" if "?" in url else "?") + "pool_timeout=1&schema=public&application_name="
+    monkeypatch.setenv("DATABASE_URL", prefix + "original")
+    async with lifespan(app, settings):
+        active: Final[object] = getattr(app.state, "discovery", None)
+        assert isinstance(active, Store)
+        for name in ("original", "rotated", "refreshed"):
+            monkeypatch.setenv("DATABASE_URL", prefix + name)
+            async with active.transaction(read=True) as tx:
+                assert await (await tx.db.execute("SELECT current_setting('application_name') AS name")).fetchone() == {
+                    "name": name
+                }
+        monkeypatch.delenv("DATABASE_URL")
+        with pytest.raises(Unavailable):
+            async with active.transaction(read=True):
+                pytest.fail("a missing database URL must not reuse old credentials")
+        monkeypatch.setenv("DATABASE_URL", url)
+    assert getattr(app.state, "discovery", None) is None
+
+
+async def test_discovery_uses_the_public_schema_when_the_url_names_none(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from psycopg.conninfo import conninfo_to_dict
+
+    from litellm.proxy.agent_discovery.scheduler import lifespan
+
+    given: Final = conninfo_to_dict(os.environ["DATABASE_URL"].partition("?")[0])
+    address: Final = f"{given['user']}:{given['password']}@{given['host']}:{given['port']}/{given['dbname']}"
+    monkeypatch.setenv("DATABASE_URL", f"postgresql://{address}?options=-csearch_path%3Dpg_catalog")
+    app: Final = FastAPI()
+    settings: Final = {"discovery_installation_id": str(store.installation), "discovery_identities": store.identities}
+    async with lifespan(app, settings):
+        active: Final[object] = getattr(app.state, "discovery", None)
+        assert isinstance(active, Store)
+        await create(active, AWS)
+
+
+@pytest.mark.parametrize(
+    ("query", "starts"),
+    [
+        ("sslmode=require&sslaccept=strict", False),
+        ("sslmode=require&sslidentity=client.p12", False),
+        ("sslmode=require&sslaccept=strict&sslrootcert=ca.pem", False),
+        ("sslmode=require&sslaccept=strict&sslcert=ca.pem", True),
+        ("sslmode=require&sslaccept=accept_invalid_certs", True),
+        ("sslmode=disable&sslaccept=strict", True),
+    ],
+)
+async def test_discovery_stays_off_when_it_cannot_keep_the_tls_checks_of_the_url(
+    store: Store, monkeypatch: pytest.MonkeyPatch, query: str, starts: bool
+) -> None:
+    from litellm.proxy.agent_discovery.scheduler import lifespan
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user@127.0.0.1:1/none?" + query)
+    settings: Final = {"discovery_installation_id": str(store.installation), "discovery_identities": store.identities}
+    async with lifespan(FastAPI(), settings) as task:
+        assert (task is not None) is starts
+
+
+async def test_source_health_only_runs_during_configured_lifespan(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.agent_discovery.scheduler import lifespan
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    app: Final = FastAPI()
+    app.include_router(router)
+    assert callable(user_api_key_auth)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, user_id="viewer"
+    )
+    settings: Final = {"discovery_installation_id": str(store.installation), "discovery_identities": store.identities}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/v1/agents/discovery/") as client:
+        async with lifespan(app, {**settings, "discovery_identities": {}}) as task:
+            assert task is None
+            assert (await client.get("sources")).status_code == 404
+        assert "Check discovery_installation_id, discovery_identities and DATABASE_URL" in caplog.text
+        await create(store, AWS)
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "executable", str(tmp_path / "missing-python"))
+            async with lifespan(app, settings):
+                await asyncio.sleep(0.5)
+                blocked: Final = await client.get("sources")
+                assert blocked.status_code == 200
+                assert blocked.json()["sources"][0]["attempted"] is None
+        assert "Discovery cannot scan" in caplog.text
+        assert await stop(store, True, "operator")
+        async with lifespan(app, settings):
+            response: Final = await client.get("sources")
+            assert response.status_code == 200, response.text
+            assert response.json()["stopped"] is True
+            assert response.headers["cache-control"] == "no-store"
+        assert (await client.get("sources")).status_code == 404
+
+
 class InventoryPage(TypedDict):
     stopped: ReadOnly[bool]
     covered: ReadOnly[int]

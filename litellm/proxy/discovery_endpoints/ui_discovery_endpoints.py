@@ -35,6 +35,8 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
     hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
 
     settings: Final = general_settings_view()
+    app: Final[object] = getattr(request, "app", None)
+    state: Final[object] = getattr(app, "state", None)
     iap_request: Final = not admin_ui_disabled and has_iap_jwt(request, settings)
     if settings.get("enable_jwt_auth") is True and settings.get("litellm_key_header_name") is not None:
         response.headers.update({"Cache-Control": "no-store"})
@@ -57,6 +59,9 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         and (iap_request or auto_redirect_ui_login_to_sso)
         and request.cookies.get(SSO_FALLBACK_COOKIE) != "1",
         admin_ui_disabled=admin_ui_disabled,
+        agent_discovery_enabled=not admin_ui_disabled
+        and settings.get("show_discovery_tab") is True
+        and getattr(state, "discovery", None) is not None,
         sso_configured=sso_configured,
         hide_default_credentials_hint=hide_default_credentials_hint,
         is_control_plane=is_control_plane,
