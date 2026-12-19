@@ -63,6 +63,15 @@ class EndpointFailureMemory(Protocol):
     def delete_cache(self, key: str) -> None: ...
 
 
+def _is_absolute_http_url(url: str) -> bool:
+    try:
+        parsed: Final = httpx.URL(url)
+        host: Final = parsed.host
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return parsed.scheme in ("http", "https") and bool(host)
+
+
 class BedrockModelLister(BaseAWSLLM):
     _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = BEDROCK_MODEL_LISTING_SESSION_POLICY
 
@@ -78,9 +87,16 @@ class BedrockModelLister(BaseAWSLLM):
         configured_base_url: Final = bedrock_control_plane_base_url(
             deployment.get("aws_bedrock_control_plane_endpoint"), self._aws_region_name
         )
-        own_endpoint: Final = None if configured_base_url == self._regional_base_url else configured_base_url
+        own_endpoint: Final = (
+            configured_base_url
+            if configured_base_url != self._regional_base_url and _is_absolute_http_url(configured_base_url)
+            else None
+        )
         self._sigv4_endpoint_base_url: Final = None if self._bearer_token is not None else own_endpoint
         self._endpoint_skipped_for_api_key: Final = own_endpoint if self._bearer_token is not None else None
+        self._sigv4_endpoint_is_malformed: Final = (
+            self._bearer_token is None and configured_base_url != self._regional_base_url and own_endpoint is None
+        )
         self._client: Final = client
         self._endpoint_failures: Final = endpoint_failures
         self._deployment_key: Final = hashlib.sha256(
@@ -88,12 +104,26 @@ class BedrockModelLister(BaseAWSLLM):
         ).hexdigest()
 
     def invocable_model_ids(self) -> frozenset[str]:
+        if self._sigv4_endpoint_is_malformed:
+            self._warn_about_malformed_endpoint()
         endpoint: Final = self._sigv4_endpoint_base_url
         if endpoint is None:
             return self._regional_model_ids()
         if self._endpoint_failures.get_cache(self._deployment_key) is None:
             return self._list_through(endpoint, self._regional_base_url)
         return self._list_through(self._regional_base_url, endpoint)
+
+    def _warn_about_malformed_endpoint(self) -> None:
+        warned_key: Final = f"malformed-endpoint-warned:{self._deployment_key}"
+        if self._endpoint_failures.get_cache(warned_key) is not None:
+            return
+        self._endpoint_failures.set_cache(warned_key, True)
+        verbose_logger.warning(
+            "aws_bedrock_control_plane_endpoint is not an absolute http(s) URL, so Bedrock models in %s are listed "
+            "through %s instead",
+            self._aws_region_name,
+            httpx.URL(self._regional_base_url).host,
+        )
 
     def _regional_model_ids(self) -> frozenset[str]:
         skipped: Final = self._endpoint_skipped_for_api_key
@@ -114,7 +144,7 @@ class BedrockModelLister(BaseAWSLLM):
     def _list_through(self, first_base_url: str, fallback_base_url: str) -> frozenset[str]:
         try:
             listed: Final = self._invocable_model_ids(first_base_url)
-        except (BedrockError, ValueError, httpx.TimeoutException) as error:
+        except (BedrockError, ValueError, httpx.HTTPError) as error:
             return self._list_through_fallback(first_base_url, fallback_base_url, error)
         if listed:
             return listed

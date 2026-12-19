@@ -271,10 +271,22 @@ def test_configured_endpoint_without_the_list_routes_falls_back_to_the_regional_
         lambda request: httpx.Response(200, text="<html>batch gateway</html>"),
         lambda request: httpx.Response(200, json={"message": "ok"}),
         lambda request: httpx.Response(200, json={"modelSummaries": [], "inferenceProfileSummaries": []}),
+        lambda request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b'{"modelSummaries": []}'),
         _refuse_connection,
         _time_out,
     ],
-    ids=["401", "403", "429", "503", "not-json", "json-without-models", "empty-lists", "connection-refused", "timeout"],
+    ids=[
+        "401",
+        "403",
+        "429",
+        "503",
+        "not-json",
+        "json-without-models",
+        "empty-lists",
+        "broken-gzip",
+        "connection-refused",
+        "timeout",
+    ],
 )
 def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_host(
     endpoint_answer: Callable[[httpx.Request], httpx.Response], caplog: pytest.LogCaptureFixture
@@ -291,6 +303,74 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
     assert any(
         VPC_ENDPOINT_HOST in record.getMessage() and REGIONAL_HOST in record.getMessage() for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("api_key", "warns"), [(None, True), (BEARER_TOKEN, False)], ids=["sigv4", "bedrock-api-key"]
+)
+@pytest.mark.parametrize(
+    "control_plane_endpoint",
+    [
+        VPC_ENDPOINT_HOST,
+        f"{VPC_ENDPOINT_HOST}:443",
+        f"https://{VPC_ENDPOINT_HOST}:notaport",
+        "https://",
+        f"https://xn--zz.{REGION}.amazonaws.com",
+        f"https://{VPC_ENDPOINT_HOST}/\ud800",
+        f"ftp://{VPC_ENDPOINT_HOST}",
+    ],
+    ids=[
+        "no-scheme",
+        "no-scheme-with-port",
+        "invalid-port",
+        "no-host",
+        "invalid-punycode",
+        "unencodable-path",
+        "non-http-scheme",
+    ],
+)
+def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_host(
+    control_plane_endpoint: str, api_key: str | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    regional: Final = Mock(wraps=_control_plane(bearer_token=api_key))
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        assert (
+            _bedrock(regional).discover_models(
+                _deployment(api_key=api_key, control_plane_endpoint=control_plane_endpoint)
+            )
+            == EXPECTED_MODELS
+        )
+    assert set(_hosts(regional)) == {REGIONAL_HOST}
+    assert (
+        any(
+            "aws_bedrock_control_plane_endpoint" in record.getMessage() and REGIONAL_HOST in record.getMessage()
+            for record in caplog.records
+        )
+        is warns
+    )
+
+
+def test_endpoint_that_is_not_an_absolute_http_url_is_warned_about_once_per_retry_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock: Final = Mock(return_value=0.0)
+    bedrock: Final = _bedrock(
+        _control_plane(), InMemoryCache(default_ttl=CONTROL_PLANE_ENDPOINT_RETRY_SECONDS, clock=clock)
+    )
+    deployment: Final = _deployment(control_plane_endpoint=VPC_ENDPOINT_HOST)
+
+    def warnings_while_listing() -> int:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="LiteLLM"):
+            assert bedrock.discover_models(deployment) == EXPECTED_MODELS
+        return sum("aws_bedrock_control_plane_endpoint" in record.getMessage() for record in caplog.records)
+
+    assert warnings_while_listing() == 1
+    clock.return_value = CONTROL_PLANE_ENDPOINT_RETRY_SECONDS - 1.0
+    assert warnings_while_listing() == 0
+    clock.return_value = CONTROL_PLANE_ENDPOINT_RETRY_SECONDS + 1.0
+    assert warnings_while_listing() == 1
 
 
 def test_signed_listing_request_never_follows_a_redirect_to_another_host() -> None:
