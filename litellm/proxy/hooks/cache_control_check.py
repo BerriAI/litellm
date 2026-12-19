@@ -37,6 +37,18 @@ class _PROXY_CacheControlCheck(CustomLogger):
 
             cache_args: Final = data.get("cache", None)
             if isinstance(cache_args, dict):
+                # Only None or an empty list means unrestricted; a non-list value is
+                # a misconfiguration/invalid permission type and must fail closed.
+                if allowed_cache_controls is not None and not isinstance(allowed_cache_controls, list):
+                    verbose_logger.error(
+                        "litellm.proxy.hooks.cache_control_check.py::async_pre_call_hook(): "
+                        "Invalid allowed_cache_controls type: %s",
+                        type(allowed_cache_controls).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail={"error": "Cache control permission check failed."},
+                    )
                 for k, v in cache_args.items():
                     if k == SEMANTIC_CACHE_POLICY_KEY and isinstance(v, SemanticCachePolicy):
                         continue
@@ -61,6 +73,12 @@ class _PROXY_CacheControlCheck(CustomLogger):
             verbose_logger.exception(
                 "litellm.proxy.hooks.cache_control_check.py::async_pre_call_hook(): Exception occured - %s", e
             )
+            # Fail closed on unexpected errors so malformed cache payloads or internal
+            # failures cannot silently bypass allowed_cache_controls restrictions.
+            raise HTTPException(
+                status_code=500,
+                detail={"error": "Cache control permission check failed."},
+            ) from e
 
 
 PROXY_CacheControlCheck: Final = _PROXY_CacheControlCheck
