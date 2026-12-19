@@ -2,9 +2,9 @@ import json
 import re
 import sys
 import threading
+from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +17,7 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -4565,6 +4566,57 @@ def test_stream_error_frame_raises_what_the_same_error_raises_as_an_http_answer(
     assert type(from_frame) is type(from_http_answer)
     assert getattr(from_frame, "status_code", None) == getattr(from_http_answer, "status_code", None)
     assert "refused by upstream" in str(from_frame)
+
+
+def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_without_resending() -> None:
+    frames: Final = (
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-4-5-20251001",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}},
+        ),
+        ("error", {"type": "error", "error": {"type": "rate_limit_error", "message": "refused by upstream"}}),
+    )
+    sse: Final = "".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames)
+    received: Final[list[str]] = []
+
+    with respx.mock:
+        route: Final = respx.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        )
+        with pytest.raises(MidStreamFallbackError) as exc_info:
+            for chunk in litellm.completion(
+                model="anthropic/claude-haiku-4-5-20251001",
+                messages=[{"role": "user", "content": "Say hello"}],
+                stream=True,
+                api_key="test-anthropic-key",
+                num_retries=2,
+            ):
+                received.append(chunk.choices[0].delta.content or "")
+
+    assert "".join(received) == "Partial"
+    assert type(exc_info.value.original_exception) is litellm.RateLimitError
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.generated_content == "Partial"
+    assert route.call_count == 1, "a stream that already yielded text must not be sent again"
 
 
 def _message_stream_events(stop_reason: str, stop_details: dict | None) -> tuple[dict, ...]:
