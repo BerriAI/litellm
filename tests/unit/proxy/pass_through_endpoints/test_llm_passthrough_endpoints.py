@@ -1,7 +1,8 @@
 import asyncio
 import base64
 import json
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Final
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm import Router
 from litellm.constants import REDACTED_HEADER_VALUE
+from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
@@ -1125,30 +1127,65 @@ async def test_gemini_upload_reaches_google_with_the_proxy_default_hooks(
     assert upstream.calls[0].request.content == body
 
 
+@asynccontextmanager
+async def _dynamic_rate_limiter() -> AsyncIterator[RustLogger]:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
+
+    yield NativeDynamicRateLimiter(DualCache())
+
+
+@asynccontextmanager
+async def _spend_logs_ledger() -> AsyncIterator[RustLogger]:
+    from litellm.proxy.db.native_database import ServiceLoggingEvents
+    from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+    from litellm.proxy.hooks.rust_spend_logger import spend_logger
+    from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, SpendCounters
+    from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
+
+    database: Final = await RustDatabase.connect(
+        ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
+        await DatabaseEndpoint.resolve("postgresql://litellm@db.invalid:5432/proxy?pool_timeout=1", 1),
+        None,
+    )
+    client: Final = FakePrismaClient()
+    writer: Final = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})  # pyright: ignore[reportArgumentType]  # the fake stands in for the Prisma client
+    handle: Final = proxy_server.spend_counter_store.handle
+    assert writer is not None and isinstance(handle, SpendCounters)
+    try:
+        yield spend_logger(writer, handle)
+    finally:
+        await uninstall_rust_spend_log_writer(client)  # pyright: ignore[reportArgumentType]  # the fake stands in for the Prisma client
+        proxy_server.spend_counter_store.flush_local()
+
+
 @pytest.mark.asyncio
-async def test_gemini_upload_reaches_google_with_the_dynamic_rate_limiter(
+@pytest.mark.parametrize("headers", _EVERY_UPLOAD_STEP)
+@pytest.mark.parametrize(
+    "callback", [_dynamic_rate_limiter, _spend_logs_ledger], ids=["dynamic_rate_limiter", "spend_logs_ledger"]
+)
+async def test_gemini_upload_reaches_google_with_a_callback_that_reads_no_content(
+    callback: Callable[[], AbstractAsyncContextManager[RustLogger]],
+    headers: Sequence[tuple[bytes, bytes]],
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
 
-    from litellm.caching.dual_cache import DualCache
-    from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
-
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
     monkeypatch.delenv("GEMINI_API_BASE", raising=False)
-    monkeypatch.setattr(litellm, "callbacks", [NativeDynamicRateLimiter(DualCache())])
     upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
         return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
     )
+    body: Final = json.dumps({"file": {"display_name": "batch.jsonl"}}).encode()
 
-    response: Final = await _call_gemini_pass_through(
-        "POST", "upload/v1beta/files", body=b'{"key": "row-1"}\n', headers=_EVERY_UPLOAD_STEP[2]
-    )
+    async with callback() as logger:
+        monkeypatch.setattr(litellm, "callbacks", [logger])
+        response: Final = await _call_gemini_pass_through("POST", "upload/v1beta/files", body=body, headers=headers)
 
     assert response.status_code == 200
-    assert upstream.call_count == 1
+    assert upstream.calls[0].request.content == body
 
 
 @pytest.mark.asyncio
