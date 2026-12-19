@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -19,13 +20,14 @@ const (
 )
 
 type tagBudgetTable struct {
-	BudgetID            string   `json:"budget_id"`
-	MaxBudget           *float64 `json:"max_budget"`
-	SoftBudget          *float64 `json:"soft_budget"`
-	MaxParallelRequests *int     `json:"max_parallel_requests"`
-	TPMLimit            *int     `json:"tpm_limit"`
-	RPMLimit            *int     `json:"rpm_limit"`
-	BudgetDuration      string   `json:"budget_duration"`
+	BudgetID            string      `json:"budget_id"`
+	MaxBudget           *float64    `json:"max_budget"`
+	SoftBudget          *float64    `json:"soft_budget"`
+	MaxParallelRequests *int        `json:"max_parallel_requests"`
+	TPMLimit            *int        `json:"tpm_limit"`
+	RPMLimit            *int        `json:"rpm_limit"`
+	BudgetDuration      string      `json:"budget_duration"`
+	ModelMaxBudget      interface{} `json:"model_max_budget"`
 }
 
 type tagInfoEntry struct {
@@ -68,7 +70,8 @@ func resourceLiteLLMTag() *schema.Resource {
 			"budget_id": {
 				Type:        schema.TypeString,
 				Optional:    true,
-				Description: "Existing budget ID to associate with this tag.",
+				Computed:    true,
+				Description: "Existing budget ID to associate with this tag. When unset, it holds the ID of the budget the proxy creates for the tag's inline budget fields.",
 			},
 			"max_budget": {
 				Type:        schema.TypeFloat,
@@ -101,12 +104,32 @@ func resourceLiteLLMTag() *schema.Resource {
 				Description: "Duration for budget reset (e.g. '1h', '1d', '30d').",
 			},
 			"model_max_budget": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Description: "JSON object string with per-model budget configuration.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				Computed:         true,
+				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
+				Description:      "JSON object string with per-model budget configuration.",
 			},
 		},
 	}
+}
+
+func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if oldValue == "" {
+		oldValue = "{}"
+	}
+	if newValue == "" {
+		newValue = "{}"
+	}
+	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
+}
+
+// d.Get merges state into attributes the config leaves out, so a computed
+// budget_id or model_max_budget read from the proxy must not be sent back as
+// if the config had declared it.
+func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
+	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(key))
+	return !diags.HasError() && raw.IsNull()
 }
 
 func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, error) {
@@ -116,12 +139,15 @@ func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, 
 
 	for _, key := range []string{"description", "models", "budget_id", "max_budget", "soft_budget",
 		"max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+		if key == "budget_id" && tagAttributeNotConfigured(d, key) {
+			continue
+		}
 		if v, ok := d.GetOk(key); ok {
 			tagData[key] = v
 		}
 	}
 
-	if v, ok := d.GetOk("model_max_budget"); ok {
+	if v, ok := d.GetOk("model_max_budget"); ok && !tagAttributeNotConfigured(d, "model_max_budget") {
 		var modelMaxBudget map[string]interface{}
 		if err := json.Unmarshal([]byte(v.(string)), &modelMaxBudget); err != nil {
 			return nil, fmt.Errorf("model_max_budget must be a JSON object: %w", err)
@@ -215,7 +241,9 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("models", entry.Models)
 	}
 
+	modelMaxBudget := ""
 	if bt := entry.LitellmBudgetTable; bt != nil {
+		modelMaxBudget, _ = budgetModelMaxBudgetString(bt.ModelMaxBudget)
 		d.Set("budget_id", GetStringValue(bt.BudgetID, d.Get("budget_id").(string)))
 		if bt.MaxBudget != nil {
 			d.Set("max_budget", *bt.MaxBudget)
@@ -234,6 +262,7 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		}
 		d.Set("budget_duration", GetStringValue(bt.BudgetDuration, d.Get("budget_duration").(string)))
 	}
+	d.Set("model_max_budget", modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())
 	return nil

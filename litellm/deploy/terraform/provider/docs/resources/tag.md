@@ -25,14 +25,14 @@ The following arguments are supported:
 * `name` - (Required, Forces new resource) Unique name of the tag. Also used as the resource ID
 * `description` - (Optional) Description of the tag
 * `models` - (Optional) List of model IDs this tag applies to
-* `budget_id` - (Optional) Existing budget ID to associate with this tag. If omitted and budget fields are set, the proxy creates a budget
+* `budget_id` - (Optional) Existing budget ID to associate with this tag. If omitted and budget fields are set, the proxy creates a budget and its ID is stored here
 * `max_budget` - (Optional) Max budget in USD for this tag
 * `soft_budget` - (Optional) Soft budget in USD for this tag
 * `max_parallel_requests` - (Optional) Max concurrent requests allowed for this tag
 * `tpm_limit` - (Optional) Max tokens per minute for this tag
 * `rpm_limit` - (Optional) Max requests per minute for this tag
 * `budget_duration` - (Optional) Duration for budget reset, for example `1h`, `1d`, `30d`
-* `model_max_budget` - (Optional) JSON object string with per-model budget configuration
+* `model_max_budget` - (Optional) JSON object string with per-model budget configuration. Read back from the proxy, so a change made outside Terraform shows up as drift. Leaving it out keeps whatever the proxy holds, and `"{}"` clears every per-model budget on the tag
 
 ## Attribute Reference
 
