@@ -76,6 +76,10 @@ def _sections(path: Path) -> Iterator[Path]:
     return (path[:end] for end in range(1, len(path)))
 
 
+def _has_content(leaf: Leaf | None) -> bool:
+    return leaf is not None and leaf.value is not None and leaf.value != {}
+
+
 def _changes(base: AgentSnapshot | None, proposed: AgentSnapshot) -> tuple[tuple[Path, Leaf | None, Leaf | None], ...]:
     old: Final[Mapping[Path, Leaf]] = {} if base is None else leaves(base)
     new: Final = leaves(proposed)
@@ -85,7 +89,7 @@ def _changes(base: AgentSnapshot | None, proposed: AgentSnapshot) -> tuple[tuple
     def differs(path: Path, before: Leaf | None, after: Leaf | None) -> bool:
         if path in sections:
             # A section that was empty on one side is described by the settings it holds on the other.
-            return any(leaf is not None and leaf.value is not None and leaf.value != {} for leaf in (before, after))
+            return _has_content(before) or _has_content(after)
         return before is None or after is None or not _same(before.value, after.value)
 
     pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(paths))
@@ -157,11 +161,16 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
-    kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in leaves(proposed)))
+    new: Final = leaves(proposed)
+    kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in new))
 
-    def removed(path: Path) -> Path:
+    def target(path: Path, leaf: Leaf | None) -> Path:
         # A section that went away as a whole would stay behind empty if only its settings were removed.
-        return next(section for section in (*_sections(path), path) if section not in kept)
+        gone: Final = (section for section in _sections(path) if leaf is None and section not in kept)
+        return next(gone, path)
+
+    def replaced(path: Path) -> bool:
+        return any(_has_content(new.get(section)) for section in _sections(path))
 
     def listed(path: Path) -> bool:
         return path[1] in PARAMS and (len(path) == 2 or PARAMS[path[1]] != "oauth" or path[2] in OAUTH_PARAMS)
@@ -180,7 +189,8 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
         unused: Final = leaf.value is None or (len(path) == 1 and leaf.value == {})
         return base is not None or not unused
 
-    changes: Final = ((removed(path) if after is None else path, after) for path, _, after in _changes(base, proposed))
+    found: Final = _changes(base, proposed)
+    changes: Final = ((target(path, after), after) for path, _, after in found if not replaced(path))
     return _nested(
         {path: None if after is None else after.value for path, after in changes if resubmittable(path, after)}
     )

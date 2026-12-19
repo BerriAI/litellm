@@ -549,12 +549,12 @@ describe("agent change requests", () => {
 
   it("restores only after confirmation, and a second restore builds on the first", async () => {
     const user = userEvent.setup();
-    const old = { ...row, status: "deployed", version: 2, actions: [] };
-    const restored = { ...old, id: "restored", kind: "rollback", version: 4, restored_from: 2 };
+    const old: ChangeDetail = { ...row, status: "deployed", version: 2, actions: [] };
+    const restored: ChangeDetail = { ...old, id: "restored", kind: "rollback", version: 4, restored_from: 2 };
     const versions = [{ ...old, version: 3, id: "newer" }, old];
     requested.mockImplementation((method, path) => {
       if (method === "POST") {
-        versions.unshift({ ...restored, version: versions[0].version + 1 });
+        versions.unshift({ ...restored, version: versions.length + 2 });
         return Response.json(versions[0]);
       }
       if (path.includes("?")) return Response.json({ items: versions, next_cursor: null });
