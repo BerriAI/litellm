@@ -259,6 +259,7 @@ dev = [
     "pytest-recording==0.13.4",
     "nvidia-riva-client==2.16.0",
     "time-machine==2.19.0",
+    "z3-solver==4.15.4.0",
 ]
 e2e-dev = [
     "playwright==1.61.0",
@@ -304,6 +305,7 @@ ci = [
     # LiteLLM's hand-written copy of them on every run.
     "nvidia-riva-client==2.16.0",
     "time-machine==2.19.0",
+    "z3-solver==4.15.4.0",
     "Pillow==12.3.0; python_version == '3.10'",
     "Pillow==13.0.0; python_version >= '3.11'",
     # Azure batch E2E tests still import psycopg2 directly.
