@@ -46548,6 +46548,38 @@
           "title": "LiteLLM_MCPServerTable",
           "type": "object"
         },
+        "MCPCatalogInstallRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "access_groups": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Access Groups",
+              "type": "array"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "servers": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 200,
+              "minItems": 1,
+              "title": "Servers",
+              "type": "array"
+            }
+          },
+          "required": [
+            "servers"
+          ],
+          "title": "MCPCatalogInstallRequest",
+          "type": "object"
+        },
         "MCPConnectorEntry": {
           "properties": {
             "args": {
@@ -49583,6 +49615,53 @@
             }
           ],
           "summary": "Import Mcp Servers",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/install": {
+        "post": {
+          "description": "Add servers from the MCP catalog by name",
+          "operationId": "install_mcp_servers_v1_mcp_server_install_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPCatalogInstallRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPConnectorImportResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Install Mcp Servers",
           "tags": [
             "mcp_management"
           ]

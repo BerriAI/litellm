@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import litellm
-from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
+from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog, mcp_url_key
 from litellm.proxy.mcp_server.oauth_utils import build_upstream_authorize_url
 
 LOGO_PREFIX: Final = "/ui/assets/logos/"
@@ -18,7 +18,7 @@ HOSTED: Final = tuple(
 def test_every_hosted_preset_can_be_installed_by_name() -> None:
     assert all(preset["url"].startswith("https://") and preset["auth_type"] for preset in HOSTED)
     assert {preset["transport"] for preset in HOSTED} == {"http"}
-    keys: Final = tuple(preset["url"].rstrip("/") for preset in HOSTED)
+    keys: Final = tuple(mcp_url_key(preset["url"]) for preset in HOSTED)
     assert len(set(keys)) == len(keys), "two presets point at one endpoint"
     for preset in HOSTED:
         if "oauth_client" in preset:
@@ -46,3 +46,22 @@ def test_dropbox_sign_in_asks_for_a_refresh_token(query: str, access: str) -> No
 def test_every_bundled_logo_exists(preset: dict[str, str]) -> None:
     icon: Final = preset.get("icon_url")
     assert icon is None or (LOGO_DIRECTORY / icon.removeprefix(LOGO_PREFIX)).is_file()
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        ("https://mcp.notion.com/mcp", "https://MCP.Notion.com/mcp/", True),
+        ("https://mcp.notion.com/mcp", "https://mcp.notion.com:443/mcp", True),
+        ("https://mcp.notion.com/mcp", "https://mcp.notion.com:8443/mcp", False),
+        ("https://mcp.notion.com/mcp", "https://mcp.notion.com/sse", False),
+        ("https://aws.example/mcp?oauth=initialize", "https://aws.example/mcp", False),
+    ],
+)
+def test_url_key_ignores_only_spelling(left: str, right: str, same: bool) -> None:
+    assert (mcp_url_key(left) == mcp_url_key(right)) is same
+
+
+@pytest.mark.parametrize("url", [None, "", "https://[broken", "https://mcp.notion.com:port/mcp"])
+def test_an_unusable_url_has_no_key(url: str | None) -> None:
+    assert mcp_url_key(url) is None
