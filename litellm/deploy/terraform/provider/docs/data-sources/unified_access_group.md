@@ -39,6 +39,10 @@ output "engineering_models" {
 
 * `access_agent_ids` - Agent IDs the access group grants access to.
 
+* `access_skill_names` - Skill names the access group grants access to.
+
+* `mcp_tool_permissions` - Map of MCP server ID to the tool names the access group may call on that server.
+
 * `assigned_team_ids` - Team IDs the access group is assigned to.
 
 * `assigned_key_ids` - Key IDs the access group is assigned to.

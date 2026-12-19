@@ -18,6 +18,11 @@ resource "litellm_unified_access_group" "engineering" {
 
   access_model_names    = ["gpt-4", "claude-3-sonnet"]
   access_mcp_server_ids = [litellm_mcp_server.github.id]
+  access_skill_names    = ["pdf-reader"]
+
+  mcp_tool_permissions = {
+    (litellm_mcp_server.github.id) = ["search_issues", "read_file"]
+  }
 
   assigned_team_ids = [litellm_team.engineering.id]
 }
@@ -34,6 +39,10 @@ resource "litellm_unified_access_group" "engineering" {
 * `access_mcp_server_ids` - (Optional) MCP server IDs this access group grants access to.
 
 * `access_agent_ids` - (Optional) Agent IDs this access group grants access to.
+
+* `access_skill_names` - (Optional) Skill names this access group grants access to.
+
+* `mcp_tool_permissions` - (Optional) Map of MCP server ID to the tool names this access group may call on that server.
 
 * `assigned_team_ids` - (Optional) Team IDs the access group is assigned to.
 
