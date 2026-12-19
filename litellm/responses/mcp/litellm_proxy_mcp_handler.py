@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
+    in_mcp_caller_trace_scope,
     iter_known_server_prefixes,
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
@@ -461,6 +462,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     @catalog_operation(global_manager)
+    @in_mcp_caller_trace_scope
     async def _get_mcp_tools_from_manager(
         user_api_key_auth: "UserAPIKeyAuth | None",
         mcp_tools_with_litellm_proxy: Iterable[Mapping[str, object]] | None,
@@ -1020,6 +1022,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     @catalog_operation(global_manager)
+    @in_mcp_caller_trace_scope
     async def execute_tool_calls(
         tool_server_map: dict[str, str],
         tool_calls: Sequence[object],

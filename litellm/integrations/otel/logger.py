@@ -61,12 +61,14 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
+from litellm.integrations.otel.model.trace_controls import TraceControls
 from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
     inbound_user_id,
     is_recordable_span,
+    mcp_caller_trace,
     mcp_message_transport_span,
     post_response_root,
     request_destinations,
@@ -516,7 +518,7 @@ class OpenTelemetryV2(CustomLogger):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
         data: Final = MCPToolCallSpanData.from_standard_logging_payload(
-            payload, capture_content=self._capture_span_content()
+            payload, capture_content=self._capture_span_content(), trace=mcp_caller_trace()
         )
         # A stray LLM carrier from a ``pre_call`` that mis-fired for this id would
         # otherwise linger until evicted; drop it so it's neither leaked nor closed
@@ -561,7 +563,7 @@ class OpenTelemetryV2(CustomLogger):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
         data: Final = MCPListToolsSpanData.from_standard_logging_payload(
-            payload, capture_content=self._capture_span_content()
+            payload, capture_content=self._capture_span_content(), trace=mcp_caller_trace()
         )
         if data.identity.call_id:
             self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))
@@ -1030,6 +1032,9 @@ class OpenTelemetryV2(CustomLogger):
         set_request_root_span(span)
         return span
 
+    def stamp_request_trace_controls(self, trace: TraceControls) -> None:
+        return None
+
 
 def select_global_otel_v2_logger(
     in_memory_loggers: Sequence[object],
@@ -1166,6 +1171,12 @@ def seed_request_identity(user_api_key_dict: object, model: str | None = None, r
         logger.seed_request_identity(
             user_api_key_dict, model=model, request_metadata=metadata_from_request_data(request_data)
         )
+
+
+def stamp_caller_trace_controls_on_request_span(trace: TraceControls) -> None:
+    logger: Final = _registered_v2_logger()
+    if logger is not None:
+        logger.stamp_request_trace_controls(trace)
 
 
 def fan_out_provider() -> ApiTracerProvider:
