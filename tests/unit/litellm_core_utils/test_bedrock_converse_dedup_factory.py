@@ -352,6 +352,31 @@ async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("between", [(), (USER_CONTINUE,)])
+async def test_bedrock_converse_sends_an_unchanged_resend_of_a_tool_output_once(use_async: bool, between: tuple):
+    messages = _one_call_two_outputs(*between)
+    result = await _converse_messages([*messages, messages[2], messages[-1]], use_async)
+
+    assert result[-1]["content"][0] == BOTH_OUTPUTS_UNDER_ONE_ID
+    assert [block for block in result[-1]["content"] if "toolResult" in block] == [BOTH_OUTPUTS_UNDER_ONE_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_gives_the_same_file_in_two_outputs_of_one_call_distinct_names(use_async: bool):
+    pdf = {"type": "file", "file": {"file_data": "data:application/pdf;base64,dGVzdA=="}}
+    messages = _one_call_two_outputs(second_output=[pdf, {"type": "text", "text": "B"}])
+    messages[2]["content"] = [pdf, {"type": "text", "text": "A"}]
+    result = await _converse_messages(messages, use_async)
+
+    (tool_result,) = result[-1]["content"]
+    names = [part["document"]["name"] for part in tool_result["toolResult"]["content"] if "document" in part]
+    assert len(names) == 2
+    assert names[1] == f"{names[0]}_2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 async def test_bedrock_converse_sends_each_output_once_to_every_tool_use_split_from_one_call(use_async: bool):
     messages = _one_call_two_outputs()
     messages[1]["tool_calls"][0]["function"]["arguments"] = '{"path": "/a"}{"path": "/b"}'

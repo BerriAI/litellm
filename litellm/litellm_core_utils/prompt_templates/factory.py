@@ -5518,9 +5518,15 @@ def _deduplicate_bedrock_content_blocks(
     return deduplicated
 
 
+@dataclass(frozen=True, slots=True)
+class _AnsweredBedrockToolResult:
+    sent: BedrockToolResultBlock
+    outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
+
+
 def _fold_repeated_bedrock_tool_results(
     tool_content: Sequence[BedrockContentBlock],
-    answered: dict[str, BedrockToolResultBlock],  # mutable-ok: records the result that answers each ID across calls
+    answered: dict[str, _AnsweredBedrockToolResult],  # mutable-ok: records the result answering each ID across calls
 ) -> list[BedrockContentBlock]:
     kept: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in the loop below
     for block in tool_content:
@@ -5528,22 +5534,35 @@ def _fold_repeated_bedrock_tool_results(
         if tool_result is None:
             kept.append(block)
             continue
-        first = answered.setdefault(tool_result["toolUseId"], tool_result)
-        if first is tool_result:
+        first = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult(tool_result, []))
+        if first.sent is tool_result:
+            first.outputs.append(tool_result["content"])
             kept.append(block)
+            continue
+        if tool_result["content"] in first.outputs:
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
             tool_result["toolUseId"],
         )
-        first["content"] = [*first["content"], *tool_result["content"]]
+        first.outputs.append(tool_result["content"])
+        first.sent["content"] = [*first.sent["content"], *tool_result["content"]]
         if "status" in tool_result:
-            first["status"] = tool_result["status"]
+            first.sent["status"] = tool_result["status"]
     return kept
 
 
 def _has_bedrock_tool_result(blocks: Sequence[BedrockContentBlock]) -> bool:
     return any("toolResult" in block for block in blocks)
+
+
+def _bedrock_documents(contents: Sequence[BedrockMessageBlock]) -> Iterator[BedrockDocumentBlock]:
+    for message in contents:
+        for block in message.get("content") or []:
+            if "document" in block:
+                yield block["document"]
+            if "toolResult" in block:
+                yield from (part["document"] for part in block["toolResult"]["content"] if "document" in part)
 
 
 def _rename_duplicate_bedrock_document_names(
@@ -5561,31 +5580,25 @@ def _rename_duplicate_bedrock_document_names(
     belongs to another document (e.g. an organic name ending in ``_2``).
     """
     used_names: Final[set[str]] = set()
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if isinstance(document, dict) and document.get("name"):
-                used_names.add(document["name"])
+    for document in _bedrock_documents(contents):
+        if document.get("name"):
+            used_names.add(document["name"])
 
     name_counts: Final[dict[str, int]] = {}
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if not isinstance(document, dict):
-                continue
-            name = document.get("name")
-            if not name:
-                continue
-            count = name_counts.get(name, 0) + 1
-            name_counts[name] = count
-            if count > 1:
-                suffix = count
+    for document in _bedrock_documents(contents):
+        name = document.get("name")
+        if not name:
+            continue
+        count = name_counts.get(name, 0) + 1
+        name_counts[name] = count
+        if count > 1:
+            suffix = count
+            new_name = f"{name}_{suffix}"
+            while new_name in used_names:
+                suffix += 1
                 new_name = f"{name}_{suffix}"
-                while new_name in used_names:
-                    suffix += 1
-                    new_name = f"{name}_{suffix}"
-                used_names.add(new_name)
-                document["name"] = new_name
+            used_names.add(new_name)
+            document["name"] = new_name
     return contents
 
 
@@ -6093,7 +6106,7 @@ class BedrockConverseMessagesProcessor:
         )
 
         contents: list[BedrockMessageBlock] = []
-        answered_tool_results: Final[dict[str, BedrockToolResultBlock]] = {}  # mutable-ok: tracked across turns
+        answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
         msg_i = 0
         to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
@@ -6585,7 +6598,7 @@ def _bedrock_converse_messages_pt(
     )
 
     contents: list[BedrockMessageBlock] = []
-    answered_tool_results: Final[dict[str, BedrockToolResultBlock]] = {}  # mutable-ok: tracked across turns
+    answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
     msg_i = 0
     to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
