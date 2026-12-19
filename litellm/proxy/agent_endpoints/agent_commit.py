@@ -46,7 +46,7 @@ _STATEMENT_TIMEOUT_MS: Final = 10_000
 _TRANSACTION_TIMEOUT: Final = timedelta(seconds=15)
 _DEADLINE_SECONDS: Final = 20
 _UNIQUE_VIOLATION: Final = "23505"
-_DATA_EXCEPTION, _INTEGRITY_VIOLATION = "22", "23"
+_BAD_VALUE_STATES: Final = ("22", "23")  # data exceptions and broken constraints
 _AGENT: Final = '"LiteLLM_AgentsTable"'
 _STATE: Final = f"SELECT version, identity_managed, object_permission_id FROM {_AGENT} WHERE agent_id = $1"
 _CLAIM: Final = (
@@ -172,7 +172,7 @@ def _is_bad_value(error: Exception) -> bool:
     """The database works but rejected what it was sent, such as a number too large for its column."""
     state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
     if state is not None:
-        return state[:2] in (_DATA_EXCEPTION, _INTEGRITY_VIOLATION)
+        return state[:2] in _BAD_VALUE_STATES
     return PrismaDBExceptionHandler.is_prisma_data_error(
         error
     ) and not PrismaDBExceptionHandler.is_database_transport_error(error)
