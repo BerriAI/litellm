@@ -2215,6 +2215,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     )
     if prisma_client is not None:
         await ProxyStartupEvent.update_default_team_member_budget()
+        if proxy_config.config.get("mcp_toolsets"):
+            from litellm.proxy.mcp_server import mcp_server_manager
+
+            await mcp_server_manager.global_mcp_server_manager.reconcile_config_toolsets_with_database(prisma_client)
 
         ## SYNC UI SETTINGS ##
         await ProxyStartupEvent.sync_ui_settings_to_general_settings()
@@ -7708,6 +7712,12 @@ class ProxyConfig:
 
             await global_mcp_server_manager.load_servers_from_config(mcp_servers_config, mcp_aliases)
 
+        mcp_toolsets_config: Final = self.config.get("mcp_toolsets")
+        if mcp_toolsets_config:
+            from litellm.proxy.mcp_server import mcp_server_manager
+
+            mcp_server_manager.global_mcp_server_manager.load_toolsets_from_config(mcp_toolsets_config)
+
         ## VECTOR STORES
         vector_store_registry_config: Final = config.get("vector_store_registry", None)
         if vector_store_registry_config:
@@ -11855,6 +11865,22 @@ class ProxyStartupEvent:
             max_instances=1,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
+        if proxy_config.config.get("mcp_toolsets"):
+            from litellm.proxy.mcp_server import mcp_server_manager
+
+            scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+                traced_background_job(
+                    "config_mcp_toolsets_check",
+                    mcp_server_manager.global_mcp_server_manager.reconcile_config_toolsets_with_database,
+                ),
+                "interval",
+                seconds=config_reload_interval_seconds,
+                args=[prisma_client],
+                id="config_mcp_toolsets_check_job",
+                replace_existing=True,
+                max_instances=1,
+                misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+            )
 
         proxy_config.start_cache_invalidation_subscriber(
             redis_cache=redis_usage_cache,

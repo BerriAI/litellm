@@ -994,6 +994,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
     config: Final = proxy_server_module.ProxyConfig()
     return MagicMock(
         spec=proxy_server_module.ProxyConfig,
+        config=config.config,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
         refresh_cached_skills_when_due=create_autospec(config.refresh_cached_skills_when_due),
         get_credentials=create_autospec(config.get_credentials),

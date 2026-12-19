@@ -235,6 +235,7 @@ from litellm.proxy.mcp_server.utils import (
     get_server_prefix,
     interpolate_headers,
     is_short_mcp_tool_prefix_enabled,
+    is_tool_allowed_for_server,
     iter_known_server_prefixes,
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
@@ -273,13 +274,13 @@ from litellm.types.mcp_server.mcp_server_manager import (
     parse_pinned_tools,
     resolve_configured_oauth2_flow,
 )
+from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetConfig, MCPToolsetTool
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult
-    from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
 try:
     from mcp.shared.tool_name_validation import (
@@ -815,6 +816,135 @@ def _reject_config_server_id_collision(
             f"Invalid config for MCP server '{server_name}': server_id '{server_id}' is the "
             f"server_name or alias of MCP server '{owner_names}'. Permission entries naming "
             f"'{server_id}' would resolve to '{server_name}' alone and no longer reach '{owner_names}'."
+        )
+
+
+_CONFIG_TOOLSETS: Final = TypeAdapter(Mapping[str, MCPToolsetConfig])
+# Postgres text columns cannot store U+0000, so no database-backed MCP server can hold this as its server_id,
+# server_name or alias, and load_toolsets_from_config refuses a config.yaml server that holds it.
+UNMATCHED_TOOLSET_SERVER_ID: Final = "\x00not-a-config-mcp-server"
+
+
+def _config_toolset_entries(tools: Mapping[str, tuple[str, ...]]) -> Iterable[tuple[str, str]]:
+    return chain.from_iterable(((server_key, tool) for tool in tool_names) for server_key, tool_names in tools.items())
+
+
+def _config_toolset(name: str, entry: MCPToolsetConfig, config_server_ids: Mapping[str, str]) -> MCPToolset:
+    return MCPToolset(
+        toolset_id=entry.toolset_id or hashlib.sha256(name.encode("utf-8")).hexdigest()[:32],
+        toolset_name=name,
+        description=entry.description,
+        tools=[
+            MCPToolsetTool(server_id=config_server_ids.get(server_key, UNMATCHED_TOOLSET_SERVER_ID), tool_name=tool)
+            for server_key, tool in _config_toolset_entries(entry.tools)
+        ],
+        is_config=True,
+    )
+
+
+def _reject_server_holding_unmatched_id(servers: Iterable[MCPServer]) -> None:
+    holder: Final = next(
+        (
+            server.name
+            for server in servers
+            if UNMATCHED_TOOLSET_SERVER_ID in (server.server_id, server.server_name, server.alias, server.name)
+        ),
+        None,
+    )
+    if holder is not None:
+        raise ValueError(
+            f"Invalid config for MCP server '{holder}': its server_id, server_name or alias is reserved for "
+            "mcp_toolsets entries that name no config.yaml server."
+        )
+
+
+def _reject_config_toolset_collisions(toolsets: Sequence[MCPToolset]) -> None:
+    ids: Final = tuple(toolset.toolset_id for toolset in toolsets)
+    names: Final = frozenset(toolset.toolset_name for toolset in toolsets)
+    shared: Final = sorted(frozenset(toolset_id for toolset_id in ids if ids.count(toolset_id) > 1))
+    if shared:
+        raise ValueError(
+            f"Invalid config for mcp_toolsets: toolset_id '{shared[0]}' is used by more than one toolset. "
+            "Each mcp_toolsets entry needs its own id."
+        )
+    capturing: Final = sorted(
+        toolset.toolset_name
+        for toolset in toolsets
+        if toolset.toolset_id != toolset.toolset_name and toolset.toolset_id in names
+    )
+    if capturing:
+        raise ValueError(
+            f"Invalid config for MCP toolset '{capturing[0]}': its toolset_id is the name of another mcp_toolsets "
+            "entry, so a grant naming it would be ambiguous."
+        )
+
+
+def _warn_config_toolset(
+    name: str, entry: MCPToolsetConfig, config_servers: Mapping[str, MCPServer], server_names: frozenset[str]
+) -> None:
+    unknown: Final = sorted(server_key for server_key in entry.tools if server_key not in config_servers)
+    if unknown:
+        verbose_logger.warning(
+            "MCP toolset '%s' in config.yaml names %s, which are not config.yaml mcp_servers keys. "
+            "Their tools grant nothing.",
+            name,
+            ", ".join(unknown),
+        )
+    excluded: Final = sorted(
+        f"{server_key}/{tool}"
+        for server_key, tool in _config_toolset_entries(entry.tools)
+        if server_key in config_servers and not is_tool_allowed_for_server(tool, config_servers[server_key])
+    )
+    if excluded:
+        verbose_logger.warning(
+            "MCP toolset '%s' in config.yaml lists %s, which the server's allowed_tools or disallowed_tools "
+            "exclude. They are never listed and calls to them are refused.",
+            name,
+            ", ".join(excluded),
+        )
+    if not any(entry.tools.values()):
+        verbose_logger.warning(
+            "MCP toolset '%s' in config.yaml grants no tools. A team, organization, user or customer holding it "
+            "is denied all MCP access.",
+            name,
+        )
+    if name in server_names:
+        verbose_logger.warning(
+            "MCP toolset '%s' in config.yaml has the name of a config.yaml MCP server, so /%s/mcp reaches the "
+            "server and the toolset is served only at /toolset/%s/mcp.",
+            name,
+            name,
+            name,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfigToolsetConflicts:
+    held_ids: frozenset[str] = frozenset()
+    ids_naming_database: frozenset[str] = frozenset()
+    shared_names: frozenset[str] = frozenset()
+
+
+def _warn_changed_config_toolset_conflicts(previous: _ConfigToolsetConflicts, current: _ConfigToolsetConflicts) -> None:
+    if current.held_ids and current.held_ids != previous.held_ids:
+        verbose_logger.warning(
+            "config.yaml MCP toolset_id(s) %s are also database toolsets. The database entry takes precedence, "
+            "so the config.yaml toolset is unreachable while the database toolset exists. Give the config entry a "
+            "different toolset_id.",
+            ", ".join(sorted(current.held_ids)),
+        )
+    if current.ids_naming_database and current.ids_naming_database != previous.ids_naming_database:
+        verbose_logger.warning(
+            "config.yaml MCP toolset_id(s) %s are the name of a database MCP toolset. Grants naming them resolve "
+            "to the config.yaml toolset, not the database one. Give the config entry a different toolset_id.",
+            ", ".join(sorted(current.ids_naming_database)),
+        )
+    if current.shared_names and current.shared_names != previous.shared_names:
+        verbose_logger.warning(
+            "MCP toolset name(s) %s are used by config.yaml and by a database toolset. The config.yaml toolset "
+            "answers the name, and the database toolset is reachable only through grants of its toolset_id. "
+            "Rename the database toolset.",
+            ", ".join(sorted(current.shared_names)),
         )
 
 
@@ -2360,6 +2490,10 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self.config_mcp_toolsets: Mapping[str, MCPToolset] = MappingProxyType({})
+        self._loaded_config_mcp_toolsets: Mapping[str, MCPToolset] = MappingProxyType({})
+        self._config_toolset_conflicts: _ConfigToolsetConflicts = _ConfigToolsetConflicts()
+        self._config_toolsets_read_failing: bool = False
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3379,6 +3513,64 @@ class MCPServerManager:
         self.prime_oauth_metadata_discovery_for_servers(tuple(self.config_mcp_servers.values()))
 
         self.initialize_tool_name_to_mcp_server_name_mapping()
+
+    def load_toolsets_from_config(self, mcp_toolsets_config: object) -> None:
+        entries: Final = _CONFIG_TOOLSETS.validate_python(mcp_toolsets_config)
+        _reject_server_holding_unmatched_id(self.config_mcp_servers.values())
+        config_servers: Final = MappingProxyType(
+            {server.server_name: server for server in self.config_mcp_servers.values() if server.server_name}
+        )
+        server_ids: Final = MappingProxyType({key: server.server_id for key, server in config_servers.items()})
+        toolsets: Final = tuple(_config_toolset(name, entry, server_ids) for name, entry in entries.items())
+        _reject_config_toolset_collisions(toolsets)
+        server_names: Final = frozenset(
+            identifier
+            for identifier in chain.from_iterable(
+                (server.server_name, server.alias) for server in config_servers.values()
+            )
+            if identifier
+        )
+        for name, entry in entries.items():
+            _warn_config_toolset(name, entry, config_servers, server_names)
+        self._loaded_config_mcp_toolsets = MappingProxyType({toolset.toolset_id: toolset for toolset in toolsets})
+        self.config_mcp_toolsets = self._loaded_config_mcp_toolsets
+
+    @property
+    def loaded_config_toolset_names(self) -> frozenset[str]:
+        return frozenset(toolset.toolset_name for toolset in self._loaded_config_mcp_toolsets.values())
+
+    async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
+        from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
+
+        try:
+            database_toolsets: Final = await list_mcp_toolsets(prisma_client, raise_on_fault=True)
+        except Exception as e:  # noqa: BLE001  # a failed read is retried by config_mcp_toolsets_check_job
+            if not self._config_toolsets_read_failing:
+                verbose_logger.warning(
+                    "Could not check the config.yaml MCP toolset_id(s) against the database toolsets (%r). "
+                    "They are checked again until a read succeeds.",
+                    e,
+                )
+            self._config_toolsets_read_failing = True
+            return
+        self._config_toolsets_read_failing = False
+        database_ids: Final = frozenset(toolset.toolset_id for toolset in database_toolsets)
+        database_names: Final = frozenset(toolset.toolset_name for toolset in database_toolsets)
+        served: Final = MappingProxyType(
+            {
+                toolset_id: toolset
+                for toolset_id, toolset in self._loaded_config_mcp_toolsets.items()
+                if toolset_id not in database_ids
+            }
+        )
+        conflicts: Final = _ConfigToolsetConflicts(
+            held_ids=database_ids.intersection(self._loaded_config_mcp_toolsets),
+            ids_naming_database=database_names.intersection(served),
+            shared_names=database_names.intersection(toolset.toolset_name for toolset in served.values()),
+        )
+        self.config_mcp_toolsets = served
+        _warn_changed_config_toolset_conflicts(self._config_toolset_conflicts, conflicts)
+        self._config_toolset_conflicts = conflicts
 
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped
@@ -4418,12 +4610,44 @@ class MCPServerManager:
         one silently renames the tool when a native name happens to begin with
         it (``greyhound_internal_events`` on a server prefixed ``greyhound``).
         """
+        config_toolsets: Final = tuple(
+            self.config_mcp_toolsets[toolset_id] for toolset_id in toolset_ids if toolset_id in self.config_mcp_toolsets
+        )
+        # A failed read for database toolsets alone is cached as {} for the TTL. A row that also holds config
+        # toolsets would take that {} as "no database grants" and serve the config grants alone.
+        database_permissions: Final = await self._resolve_database_toolset_tool_permissions(
+            [toolset_id for toolset_id in toolset_ids if toolset_id not in self.config_mcp_toolsets],
+            requires_fresh_policy=requires_fresh_policy,
+            mixes_config_toolsets=bool(config_toolsets),
+        )
+        if database_permissions is None:
+            return {}
+        granted: Final = tuple(
+            chain(
+                chain.from_iterable(
+                    ((server_id, tool) for tool in tools) for server_id, tools in database_permissions.items()
+                ),
+                chain.from_iterable(
+                    ((tool["server_id"], tool["tool_name"]) for tool in toolset.tools) for toolset in config_toolsets
+                ),
+            )
+        )
+        return {
+            server_id: list(dict.fromkeys(tool for granted_id, tool in granted if granted_id == server_id))
+            for server_id in dict.fromkeys(server_id for server_id, _ in granted)
+        }
+
+    async def _resolve_database_toolset_tool_permissions(
+        self, toolset_ids: Sequence[str], *, requires_fresh_policy: bool, mixes_config_toolsets: bool
+    ) -> Mapping[str, Sequence[str]] | None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
         from litellm.repositories.strict_cache_refill import strict_cache_refill
 
-        if not toolset_ids or prisma_client is None:
+        if not toolset_ids:
             return {}
+        if prisma_client is None:
+            return None
 
         strict_refill: Final = requires_fresh_policy or strict_cache_refill()
         cache_key: Final = "toolset_perms:" + ",".join(sorted(toolset_ids))
@@ -4432,11 +4656,13 @@ class MCPServerManager:
             if strict_refill
             else _TOOLSET_PERMISSIONS.validate_python(await mcp_state_cache.async_get_cache(key=cache_key))
         )
-        if cached is not None:
+        if cached is not None and (cached or not mixes_config_toolsets):
             return cached
 
         try:
-            toolsets: Final = await list_mcp_toolsets(prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill)
+            toolsets: Final = await list_mcp_toolsets(
+                prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill, raise_on_fault=mixes_config_toolsets
+            )
             tool_permissions: Final[dict[str, list[str]]] = {}
             for toolset in toolsets:
                 for tool in toolset.tools:
@@ -4453,7 +4679,7 @@ class MCPServerManager:
             if strict_refill:
                 raise
             verbose_logger.warning("Failed to resolve toolset permissions: %s", e)
-            return {}
+            return None
 
     def invalidate_toolset_cache(self, toolset_id: str | None = None) -> None:
         """Evict cached toolset permission entries.
@@ -4501,8 +4727,12 @@ class MCPServerManager:
         deployments.  On a cache hit we reconstruct the ``MCPToolset`` Pydantic object
         so callers can always use attribute access (e.g. ``toolset.toolset_id``).
         """
+        config_toolset: Final = next(
+            (toolset for toolset in self.config_mcp_toolsets.values() if toolset.toolset_name == toolset_name), None
+        )
+        if config_toolset is not None:
+            return config_toolset
         from litellm.proxy.proxy_server import mcp_state_cache, user_api_key_cache
-        from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
         cache_key: Final = f"toolset_name:{toolset_name}"
         cached: Final = _UNTYPED_VALUE.validate_python(await mcp_state_cache.async_get_cache(key=cache_key))
@@ -4596,7 +4826,7 @@ class MCPServerManager:
             """Fetch tools from a single server with error handling."""
             server: Final = self.get_mcp_server_by_id(server_id)
             if server is None:
-                verbose_logger.warning("MCP Server %s not found", server_id)
+                verbose_logger.warning("MCP Server %r not found", server_id)
                 return []
 
             server_auth_header: Final = _server_auth_header_for(server, mcp_server_auth_headers, mcp_auth_header)
@@ -8523,7 +8753,7 @@ class MCPServerManager:
 
         server: Final = self.get_mcp_server_by_id(server_id)
         if not server:
-            verbose_logger.warning("MCP Server %s not found", server_id)
+            verbose_logger.warning("MCP Server %r not found", server_id)
             return LiteLLM_MCPServerTable(
                 server_id=server_id,
                 server_name=None,
@@ -8698,7 +8928,7 @@ class MCPServerManager:
         for server_id in allowed_server_ids:
             server = self.get_mcp_server_by_id(server_id)
             if not server:
-                verbose_logger.warning("MCP Server %s not found in registry", server_id)
+                verbose_logger.warning("MCP Server %r not found in registry", server_id)
                 continue
 
             mcp_server_table = self.build_mcp_server_table(server)

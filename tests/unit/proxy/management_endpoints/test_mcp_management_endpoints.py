@@ -49,6 +49,7 @@ from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamReposi
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
+from litellm.types.mcp_server.mcp_toolset import MCPToolset, NewMCPToolsetRequest, UpdateMCPToolsetRequest
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
@@ -12292,3 +12293,176 @@ def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(m
 
     assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
     assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)
+
+
+class TestConfigToolsetEndpoints:
+    """config.yaml toolsets show up on the toolset API next to database rows and cannot be written through it."""
+
+    CONFIG_TOOLSET: Final = MCPToolset(
+        toolset_id="cfg-id",
+        toolset_name="triage",
+        tools=[{"server_id": "docs-1", "tool_name": "search"}],
+        is_config=True,
+    )
+    DATABASE_TOOLSET: Final = MCPToolset(toolset_id="db-id", toolset_name="database", tools=[])
+
+    @pytest.fixture(autouse=True)
+    def config_manager(self, monkeypatch: pytest.MonkeyPatch) -> MCPServerManager:
+        manager: Final = MCPServerManager()
+        manager.config_mcp_servers = {
+            "docs-1": MCPServer(server_id="docs-1", name="docs", server_name="docs", transport=MCPTransport.http)
+        }
+        manager.load_toolsets_from_config({"triage": {"toolset_id": "cfg-id", "tools": {"docs": ["search"]}}})
+        monkeypatch.setattr(mgmt_endpoints, "global_mcp_server_manager", manager)
+        monkeypatch.setattr(mgmt_endpoints, "get_prisma_client_or_throw", lambda *_args: MagicMock())
+        return manager
+
+    @staticmethod
+    def _admin(mcp_toolsets: list[str] | None = None) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            api_key="sk-admin",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            object_permission=(
+                None
+                if mcp_toolsets is None
+                else LiteLLM_ObjectPermissionTable(object_permission_id="op-admin", mcp_toolsets=mcp_toolsets)
+            ),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("caller", "granted", "expected"),
+        [
+            ("admin", frozenset(), ("database", "triage")),
+            ("restricted_admin", frozenset(), ("database",)),
+            ("member", frozenset({"cfg-id", "db-id"}), ("database", "triage")),
+            ("member", frozenset({"db-id"}), ("database",)),
+        ],
+    )
+    async def test_listing_shows_config_toolsets_by_the_database_visibility_rule(
+        self, monkeypatch: pytest.MonkeyPatch, caller: str, granted: frozenset[str], expected: tuple[str, ...]
+    ):
+        auth: Final = {
+            "admin": self._admin(),
+            "restricted_admin": self._admin(["db-id"]),
+            "member": UserAPIKeyAuth(api_key="sk-member"),
+        }[caller]
+
+        async def database_rows(_client: object, toolset_ids: list[str] | None = None) -> list[MCPToolset]:
+            return [row for row in (self.DATABASE_TOOLSET,) if toolset_ids is None or row.toolset_id in toolset_ids]
+
+        monkeypatch.setattr(mgmt_endpoints, "list_mcp_toolsets", database_rows)
+        monkeypatch.setattr(mgmt_endpoints, "granted_toolset_ids", AsyncMock(return_value=granted))
+
+        listed: Final = await mgmt_endpoints.fetch_mcp_toolsets(user_api_key_dict=auth)
+
+        assert tuple(sorted(toolset.toolset_name for toolset in listed)) == expected
+        assert all(toolset.is_config == (toolset.toolset_name == "triage") for toolset in listed)
+
+    @pytest.mark.asyncio
+    async def test_detail_falls_back_to_config(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=None))
+
+        found: Final = await mgmt_endpoints.fetch_mcp_toolset(toolset_id="cfg-id", user_api_key_dict=self._admin())
+        with pytest.raises(HTTPException) as missing:
+            await mgmt_endpoints.fetch_mcp_toolset(toolset_id="nope", user_api_key_dict=self._admin())
+
+        assert found == self.CONFIG_TOOLSET
+        assert missing.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_config_toolsets_refuse_updates_and_deletes(self, monkeypatch: pytest.MonkeyPatch):
+        update: Final = AsyncMock()
+        delete: Final = AsyncMock()
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+        monkeypatch.setattr(mgmt_endpoints, "delete_mcp_toolset", delete)
+
+        with pytest.raises(HTTPException) as edited:
+            await mgmt_endpoints.edit_mcp_toolset(
+                payload=UpdateMCPToolsetRequest(toolset_id="cfg-id", description="x"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+        with pytest.raises(HTTPException) as removed:
+            await mgmt_endpoints.remove_mcp_toolset(
+                toolset_id="cfg-id", user_api_key_dict=self._admin(), litellm_changed_by=None
+            )
+
+        assert (edited.value.status_code, removed.value.status_code) == (400, 400)
+        assert "config.yaml" in str(edited.value.detail) and "config.yaml" in str(removed.value.detail)
+        update.assert_not_awaited()
+        delete.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_database_toolsets_cannot_take_a_config_name(self, monkeypatch: pytest.MonkeyPatch):
+        create: Final = AsyncMock()
+        update: Final = AsyncMock()
+        monkeypatch.setattr(mgmt_endpoints, "create_mcp_toolset", create)
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=self.DATABASE_TOOLSET))
+
+        with pytest.raises(HTTPException) as created:
+            await mgmt_endpoints.add_mcp_toolset(
+                payload=NewMCPToolsetRequest(toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+        with pytest.raises(HTTPException) as renamed:
+            await mgmt_endpoints.edit_mcp_toolset(
+                payload=UpdateMCPToolsetRequest(toolset_id="db-id", toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+
+        assert (created.value.status_code, renamed.value.status_code) == (409, 409)
+        create.assert_not_awaited()
+        update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_config_name_stays_taken_while_a_database_toolset_holds_its_id(
+        self, monkeypatch: pytest.MonkeyPatch, config_manager: MCPServerManager
+    ):
+        holder: Final = MCPToolset(toolset_id="cfg-id", toolset_name="holder", tools=[])
+        with patch("litellm.proxy.mcp_server.toolset_db.list_mcp_toolsets", AsyncMock(return_value=[holder])):
+            await config_manager.reconcile_config_toolsets_with_database(MagicMock())
+        create: Final = AsyncMock()
+        update: Final = AsyncMock()
+        monkeypatch.setattr(mgmt_endpoints, "create_mcp_toolset", create)
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=self.DATABASE_TOOLSET))
+
+        with pytest.raises(HTTPException) as created:
+            await mgmt_endpoints.add_mcp_toolset(
+                payload=NewMCPToolsetRequest(toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+        with pytest.raises(HTTPException) as renamed:
+            await mgmt_endpoints.edit_mcp_toolset(
+                payload=UpdateMCPToolsetRequest(toolset_id="db-id", toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+
+        assert "cfg-id" not in config_manager.config_mcp_toolsets, "the database row must hold the pinned id"
+        assert (created.value.status_code, renamed.value.status_code) == (409, 409)
+        create.assert_not_awaited()
+        update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_database_toolset_already_holding_a_config_name_stays_editable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        holder: Final = MCPToolset(toolset_id="db-id", toolset_name="triage", tools=[])
+        update: Final = AsyncMock(return_value=holder.model_copy(update={"description": "edited"}))
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=holder))
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+
+        edited: Final = await mgmt_endpoints.edit_mcp_toolset(
+            payload=UpdateMCPToolsetRequest(toolset_id="db-id", toolset_name="triage", description="edited"),
+            user_api_key_dict=self._admin(),
+            litellm_changed_by=None,
+        )
+
+        assert edited.description == "edited"
+        update.assert_awaited_once()
