@@ -9,11 +9,13 @@ response parsing, and streaming chunk parsing for models served with
 import datetime
 import json
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
 from typing import Final
 
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFAULT_ASSISTANT_CONTINUE_MESSAGE
 from litellm.llms.oci.chat.generic import (
     normalize_oci_finish_reason,
     synthesize_oci_tool_call_id,
@@ -104,18 +106,12 @@ def _to_cohere_tool_call(tool_call: ChatCompletionAssistantToolCall) -> CohereTo
 
 
 def adapt_messages_to_cohere_standard(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> list[CohereMessage]:
-    """Build a Cohere ``chatHistory`` list from an OpenAI-format message array.
+    """Convert an OpenAI-format message array into a Cohere ``chatHistory``.
 
-    - All messages except the *last user message* are included. The caller pulls
-      the last user message into the request's top-level ``message`` field, so
-      trailing tool results (the standard agentic continuation pattern) still
-      appear in ``chatHistory`` and reach the model.
-    - If no user message exists, every message is included (no slice).
     - System messages must be filtered out by the caller (they are routed into
-      ``preambleOverride`` separately) — they are not represented in
-      ``chatHistory``.
+      ``preambleOverride`` separately) and are not represented in ``chatHistory``.
     - Tool results are expressed as OCI ``CohereToolMessage.toolResults`` entries,
       with the originating call's name and parameters resolved from the preceding
       assistant message via a ``tool_call_id`` lookup.
@@ -129,16 +125,8 @@ def adapt_messages_to_cohere_standard(
         for tool_call in msg["tool_calls"] or []
     }
 
-    last_user_index: Final = next(
-        (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
-        None,
-    )
-    history_source: Final = (
-        messages if last_user_index is None else [m for i, m in enumerate(messages) if i != last_user_index]
-    )
-
     chat_history: Final[list[CohereMessage]] = []
-    for msg in history_source:
+    for msg in messages:
         role = msg.get("role")
         content = extract_text_content(msg.get("content"))
 
@@ -172,15 +160,70 @@ def adapt_messages_to_cohere_standard(
     return chat_history
 
 
+def _trailing_tool_split_index(chat_history: Sequence[CohereMessage]) -> int:
+    trailing_tool_count: Final = next(
+        (i for i, entry in enumerate(reversed(chat_history)) if not isinstance(entry, CohereToolMessage)),
+        len(chat_history),
+    )
+    return len(chat_history) - trailing_tool_count
+
+
+def _flatten_tool_results(tool_messages: Sequence[CohereMessage]) -> Sequence[CohereToolResult]:
+    return tuple(
+        chain.from_iterable(entry.toolResults for entry in tool_messages if isinstance(entry, CohereToolMessage))
+    )
+
+
+def _with_turn_after_tool_results(history: Sequence[CohereMessage]) -> Sequence[CohereMessage]:
+    if not history or not isinstance(history[-1], CohereToolMessage):
+        return history
+    return (
+        *history,
+        CohereMessage(role="CHATBOT", message=extract_text_content(DEFAULT_ASSISTANT_CONTINUE_MESSAGE.get("content"))),
+    )
+
+
+def build_cohere_request_messages(
+    messages: Sequence[AllMessageValues],
+) -> tuple[str, Sequence[CohereMessage], Sequence[CohereToolResult]]:
+    """Split OpenAI-format messages into Cohere's ``message``, ``chatHistory`` and ``toolResults``.
+
+    OCI rejects ``message`` while the last ``chatHistory`` entry holds tool results, so trailing tool results go
+    in ``toolResults`` with an empty ``message``, and a user turn right after tool results follows a placeholder
+    CHATBOT turn, since single-step mode often skips the next tool call.
+    """
+    converted: Final = adapt_messages_to_cohere_standard([m for m in messages if m["role"] != "system"])
+
+    split_index: Final = _trailing_tool_split_index(converted)
+    if split_index < len(converted):
+        return "", converted[:split_index], _flatten_tool_results(converted[split_index:])
+
+    last_user_index: Final = next((i for i in reversed(range(len(converted))) if converted[i].role == "USER"), None)
+    if last_user_index is None:
+        return "", converted, ()
+    return (
+        converted[last_user_index].message or "",
+        _with_turn_after_tool_results((*converted[:last_user_index], *converted[last_user_index + 1 :])),
+        (),
+    )
+
+
 def _resolved_oci_parameter_schema(raw_parameters: dict[str, JsonValue]) -> JsonValue:
     return sanitize_oci_schema(resolve_oci_schema_anyof(resolve_oci_schema_refs(raw_parameters)))
 
 
-def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:
+def _cohere_parameter_type(param_schema: Mapping[str, JsonValue]) -> str:
     json_type: Final = _json_str(param_schema.get("type")) or "string"
+    if json_type != "array":
+        return OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type)
+    items: Final = _json_dict(param_schema.get("items"))
+    return f"List[{_cohere_parameter_type(items) if _json_str(items.get('type')) else 'Any'}]"
+
+
+def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:
     return CohereParameterDefinition(
         description=enrich_cohere_param_description(_json_str(param_schema.get("description")), param_schema),
-        type=OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type),
+        type=_cohere_parameter_type(param_schema),
         isRequired=is_required,
     )
 

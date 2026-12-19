@@ -1,4 +1,5 @@
 import datetime
+from typing import Final
 import httpx
 import pytest
 import json
@@ -117,6 +118,74 @@ class TestOCICohereToolCalls:
         assert expression_param.description == "Mathematical expression to evaluate"
         assert expression_param.type == "str"
         assert expression_param.isRequired == True
+
+    def test_cohere_array_parameters_carry_their_item_type(self):
+        """OCI answered a bare ``List`` parameter type with a 500 and accepted ``List[str]``,
+        ``List[List[int]]`` (checked 2026-12-02) and ``List[Any]`` (checked 2026-12-03)."""
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "delegate",
+                    "description": "Run a subagent",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "extensions": {"type": "array", "items": {"type": "string"}},
+                            "grid": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                            "anything": {"type": "array"},
+                            "untyped": {"type": "array", "items": {}},
+                            "untyped_rows": {"type": "array", "items": {"type": "array", "items": {}}},
+                        },
+                    },
+                },
+            }
+        ]
+
+        params: Final = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
+
+        assert params["extensions"].type == "List[str]"
+        assert params["grid"].type == "List[List[int]]"
+        assert params["anything"].type == "List[Dict]"
+        assert params["untyped"].type == "List[Any]"
+        assert params["untyped_rows"].type == "List[List[Any]]"
+
+    def test_cohere_tool_keeps_parameters_named_title(self):
+        tools: Final = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "create_issue",
+                    "description": "Open an issue",
+                    "parameters": {
+                        "title": "CreateIssue",
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "title": "Title"},
+                            "labels": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {"title": {"type": "string"}, "color": {"type": "string"}},
+                                    "required": ["title"],
+                                },
+                            },
+                        },
+                        "required": ["title"],
+                    },
+                },
+            }
+        ]
+
+        params: Final = adapt_tool_definitions_to_cohere_standard(tools)[0].parameterDefinitions
+
+        assert params["title"].isRequired is True
+        assert params["title"].type == "str"
+        assert json.loads(params["labels"].description.split("Item schema: ", 1)[1]) == {
+            "type": "object",
+            "properties": {"title": {"type": "string"}, "color": {"type": "string"}},
+            "required": ["title"],
+        }
 
     def test_cohere_request_with_tools(self):
         """Test request transformation for Cohere models with tools"""
@@ -325,18 +394,16 @@ class TestOCICohereToolCalls:
 
         chat_history = adapt_messages_to_cohere_standard(messages)
 
-        # The last user message is consumed by the request's top-level `message`
-        # field, so chatHistory carries the assistant tool call and tool result.
-        assert len(chat_history) == 2
+        assert [msg.role for msg in chat_history] == ["USER", "CHATBOT", "TOOL"]
 
-        assistant_msg = chat_history[0]
+        assistant_msg: Final = chat_history[1]
         assert assistant_msg.role == "CHATBOT"
         assert assistant_msg.message is None or assistant_msg.message == ""
         assert assistant_msg.toolCalls is not None
         assert len(assistant_msg.toolCalls) == 1
         assert assistant_msg.toolCalls[0].name == "get_weather"
 
-        tool_msg = chat_history[1]
+        tool_msg: Final = chat_history[2]
         assert tool_msg.role == "TOOL"
         assert tool_msg.toolResults[0].call.name == "get_weather"
         assert tool_msg.toolResults[0].outputs[0]["output"] == "Sunny, 25C"
@@ -370,12 +437,9 @@ class TestOCICohereToolCalls:
 
         chat_history = adapt_messages_to_cohere_standard(messages)
 
-        # The last user message becomes the request's top-level `message`.
-        # Everything else — including the trailing tool result — must remain in
-        # chatHistory so the model can see the tool output.
-        assert len(chat_history) == 2
+        assert [msg.role for msg in chat_history] == ["USER", "CHATBOT", "TOOL"]
 
-        assistant_msg = chat_history[0]
+        assistant_msg: Final = chat_history[1]
         assert assistant_msg.role == "CHATBOT"
         assert assistant_msg.message == "I will look up the weather in Tokyo."
         assert assistant_msg.toolCalls is not None
@@ -383,7 +447,7 @@ class TestOCICohereToolCalls:
         assert assistant_msg.toolCalls[0].name == "get_weather"
         assert assistant_msg.toolCalls[0].parameters == {"location": "Tokyo"}
 
-        tool_msg = chat_history[1]
+        tool_msg: Final = chat_history[2]
         assert tool_msg.role == "TOOL"
         assert tool_msg.toolResults[0].call.name == "get_weather"
         assert tool_msg.toolResults[0].call.parameters == {"location": "Tokyo"}
@@ -391,6 +455,218 @@ class TestOCICohereToolCalls:
             tool_msg.toolResults[0].outputs[0]["output"]
             == "The weather in Tokyo is 22°C with partly cloudy skies."
         )
+
+    def test_cohere_tool_result_turn_uses_top_level_tool_results(self):
+        """OCI rejects ``message`` next to trailing tool results (issue #46157, checked 2026-12-02)."""
+        config: Final = OCIChatConfig()
+        messages: Final = [
+            {"role": "user", "content": "How is support ticket priority decided?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_policy",
+                            "arguments": json.dumps({"topic": "ticket priority"}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "P1 for an outage, P2 for degraded service, P3 for questions.",
+            },
+        ]
+        optional_params: Final = {"oci_compartment_id": TEST_COMPARTMENT_ID}
+
+        chat_request: Final = config.transform_request(
+            model="cohere.command-a-03-2025",
+            messages=messages,
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )["chatRequest"]
+
+        assert chat_request["message"] == ""
+        assert chat_request.get("isForceSingleStep") is None
+        assert chat_request["toolResults"] == [
+            {
+                "call": {"name": "lookup_policy", "parameters": {"topic": "ticket priority"}},
+                "outputs": [{"output": "P1 for an outage, P2 for degraded service, P3 for questions."}],
+            }
+        ]
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
+        assert chat_request["chatHistory"][0]["message"] == "How is support ticket priority decided?"
+        assert chat_request["chatHistory"][1]["toolCalls"][0]["name"] == "lookup_policy"
+
+    def test_cohere_parallel_tool_result_turn_uses_top_level_tool_results(self):
+        config: Final = OCIChatConfig()
+        messages: Final = [
+            {"role": "user", "content": "Compare the weather in Paris and London"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": json.dumps({"location": "Paris"})},
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": json.dumps({"location": "London"})},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Paris: 18C"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "London: 15C"},
+        ]
+        optional_params: Final = {"oci_compartment_id": TEST_COMPARTMENT_ID}
+
+        chat_request: Final = config.transform_request(
+            model="cohere.command-a-03-2025",
+            messages=messages,
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )["chatRequest"]
+
+        assert chat_request["message"] == ""
+        assert [result["call"]["parameters"] for result in chat_request["toolResults"]] == [
+            {"location": "Paris"},
+            {"location": "London"},
+        ]
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
+
+    def test_cohere_turn_ending_in_assistant_after_tool_result_keeps_every_message(self):
+        config: Final = OCIChatConfig()
+        messages: Final = [
+            {"role": "user", "content": "What's the weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": json.dumps({"location": "Tokyo"})},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Tokyo: 22C"},
+            {"role": "assistant", "content": "It is 22C in Tokyo."},
+        ]
+
+        chat_request: Final = config.transform_request(
+            model="cohere.command-a-03-2025",
+            messages=messages,
+            optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+            litellm_params={},
+            headers={},
+        )["chatRequest"]
+
+        assert chat_request["message"] == "What's the weather in Tokyo?"
+        assert chat_request.get("toolResults") is None
+        assert chat_request.get("isForceSingleStep") is None
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["CHATBOT", "TOOL", "CHATBOT"]
+        assert chat_request["chatHistory"][-1]["message"] == "It is 22C in Tokyo."
+
+    def test_cohere_user_message_right_after_tool_result_follows_a_placeholder_assistant_turn(self):
+        config: Final = OCIChatConfig()
+        messages: Final = [
+            {"role": "user", "content": "How is support ticket priority decided?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup_policy", "arguments": json.dumps({"topic": "ticket priority"})},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "P1 for an outage, P2 for degraded service."},
+            {"role": "user", "content": "Which priority is a full outage?"},
+        ]
+
+        chat_request: Final = config.transform_request(
+            model="cohere.command-a-03-2025",
+            messages=messages,
+            optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+            litellm_params={},
+            headers={},
+        )["chatRequest"]
+
+        assert chat_request["message"] == "Which priority is a full outage?"
+        assert chat_request.get("isForceSingleStep") is None
+        assert chat_request.get("toolResults") is None
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT", "TOOL", "CHATBOT"]
+        assert chat_request["chatHistory"][2]["toolResults"] == [
+            {
+                "call": {"name": "lookup_policy", "parameters": {"topic": "ticket priority"}},
+                "outputs": [{"output": "P1 for an outage, P2 for degraded service."}],
+            }
+        ]
+        assert chat_request["chatHistory"][-1]["message"]
+        assert chat_request["chatHistory"][-1].get("toolCalls") is None
+
+    def test_cohere_citation_reads_wire_ids_and_survives_a_round_trip(self):
+        from litellm.types.llms.oci import CohereCitation
+
+        wire: Final = CohereCitation.model_validate(
+            {"start": 0, "end": 20, "text": "P1 is for an outage.", "documentIds": ["lookup_policy:0:1:0"]}
+        )
+
+        assert wire.document_ids == ["lookup_policy:0:1:0"]
+        assert CohereCitation.model_validate(wire.model_dump()) == wire
+
+    def test_cohere_response_with_citations_and_search_queries_parses(self):
+        config: Final = OCIChatConfig()
+        mock_response: Final = {
+            "modelId": "cohere.command-a-03-2025",
+            "modelVersion": "1.0",
+            "chatResponse": {
+                "apiFormat": "COHERE",
+                "text": "P1 is for an outage.",
+                "finishReason": "COMPLETE",
+                "citations": [
+                    {
+                        "start": 0,
+                        "end": 20,
+                        "text": "P1 is for an outage.",
+                        "documentIds": ["lookup_policy:0:1:0"],
+                    }
+                ],
+                "searchQueries": [{"text": "ticket priority"}],
+                "usage": {"promptTokens": 20, "completionTokens": 8, "totalTokens": 28},
+            },
+        }
+        response: Final = httpx.Response(
+            status_code=200,
+            json=mock_response,
+            headers={"Content-Type": "application/json"},
+        )
+
+        result: Final = config.transform_response(
+            model="cohere.command-a-03-2025",
+            raw_response=response,
+            model_response=ModelResponse(),
+            logging_obj={},
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding={},
+        )
+
+        assert result.choices[0].message.content == "P1 is for an outage."
+        assert result.choices[0].finish_reason == "stop"
 
     def test_cohere_streaming_chunk_handling(self):
         """Test Cohere streaming chunk handling"""
