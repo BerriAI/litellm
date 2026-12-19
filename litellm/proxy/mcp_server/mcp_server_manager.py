@@ -918,6 +918,36 @@ def _warn_config_toolset(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ConfigToolsetConflicts:
+    held_ids: frozenset[str] = frozenset()
+    ids_naming_database: frozenset[str] = frozenset()
+    shared_names: frozenset[str] = frozenset()
+
+
+def _warn_changed_config_toolset_conflicts(previous: _ConfigToolsetConflicts, current: _ConfigToolsetConflicts) -> None:
+    if current.held_ids and current.held_ids != previous.held_ids:
+        verbose_logger.warning(
+            "config.yaml MCP toolset_id(s) %s are also database toolsets. The database entry takes precedence, "
+            "so the config.yaml toolset is unreachable while the database toolset exists. Give the config entry a "
+            "different toolset_id.",
+            ", ".join(sorted(current.held_ids)),
+        )
+    if current.ids_naming_database and current.ids_naming_database != previous.ids_naming_database:
+        verbose_logger.warning(
+            "config.yaml MCP toolset_id(s) %s are the name of a database MCP toolset. Grants naming them resolve "
+            "to the config.yaml toolset, not the database one. Give the config entry a different toolset_id.",
+            ", ".join(sorted(current.ids_naming_database)),
+        )
+    if current.shared_names and current.shared_names != previous.shared_names:
+        verbose_logger.warning(
+            "MCP toolset name(s) %s are used by config.yaml and by a database toolset. The config.yaml toolset "
+            "answers the name, and the database toolset is reachable only through grants of its toolset_id. "
+            "Rename the database toolset.",
+            ", ".join(sorted(current.shared_names)),
+        )
+
+
 def _uses_issuer_anchor(manual_issuer: str | None, is_discovery_auth_type: bool) -> bool:
     """Whether the endpoints are authoritatively anchored to an admin-pinned issuer (RFC 8414 §3.3).
 
@@ -2461,7 +2491,9 @@ class MCPServerManager:
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
         self.config_mcp_toolsets: Mapping[str, MCPToolset] = MappingProxyType({})
-        self._config_toolsets_check_pending: bool = False
+        self._loaded_config_mcp_toolsets: Mapping[str, MCPToolset] = MappingProxyType({})
+        self._config_toolset_conflicts: _ConfigToolsetConflicts = _ConfigToolsetConflicts()
+        self._config_toolsets_read_failing: bool = False
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3499,60 +3531,41 @@ class MCPServerManager:
         )
         for name, entry in entries.items():
             _warn_config_toolset(name, entry, config_servers, server_names)
-        self.config_mcp_toolsets = MappingProxyType({toolset.toolset_id: toolset for toolset in toolsets})
-
-    async def recheck_config_toolsets_if_pending(self, prisma_client: PrismaClient) -> None:
-        if self._config_toolsets_check_pending:
-            await self.reconcile_config_toolsets_with_database(prisma_client)
+        self._loaded_config_mcp_toolsets = MappingProxyType({toolset.toolset_id: toolset for toolset in toolsets})
+        self.config_mcp_toolsets = self._loaded_config_mcp_toolsets
 
     async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 
         try:
             database_toolsets: Final = await list_mcp_toolsets(prisma_client, raise_on_fault=True)
-        except Exception as e:  # noqa: BLE001  # a failed read is retried by the next MCP server reload
-            self._config_toolsets_check_pending = True
-            verbose_logger.warning(
-                "Could not check the config.yaml MCP toolset_id(s) against the database toolsets (%r). "
-                "They are checked again until a read succeeds.",
-                e,
-            )
+        except Exception as e:  # noqa: BLE001  # a failed read is retried by config_mcp_toolsets_check_job
+            if not self._config_toolsets_read_failing:
+                verbose_logger.warning(
+                    "Could not check the config.yaml MCP toolset_id(s) against the database toolsets (%r). "
+                    "They are checked again until a read succeeds.",
+                    e,
+                )
+            self._config_toolsets_read_failing = True
             return
-        self._config_toolsets_check_pending = False
-        held_ids: Final = frozenset(self.config_mcp_toolsets).intersection(
-            toolset.toolset_id for toolset in database_toolsets
-        )
-        if held_ids:
-            verbose_logger.warning(
-                "config.yaml MCP toolset_id(s) %s are also database toolsets. The database entry takes precedence, "
-                "so the config.yaml toolset is unreachable. Give the config entry a different toolset_id.",
-                ", ".join(sorted(held_ids)),
-            )
-        self.config_mcp_toolsets = MappingProxyType(
+        self._config_toolsets_read_failing = False
+        database_ids: Final = frozenset(toolset.toolset_id for toolset in database_toolsets)
+        database_names: Final = frozenset(toolset.toolset_name for toolset in database_toolsets)
+        served: Final = MappingProxyType(
             {
                 toolset_id: toolset
-                for toolset_id, toolset in self.config_mcp_toolsets.items()
-                if toolset_id not in held_ids
+                for toolset_id, toolset in self._loaded_config_mcp_toolsets.items()
+                if toolset_id not in database_ids
             }
         )
-        database_names: Final = frozenset(toolset.toolset_name for toolset in database_toolsets)
-        ids_naming_database: Final = sorted(database_names.intersection(self.config_mcp_toolsets))
-        if ids_naming_database:
-            verbose_logger.warning(
-                "config.yaml MCP toolset_id(s) %s are the name of a database MCP toolset. Grants naming them resolve "
-                "to the config.yaml toolset, not the database one. Give the config entry a different toolset_id.",
-                ", ".join(ids_naming_database),
-            )
-        shared_names: Final = sorted(
-            database_names.intersection(toolset.toolset_name for toolset in self.config_mcp_toolsets.values())
+        conflicts: Final = _ConfigToolsetConflicts(
+            held_ids=database_ids.intersection(self._loaded_config_mcp_toolsets),
+            ids_naming_database=database_names.intersection(served),
+            shared_names=database_names.intersection(toolset.toolset_name for toolset in served.values()),
         )
-        if shared_names:
-            verbose_logger.warning(
-                "MCP toolset name(s) %s are used by config.yaml and by a database toolset. The config.yaml toolset "
-                "answers the name, and the database toolset is reachable only through grants of its toolset_id. "
-                "Rename the database toolset.",
-                ", ".join(shared_names),
-            )
+        self.config_mcp_toolsets = served
+        _warn_changed_config_toolset_conflicts(self._config_toolset_conflicts, conflicts)
+        self._config_toolset_conflicts = conflicts
 
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped

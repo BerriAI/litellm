@@ -11862,7 +11862,7 @@ class ProxyStartupEvent:
             scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
                 traced_background_job(
                     "config_mcp_toolsets_check",
-                    mcp_server_manager.global_mcp_server_manager.recheck_config_toolsets_if_pending,
+                    mcp_server_manager.global_mcp_server_manager.reconcile_config_toolsets_with_database,
                 ),
                 "interval",
                 seconds=config_reload_interval_seconds,

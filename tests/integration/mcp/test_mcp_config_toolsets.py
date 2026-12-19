@@ -1,7 +1,7 @@
 import json
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
@@ -21,7 +21,7 @@ from integration._support.client import (
 from integration._support.database import scratch_database, write_rows
 from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
 from integration._support.mcp_grants import create_toolset
-from integration._support.process import graceful_stop_seconds, owned_proxy_process
+from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import wire_server
 from integration.database.test_migration_entrypoint import deploy_pending_migrations
@@ -411,7 +411,7 @@ def test_a_stale_empty_cache_entry_never_widens_a_team_mixing_config_and_databas
         assert tool_calls(rig.database_peer.drain()) == ()
 
 
-def _boot_fault_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
+def _pinned_id_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
     caller: Final = McpCaller(gateway, key, "mcp")
     initialized: Final = caller.initialize()
     if not initialized.ok:
@@ -419,25 +419,25 @@ def _boot_fault_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
     return caller.list_tools() if name is None else caller.call(name, ADD)
 
 
-@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
-@pytest.mark.parametrize(
-    ("settings", "environment"),
-    (
-        pytest.param({}, {}, id="default"),
-        pytest.param({"supported_db_objects": ["models"]}, {}, id="mcp_not_a_db_object"),
-        pytest.param({"store_model_in_db": False}, {"STORE_MODEL_IN_DB": "False"}, id="store_model_in_db_off"),
-    ),
-)
-def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the_database_recovers(
-    tmp_path: Path, settings: Mapping[str, object], environment: Mapping[str, str]
-) -> None:
+@dataclass(frozen=True, slots=True)
+class PinnedIdProxy:
+    proxy: OwnedProxy
+    first: McpPeer
+    second: McpPeer
+    toolset_id: str
+
+
+@contextmanager
+def _pinned_id_proxy(
+    tmp_path: Path, settings: Mapping[str, object], environment: Mapping[str, str], *, boot_offline: bool
+) -> Iterator[PinnedIdProxy]:
     base: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
     toolset_id: Final = str(uuid.uuid4())
     with ExitStack() as stack:
         first: Final = stack.enter_context(mcp_peer())
         second: Final = stack.enter_context(mcp_peer())
         cache: Final = stack.enter_context(owned_redis(tmp_path / "redis"))
-        database: Final = stack.enter_context(scratch_database("config_toolsets_boot_fault"))
+        database: Final = stack.enter_context(scratch_database("config_toolsets_pinned_id"))
         shared: Final = stack.enter_context(gateway_from_environment())
         deploy_pending_migrations(database)
         write_rows(
@@ -446,7 +446,7 @@ def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the
             database_url=database,
         )
         general_settings: Final = object_value(object_value(yaml.safe_load(base.read_text()))["general_settings"])
-        config: Final = tmp_path / "boot_fault.yaml"
+        config: Final = tmp_path / "pinned_id.yaml"
         config.write_text(
             yaml.safe_dump(
                 {
@@ -463,28 +463,71 @@ def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the
             "DISABLE_SCHEMA_UPDATE": "true",
             **environment,
         }
-        with _toolset_table_offline(database):
+        with _toolset_table_offline(database) if boot_offline else nullcontext():
             owned: Final = stack.enter_context(
                 owned_proxy_process(shared, tmp_path / "proxy", overrides, config=config, database_setup=())
             )
-        with owned.gateway.scenario() as scenario:
-            key: Final = scenario.key(object_permission={"mcp_toolsets": [toolset_id]})
-            first.drain()
-            second.drain()
+        yield PinnedIdProxy(owned, first, second, toolset_id)
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+@pytest.mark.parametrize(
+    ("settings", "environment"),
+    (
+        pytest.param({}, {}, id="default"),
+        pytest.param({"supported_db_objects": ["models"]}, {}, id="mcp_not_a_db_object"),
+        pytest.param({"store_model_in_db": False}, {"STORE_MODEL_IN_DB": "False"}, id="store_model_in_db_off"),
+    ),
+)
+def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the_database_recovers(
+    tmp_path: Path, settings: Mapping[str, object], environment: Mapping[str, str]
+) -> None:
+    with _pinned_id_proxy(tmp_path, settings, environment, boot_offline=True) as pinned:
+        with pinned.proxy.gateway.scenario() as scenario:
+            key: Final = scenario.key(object_permission={"mcp_toolsets": [pinned.toolset_id]})
+            pinned.first.drain()
+            pinned.second.drain()
 
             eventually(
-                lambda: _seen(_boot_fault_call(owned.gateway, key, None)),
+                lambda: _seen(_pinned_id_call(pinned.proxy.gateway, key, None)),
                 lambda seen: seen == (200, (f"{CONFIG_B}-multiply",)),
                 seconds=60,
             )
-            served: Final = _boot_fault_call(owned.gateway, key, f"{CONFIG_B}-multiply")
-            refused: Final = _boot_fault_call(owned.gateway, key, f"{CONFIG_A}-add")
+            served: Final = _pinned_id_call(pinned.proxy.gateway, key, f"{CONFIG_B}-multiply")
+            refused: Final = _pinned_id_call(pinned.proxy.gateway, key, f"{CONFIG_A}-add")
 
         assert served.ok and served.text == "20", served.raw
         assert not refused.ok, refused.raw
-        assert len(tool_calls(second.drain())) == 1
-        assert tool_calls(first.drain()) == ()
-        assert "Could not check the config.yaml MCP toolset_id(s)" in owned.log.read_text()
+        assert len(tool_calls(pinned.second.drain())) == 1
+        assert tool_calls(pinned.first.drain()) == ()
+        assert "Could not check the config.yaml MCP toolset_id(s)" in pinned.proxy.log.read_text()
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+def test_deleting_the_database_toolset_hands_its_id_back_to_the_config_toolset_that_pins_it(tmp_path: Path) -> None:
+    with _pinned_id_proxy(tmp_path, {}, {}, boot_offline=False) as pinned:
+        gateway: Final = pinned.proxy.gateway
+        path: Final = f"/v1/mcp/toolset/{pinned.toolset_id}"
+        with gateway.scenario() as scenario:
+            key: Final = scenario.key(object_permission={"mcp_toolsets": [pinned.toolset_id]})
+            held: Final = _seen(_pinned_id_call(gateway, key, None))
+            edited: Final = gateway.request(
+                "PUT", "/v1/mcp/toolset", {"toolset_id": pinned.toolset_id, "description": "edited"}
+            )
+            deleted: Final = gateway.request("DELETE", path)
+            eventually(
+                lambda: _seen(_pinned_id_call(gateway, key, None)),
+                lambda seen: seen == (200, (f"{CONFIG_A}-add",)),
+                seconds=60,
+            )
+            refused: Final = gateway.request("DELETE", path)
+            detail: Final = gateway.request("GET", path)
+
+        assert held == (200, (f"{CONFIG_B}-multiply",)), held
+        assert edited.status_code == 200 and object_value(edited.json())["description"] == "edited", edited.text
+        assert deleted.status_code == 202, deleted.text
+        assert refused.status_code == 400 and "config.yaml" in refused.text, refused.text
+        assert object_value(detail.json())["is_config"] is True, detail.text
 
 
 def test_the_llm_gateway_offers_a_config_toolset_by_name_and_never_runs_a_tool_outside_it(rig: Rig) -> None:

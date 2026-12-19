@@ -16085,7 +16085,7 @@ class TestConfigToolsets:
         assert not any("'clean'" in m for m in caplog.messages)
 
     @pytest.mark.asyncio
-    async def test_database_rows_win_clashing_ids_and_clashing_names_are_reported(
+    async def test_database_rows_win_clashing_ids_and_clashing_names_are_reported_once(
         self, config_only_mcp_manager_factory, caplog
     ):
         manager: Final = await self._manager(
@@ -16106,47 +16106,66 @@ class TestConfigToolsets:
             caplog.at_level(logging.WARNING, logger="LiteLLM"),
         ):
             await manager.reconcile_config_toolsets_with_database(MagicMock())
+            first_run: Final = tuple(caplog.messages)
+            caplog.clear()
+            await manager.reconcile_config_toolsets_with_database(MagicMock())
 
         assert sorted(manager.config_mcp_toolsets) == ["db_name", "kept-id"]
-        assert any("toolset_id(s) db-uuid are also database toolsets" in m for m in caplog.messages)
-        assert any("toolset_id(s) db_name are the name of a database MCP toolset" in m for m in caplog.messages)
-        assert any("name(s) kept are used by config.yaml and by a database toolset" in m for m in caplog.messages)
+        assert any("toolset_id(s) db-uuid are also database toolsets" in m for m in first_run)
+        assert any("toolset_id(s) db_name are the name of a database MCP toolset" in m for m in first_run)
+        assert any("name(s) kept are used by config.yaml and by a database toolset" in m for m in first_run)
+        assert not any("toolset" in m for m in caplog.messages)
 
     @pytest.mark.asyncio
-    async def test_a_failed_database_read_is_checked_again_by_the_recheck_job_and_only_once(
+    async def test_a_database_toolset_holds_a_pinned_id_only_while_it_exists(self, config_only_mcp_manager_factory):
+        manager: Final = await self._manager(
+            config_only_mcp_manager_factory,
+            {
+                "kept": {"toolset_id": "kept-id", "tools": {"docs_server": ["search"]}},
+                "pinned": {"toolset_id": "db-uuid", "tools": {"docs_server": ["search"]}},
+            },
+        )
+        holder: Final = self._database_row("db-uuid", "tickets-1", "open")
+        database: Final = self._database(AsyncMock(side_effect=[[], [holder], []]))
+
+        await manager.reconcile_config_toolsets_with_database(database)
+        before_the_row: Final = sorted(manager.config_mcp_toolsets)
+        await manager.reconcile_config_toolsets_with_database(database)
+        while_the_row_exists: Final = sorted(manager.config_mcp_toolsets)
+        await manager.reconcile_config_toolsets_with_database(database)
+
+        assert before_the_row == ["db-uuid", "kept-id"]
+        assert while_the_row_exists == ["kept-id"]
+        assert sorted(manager.config_mcp_toolsets) == ["db-uuid", "kept-id"]
+
+    @pytest.mark.asyncio
+    async def test_a_failing_read_is_reported_once_and_keeps_the_last_checked_toolsets(
         self, config_only_mcp_manager_factory, caplog
     ):
         manager: Final = await self._manager(
             config_only_mcp_manager_factory,
             {
                 "kept": {"toolset_id": "kept-id", "tools": {"docs_server": ["search"]}},
-                "lost": {"toolset_id": "db-uuid", "tools": {"docs_server": ["search"]}},
+                "pinned": {"toolset_id": "db-uuid", "tools": {"docs_server": ["search"]}},
             },
         )
-        find_many: Final = AsyncMock(
-            side_effect=[RuntimeError("db down"), [self._database_row("db-uuid", "tickets-1", "open")]]
-        )
-        database: Final = self._database(find_many)
+        down: Final = RuntimeError("db down")
+        holder: Final = self._database_row("db-uuid", "tickets-1", "open")
+        database: Final = self._database(AsyncMock(side_effect=[down, down, [holder], down, down]))
 
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-            await manager.recheck_config_toolsets_if_pending(database)
-            reads_before_any_fault: Final = find_many.await_count
             await manager.reconcile_config_toolsets_with_database(database)
-            after_fault: Final = sorted(manager.config_mcp_toolsets)
-            fault_reported: Final = any("Could not check the config.yaml MCP" in m for m in caplog.messages)
-            await manager.recheck_config_toolsets_if_pending(database)
-            after_retry: Final = sorted(manager.config_mcp_toolsets)
-            clash_warnings: Final = sum("db-uuid are also database toolsets" in m for m in caplog.messages)
-            caplog.clear()
-            await manager.recheck_config_toolsets_if_pending(database)
+            await manager.reconcile_config_toolsets_with_database(database)
+            during_the_boot_outage: Final = sorted(manager.config_mcp_toolsets)
+            boot_outage_reports: Final = sum("Could not check the config.yaml MCP" in m for m in caplog.messages)
+            await manager.reconcile_config_toolsets_with_database(database)
+            await manager.reconcile_config_toolsets_with_database(database)
+            await manager.reconcile_config_toolsets_with_database(database)
 
-        assert reads_before_any_fault == 0
-        assert after_fault == ["db-uuid", "kept-id"]
-        assert fault_reported
-        assert after_retry == ["kept-id"]
-        assert clash_warnings == 1
-        assert find_many.await_count == 2
-        assert not any("MCP toolset" in m for m in caplog.messages)
+        assert during_the_boot_outage == ["db-uuid", "kept-id"]
+        assert boot_outage_reports == 1
+        assert sorted(manager.config_mcp_toolsets) == ["kept-id"]
+        assert sum("Could not check the config.yaml MCP" in m for m in caplog.messages) == 2
 
     @pytest.mark.asyncio
     async def test_resolver_unions_config_and_database_toolsets_and_caches_database_rows_only(
