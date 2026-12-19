@@ -433,6 +433,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
     from litellm.models.verification_token import LiteLLM_VerificationToken
+    from litellm.proxy.auth.model_checks import AvailableModels
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -11956,6 +11957,41 @@ async def get_available_models_for_user(
     healthy_only: bool | None = None,
     include_undiscoverable: bool = False,
 ) -> list[str]:
+    listing: Final = await get_available_model_listing_for_user(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=_GENERAL_SETTINGS.validate_python(general_settings),
+        user_model=user_model,
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_logging_obj,
+        team_id=team_id,
+        include_model_access_groups=include_model_access_groups,
+        only_model_access_groups=only_model_access_groups,
+        return_wildcard_routes=return_wildcard_routes,
+        user_api_key_cache=user_api_key_cache,
+        resolve_agent_ceiling=resolve_agent_ceiling,
+        healthy_only=healthy_only,
+        include_undiscoverable=include_undiscoverable,
+    )
+    return list(listing.names)
+
+
+async def get_available_model_listing_for_user(
+    user_api_key_dict: "UserAPIKeyAuth",
+    llm_router: Optional["Router"],
+    general_settings: Mapping[str, object],
+    user_model: str | None,
+    prisma_client: Optional["PrismaClient"] = None,
+    proxy_logging_obj: Optional["ProxyLogging"] = None,
+    team_id: str | None = None,
+    include_model_access_groups: bool = False,
+    only_model_access_groups: bool = False,
+    return_wildcard_routes: bool = False,
+    user_api_key_cache: Optional["UserApiKeyCache"] = None,
+    resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+    healthy_only: bool | None = None,
+    include_undiscoverable: bool = False,
+) -> "AvailableModels":
     """
     Get the list of models available to a user based on their API key and team permissions.
 
@@ -11971,10 +12007,10 @@ async def get_available_models_for_user(
         only_model_access_groups: Whether to only return model access groups
         return_wildcard_routes: Whether to return wildcard routes
         healthy_only: Whether the request asked to hide unhealthy models
-        include_undiscoverable: Whether to keep an undiscoverable team alias target under its own name
+        include_undiscoverable: Whether to list a team alias whose target is undiscoverable
 
     Returns:
-        List of model names available to the user
+        The model names available to the user, and the target of each team alias listed in place of it
     """
     from litellm.proxy.auth.auth_checks import (
         personal_key_owner_model_access_applies,
@@ -11983,6 +12019,7 @@ async def get_available_models_for_user(
         personal_key_team_visible_models,
     )
     from litellm.proxy.auth.model_checks import (
+        AvailableModels,
         get_complete_model_listing,
         get_key_models,
         get_team_models,
@@ -12091,7 +12128,7 @@ async def get_available_models_for_user(
             team_models=granted_team_models,
             proxy_model_list=proxy_model_list,
             user_model=user_model,
-            infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+            infer_model_from_keys=bool(general_settings.get("infer_model_from_keys", False)),
             return_wildcard_routes=return_wildcard_routes,
             llm_router=llm_router,
             model_access_groups=model_access_groups,
@@ -12150,24 +12187,22 @@ async def get_available_models_for_user(
     visible_models: Final = all_models if agent_visible is None else [m for m in all_models if m in agent_visible]
     team_alias_targets: Final = tuple(model for model in visible_models if model in listing.team_aliases_by_target)
     if not team_alias_targets:
-        return visible_models
-    undiscoverable_targets: Final = undiscoverable_model_names(
-        team_alias_targets, llm_router, user_api_key_dict, effective_team_id
-    )
-    return list(
-        listing.with_team_aliases(
-            visible_models,
-            await _team_alias_targets_the_listing_hides(
-                team_alias_targets,
-                undiscoverable_targets,
-                user_api_key_dict=user_api_key_dict,
-                llm_router=llm_router,
-                general_settings=_GENERAL_SETTINGS.validate_python(general_settings),
-                proxy_logging_obj=proxy_logging_obj,
-                healthy_only=healthy_only,
+        return AvailableModels(tuple(visible_models))
+    return listing.with_team_aliases(
+        visible_models,
+        await _team_alias_targets_the_listing_hides(
+            team_alias_targets,
+            (
+                frozenset[str]()
+                if include_undiscoverable
+                else undiscoverable_model_names(team_alias_targets, llm_router, user_api_key_dict, effective_team_id)
             ),
-            undiscoverable_targets if include_undiscoverable else frozenset[str](),
-        )
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            general_settings=general_settings,
+            proxy_logging_obj=proxy_logging_obj,
+            healthy_only=healthy_only,
+        ),
     )
 
 

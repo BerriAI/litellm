@@ -404,32 +404,35 @@ _GRANTS_EVERY_MODEL: Final = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class AvailableModels:
+    names: tuple[str, ...]
+    team_alias_targets: Mapping[str, str] = field(default_factory=lambda: MappingProxyType[str, str]({}))
+
+    def described_by_targets(self, entries: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+        return tuple((name, self.team_alias_targets.get(name, lookup_id)) for name, lookup_id in entries)
+
+
+@dataclass(frozen=True, slots=True)
 class ModelListing:
     names: tuple[str, ...]
     team_aliases_by_target: Mapping[str, tuple[str, ...]] = field(
         default_factory=lambda: MappingProxyType[str, tuple[str, ...]]({})
     )
 
-    def _listed_as(
-        self, name: str, hidden_targets: Container[str], unaliased_targets: Container[str]
-    ) -> tuple[str, ...]:
+    def _listed_as(self, name: str, hidden_targets: Container[str]) -> tuple[tuple[str, str], ...]:
         aliases: Final = self.team_aliases_by_target.get(name)
-        if aliases is None or name in unaliased_targets:
-            return (name,)
-        return () if name in hidden_targets else aliases
+        if aliases is None:
+            return ((name, name),)
+        return () if name in hidden_targets else tuple((alias, name) for alias in aliases)
 
     def with_team_aliases(
-        self,
-        names: Iterable[str],
-        hidden_targets: Container[str] = frozenset[str](),
-        unaliased_targets: Container[str] = frozenset[str](),
-    ) -> tuple[str, ...]:
-        return tuple(
-            dict.fromkeys(
-                itertools.chain.from_iterable(
-                    self._listed_as(name, hidden_targets, unaliased_targets) for name in names
-                )
-            )
+        self, names: Iterable[str], hidden_targets: Container[str] = frozenset[str]()
+    ) -> AvailableModels:
+        listed: Final = tuple(itertools.chain.from_iterable(self._listed_as(name, hidden_targets) for name in names))
+        own_names: Final = frozenset(name for name, target in listed if name == target)
+        return AvailableModels(
+            tuple(dict.fromkeys(name for name, _ in listed)),
+            MappingProxyType({name: target for name, target in listed if name not in own_names}),
         )
 
 
@@ -707,7 +710,7 @@ def get_complete_model_list(
         expand_wildcard_routes=expand_wildcard_routes,
         team_model_aliases=team_model_aliases,
     )
-    return list(listing.with_team_aliases(listing.names))
+    return list(listing.with_team_aliases(listing.names).names)
 
 
 def _hydrate_litellm_credential_name(

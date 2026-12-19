@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy.common_utils.model_listing_utils import (
     TeamModelNameTranslator,
     configured_display_names,
@@ -1540,8 +1541,8 @@ async def test_retrieve_model_by_public_name_returns_200(monkeypatch):
     monkeypatch.setattr(ps, "general_settings", {})
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        AsyncMock(return_value=["model_name_team-abc-123_4a6b8"]),
+        "get_available_model_listing_for_user",
+        AsyncMock(return_value=AvailableModels(("model_name_team-abc-123_4a6b8",))),
     )
     monkeypatch.setattr(
         litellm, "get_llm_provider", lambda model: (model, "openai", None, None)
@@ -1579,8 +1580,8 @@ async def test_retrieve_model_by_internal_name_returns_public_id(monkeypatch):
     monkeypatch.setattr(ps, "general_settings", {})
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        AsyncMock(return_value=["model_name_team-abc-123_4a6b8"]),
+        "get_available_model_listing_for_user",
+        AsyncMock(return_value=AvailableModels(("model_name_team-abc-123_4a6b8",))),
     )
     monkeypatch.setattr(
         litellm, "get_llm_provider", lambda model: (model, "openai", None, None)
@@ -1612,8 +1613,8 @@ async def test_retrieve_model_by_internal_name_keeps_internal_id_when_flag_disab
     monkeypatch.setattr(ps, "general_settings", {"use_team_public_model_name": False})
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        AsyncMock(return_value=["model_name_team-abc-123_4a6b8"]),
+        "get_available_model_listing_for_user",
+        AsyncMock(return_value=AvailableModels(("model_name_team-abc-123_4a6b8",))),
     )
     monkeypatch.setattr(
         litellm, "get_llm_provider", lambda model: (model, "openai", None, None)
@@ -1643,8 +1644,8 @@ async def test_retrieve_model_by_inaccessible_public_name_404s(monkeypatch):
     monkeypatch.setattr(ps, "general_settings", {})
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        AsyncMock(return_value=[]),  # caller has no access
+        "get_available_model_listing_for_user",
+        AsyncMock(return_value=AvailableModels(())),  # caller has no access
     )
     monkeypatch.setattr(
         litellm, "get_llm_provider", lambda model: (model, "openai", None, None)

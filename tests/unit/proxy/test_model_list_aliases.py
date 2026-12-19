@@ -537,6 +537,67 @@ async def test_a_team_alias_to_an_undiscoverable_model_its_team_does_not_list_st
     caller: Final = _key_holding_a_team_alias_target("hidden")
 
     assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
+    with pytest.raises(HTTPException) as retrieval:
+        await proxy_server.model_info(model_id="hidden", user_api_key_dict=caller)
+    assert retrieval.value.status_code == 404
+
+
+async def _rows_by_id(
+    user_api_key_dict: UserAPIKeyAuth, request: Request | None = None
+) -> dict[str, dict[str, object]]:
+    response: Final = await proxy_server.model_list(user_api_key_dict=user_api_key_dict, request=request)
+    return {row["id"]: row for row in response["data"]}
+
+
+async def _assert_listed_alias_reads_like_its_target(
+    caller: UserAPIKeyAuth, target_holder: UserAPIKeyAuth, alias: str, target: str
+) -> None:
+    target_rows: Final = await _rows_by_id(target_holder)
+    target_anthropic_rows: Final = await _rows_by_id(target_holder, _anthropic_request())
+    target_group: Final = (await _model_group_rows(target_holder))[target]
+
+    assert await _rows_by_id(caller) == {alias: {**target_rows[target], "id": alias}}
+    anthropic_rows: Final = await _rows_by_id(caller, _anthropic_request())
+    assert anthropic_rows == {
+        alias: {**target_anthropic_rows[target], "id": alias, "display_name": anthropic_rows[alias]["display_name"]}
+    }
+    assert await _model_group_rows(caller) == {alias: {**target_group, "model_group": alias}}
+    assert await _model_group_rows(caller, model_group=alias) == {alias: {**target_group, "model_group": alias}}
+
+
+@pytest.mark.asyncio
+async def test_a_team_alias_named_like_another_model_reads_like_its_target_when_listed_in_its_place(
+    router: Router,
+) -> None:
+    caller: Final = _team_member(
+        models=["gpt-4.1"], team_models=["model_name_team1_abc"], team_model_aliases={"gpt-4.1-mini": "gpt-4.1"}
+    )
+
+    target_holder: Final = _team_member(models=["gpt-4.1"])
+
+    await _assert_listed_alias_reads_like_its_target(caller, target_holder, "gpt-4.1-mini", "gpt-4.1")
+    target_info: Final = await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=target_holder)
+    assert await proxy_server.model_info(model_id="gpt-4.1-mini", user_api_key_dict=caller) == {
+        **target_info,
+        "id": "gpt-4.1-mini",
+    }
+    v1_model_info: Final = await proxy_server.model_info_v1(user_api_key_dict=caller, litellm_model_id=None)
+    assert json.loads(v1_model_info.body)["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_team_alias_to_a_model_only_a_wildcard_route_serves_reads_like_its_target_when_listed_in_its_place(
+    router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wildcard_router: Final = Router(model_list=[_deployment("gpt-4.1-mini"), _deployment("openai/*", model="openai/*")])
+    monkeypatch.setattr(proxy_server, "llm_router", wildcard_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", wildcard_router.model_list)
+    target: Final = "openai/gpt-4.1-nano"
+    caller: Final = _team_member(models=[target], team_models=["gpt-4.1-mini"], team_model_aliases={"nano": target})
+    target_holder: Final = _team_member(models=[target])
+
+    assert (await _model_group_rows(target_holder))[target]["providers"] == ["openai"]
+    await _assert_listed_alias_reads_like_its_target(caller, target_holder, "nano", target)
 
 
 @pytest.mark.asyncio

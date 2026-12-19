@@ -541,6 +541,7 @@ from litellm.proxy.auth.master_key_boot_check import (
 )
 from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
+    AvailableModels,
     OtherDeploymentsBill,
     RoutedElsewhere,
     expand_wildcard_deployments_for_model_info,
@@ -12880,12 +12881,12 @@ async def _key_model_listing(
     offered_model_names: Sequence[str] = (),
     healthy_only: bool | None = None,
 ) -> _KeyModelListing:
-    from litellm.proxy.utils import get_available_models_for_user
+    from litellm.proxy.utils import get_available_model_listing_for_user
 
-    available: Final = await get_available_models_for_user(
+    available: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
-        general_settings=general_settings,
+        general_settings=general_settings_view(),
         user_model=user_model,
         prisma_client=prisma_client,
         proxy_logging_obj=proxy_logging_obj,
@@ -12896,7 +12897,7 @@ async def _key_model_listing(
         user_api_key_cache=user_api_key_cache,
         healthy_only=healthy_only,
     )
-    names: Final = (*available, *(name for name in offered_model_names if name not in available))
+    names: Final = (*available.names, *(name for name in offered_model_names if name not in available.names))
     excluded: Final = hidden_names | undiscoverable_model_names(
         names, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
     )
@@ -12910,7 +12911,7 @@ async def _key_model_listing(
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
-    entries: Final = tuple(
+    entries: Final = available.described_by_targets(
         entry
         for entry in alias_listing_entries(
             listed_entries,
@@ -12929,7 +12930,7 @@ async def _key_model_listing(
             for response_id, lookup_id in entries
         ),
         entries=entries,
-        labels=label_entries(listed_entries, entries),
+        labels=label_entries(available.described_by_targets(listed_entries), entries),
     )
 
 
@@ -13254,14 +13255,14 @@ async def model_info(
 
     from litellm.proxy.utils import (
         create_model_info_response,
-        get_available_models_for_user,
+        get_available_model_listing_for_user,
         validate_model_access,
     )
 
-    all_models = await get_available_models_for_user(
+    available: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
-        general_settings=general_settings,
+        general_settings=general_settings_view(),
         user_model=user_model,
         prisma_client=prisma_client,
         proxy_logging_obj=proxy_logging_obj,
@@ -13272,6 +13273,7 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
         include_undiscoverable=True,
     )
+    all_models = list(available.names)
 
     # Mirror /v1/models' visibility filter so first-occurrence resolution
     # cannot land on a deployment the listing had hidden. Undiscoverable
@@ -13308,7 +13310,8 @@ async def model_info(
     aliased_model_id: Final = (
         None
         if model_id in verdict.hid
-        else alias_target(
+        else available.team_alias_targets.get(model_id)
+        or alias_target(
             model_id,
             caller_aliases,
             listed_entries,
@@ -18935,22 +18938,19 @@ async def _get_v1_model_info_allowed_model_names_with_access_groups(
     ):
         return None
 
-    from litellm.proxy.utils import (
-        get_available_models_for_user,  # pyright: ignore[reportUnknownVariableType]  # untyped settings parameter
-    )
+    from litellm.proxy.utils import get_available_model_listing_for_user
 
-    return frozenset(
-        await get_available_models_for_user(
-            user_api_key_dict=user_api_key_dict,
-            llm_router=llm_router,
-            general_settings=general_settings,
-            user_model=cast(str | None, user_model),  # cast-ok: legacy untyped proxy setting
-            prisma_client=prisma_client,
-            proxy_logging_obj=proxy_logging_obj,
-            user_api_key_cache=user_api_key_cache,
-            resolve_agent_ceiling=resolve_agent_ceiling,
-        )
+    available: Final = await get_available_model_listing_for_user(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=general_settings_view(),
+        user_model=cast(str | None, user_model),  # cast-ok: legacy untyped proxy setting
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_logging_obj,
+        user_api_key_cache=user_api_key_cache,
+        resolve_agent_ceiling=resolve_agent_ceiling,
     )
+    return frozenset(name for name in available.names if name not in available.team_alias_targets)
 
 
 def _filter_v1_model_info_deployments(
@@ -19545,7 +19545,7 @@ async def model_group_info(
     if llm_model_list is None or llm_router is None or not llm_model_list:
         return {"data": []}
 
-    from litellm.proxy.utils import get_available_models_for_user
+    from litellm.proxy.utils import get_available_model_listing_for_user
 
     requested_team_id: Final = team_id or None
 
@@ -19554,24 +19554,28 @@ async def model_group_info(
         LitellmUserRoles.PROXY_ADMIN,
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
-    all_models_str: Final = (
-        await run_model_listing(
-            partial(
-                get_complete_model_list,
-                key_models=(),
-                team_models=(),
-                proxy_model_list=llm_router.registry().names(),
-                user_model=user_model,
-                infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
-                return_wildcard_routes=False,
-                llm_router=llm_router,
+    available: Final = (
+        AvailableModels(
+            tuple(
+                await run_model_listing(
+                    partial(
+                        get_complete_model_list,
+                        key_models=(),
+                        team_models=(),
+                        proxy_model_list=llm_router.registry().names(),
+                        user_model=user_model,
+                        infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+                        return_wildcard_routes=False,
+                        llm_router=llm_router,
+                    )
+                )
             )
         )
         if is_proxy_admin and requested_team_id is None
-        else await get_available_models_for_user(
+        else await get_available_model_listing_for_user(
             user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
-            general_settings=general_settings,
+            general_settings=general_settings_view(),
             user_model=user_model,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
@@ -19582,6 +19586,7 @@ async def model_group_info(
             user_api_key_cache=user_api_key_cache,
         )
     )
+    all_models_str: Final = available.names
     effective_team_id: Final = requested_team_id or user_api_key_dict.team_id
     undiscoverable_group_names: Final = undiscoverable_model_names(
         all_models_str, llm_router, user_api_key_dict, effective_team_id
@@ -19626,7 +19631,7 @@ async def model_group_info(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
-    requested_entries: Final = tuple(
+    requested_entries: Final = available.described_by_targets(
         entry
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
