@@ -280,7 +280,7 @@ async def test_native_messages_uses_the_official_path_and_only_the_configured_cr
     assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
 
 
-def streaming_response() -> httpx.Response:
+def streaming_response(refusal: str | None = None) -> httpx.Response:
     message: Final = {
         "id": "msg_stream",
         "type": "message",
@@ -289,14 +289,22 @@ def streaming_response() -> httpx.Response:
         "content": [],
         "usage": {"input_tokens": 10, "output_tokens": 0},
     }
-    events: Final = (
-        {"type": "message_start", "message": message},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pong"}},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
-        {"type": "message_stop"},
-    )
+    if refusal is None:
+        updates = (
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pong"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        )
+    else:
+        updates = (
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": refusal}},
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        )
+    events: Final = ({"type": "message_start", "message": message}, *updates, {"type": "message_stop"})
     body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
     return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
@@ -681,17 +689,30 @@ def test_router_pins_subscription_credential() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("api_rates", "overage"), ((False, False), (True, False), (False, True)))
+@pytest.mark.parametrize(
+    ("api_rates", "overage", "refusal", "priced"),
+    [
+        (False, False, None, False),
+        (True, False, None, True),
+        (False, True, None, True),
+        (True, False, "general_harms", False),
+        (True, False, "bio", True),
+        (False, True, "general_harms", False),
+        (False, True, "bio", True),
+    ],
+)
 async def test_subscription_messages_stream_cost(
     subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
     monkeypatch: pytest.MonkeyPatch,
     api_rates: bool,
     overage: bool,
+    refusal: str | None,
+    priced: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
     monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     transport, client = subscription_transport
-    response: Final = streaming_response()
+    response: Final = streaming_response(refusal)
     if overage:
         response.headers["anthropic-ratelimit-unified-overage-in-use"] = "true"
     transport.post(MESSAGES_URL).mock(return_value=response)
@@ -710,8 +731,8 @@ async def test_subscription_messages_stream_cost(
         for line in body.splitlines()
         if line.startswith(b"data: ") and (event := json.loads(line[6:]))["type"] == "message_delta"
     )
-    assert delta["usage"]["output_tokens"] == 2
-    if api_rates or overage:
+    assert delta["usage"]["output_tokens"] == (0 if refusal else 2)
+    if priced:
         assert delta["usage"]["cost"] > 0
     else:
         assert delta["usage"]["cost"] == 0
