@@ -2366,7 +2366,9 @@ class RealTimeStreaming:
         try:
             await self._relay_backend_messages()
         except websockets.exceptions.ConnectionClosed as e:
-            if self._listens_only:
+            if isinstance(e, websockets.exceptions.ConnectionClosedOK):
+                verbose_logger.debug("Realtime backend closed normally - %s", e)
+            elif self._listens_only:
                 verbose_logger.warning("The provider closed the connection the proxy listens to a call on - %s", e)
             else:
                 verbose_logger.exception("Connection closed in backend to client send messages - %s", e)

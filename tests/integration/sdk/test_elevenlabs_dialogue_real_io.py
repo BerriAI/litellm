@@ -104,16 +104,35 @@ async def test_router_streams_audio_before_flush_and_drains_a_second_turn_on_clo
             assert updated["type"] == "session.updated"
             assert updated["session"]["voice"] == VOICE
             client.append("Hi ")
-            first: Final = json.loads(await asyncio.wait_for(client.events.get(), 10))
+            initial: Final = tuple([json.loads(await asyncio.wait_for(client.events.get(), 10)) for _ in range(4)])
+            assert tuple(event["type"] for event in initial) == (
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_audio.delta",
+            )
+            first: Final = initial[-1]
             assert (first["type"], first["delta"]) == ("response.output_audio.delta", "AQI=")
             client.append("there.")
             client.requests.put_nowait('{"type":"response.create"}')
             for text, chunk in (("Hi there.", "AwQ="), ("Bye.", "BQY=")):
-                delta: Final = json.loads(await asyncio.wait_for(client.events.get(), 10))
-                audio_done: Final = json.loads(await asyncio.wait_for(client.events.get(), 10))
-                done: Final = json.loads(await asyncio.wait_for(client.events.get(), 10))
+                turn: Final = tuple(
+                    [
+                        json.loads(await asyncio.wait_for(client.events.get(), 10))
+                        for _ in (range(5) if text == "Hi there." else range(8))
+                    ]
+                )
+                delta: Final = next(event for event in turn if event["type"] == "response.output_audio.delta")
+                audio_done: Final = next(event for event in turn if event["type"] == "response.output_audio.done")
+                done: Final = turn[-1]
                 assert (delta["type"], delta["delta"]) == ("response.output_audio.delta", chunk)
-                assert (audio_done["type"], done["type"]) == ("response.output_audio.done", "response.done")
+                assert audio_done["type"] == "response.output_audio.done"
+                assert tuple(event["type"] for event in turn[-4:]) == (
+                    "response.output_audio.done",
+                    "response.content_part.done",
+                    "response.output_item.done",
+                    "response.done",
+                )
                 assert delta["response_id"] == audio_done["response_id"] == done["response"]["id"]
                 assert done["response"]["usage"]["input_characters"] == len(text)
                 if text == "Hi there.":

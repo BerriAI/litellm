@@ -14,7 +14,7 @@ import pytest
 from pydantic import TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from websockets.frames import Close
 
 import litellm
@@ -210,6 +210,20 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
     assert client_ws.send_text.called
     sent = client_ws.send_text.call_args_list[0].args[0]
     assert isinstance(sent, str)
+
+
+@pytest.mark.asyncio
+async def test_normal_provider_websocket_close_is_not_logged_as_an_error(caplog: pytest.LogCaptureFixture):
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
+        await streaming.backend_to_client_send_messages()
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 @pytest.mark.asyncio

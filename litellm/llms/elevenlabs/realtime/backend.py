@@ -129,9 +129,11 @@ class ElevenLabsRealtimeBackend:
         self._ready: Final = asyncio.Event()
         self._activity: Final = asyncio.Event()
         self._keepalive: asyncio.Task[None] | None = None
+        self._connection_task: asyncio.Task[RealtimeBackend | None] | None = None
         self._upstream: RealtimeBackend | None = None
         self._closed: bool = False
         self._opening: bool = False
+        self._prewarming: bool = False
         self._failure: Close | None = None
 
     async def __aenter__(self) -> Self:
@@ -150,6 +152,81 @@ class ElevenLabsRealtimeBackend:
         if failure is not None:
             return ConnectionClosedError(rcvd=failure, sent=None)
         return _normal_closure()
+
+    def start_prewarm(self) -> None:
+        if self._on_dialogue_event is not None and not self._closed and self._connection_task is None:
+            self._connection_task = asyncio.create_task(self._connect_upstream(self._url))
+            self._connection_task.add_done_callback(self._close_late_connection)
+            self._prewarming = True
+
+    def _close_late_connection(self, task: asyncio.Task[RealtimeBackend | None]) -> None:
+        if task.cancelled() or task.exception() is not None or not self._closed:
+            return
+        if (opened := task.result()) is not None:
+            asyncio.create_task(opened.close())
+
+    def _connection_to_close(self, task: asyncio.Task[RealtimeBackend | None] | None) -> RealtimeBackend | None:
+        if task is None or not task.done() or task.cancelled():
+            return None
+        if task.exception() is not None:
+            return None
+        opened: Final = task.result()
+        return opened if opened is not None and opened is not self._upstream else None
+
+    async def _connect_upstream(self, url: str) -> RealtimeBackend | None:
+        try:
+            return await self._connect(url, self._headers)
+        except (OSError, TimeoutError, asyncio.TimeoutError, InvalidHandshake) as error:
+            if not self._closed:
+                self._failure = _failure_close(error)
+                self._ready.set()
+            return None
+
+    async def _ensure_upstream(self, url: str) -> RealtimeBackend | None:
+        connection_task: Final = self._connection_task or asyncio.create_task(self._connect_upstream(url))
+        if self._connection_task is None:
+            self._connection_task = connection_task
+            connection_task.add_done_callback(self._close_late_connection)
+        try:
+            opened: Final = await asyncio.shield(connection_task)
+        except asyncio.CancelledError:
+            if connection_task is self._connection_task and not self._prewarming:
+                self._connection_task = None
+                connection_task.cancel()
+                await asyncio.gather(connection_task, return_exceptions=True)
+            raise
+        if opened is None:
+            return None
+        if self._closed:
+            raise _normal_closure()
+        self._upstream = opened
+        return opened
+
+    async def _send_registration(self, message: str | bytes, url: str) -> RealtimeBackend | None:
+        upstream: Final = await self._ensure_upstream(url)
+        if upstream is None:
+            return None
+        try:
+            await upstream.send(message)
+        except ConnectionClosed:
+            if self._on_dialogue_event is None or self._closed:
+                raise
+            await upstream.close()
+            self._upstream = None
+            self._failure = None
+            self._ready.clear()
+            self._connection_task = asyncio.create_task(self._connect_upstream(url))
+            self._connection_task.add_done_callback(self._close_late_connection)
+            replacement: Final = await self._ensure_upstream(url)
+            if replacement is None:
+                return None
+            await replacement.send(message)
+            self._registration = message
+            self._prewarming = False
+            return replacement
+        self._registration = message
+        self._prewarming = False
+        return upstream
 
     async def send(self, message: str | bytes) -> None:
         if self._closed or self._failure is not None:
@@ -178,26 +255,13 @@ class ElevenLabsRealtimeBackend:
         url: Final = self._url if configure is None else f"{self._url}?{configure.query}"
         self._opening = True
         try:
-            opened: Final = await self._connect(url, self._headers)
-        except (OSError, TimeoutError, asyncio.TimeoutError, InvalidHandshake) as error:
-            if self._closed:
-                raise _normal_closure() from None
-            self._failure = _failure_close(error)
-            self._ready.set()
-            return
+            opened: Final = (
+                await self._send_registration(message, url) if configure is None else await self._ensure_upstream(url)
+            )
+            if opened is None:
+                return
         finally:
             self._opening = False
-        if self._closed:
-            await opened.close()
-            raise _normal_closure()
-        self._upstream = opened
-        if configure is None:
-            try:
-                await opened.send(message)
-            except ConnectionClosed:
-                self._ready.set()
-                raise
-            self._registration = message
         keepalive: Final = DIALOGUE_KEEP_ALIVE if configure is None else _keepalive_chunk(configure.sample_rate)
         self._keepalive = asyncio.create_task(self._keep_alive(opened, keepalive))
         self._ready.set()
@@ -246,6 +310,9 @@ class ElevenLabsRealtimeBackend:
         if keepalive is not None:
             keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
+        opened: Final = self._connection_to_close(self._connection_task)
+        if opened is not None:
+            await opened.close()
         upstream: Final = self._upstream
         if upstream is not None:
             await upstream.close()
