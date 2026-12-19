@@ -987,6 +987,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         """
         return any("output_config" in message for message in messages)
 
+    def sends_mcp_toolsets(self) -> bool:
+        return True
+
     def is_mcp_server_used(self, mcp_servers: list[AnthropicMcpServerTool] | None) -> bool:
         if mcp_servers is None:
             return False
@@ -1726,6 +1729,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         is_mid_conversation_tool_change_used: bool = False,
         wif_minted: bool = False,
         beta_allowlist_provider: str | None = None,
+        sends_mcp_toolsets: bool = True,
     ) -> dict[str, str]:
         betas: Final[set[str]] = set()
         forwarded_user_betas: Final = (
@@ -1743,7 +1747,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if file_id_used:
             betas.add("files-api-2025-04-14")
             betas.add("code-execution-2025-05-22")
-        if mcp_server_used and not selects_mcp_toolsets(forwarded_user_betas):
+        if mcp_server_used and not (sends_mcp_toolsets and selects_mcp_toolsets(forwarded_user_betas)):
             betas.add(ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
         # Tool search, programmatic tool calling, and input_examples all use the same beta header
         if tool_search_used or programmatic_tool_calling_used or input_examples_used:
@@ -1901,6 +1905,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             user_anthropic_beta_headers=user_anthropic_beta_headers,
             mcp_server_used=mcp_server_used,
             beta_allowlist_provider=resolve_beta_provider("anthropic", resolved_api_base),
+            sends_mcp_toolsets=self.sends_mcp_toolsets(),
             tool_search_used=tool_search_used,
             programmatic_tool_calling_used=programmatic_tool_calling_used,
             input_examples_used=input_examples_used,
