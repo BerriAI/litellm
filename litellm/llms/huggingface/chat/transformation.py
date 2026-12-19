@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_parts_as_text_in_tool_messages
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
@@ -140,7 +141,9 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
         lacks_explicit_api_base: Final = not litellm_params.get("api_base")
         if not lacks_explicit_api_base or _api_base_from_env():
             endpoint_messages: Final = (
-                self._transform_messages(messages=messages, model=model) if lacks_explicit_api_base else messages
+                self._transform_messages(messages=messages, model=model)
+                if lacks_explicit_api_base
+                else tool_reference_parts_as_text_in_tool_messages(messages)
             )
             return dict(ChatCompletionRequest(model=model, messages=endpoint_messages, **optional_params))
         if "max_retries" in optional_params:

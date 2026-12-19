@@ -5,6 +5,7 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Awaitable,
+    Callable,
     Container,
     Generator,
     Iterable,
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from typing import Final, TypeVar, cast  # noqa: TID251  # see cast-ok markers
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
+from litellm.litellm_core_utils.prompt_templates.common_utils import parts_with_reference_lines
 from litellm.llms.anthropic.messages.deferred_tools import (
     DeferredToolsMode,
     client_tool_search_name,
@@ -239,6 +241,10 @@ def _reference_name(part: object) -> str | None:
     return name if reference.get("type") == "tool_reference" and isinstance(name, str) else None
 
 
+def _is_named_reference(part: object) -> bool:
+    return _reference_name(part) is not None
+
+
 def _block_reference_names(block: object) -> Iterator[str | None]:
     tool_result: Final = as_str_mapping(block) or {}
     if tool_result.get("type") != "tool_result":
@@ -255,12 +261,17 @@ def _loaded_tool_names(messages: Iterable[Mapping[str, object]]) -> frozenset[st
     return frozenset(name for name in names if name is not None)
 
 
+def unchanged_tool_name(name: str) -> str:
+    return name
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredToolEmulation:
     deferred: Mapping[str, Mapping[str, object]]
     dispatcher: str = DISPATCHER_NAME
     forced: str | None = None
     restorable: frozenset[str] = frozenset()
+    routed_tool_name: Callable[[str], str] = unchanged_tool_name
 
     def tools(self, tools: Iterable[_Item]) -> tuple[_Item, ...]:
         dispatcher: Final = cast(  # cast-ok: the dispatcher is a tool like the others
@@ -293,13 +304,15 @@ class DeferredToolEmulation:
         content: Final = as_object_list(mapping.get("content"))
         if mapping.get("type") != "tool_result" or content is None:
             return block
-        return {**mapping, "content": [self._reference_as_text(part) for part in content]}
+        if not any(map(_is_named_reference, content)):
+            return block
+        return {**mapping, "content": parts_with_reference_lines(content, _is_named_reference, self._loaded_line)}
 
-    def _reference_as_text(self, part: object) -> object:
+    def _loaded_line(self, part: object) -> str | None:
         name: Final = _reference_name(part)
         if name is None:
-            return part
-        return {"type": "text", "text": _loaded_tool_text(name, self.deferred.get(name), self.dispatcher)}
+            return None
+        return _loaded_tool_text(self.routed_tool_name(name), self.deferred.get(name), self.dispatcher)
 
     def strict_input_refusal(self) -> str | None:
         strict: Final = tuple(name for name, tool in self.deferred.items() if tool.get("strict") is True)
@@ -336,12 +349,15 @@ class DeferredToolEmulation:
 
 
 def deferred_tools_messages(
-    messages: Sequence[_Item], emulation: DeferredToolEmulation | None, deferred_tools: DeferredToolsMode
+    messages: Sequence[_Item],
+    emulation: DeferredToolEmulation | None,
+    deferred_tools: DeferredToolsMode,
+    routed_tool_name: Callable[[str], str],
 ) -> Sequence[_Item]:
     if emulation is not None:
         return emulation.messages(messages)
     if deferred_tools == "passthrough":
-        return DeferredToolEmulation(deferred={}).messages(messages)
+        return DeferredToolEmulation(deferred={}, routed_tool_name=routed_tool_name).messages(messages)
     return messages
 
 

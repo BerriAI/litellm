@@ -2281,3 +2281,114 @@ def test_other_oci_models_preserve_system_message_positions(model: str) -> None:
         {"role": "USER", "content": [{"type": "TEXT", "text": "Hello."}]},
         {"role": "SYSTEM", "content": [{"type": "TEXT", "text": "Conversation summary."}]},
     ]
+
+
+def _tool_search_messages(tool_result: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "find a weather tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": tool_result},
+    ]
+
+
+def _generic_request(messages: list[dict[str, object]]) -> dict:
+    return OCIChatConfig().transform_request(
+        model=TEST_MODEL_NAME,
+        messages=messages,  # pyright: ignore[reportArgumentType]  # literal dicts stand in for the message TypedDicts
+        optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_result", "expected_text"),
+    (
+        (
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Loaded tool get_weather.\nLoaded tool get_forecast.",
+        ),
+        (
+            [
+                {"type": "text", "text": "Matches:"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Matches:\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+        ),
+        (
+            [{"type": "tool_reference", "tool_name": "get_weather"}, {"type": "text", "text": "Use it for Paris."}],
+            "Loaded tool get_weather.\nUse it for Paris.",
+        ),
+    ),
+    ids=["references_only", "text_then_references", "reference_then_text"],
+)
+def test_generic_model_receives_tool_search_results_as_loaded_tool_lines(
+    tool_result: list[dict[str, object]], expected_text: str
+):
+    request: Final = _generic_request(_tool_search_messages(tool_result))
+
+    tool_message: Final = request["chatRequest"]["messages"][-1]
+    assert tool_message["toolCallId"] == "call_1"
+    assert [part["text"] for part in tool_message["content"]] == [expected_text]
+
+
+def test_generic_model_still_rejects_an_image_beside_a_tool_search_result():
+    from litellm.llms.oci.common_utils import OCIError
+
+    image_result: Final = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {"type": "tool_reference", "tool_name": "get_weather"},
+    ]
+
+    with pytest.raises(OCIError, match="must be a string"):
+        _generic_request(_tool_search_messages(image_result))
+
+
+@pytest.mark.parametrize(
+    ("tool_result", "expected_output"),
+    (
+        (
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            "Loaded tool get_weather.\nLoaded tool get_forecast.",
+        ),
+        (
+            [{"type": "text", "text": "Matches:"}, {"type": "tool_reference", "tool_name": "get_weather"}],
+            "Matches:\nLoaded tool get_weather.",
+        ),
+        (
+            [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+            ],
+            "Loaded tool get_weather.",
+        ),
+    ),
+    ids=["references_only", "text_then_reference", "image_beside_reference"],
+)
+def test_cohere_model_receives_tool_search_results_as_loaded_tool_lines(
+    tool_result: list[dict[str, object]], expected_output: str
+):
+    request: Final = OCIChatConfig().transform_request(
+        model="cohere.command-latest",
+        messages=_tool_search_messages(tool_result),  # pyright: ignore[reportArgumentType]  # literal dicts stand in for the message TypedDicts
+        optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+        litellm_params={},
+        headers={},
+    )
+
+    tool_entry: Final = request["chatRequest"]["chatHistory"][-1]
+    assert tool_entry["role"] == "TOOL"
+    assert [output["output"] for output in tool_entry["toolResults"][0]["outputs"]] == [expected_output]
