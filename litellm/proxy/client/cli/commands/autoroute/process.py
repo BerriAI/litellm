@@ -72,7 +72,6 @@ def is_port_available(port: int) -> bool:
 _PATH_SETTINGS: Final = frozenset(
     (
         "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
         "SSL_CERTIFICATE",
         "SSL_CERTFILE_PATH",
         "SSL_KEYFILE_PATH",
@@ -82,12 +81,20 @@ _PATH_SETTINGS: Final = frozenset(
         "REDIS_SSL_CA_CERTS",
         "REDIS_SSL_CERTFILE",
         "REDIS_SSL_KEYFILE",
+        "REDIS_GCP_SSL_CA_CERTS",
+        "DATABASE_SSLROOTCERT",
         "OTEL_EXPORTER_OTLP_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
         "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_API_CERTIFICATE_CONFIG",
         "AWS_WEB_IDENTITY_TOKEN_FILE",
@@ -97,9 +104,12 @@ _PATH_SETTINGS: Final = frozenset(
         "AZURE_FEDERATED_TOKEN_FILE",
         "AZURE_CLIENT_CERTIFICATE_PATH",
         "CLOUDSDK_CONFIG",
+        "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
         "OCI_KEY_FILE",
         "AICORE_CONFIG",
         "AICORE_HOME",
+        "AICORE_CERT_FILE_PATH",
+        "AICORE_KEY_FILE_PATH",
         "HCP_VAULT_CLIENT_CERT",
         "HCP_VAULT_CLIENT_KEY",
         "CYBERARK_CLIENT_CERT",
@@ -117,8 +127,12 @@ _PATH_SETTINGS: Final = frozenset(
         "CUSTOM_TIKTOKEN_CACHE_DIR",
         "MCP_NPM_CACHE_DIR",
         "NPM_CONFIG_CACHE",
+        "NETRC",
+        "SSLKEYLOGFILE",
+        "HF_HOME",
     )
 )
+_PATH_LIST_SETTINGS: Final = frozenset(("SSL_CERT_DIR", "AWS_DATA_PATH"))
 _PATH_OR_VALUE_SETTINGS: Final = frozenset(
     (
         "SSL_VERIFY",
@@ -133,12 +147,15 @@ _PATH_OR_VALUE_SETTINGS: Final = frozenset(
 )
 
 
+def _anchor(start_folder: Path, value: str) -> str:
+    return value if not value or value.startswith("~") else str(start_folder / value)
+
+
 def _anchor_relative_path(start_folder: Path, name: str, value: str) -> str:
-    if not value or value.startswith("~"):
-        return value
-    candidate: Final = start_folder / value
-    if name in _PATH_SETTINGS or (name in _PATH_OR_VALUE_SETTINGS and os.path.exists(candidate)):
-        return str(candidate)
+    if name in _PATH_LIST_SETTINGS:
+        return os.pathsep.join(_anchor(start_folder, entry) for entry in value.split(os.pathsep))
+    if name in _PATH_SETTINGS or (name in _PATH_OR_VALUE_SETTINGS and os.path.exists(_anchor(start_folder, value))):
+        return _anchor(start_folder, value)
     return value
 
 
@@ -162,6 +179,8 @@ def _search_reaches_home_dotenv(start_folder: Path) -> bool:
 
 
 _DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
+_PROCESS_START_PREFIXES: Final = ("PYTHON", "LC_", "LD_", "DYLD_", "MALLOC_")
+_PROCESS_START_SETTINGS: Final = frozenset(("LANG", "LANGUAGE", "GLIBC_TUNABLES"))
 _SLOW_DOTENV_NOTICE_SECONDS: Final = 3.0
 
 
@@ -178,13 +197,19 @@ def _read_home_dotenv() -> Mapping[str, str | None]:
     notice.start()
     try:
         return DotEnv(home_dotenv, override=False, encoding="utf-8").dict()
+    except (OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(f"Could not read {home_dotenv}: {error}") from error
     finally:
         notice.cancel()
 
 
+def _shapes_process_start(name: str) -> bool:
+    return name in _PROCESS_START_SETTINGS or name.startswith(_PROCESS_START_PREFIXES)
+
+
 def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
-    """The ``~/.env`` settings the proxy would have loaded from the caller's folder, minus the ``PYTHON*`` ones, which
-    it loaded only after Python had started and so never changed how Python started."""
+    """The ``~/.env`` settings the proxy would have loaded from the caller's folder, minus the Python, locale, loader
+    and allocator ones, which it loaded only after it had started and so never changed how it started."""
     if (
         os.getenv("LITELLM_MODE", "DEV") != "DEV"
         or os.getenv("PYTHON_DOTENV_DISABLED", "").casefold() in _DOTENV_DISABLED_VALUES
@@ -195,7 +220,7 @@ def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
         {
             name: value
             for name, value in _read_home_dotenv().items()
-            if value is not None and not name.startswith("PYTHON")
+            if value is not None and not _shapes_process_start(name)
         }
     )
 

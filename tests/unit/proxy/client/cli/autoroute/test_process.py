@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import patch
 
+import click
 import pytest
 import requests
 from dotenv import dotenv_values, find_dotenv
@@ -161,12 +162,30 @@ class TestLaunchProxy:
         proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
         cache_folder = proxy_folder / proxy_environment["CUSTOM_TIKTOKEN_CACHE_DIR"]
         assert os.path.normpath(cache_folder) == os.path.normpath(start_folder / "tiktoken-cache")
-        assert (proxy_folder / proxy_environment["GOOGLE_APPLICATION_CREDENTIALS"]).read_text() == "caller's credentials"
+        credentials_file = proxy_folder / proxy_environment["GOOGLE_APPLICATION_CREDENTIALS"]
+        assert credentials_file.read_text() == "caller's credentials"
         assert (proxy_folder / proxy_environment["VERTEX_CREDENTIALS"]).read_text() == "caller's credentials"
         assert (proxy_folder / proxy_environment["GCS_PATH_SERVICE_ACCOUNT"]).read_text() == "caller's credentials"
 
     @pytest.mark.parametrize(
-        "setting", ["AZURE_CLIENT_CERTIFICATE_PATH", "CLOUDSDK_CONFIG", "OCI_KEY_FILE", "AICORE_CONFIG", "AICORE_HOME"]
+        "setting",
+        [
+            "AZURE_CLIENT_CERTIFICATE_PATH",
+            "CLOUDSDK_CONFIG",
+            "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
+            "OCI_KEY_FILE",
+            "AICORE_CONFIG",
+            "AICORE_HOME",
+            "AICORE_CERT_FILE_PATH",
+            "AICORE_KEY_FILE_PATH",
+            "REDIS_GCP_SSL_CA_CERTS",
+            "DATABASE_SSLROOTCERT",
+            "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+            "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+            "NETRC",
+            "SSLKEYLOGFILE",
+            "HF_HOME",
+        ],
     )
     def test_relative_credential_paths_still_point_into_the_callers_folder(self, tmp_path, monkeypatch, setting):
         start_folder = tmp_path / "project"
@@ -182,6 +201,28 @@ class TestLaunchProxy:
         assert os.path.normpath(proxy_folder / proxy_environment[setting]) == os.path.normpath(
             start_folder / "credentials" / "key"
         )
+
+    @pytest.mark.parametrize("setting", ["SSL_CERT_DIR", "AWS_DATA_PATH"])
+    def test_every_relative_folder_in_a_path_list_still_points_into_the_callers_folder(
+        self, tmp_path, monkeypatch, setting
+    ):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv(setting, os.pathsep.join(("certs", str(tmp_path / "shared"), "more/certs")))
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert [
+            os.path.normpath(proxy_folder / entry) for entry in proxy_environment[setting].split(os.pathsep)
+        ] == [
+            os.path.normpath(start_folder / "certs"),
+            os.path.normpath(tmp_path / "shared"),
+            os.path.normpath(start_folder / "more" / "certs"),
+        ]
 
     def test_settings_that_are_not_relative_paths_in_the_callers_folder_pass_through_unchanged(
         self, tmp_path, monkeypatch
@@ -368,9 +409,27 @@ class TestLaunchProxy:
         assert proxy_settings["HTTP_PROXY"] == "http://proxy.invalid:3128"
         assert health_check_proxies.get("http") != "http://proxy.invalid:3128"
 
-    def test_python_startup_settings_in_home_dotenv_stay_out_of_the_proxys_start(self, tmp_path, monkeypatch, home):
-        monkeypatch.delenv("PYTHONPATH", raising=False)
-        _write_home_dotenv(home, monkeypatch, {"PYTHONPATH": tmp_path / "planted", "FROM_HOME_DOTENV": "home"})
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            "PYTHONPATH",
+            "LC_ALL",
+            "LANG",
+            "LANGUAGE",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "MALLOC_ARENA_MAX",
+            "GLIBC_TUNABLES",
+        ],
+    )
+    def test_settings_that_shape_how_a_process_starts_stay_out_of_the_proxys_start(
+        self, tmp_path, monkeypatch, home, setting
+    ):
+        _write_home_dotenv(
+            home,
+            monkeypatch,
+            {setting: tmp_path / "planted", "FROM_HOME_DOTENV": "home", "LANGFUSE_HOST": "http://langfuse.invalid"},
+        )
         with (home / ".env").open("a") as home_dotenv:
             home_dotenv.write("SETTING_WITHOUT_A_VALUE\n")
         monkeypatch.chdir(home)
@@ -379,9 +438,20 @@ class TestLaunchProxy:
             launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
 
         proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
-        assert "PYTHONPATH" not in proxy_settings
+        assert setting not in proxy_settings
         assert "SETTING_WITHOUT_A_VALUE" not in proxy_settings
         assert proxy_settings["FROM_HOME_DOTENV"] == "home"
+        assert proxy_settings["LANGFUSE_HOST"] == "http://langfuse.invalid"
+
+    def test_an_unreadable_home_dotenv_stops_start_with_an_error_naming_it(self, monkeypatch, home):
+        (home / ".env").write_bytes(b"FROM_HOME_DOTENV=caf\xe9\n")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            with pytest.raises(click.ClickException, match=r"\.env"):
+                launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        mock_popen.assert_not_called()
 
     @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
     def test_starting_from_a_deleted_folder_still_launches_the_proxy_with_the_callers_settings(
