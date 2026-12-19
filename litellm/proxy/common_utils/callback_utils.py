@@ -30,6 +30,7 @@ from litellm.integrations.otel.model.config import (
     background_service_spans_from_yaml,
     parse_background_service_spans_setting,
 )
+from litellm.litellm_core_utils.callback_timing import register_callback_name
 from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
@@ -151,6 +152,7 @@ def _loaded_callback_or_raise(entry: str, loaded: object) -> CustomLogger | Call
     resolved: Final = _classify_loaded_callback(entry=entry, loaded=loaded)
     if isinstance(resolved, _CallbackResolvedToClass | _CallbackNotDispatchable):
         _raise_callback_load_error(resolved)
+    register_callback_name(entry, resolved)
     return resolved
 
 
