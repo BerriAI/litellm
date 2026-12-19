@@ -22,21 +22,27 @@ _KNOWN_TOOLS: Final = tuple(
     )
 )
 KNOWN_AI_TOOL_IDS: Final = tuple(tool for tool, _ in _KNOWN_TOOLS)
-_PRODUCT: Final = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})(?:[/\s]|$)", re.ASCII)
+_PRODUCT_TOKEN: Final = r"[a-z0-9][a-z0-9_.-]{0,127}"
+_PRODUCT: Final = re.compile(rf"^({_PRODUCT_TOKEN})(?:[/\s]|$)", re.ASCII | re.IGNORECASE)
+_LOWERCASE_PRODUCT: Final = re.compile(_PRODUCT_TOKEN, re.ASCII)
+
+
+def ai_tool_ids(user_agent: str | None) -> tuple[str, ...]:
+    agent: Final = (user_agent or "").strip()
+    known: Final = next((tool for tool, pattern in _KNOWN_TOOLS if pattern.search(agent)), None)
+    product: Final = _PRODUCT.match(agent)
+    named: Final = (known, f"{USER_AGENT_TOOL_PREFIX}{product.group(1).lower()}" if product else None)
+    return tuple(tool for tool in named if tool is not None)
 
 
 def ai_tool_id(user_agent: str | None) -> str | None:
-    agent: Final = (user_agent or "").strip()
-    known: Final = next((tool for tool, pattern in _KNOWN_TOOLS if pattern.search(agent)), None)
-    if known is not None:
-        return known
-    product: Final = _PRODUCT.match(agent)
-    return f"{USER_AGENT_TOOL_PREFIX}{product.group(1).lower()}" if product else None
+    return next(iter(ai_tool_ids(user_agent)), None)
 
 
 def is_ai_tool_id(value: str) -> bool:
     return value in KNOWN_AI_TOOL_IDS or (
-        value.startswith(USER_AGENT_TOOL_PREFIX) and ai_tool_id(value.removeprefix(USER_AGENT_TOOL_PREFIX)) == value
+        value.startswith(USER_AGENT_TOOL_PREFIX)
+        and _LOWERCASE_PRODUCT.fullmatch(value.removeprefix(USER_AGENT_TOOL_PREFIX)) is not None
     )
 
 

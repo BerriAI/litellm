@@ -2720,8 +2720,13 @@ def _user_table_database(monkeypatch: pytest.MonkeyPatch, saved_user: LiteLLM_Us
             {"region": "us", "blocked_ai_tools": ["cursor"]},
         ),
         ({"region": "us", "blocked_ai_tools": ["copilot"]}, [], {"region": "us"}),
+        (
+            {"region": "us"},
+            ["user-agent:cursor"],
+            {"region": "us", "blocked_ai_tools": ["user-agent:cursor"]},
+        ),
     ],
-    ids=["block", "replace", "clear"],
+    ids=["block", "replace", "clear", "product-id-of-a-known-tool"],
 )
 async def test_admin_user_update_sets_and_clears_blocked_ai_tools_keeping_other_metadata(
     monkeypatch: pytest.MonkeyPatch, stored: dict[str, object], requested: list[str], expected: dict[str, object]
@@ -2732,6 +2737,34 @@ async def test_admin_user_update_sets_and_clears_blocked_ai_tools_keeping_other_
 
     await _update_single_user_helper(
         user_request=UpdateUserRequest(user_id="user-spruce", blocked_ai_tools=requested),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert table.row("user-spruce").metadata == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "expected"),
+    [
+        ({"metadata": {"region": "eu"}}, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+        ({"metadata": {"region": "eu"}, "blocked_ai_tools": []}, {"region": "eu"}),
+        ({"metadata": {"region": "eu", "blocked_ai_tools": []}}, {"region": "eu", "blocked_ai_tools": []}),
+    ],
+    ids=["metadata-without-the-key-keeps-it", "field-clears-it", "metadata-key-clears-it"],
+)
+async def test_admin_user_update_keeps_blocked_ai_tools_unless_the_request_names_them(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    table: Final = _user_table_database(
+        monkeypatch,
+        LiteLLM_UserTable(user_id="user-spruce", metadata={"region": "us", "blocked_ai_tools": ["copilot"]}),
+    )
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest.model_validate({"user_id": "user-spruce", **request_fields}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
@@ -2794,10 +2827,9 @@ async def test_user_update_error_names_the_bad_entry_and_the_known_ids(monkeypat
     [
         {"blocked_ai_tools": []},
         {"blocked_ai_tools": ["copilot", "cursor"]},
-        {"metadata": {"region": "eu"}},
         {"metadata": {"region": "us", "blocked_ai_tools": []}},
     ],
-    ids=["clear", "widen", "metadata-replace-drops-it", "metadata-clears-it"],
+    ids=["clear", "widen", "metadata-clears-it"],
 )
 async def test_self_update_cannot_change_blocked_ai_tools(
     monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object]
@@ -2819,7 +2851,17 @@ async def test_self_update_cannot_change_blocked_ai_tools(
 
 
 @pytest.mark.asyncio
-async def test_self_update_of_other_fields_keeps_the_blocked_ai_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("request_fields", "expected"),
+    [
+        ({"user_alias": "spruce"}, {"region": "us", "blocked_ai_tools": ["copilot"]}),
+        ({"metadata": {"region": "eu"}}, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+    ],
+    ids=["other-field", "metadata-without-the-key"],
+)
+async def test_self_update_of_other_fields_keeps_the_blocked_ai_tools(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object], expected: dict[str, object]
+) -> None:
     from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
 
     table: Final = _user_table_database(
@@ -2828,12 +2870,11 @@ async def test_self_update_of_other_fields_keeps_the_blocked_ai_tools(monkeypatc
     )
 
     await _update_single_user_helper(
-        user_request=UpdateUserRequest(user_id="user-spruce", user_alias="spruce"),
+        user_request=UpdateUserRequest.model_validate({"user_id": "user-spruce", **request_fields}),
         user_api_key_dict=UserAPIKeyAuth(user_id="user-spruce", user_role=LitellmUserRoles.INTERNAL_USER),
     )
 
-    assert table.row("user-spruce").user_alias == "spruce"
-    assert table.row("user-spruce").metadata == {"region": "us", "blocked_ai_tools": ["copilot"]}
+    assert table.row("user-spruce").metadata == expected
 
 
 @pytest.mark.asyncio
@@ -6296,6 +6337,34 @@ async def test_new_user_rejects_an_unknown_blocked_ai_tool_before_writing(monkey
     assert str(caught.value.code) == "400"
     assert "'chatgpt-desktop'" in caught.value.message
     assert recorder.rows == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields",
+    [{"blocked_ai_tools": ["copilot"]}, {"metadata": {"blocked_ai_tools": ["copilot"]}}],
+    ids=["field", "metadata"],
+)
+async def test_only_a_proxy_admin_sets_blocked_ai_tools_on_a_new_user(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object]
+) -> None:
+    request: Final = NewUserRequest.model_validate({"user_id": "u-1", **request_fields})
+    org_admin_writes: Final = _recording_new_user_database(monkeypatch)
+
+    with pytest.raises(ProxyException) as caught:
+        await new_user(
+            data=request, user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
+        )
+
+    assert str(caught.value.code) == "403"
+    assert "blocked_ai_tools" in caught.value.message
+    assert org_admin_writes.rows == ()
+
+    admin_writes: Final = _recording_new_user_database(monkeypatch)
+    await new_user(
+        data=request, user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    assert json.loads(str(dict(admin_writes.rows)["user"]["metadata"]))["blocked_ai_tools"] == ["copilot"]
 
 
 @pytest.fixture

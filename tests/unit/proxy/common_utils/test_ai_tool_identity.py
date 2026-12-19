@@ -5,6 +5,7 @@ import pytest
 from litellm.proxy.common_utils.ai_tool_identity import (
     ai_tool_budget_tags,
     ai_tool_id,
+    ai_tool_ids,
     is_ai_tool_id,
     is_system_tag,
 )
@@ -53,9 +54,31 @@ def test_a_user_agent_names_its_ai_tool(user_agent: str | None, tool: str | None
     ],
 )
 def test_every_tool_a_user_agent_names_is_an_ai_tool_id(user_agent: str) -> None:
-    tool: Final = ai_tool_id(user_agent)
-    assert tool is not None
-    assert is_ai_tool_id(tool)
+    tools: Final = ai_tool_ids(user_agent)
+    assert tools
+    assert all(is_ai_tool_id(tool) for tool in tools)
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "tools"),
+    [
+        ("Cursor/2.0", ("cursor", "user-agent:cursor")),
+        ("claude-cli/2.1.0 (external, claude-desktop)", ("claude-desktop", "user-agent:claude-cli")),
+        ("copilot!", ("copilot",)),
+        ("curl/8.7.1", ("user-agent:curl",)),
+        ("(compatible)", ()),
+        (None, ()),
+    ],
+)
+def test_a_user_agent_answers_to_its_known_id_and_its_product_id(
+    user_agent: str | None, tools: tuple[str, ...]
+) -> None:
+    assert ai_tool_ids(user_agent) == tools
+
+
+@pytest.mark.parametrize("value", ["user-agent:cursor", "user-agent:windsurf", "user-agent:my_agent.v2-beta"])
+def test_a_product_id_stays_valid_whether_or_not_a_release_names_its_tool(value: str) -> None:
+    assert is_ai_tool_id(value)
 
 
 @pytest.mark.parametrize(
@@ -65,7 +88,7 @@ def test_every_tool_a_user_agent_names_is_an_ai_tool_id(user_agent: str) -> None
         "github-copilot",
         "user-agent:Curl",
         "user-agent:curl/8.7.1",
-        "user-agent:cursor",
+        "user-agent:-curl",
         "user-agent:",
         "curl",
         "",

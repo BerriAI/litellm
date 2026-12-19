@@ -188,6 +188,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
     member_budget_patch,
+    metadata_keeping_blocked_ai_tools,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
     team_member_has_permission,
@@ -199,7 +200,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
     validate_team_model_max_budget,
-    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
@@ -3243,9 +3243,11 @@ async def update_team(
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
-        if data.blocked_ai_tools is not None:
-            updated_kv["metadata"] = with_blocked_ai_tools(
-                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"), data.blocked_ai_tools
+        if data.blocked_ai_tools is not None or "metadata" in updated_kv:
+            updated_kv["metadata"] = metadata_keeping_blocked_ai_tools(
+                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"),
+                data.blocked_ai_tools,
+                existing_team_row.metadata,
             )
 
         if updated_kv.get("metadata") is not None:

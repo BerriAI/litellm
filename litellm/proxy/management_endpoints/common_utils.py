@@ -67,6 +67,7 @@ from litellm.proxy.common_utils.ai_tool_identity import (
     BLOCKED_AI_TOOLS_METADATA_KEY,
     KNOWN_AI_TOOL_IDS,
     USER_AGENT_TOOL_PREFIX,
+    blocked_ai_tools,
     is_ai_tool_id,
 )
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
@@ -163,6 +164,18 @@ def with_blocked_ai_tools(metadata: object, tools: Sequence[str]) -> Mapping[str
     fields: Final = as_str_mapping(metadata) or _NO_FIELDS
     kept: Final = {key: value for key, value in fields.items() if key != BLOCKED_AI_TOOLS_METADATA_KEY}
     return {**kept, BLOCKED_AI_TOOLS_METADATA_KEY: list(tools)} if tools else kept
+
+
+def metadata_keeping_blocked_ai_tools(
+    sent_metadata: object, requested: Sequence[str] | None, stored_metadata: object
+) -> object:
+    if requested is not None:
+        return with_blocked_ai_tools(sent_metadata, requested)
+    sent_fields: Final = as_str_mapping(sent_metadata)
+    stored_block: Final = blocked_ai_tools(stored_metadata)
+    if not stored_block or (sent_fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in sent_fields):
+        return sent_metadata
+    return with_blocked_ai_tools(sent_metadata, stored_block)
 
 
 def validate_rollover_budget_patch(

@@ -19378,6 +19378,33 @@ async def test_update_team_sets_and_clears_blocked_ai_tools_keeping_other_metada
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("data", "written"),
+    [
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}),
+            {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        ),
+        (UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}, blocked_ai_tools=[]), {"region": "eu"}),
+        (
+            UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": []}),
+            {"region": "eu", "blocked_ai_tools": []},
+        ),
+        (UpdateTeamRequest(team_id="test_team_id", team_alias="renamed"), None),
+    ],
+    ids=["metadata-without-the-key-keeps-it", "field-clears-it", "metadata-key-clears-it", "no-metadata-no-write"],
+)
+async def test_admin_update_team_keeps_blocked_ai_tools_unless_the_request_names_them(
+    data: UpdateTeamRequest, written: dict[str, object] | None, disable_audit_logging_for_mocked_team
+) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_PROXY_ADMIN_CALLER)
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "data",
     [
         UpdateTeamRequest(team_id="test_team_id", blocked_ai_tools=[]),

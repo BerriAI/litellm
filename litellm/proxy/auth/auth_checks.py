@@ -108,7 +108,7 @@ from litellm.proxy.auth.model_access_denied import (
     model_access_denied_client_message,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import ai_tool_id, blocked_ai_tools
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_ids, blocked_ai_tools
 from litellm.proxy.common_utils.budget_alerts import MAX_BUDGET_ALERT_EMAILS, parse_threshold_emails
 from litellm.proxy.common_utils.budget_alerts import parse_budget_alert_recipients as _parse_email_list
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -1323,21 +1323,29 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+def _first_blocked_ai_tool(tools: tuple[str, ...], owner: object) -> str | None:
+    blocked: Final = blocked_ai_tools(attribute_or_none(owner, "metadata"))
+    return next((tool for tool in tools if tool in blocked), None)
+
+
 def _blocked_ai_tool_refusal(
     request: Request, user_object: LiteLLM_UserTable | None, team_object: LiteLLM_TeamTable | None
 ) -> ProxyException | None:
-    tool: Final = ai_tool_id(safe_get_request_headers(request).get("user-agent"))
-    if tool is None:
+    tools: Final = ai_tool_ids(safe_get_request_headers(request).get("user-agent"))
+    if not tools:
         return None
-    blocked_by: Final = (
-        f"user {user_object.user_id}"
-        if user_object is not None and tool in blocked_ai_tools(attribute_or_none(user_object, "metadata"))
-        else f"team {team_object.team_id}"
-        if team_object is not None and tool in blocked_ai_tools(attribute_or_none(team_object, "metadata"))
+    user_tool: Final = _first_blocked_ai_tool(tools, user_object)
+    team_tool: Final = _first_blocked_ai_tool(tools, team_object)
+    blocked: Final = (
+        (user_tool, f"user {user_object.user_id}")
+        if user_tool is not None and user_object is not None
+        else (team_tool, f"team {team_object.team_id}")
+        if team_tool is not None and team_object is not None
         else None
     )
-    if blocked_by is None:
+    if blocked is None:
         return None
+    tool, blocked_by = blocked
     return ProxyException(
         message=f"AI tool '{tool}' is blocked for {blocked_by}",
         type=ProxyErrorTypes.auth_error,

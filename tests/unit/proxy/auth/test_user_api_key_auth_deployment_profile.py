@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 from pydantic import JsonValue
 
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -26,6 +27,7 @@ from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
+    LitellmUserRoles,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -47,10 +49,13 @@ JWKS_URL: Final = "https://idp.invalid/keys"
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 YEAR_2100: Final = 4102444800
 MAPPED_KEY: Final = "sk-team-a-key-0123456789abcdef"
+ADMIN_KEY: Final = "sk-admin-key-0123456789abcdef"
+MASTER_KEY: Final = "sk-profile-master-key-0123456789"
 MAPPED_CLIENT: Final = "client-team-a"
 SOLVER: Final = "/v1/solver/solution"
 COPILOT: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "GitHubCopilotChat/0.30"})
 CURSOR: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "Cursor/1.0"})
+CURSOR_2: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "Cursor/2.0"})
 
 EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 JWT_AUTH: Final[Mapping[str, object]] = MappingProxyType(
@@ -79,6 +84,12 @@ TEAMS: Final = (
 )
 NO_COPILOT_KEY_OWNER: Final = LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["copilot"]})
 NO_COPILOT_MEMBER: Final = LiteLLM_UserTable(user_id="new-oid", metadata={"blocked_ai_tools": ["copilot"]})
+NO_COPILOT_ADMIN: Final = LiteLLM_UserTable(
+    user_id="admin-owner", user_role=LitellmUserRoles.PROXY_ADMIN, metadata={"blocked_ai_tools": ["copilot"]}
+)
+NO_COPILOT_BUILT_IN_ADMIN: Final = LiteLLM_UserTable(
+    user_id=LITELLM_PROXY_ADMIN_NAME, user_role=LitellmUserRoles.PROXY_ADMIN, metadata={"blocked_ai_tools": ["copilot"]}
+)
 BUDGET: Final = LiteLLM_BudgetTable(max_budget=1.0)
 CUSTOMERS: Final = (
     LiteLLM_EndUserTable(user_id="customer-ok", blocked=False, spend=0.5, litellm_budget_table=BUDGET),
@@ -152,6 +163,13 @@ def _cache(database_up: bool) -> UserApiKeyCache:
         AuthObject.virtual_key(_hash(MAPPED_KEY)),
         UserAPIKeyAuth(
             token=_hash(MAPPED_KEY), team_id="team-a", user_id="key-owner", models=[], team_models=["model-a"]
+        ),
+        model_type=UserAPIKeyAuth,
+    )
+    cache.set_cache(
+        AuthObject.virtual_key(_hash(ADMIN_KEY)),
+        UserAPIKeyAuth(
+            token=_hash(ADMIN_KEY), user_id="admin-owner", user_role=LitellmUserRoles.PROXY_ADMIN, models=[]
         ),
         model_type=UserAPIKeyAuth,
     )
@@ -257,7 +275,7 @@ def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tu
         "prisma_client": _prisma(users, call.database_up),
         "user_api_key_cache": _cache(call.database_up),
         "premium_user": True,
-        "master_key": "sk-profile-master-key-0123456789",
+        "master_key": MASTER_KEY,
         "user_custom_auth": None,
         "llm_router": None,
         "general_settings": {"enable_jwt_auth": True, "allow_requests_on_db_unavailable": True, **call.settings},
@@ -444,6 +462,38 @@ CASES: Final = (
         Call(claims={**MEMBER, "roles": ["team-no-copilot"]}),
         _joined("team-no-copilot"),
         id="a_team_that_blocks_a_tool_is_served_without_a_user_agent",
+    ),
+    pytest.param(
+        Call(
+            claims={},
+            api_key=MAPPED_KEY,
+            headers=CURSOR_2,
+            users=(LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["user-agent:cursor"]}),),
+        ),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'user-agent:cursor' is blocked for user key-owner")
+        ),
+        id="a_product_id_block_still_refuses_a_tool_a_release_names",
+    ),
+    pytest.param(
+        Call(
+            claims={},
+            api_key=MAPPED_KEY,
+            headers=CURSOR_2,
+            users=(LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["cursor"]}),),
+        ),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'cursor' is blocked for user key-owner")),
+        id="a_known_id_block_refuses_the_same_tool",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=ADMIN_KEY, headers=COPILOT, users=(NO_COPILOT_ADMIN,)),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user admin-owner")),
+        id="a_tool_a_proxy_admin_user_blocks_is_refused_on_their_key",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MASTER_KEY, headers=COPILOT, users=(NO_COPILOT_BUILT_IN_ADMIN,)),
+        Outcome(Served(LITELLM_PROXY_ADMIN_NAME, None)),
+        id="the_master_key_is_served_for_any_tool",
     ),
 )
 
