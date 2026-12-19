@@ -35,12 +35,12 @@ describe("prepareModelAddRequest", () => {
     expect(deployment.modelInfoObj.team_id).toBe("team-123");
   });
 
-  it("submits an unprefixed Claude model with its subscription provider", async () => {
+  it("keeps a saved subscription on the Anthropic deployment", async () => {
     const [deployment] = (await prepareModelAddRequest(
       {
-        custom_llm_provider: "CLAUDE_SUBSCRIPTION",
+        custom_llm_provider: "Anthropic",
         model_mappings: [{ public_name: "personal", litellm_model: "claude-sonnet-5-5" }],
-        api_key: "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY",
+        litellm_credential_name: "personal-claude",
       },
       "token",
       null,
@@ -48,8 +48,8 @@ describe("prepareModelAddRequest", () => {
 
     expect(deployment.litellmParamsObj).toMatchObject({
       model: "claude-sonnet-5-5",
-      custom_llm_provider: "claude_subscription",
-      api_key: "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY",
+      custom_llm_provider: "anthropic",
+      litellm_credential_name: "personal-claude",
     });
   });
 

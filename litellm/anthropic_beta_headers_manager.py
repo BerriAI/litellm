@@ -261,9 +261,6 @@ def get_provider_name(provider: str) -> str:
 
 
 def _beta_provider_name(provider: str, aliases: str | Mapping[str, str | None] | None) -> str:
-    # Subscription deployments always use Anthropic, including with older remote beta tables.
-    if provider == "claude_subscription":
-        return "anthropic"
     alias: Final = aliases.get(provider) if isinstance(aliases, Mapping) else None
     return alias if isinstance(alias, str) else provider
 

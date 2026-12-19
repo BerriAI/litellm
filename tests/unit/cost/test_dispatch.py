@@ -17233,7 +17233,8 @@ async def test_router_huggingface_embedding_bills_the_deployment_token_price(mon
 def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> None:
     assert cost_per_token(
         model="claude-sonnet-5-5",
-        custom_llm_provider="claude_subscription",
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
         prompt_tokens=1000,
         completion_tokens=100,
     ) == (0.0, 0.0)
@@ -17264,8 +17265,9 @@ def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
     response: Final = litellm.ModelResponse(model=model)
     response._hidden_params["additional_headers"] = {f"llm_provider-{key}": value for key, value in headers.items()}
     assert cost_per_token(
-        model=f"claude_subscription/{model}",
-        custom_llm_provider="claude_subscription",
+        model=f"anthropic/{model}",
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
         prompt_tokens=1000,
         completion_tokens=100,
         response=response,
@@ -17281,7 +17283,10 @@ def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
         function_id="subscription",
     )
     logger.update_environment_variables(
-        model=model, optional_params={}, custom_llm_provider="claude_subscription", litellm_params={}
+        model=model,
+        optional_params={},
+        custom_llm_provider="anthropic",
+        litellm_params={"anthropic_auth_type": "claude_subscription"},
     )
     logger.model_call_details["response_headers"] = headers
     body: Final = {

@@ -54,7 +54,8 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
     with respx.mock as transport:
         upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
         response: Final = litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=TOKEN,
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=16,
@@ -62,7 +63,7 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         )
         request: Final = upstream.calls.last.request
         assert response.choices[0].message.content == "pong"
-        assert litellm.completion_cost(completion_response=response, custom_llm_provider="claude_subscription") == 0
+        assert litellm.completion_cost(completion_response=response, custom_llm_provider="anthropic") == 0
         assert litellm.completion_cost(completion_response=response) == 0
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert "x-api-key" not in request.headers
@@ -80,7 +81,8 @@ def test_subscription_route_cannot_fall_back_to_api_key_environment(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "existing-api-key")
     with respx.mock as transport, pytest.raises(litellm.AuthenticationError, match="setup-token"):
         litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=token,
             messages=[{"role": "user", "content": "ping"}],
         )
@@ -88,11 +90,12 @@ def test_subscription_route_cannot_fall_back_to_api_key_environment(
 
 
 @pytest.mark.parametrize("model", ("claude-replicate", "ft:gpt-3.5-turbo", "ft:babbage-002"))
-def test_subscription_provider_takes_precedence_over_model_name_routing(model: str) -> None:
+def test_subscription_auth_takes_precedence_over_model_name_routing(model: str) -> None:
     with respx.mock as transport:
         upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
         litellm.completion(
-            model=f"claude_subscription/{model}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{model}",
             api_key=TOKEN,
             messages=[{"role": "user", "content": "ping"}],
         )
@@ -105,7 +108,12 @@ def test_exhausted_subscriptions_never_retry_with_metered_credentials(monkeypatc
         model_list=[
             {
                 "model_name": "subscriptions",
-                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": key, "order": order},
+                "litellm_params": {
+                    "anthropic_auth_type": "claude_subscription",
+                    "model": f"anthropic/{MODEL}",
+                    "api_key": key,
+                    "order": order,
+                },
             }
             for order, key in enumerate((TOKEN, OTHER_TOKEN), start=1)
         ],
@@ -131,7 +139,8 @@ def test_exhausted_subscriptions_never_retry_with_metered_credentials(monkeypatc
 def test_subscription_token_is_never_sent_to_a_custom_endpoint() -> None:
     with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="only be sent"):
         litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=TOKEN,
             api_base="https://example.com/v1/messages",
             messages=[{"role": "user", "content": "ping"}],
@@ -144,12 +153,22 @@ def subscription_router() -> Router:
         model_list=[
             {
                 "model_name": "subscriptions",
-                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": TOKEN, "order": 1},
+                "litellm_params": {
+                    "anthropic_auth_type": "claude_subscription",
+                    "model": f"anthropic/{MODEL}",
+                    "api_key": TOKEN,
+                    "order": 1,
+                },
                 "model_info": {"id": "subscription-one"},
             },
             {
                 "model_name": "subscriptions",
-                "litellm_params": {"model": f"claude_subscription/{MODEL}", "api_key": OTHER_TOKEN, "order": 2},
+                "litellm_params": {
+                    "anthropic_auth_type": "claude_subscription",
+                    "model": f"anthropic/{MODEL}",
+                    "api_key": OTHER_TOKEN,
+                    "order": 2,
+                },
                 "model_info": {"id": "subscription-two"},
             },
         ],
@@ -206,7 +225,8 @@ async def test_native_messages_accepts_the_same_subscription_credential(
     transport, client = subscription_transport
     upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
     answer: Final = await litellm.anthropic.messages.acreate(
-        model=f"claude_subscription/{MODEL}",
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
         api_key=TOKEN,
         client=client,
         max_tokens=16,
@@ -225,7 +245,8 @@ async def test_native_messages_rejects_non_anthropic_destinations(
     transport, client = subscription_transport
     with pytest.raises(litellm.BadRequestError, match="only be sent"):
         await litellm.anthropic.messages.acreate(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=TOKEN,
             api_base=base,
             client=client,
@@ -244,7 +265,8 @@ async def test_native_messages_uses_the_official_path_and_only_the_configured_cr
     transport, client = subscription_transport
     upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
     await litellm.anthropic.messages.acreate(
-        model=f"claude_subscription/{MODEL}",
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
         api_key=TOKEN,
         api_base="https://api.anthropic.com" + suffix,
         client=client,
@@ -286,7 +308,8 @@ async def test_subscription_stream_emits_text_and_finish_reason(
     transport, client = subscription_transport
     transport.post(MESSAGES_URL).mock(return_value=streaming_response())
     stream: Final = await litellm.acompletion(
-        model=f"claude_subscription/{MODEL}",
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
         api_key=TOKEN,
         client=client,
         stream=True,
@@ -315,7 +338,8 @@ def test_subscription_tool_call_round_trip_preserves_history() -> None:
             side_effect=(httpx.Response(200, json=upstream_message), message_response("sunny"))
         )
         answer: Final = litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=TOKEN,
             messages=[{"role": "user", "content": "Weather?"}],
             tools=[{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
@@ -324,7 +348,8 @@ def test_subscription_tool_call_round_trip_preserves_history() -> None:
         assert tool.function.name == "weather"
         assert json.loads(tool.function.arguments) == {"city": "Paris"}
         final: Final = litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             api_key=TOKEN,
             messages=[
                 {"role": "user", "content": "Weather?"},
@@ -349,7 +374,7 @@ def print_result(status: int) -> subprocess.CompletedProcess[bytes]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", (401, 402, 403, 408, 429, 503))
+@pytest.mark.parametrize("status", (401, 402, 403, 408, 429, 503, 529))
 @pytest.mark.parametrize("async_mode", (False, True))
 async def test_local_client_switches_credentials_and_isolates_logins(
     status: int, async_mode: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -383,7 +408,7 @@ async def test_local_client_switches_credentials_and_isolates_logins(
             )
             assert answer.choices[0].message.content == "pong"
             assert answer.usage.total_tokens == 15
-            assert litellm.completion_cost(completion_response=answer, custom_llm_provider="claude_subscription") == 0
+            assert litellm.completion_cost(completion_response=answer, custom_llm_provider="anthropic") == 0
             assert litellm.completion_cost(completion_response=answer) == 0
     assert [call.kwargs["messages"][0]["content"] for call in pre_call.call_args_list] == [
         "--help",
@@ -424,7 +449,8 @@ def test_local_client_does_not_echo_private_errors(status: int, tmp_path: Path) 
     }
     with patch("subprocess.run", return_value=print_result(status)), pytest.raises(expected[status]) as caught:
         litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             client=ClaudeCodeSubscriptionClient(tmp_path / "claude"),
             api_key=TOKEN,
             messages=[{"role": "user", "content": "hello"}],
@@ -436,7 +462,8 @@ def test_local_client_does_not_echo_private_errors(status: int, tmp_path: Path) 
 def test_local_client_rejects_unsupported_options_before_starting(tmp_path: Path) -> None:
     with patch("subprocess.run") as run, pytest.raises(litellm.BadRequestError, match="generation options"):
         litellm.completion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             client=ClaudeCodeSubscriptionClient(tmp_path / "claude"),
             api_key=TOKEN,
             messages=[{"role": "user", "content": "hello"}],
@@ -455,7 +482,8 @@ async def test_interrupted_subscription_request_reaps_claude_code(tmp_path: Path
     executable.chmod(0o700)
     task: Final = asyncio.create_task(
         litellm.acompletion(
-            model=f"claude_subscription/{MODEL}",
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
             client=ClaudeCodeSubscriptionClient(executable),
             api_key=TOKEN,
             timeout=5.0 if cancel else 1.0,
@@ -475,3 +503,178 @@ async def test_interrupted_subscription_request_reaps_claude_code(tmp_path: Path
             await task
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_removed_subscription_prefix_does_not_resolve_to_a_provider() -> None:
+    with pytest.raises(litellm.BadRequestError):
+        litellm.get_llm_provider(model=f"claude_subscription/{MODEL}")
+
+
+def test_saved_subscription_credential_controls_anthropic_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.utils import CredentialItem
+
+    credential: Final = CredentialItem(
+        credential_name="personal",
+        credential_values={"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
+        credential_info={"custom_llm_provider": "anthropic"},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        response: Final = litellm.completion(
+            model=f"anthropic/{MODEL}",
+            litellm_credential_name="personal",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+        )
+        assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
+        assert "anthropic_auth_type" not in json.loads(upstream.calls.last.request.content)
+        assert litellm.completion_cost(completion_response=response) == 0
+        assert response._hidden_params["custom_llm_provider"] == "anthropic"
+
+
+def test_api_key_and_subscription_keep_separate_auth_and_costs() -> None:
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        for mode in ("claude_subscription", "api_key"):
+            response: Final = litellm.completion(
+                model=f"anthropic/{MODEL}",
+                anthropic_auth_type=mode,
+                api_key=TOKEN if mode == "claude_subscription" else "api-credential",
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=16,
+            )
+            assert "anthropic_auth_type" not in json.loads(upstream.calls.last.request.content)
+            assert (litellm.completion_cost(completion_response=response) == 0) == (mode == "claude_subscription")
+        assert upstream.calls.last.request.headers["x-api-key"] == "api-credential"
+        assert "authorization" not in upstream.calls.last.request.headers
+
+
+@pytest.fixture
+def saved_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unrelated-api-key")
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_PRIMARY", TOKEN)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name=name,
+                credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token},
+                credential_info={"custom_llm_provider": "anthropic"},
+            )
+            for name, token in [("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY"), ("secondary", OTHER_TOKEN)]
+        ],
+    )
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_named_credentials_select_different_accounts_on_failover(
+    async_mode: bool, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "named",
+                "litellm_params": {"model": f"anthropic/{MODEL}", "litellm_credential_name": name, "order": order},
+            }
+            for order, name in enumerate(("primary", "secondary"), start=1)
+        ],
+        num_retries=2,
+        allowed_fails=0,
+        retry_after=0,
+    )
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "Quota"}}),
+            message_response(),
+        ]
+    )
+    messages: Final = [{"role": "user", "content": "ping"}]
+    if async_mode:
+        result = await router.acompletion(model="named", messages=messages, client=client)
+    else:
+        result = router.completion(model="named", messages=messages)
+    assert result.choices[0].message.content == "pong"
+    assert [call.request.headers["authorization"] for call in upstream.calls] == [
+        f"Bearer {TOKEN}",
+        f"Bearer {OTHER_TOKEN}",
+    ]
+    assert all("x-api-key" not in call.request.headers for call in upstream.calls)
+    assert litellm.completion_cost(completion_response=result) == 0
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.asyncio
+async def test_native_messages_uses_saved_credential(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        model=f"anthropic/{MODEL}",
+        litellm_credential_name="primary",
+        client=client,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+        extra_headers={"Authorization": "caller"},
+    )
+    assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
+    assert "x-api-key" not in upstream.calls.last.request.headers
+    assert "anthropic_auth_type" not in json.loads(upstream.calls.last.request.content)
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize("field", ["api_key", "api_base", "base_url"])
+def test_router_rejects_client_overrides_of_saved_subscription(field: str) -> None:
+    from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
+
+    with pytest.raises(litellm.BadRequestError, match="overrides"):
+        get_dynamic_litellm_params(
+            {"model": f"anthropic/{MODEL}", "litellm_credential_name": "primary"}, {field: "override"}
+        )
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"litellm_credential_name": "primary", "anthropic_auth_type": "api_key"},
+        {"litellm_credential_name": "unavailable"},
+        {"anthropic_auth_type": "invalid"},
+        {"anthropic_auth_type": "claude_subscription"},
+        {"anthropic_auth_type": "claude_subscription", "api_key": "api-key"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_subscription_config_never_uses_metered_environment(native: bool, params: dict[str, str]) -> None:
+    call: Final = litellm.anthropic.messages.acreate if native else litellm.acompletion
+    with respx.mock as transport, pytest.raises((litellm.BadRequestError, litellm.AuthenticationError)):
+        await call(model=f"anthropic/{MODEL}", messages=[{"role": "user", "content": "ping"}], max_tokens=16, **params)
+    assert not transport.calls
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+def test_router_pins_subscription_credential() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {"model": f"anthropic/{MODEL}", "litellm_credential_name": "primary"},
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="cannot be overridden"):
+        router.completion(
+            model="pinned",
+            litellm_credential_name="secondary",
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
