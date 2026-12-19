@@ -1,5 +1,5 @@
-# Who the native app authenticates: the master key and nobody else. A change that authenticates
-# another caller natively turns its case here to rust.
+# Who the Rust app authenticates: the master key and nobody else. A change that authenticates
+# another caller in Rust turns its case here to rust.
 config:
   model_list:
     - model_name: claude

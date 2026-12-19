@@ -7,8 +7,10 @@ from typing import Final, TypeVar
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CostBreakdown, ModelResponse, Usage
@@ -79,6 +81,16 @@ def _response_cost(round_response: ResponsesAPIResponse | ModelResponse) -> obje
     return None if hidden_params is None else hidden_params.get("response_cost")
 
 
+def has_billed_cost(round_response: ResponsesAPIResponse | ModelResponse) -> bool:
+    return isinstance(_response_cost(round_response), (int, float))
+
+
+def billed_nothing(round_response: _Round) -> _Round:
+    billed: Final = round_response.model_copy()
+    set_hidden_params(billed, {**(get_hidden_params(round_response) or {}), "response_cost": 0.0})
+    return billed
+
+
 def _usage_of_both_rounds(
     first: ResponsesAPIResponse | ModelResponse, final: ResponsesAPIResponse | ModelResponse
 ) -> ResponseAPIUsage | Usage | None:
@@ -91,7 +103,7 @@ def _usage_of_both_rounds(
     return merged_chat_usage(first_usage, final_usage)
 
 
-def _repeated_fixed_margin(
+def _first_round_fixed_margin(
     first: ResponsesAPIResponse | ModelResponse,
     first_breakdown: CostBreakdown | None,
     final: ResponsesAPIResponse | ModelResponse,
@@ -101,7 +113,7 @@ def _repeated_fixed_margin(
         return 0.0
     if served_from_cache(first) or served_from_cache(final):
         return 0.0
-    return min(first_breakdown.get("margin_fixed_amount", 0.0), final_breakdown.get("margin_fixed_amount", 0.0))
+    return first_breakdown.get("margin_fixed_amount", 0.0)
 
 
 def _less_repeated_fixed_margin(summed: Mapping[str, object], repeated: float) -> Mapping[str, object]:
@@ -138,7 +150,7 @@ def summed_cost_breakdown(
     return _COST_BREAKDOWN.validate_python(
         _less_repeated_fixed_margin(
             _summed_mapping(first_breakdown, final_breakdown),
-            _repeated_fixed_margin(first, first_breakdown, final, final_breakdown),
+            _first_round_fixed_margin(first, first_breakdown, final, final_breakdown),
         )
     )
 
@@ -153,12 +165,13 @@ def billed_for_every_round(
 
     Costs are summed per round rather than repriced from the summed usage, because a round's price can depend on its
     own size (tiered rates) or on charges the usage does not show (built-in tools, provider-reported costs). The fixed
-    margin both rounds added is charged once, since it is a per-request fee.
+    margin is charged once, at the final round's fee, since it is a per-request fee and the breakdown shows the final
+    round's.
     """
     first_cost: Final = _response_cost(first)
     final_cost: Final = _response_cost(final)
     total_cost: Final = (
-        first_cost + final_cost - _repeated_fixed_margin(first, first_breakdown, final, final_breakdown)
+        first_cost + final_cost - _first_round_fixed_margin(first, first_breakdown, final, final_breakdown)
         if isinstance(first_cost, (int, float)) and isinstance(final_cost, (int, float))
         else None
     )
@@ -176,6 +189,7 @@ def first_round_billed_on_failure(logging_obj: object, first: ResponsesAPIRespon
         first_usage: Final = _chat_usage(first)
         if isinstance(logging_obj, LiteLLMLoggingObj) and first_usage is not None and not served_from_cache(first):
             logging_obj.record_partial_usage_for_failure(
-                first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0
+                usage_with_service_tier(first_usage, served_service_tier(first, None)),
+                float(first_cost) if isinstance(first_cost, (int, float)) else 0.0,
             )
         raise

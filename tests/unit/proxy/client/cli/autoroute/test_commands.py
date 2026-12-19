@@ -1,4 +1,5 @@
 import json
+import signal
 import socket
 import stat
 from typing import Optional
@@ -39,6 +40,15 @@ def _patch_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(process_module, "PID_RECORD_PATH", pid_record_path)
 
     return config_path, log_path, claude_settings_path, backup_path, pid_record_path
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    stop_signals = (*commands_module._STOP_SIGNALS, *commands_module._TERMINAL_STOP_SIGNALS)
+    saved = [signal.getsignal(stop_signal) for stop_signal in stop_signals]
+    yield
+    for stop_signal, handler in zip(stop_signals, saved):
+        signal.signal(stop_signal, handler)
 
 
 def _silence_signal_handling(monkeypatch):
@@ -98,7 +108,7 @@ class TestStartCommand:
         write_pid_record(
             PidRecord(pid=123, port=4000, config_path=str(config_path), log_path="/tmp/proxy.log"), pid_record_path
         )
-        monkeypatch.setattr(commands_module, "is_running", lambda pid: True)
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port: True)
 
         result = self.runner.invoke(start)
 
@@ -139,7 +149,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         captured = {}
@@ -190,7 +200,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         def fake_wait(self, timeout=None):
@@ -220,7 +230,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", _raise_launch_error)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         result = self.runner.invoke(start)
@@ -231,6 +241,90 @@ class TestStartCommand:
         assert not pid_record_path.exists()
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == original_settings
+
+    @pytest.mark.parametrize("interrupted_step", ["poll_liveliness", "write_claude_settings"])
+    @pytest.mark.parametrize(
+        "stop_signal", [getattr(signal, name) for name in ("SIGHUP", "SIGQUIT", "SIGINT") if hasattr(signal, name)]
+    )
+    def test_interrupting_startup_stops_the_proxy_and_leaves_claude_settings_as_they_were(
+        self, monkeypatch, tmp_path, interrupted_step, stop_signal
+    ):
+        config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        original_settings = {"theme": "dark"}
+        claude_settings_path.write_text(json.dumps(original_settings))
+        terminate_calls = []
+        step_itself = getattr(commands_module, interrupted_step)
+
+        def _hang_up_after_the_step(*args, **kwargs):
+            if interrupted_step != "poll_liveliness":
+                step_itself(*args, **kwargs)
+            signal.raise_signal(stop_signal)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, interrupted_step, _hang_up_after_the_step)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "stream_log", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module.atexit, "register", lambda *a, **k: None)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert terminate_calls == [555]
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == original_settings
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX only")
+    def test_start_keeps_an_inherited_ignored_hangup_and_still_stops_on_an_inherited_ignored_interrupt(
+        self, monkeypatch, tmp_path
+    ):
+        config_path, _log_path, _settings_path, _backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        survived_the_hangup = []
+
+        def _hang_up_then_interrupt(*args, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            survived_the_hangup.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+        terminate_calls = []
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_then_interrupt)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "install_statusline_script", lambda: pytest.fail("startup went on"))
+
+        self.runner.invoke(start)
+
+        assert survived_the_hangup == [True]
+        assert terminate_calls == [555]
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+
+    def test_interrupted_startup_reports_a_backup_it_cannot_restore(self, monkeypatch, tmp_path):
+        config_path, _log_path, _settings_path, backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        write_settings = commands_module.write_claude_settings
+
+        def _corrupt_the_backup_then_hang_up(*args, **kwargs):
+            write_settings(*args, **kwargs)
+            backup_path.write_text("{not json")
+            signal.raise_signal(signal.SIGHUP if hasattr(signal, "SIGHUP") else signal.SIGINT)
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "write_claude_settings", _corrupt_the_backup_then_hang_up)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert "invalid or unexpected JSON" in result.output
 
     def test_terminates_ephemeral_proxy_when_claude_settings_is_corrupt(self, monkeypatch, tmp_path):
         """The health check can pass and the proxy can come up fine, but if
@@ -245,7 +339,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         result = self.runner.invoke(start)
@@ -271,7 +365,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: fake_process)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
         monkeypatch.setattr(commands_module, "install_statusline_script", boom)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
@@ -297,7 +391,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=42424))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
 
         mint_calls = []
 
@@ -339,7 +433,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=31313))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
 
         def _fail_mint(n):
             raise AssertionError("a persisted master key must be reused, never re-minted")
@@ -372,7 +466,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=21212))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fresh-minted-key")
 
         captured = {}
@@ -415,7 +509,7 @@ class TestStartCommand:
         monkeypatch.setattr(commands_module, "launch_proxy", _fake_launch)
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
         monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
 
         captured = {}
@@ -495,8 +589,8 @@ class TestStopCommand:
         write_pid_record(PidRecord(pid=777, port=1234, config_path="c", log_path="l"), pid_record_path)
 
         terminate_calls = []
-        monkeypatch.setattr(commands_module, "is_running", lambda pid: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
 
         result = self.runner.invoke(stop)
 

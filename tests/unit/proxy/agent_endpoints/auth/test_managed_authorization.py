@@ -404,6 +404,8 @@ def test_managed_route_scope_excludes_provider_resources(route: str, method: str
         ("/v1/images/edits", {}, {"image_generation_model": "image"}, None, None, "image"),
         ("/v1/rerank", {"model": "reranker"}, {"completion_model": "text"}, "cli", None, "reranker"),
         ("/v1beta/models/path:countTokens", {"model": "body"}, {"completion_model": "text"}, "cli", "path", "path"),
+        ("/v1beta/models/:countTokens", {"model": "body"}, {"completion_model": "text"}, "cli", "", "body"),
+        ("/models/:countTokens", {"model": "body"}, {"completion_model": "text"}, "cli", None, "body"),
     ],
 )
 def test_managed_inference_resolves_dispatch_precedence(
@@ -623,7 +625,9 @@ def test_registered_inference_routes_have_an_explicit_managed_access_decision(ro
             "/containers",
             "/skills",
             "/claude-code/",
+            "/antigravity/code-assist/",
             "/interactions",
+            "/litellm-chat/",
             "/agents",
             "/responses/{",
             "/responses/input_tokens",

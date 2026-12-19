@@ -31,7 +31,7 @@ pub(crate) struct Login {
 }
 
 impl GcpTokenSource for Login {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async {
             self.project
                 .clone()
@@ -41,12 +41,15 @@ impl GcpTokenSource for Login {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async {
-            self.source.token().await.map_err(|error| match self.signs {
-                true => Error::provider(UnsignableKey(error)),
-                false => error,
-            })
+            self.source
+                .fetch_token()
+                .await
+                .map_err(|error| match self.signs {
+                    true => Error::provider(UnsignableKey(error)),
+                    false => error,
+                })
         })
     }
 }
