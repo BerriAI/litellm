@@ -91,7 +91,9 @@ def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM
 
 
 def _anchor(row: "prisma_models.LiteLLM_ArtifactCommentTable") -> CommentAnchor | None:
-    if row.quote is None or row.quote_start is None or row.quote_end is None or row.content_hash is None:
+    if row.quote is None or row.content_hash is None:
+        return None
+    if row.quote_start is None or row.quote_end is None:
         return None
     return CommentAnchor(quote=row.quote, start=row.quote_start, end=row.quote_end, content_hash=row.content_hash)
 

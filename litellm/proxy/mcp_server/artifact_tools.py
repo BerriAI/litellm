@@ -467,7 +467,10 @@ def _threads(listed: Sequence[comments.ArtifactComment], *, include_resolved: bo
     )
     return tuple(
         _CommentThread(
-            **_reply(first).model_dump(),
+            comment_id=first.comment_id,
+            author=first.author_email or first.author_user_id,
+            body=first.body,
+            created_at=first.created_at,
             quote=first.anchor.quote if first.anchor else None,
             resolved=first.resolved,
             replies=tuple(_reply(reply) for reply in listed if reply.parent_id == first.comment_id),
@@ -724,6 +727,145 @@ async def _prepare_upload(
     )
 
 
+async def _run_list_comments(
+    call: _CommentsArguments,
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
+    listed: Final = await comments.list_comments(prisma_client, settings, viewer, call.artifact_id)
+    if isinstance(listed, Refused):
+        return GatewayNativeToolRun(_result(listed.reason, is_error=True))
+    return GatewayNativeToolRun(
+        _result(
+            _CommentThreads(
+                artifact_id=call.artifact_id,
+                url=artifact_url(call.artifact_id),
+                threads=_threads(listed, include_resolved=call.include_resolved),
+            ).model_dump_json()
+        )
+    )
+
+
+def _run_resolve_comments(
+    call: _ResolveArguments,
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
+    async def resolve() -> CallToolResult | None:
+        for comment_id in call.comment_ids:
+            refused = await comments.set_resolved(prisma_client, settings, viewer, call.artifact_id, comment_id, True)
+            if isinstance(refused, Refused):
+                return _result(f"{comment_id}: {refused.reason}", is_error=True)
+        return None
+
+    return GatewayNativeToolRun(
+        _result(f"Resolved {len(call.comment_ids)} comment threads on artifact {call.artifact_id}"), resolve
+    )
+
+
+async def _run_publish(
+    call: PublishRequest,
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    key: UserAPIKeyAuth,
+    staged: uploads.StagedUpload | None,
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
+    prepared: Final = await service.prepare_publish(
+        prisma_client, settings, viewer, call, expected_revision=staged.revision if staged else None
+    )
+    if isinstance(prepared, Refused):
+        return GatewayNativeToolRun(_result(prepared.reason, is_error=True))
+
+    async def commit() -> CallToolResult | None:
+        refused: Final = await staged.claim(key) if staged is not None else None
+        if refused is not None:
+            return _result(refused.reason, is_error=True)
+        saved: Final = await prepared.save()
+        return _result(saved.reason, is_error=True) if isinstance(saved, Refused) else None
+
+    return GatewayNativeToolRun(_result(_listed(prepared.artifact).model_dump_json()), commit)
+
+
+async def _run_find(
+    call: _FindArguments,
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
+    shared: Final = await service.list_visible(
+        prisma_client,
+        viewer,
+        await service.sharing_for(prisma_client, settings),
+        offset=call.offset,
+        search=call.title,
+        scope=call.scope or "others",
+        owner=call.owner,
+    )
+    if isinstance(shared, Refused):
+        return GatewayNativeToolRun(_result(shared.reason, is_error=True))
+    return GatewayNativeToolRun(
+        _result(
+            _FoundArtifacts(
+                artifacts=tuple(
+                    _FoundArtifact(
+                        shared_via=artifact.shared_via,
+                        in_explore=artifact.in_explore,
+                        artifact_id=artifact.artifact_id,
+                        title=artifact.title,
+                        owner_user_id=artifact.owner_user_id,
+                        owner_user_email=artifact.owner_user_email,
+                        updated_at=artifact.updated_at,
+                        url=artifact_url(artifact.artifact_id),
+                    )
+                    for artifact in shared.artifacts
+                ),
+                has_more=shared.has_more,
+                next_offset=shared.next_offset,
+            ).model_dump_json()
+        )
+    )
+
+
+async def _run_share(
+    call: _ShareArguments,
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    key: UserAPIKeyAuth,
+) -> "GatewayNativeToolRun":
+    from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
+
+    sharing: Final = await service.prepare_sharing(
+        prisma_client,
+        settings,
+        viewer,
+        call.artifact_id,
+        visibility=call.visibility,
+        suggest_recipients=_can_suggest_recipients(key),
+        add=call.add_users,
+        remove=call.remove_users,
+    )
+    if isinstance(sharing, Refused):
+        return GatewayNativeToolRun(_result(sharing.reason, is_error=True))
+
+    async def share() -> CallToolResult | None:
+        shared: Final = await sharing.save()
+        return _result(shared.reason, is_error=True) if isinstance(shared, Refused) else None
+
+    return GatewayNativeToolRun(_result(_listed(sharing.artifact).model_dump_json()), share)
+
+
 async def _run(
     call: _ToolCall,
     prisma_client: "PrismaClient",
@@ -740,20 +882,7 @@ async def _run(
         case uploads.Completion():
             return GatewayNativeToolRun(_result(uploads.NOT_FOUND.reason, is_error=True))
         case PublishRequest():
-            prepared: Final = await service.prepare_publish(
-                prisma_client, settings, viewer, call, expected_revision=staged.revision if staged else None
-            )
-            if isinstance(prepared, Refused):
-                return GatewayNativeToolRun(_result(prepared.reason, is_error=True))
-
-            async def commit() -> CallToolResult | None:
-                refused: Final = await staged.claim(key) if staged is not None else None
-                if refused is not None:
-                    return _result(refused.reason, is_error=True)
-                saved: Final = await prepared.save()
-                return _result(saved.reason, is_error=True) if isinstance(saved, Refused) else None
-
-            return GatewayNativeToolRun(_result(_listed(prepared.artifact).model_dump_json()), commit)
+            return await _run_publish(call, prisma_client, settings, viewer, key, staged)
         case _ListArguments():
             gateway: Final = await service.sharing_for(prisma_client, settings)
             page: Final = await service.list_own(prisma_client, viewer, gateway, offset=call.offset)
@@ -774,86 +903,13 @@ async def _run(
 
             return GatewayNativeToolRun(_result(f"Deleted artifact {call.artifact_id}"), delete)
         case _FindArguments():
-            shared: Final = await service.list_visible(
-                prisma_client,
-                viewer,
-                await service.sharing_for(prisma_client, settings),
-                offset=call.offset,
-                search=call.title,
-                scope=call.scope or "others",
-                owner=call.owner,
-            )
-            if isinstance(shared, Refused):
-                return GatewayNativeToolRun(_result(shared.reason, is_error=True))
-            return GatewayNativeToolRun(
-                _result(
-                    _FoundArtifacts(
-                        artifacts=tuple(
-                            _FoundArtifact(
-                                shared_via=artifact.shared_via,
-                                in_explore=artifact.in_explore,
-                                artifact_id=artifact.artifact_id,
-                                title=artifact.title,
-                                owner_user_id=artifact.owner_user_id,
-                                owner_user_email=artifact.owner_user_email,
-                                updated_at=artifact.updated_at,
-                                url=artifact_url(artifact.artifact_id),
-                            )
-                            for artifact in shared.artifacts
-                        ),
-                        has_more=shared.has_more,
-                        next_offset=shared.next_offset,
-                    ).model_dump_json()
-                )
-            )
+            return await _run_find(call, prisma_client, settings, viewer)
         case _ShareArguments():
-            sharing: Final = await service.prepare_sharing(
-                prisma_client,
-                settings,
-                viewer,
-                call.artifact_id,
-                visibility=call.visibility,
-                suggest_recipients=_can_suggest_recipients(key),
-                add=call.add_users,
-                remove=call.remove_users,
-            )
-            if isinstance(sharing, Refused):
-                return GatewayNativeToolRun(_result(sharing.reason, is_error=True))
-
-            async def share() -> CallToolResult | None:
-                shared: Final = await sharing.save()
-                return _result(shared.reason, is_error=True) if isinstance(shared, Refused) else None
-
-            return GatewayNativeToolRun(_result(_listed(sharing.artifact).model_dump_json()), share)
+            return await _run_share(call, prisma_client, settings, viewer, key)
         case _CommentsArguments():
-            listed: Final = await comments.list_comments(prisma_client, settings, viewer, call.artifact_id)
-            if isinstance(listed, Refused):
-                return GatewayNativeToolRun(_result(listed.reason, is_error=True))
-            return GatewayNativeToolRun(
-                _result(
-                    _CommentThreads(
-                        artifact_id=call.artifact_id,
-                        url=artifact_url(call.artifact_id),
-                        threads=_threads(listed, include_resolved=call.include_resolved),
-                    ).model_dump_json()
-                )
-            )
+            return await _run_list_comments(call, prisma_client, settings, viewer)
         case _ResolveArguments():
-
-            async def resolve() -> CallToolResult | None:
-                for comment_id in call.comment_ids:
-                    if isinstance(
-                        refused := await comments.set_resolved(
-                            prisma_client, settings, viewer, call.artifact_id, comment_id, True
-                        ),
-                        Refused,
-                    ):
-                        return _result(f"{comment_id}: {refused.reason}", is_error=True)
-                return None
-
-            return GatewayNativeToolRun(
-                _result(f"Resolved {len(call.comment_ids)} comment threads on artifact {call.artifact_id}"), resolve
-            )
+            return _run_resolve_comments(call, prisma_client, settings, viewer)
 
 
 async def _caller_may_use_artifact_tool(
