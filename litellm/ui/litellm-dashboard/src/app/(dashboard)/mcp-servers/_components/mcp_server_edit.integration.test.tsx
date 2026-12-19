@@ -8,6 +8,8 @@ import { selectOption } from "./testUtils";
 import MCPServerEdit from "./mcp_server_edit";
 import * as networking from "@/components/networking";
 import { MCPServer } from "@/components/mcp_tools/types";
+import { toast } from "@/lib/toast";
+import type { EditGroup } from "./mcpAccess";
 
 vi.mock("@/components/networking", () => ({
   updateMCPServer: vi.fn(),
@@ -38,6 +40,7 @@ const BASE: MCPServer = {
   transport: "http",
   url: "https://example.com/mcp",
   auth_type: "none",
+  available_on_public_internet: true,
   created_at: "2024-01-01T00:00:00Z",
   created_by: "user-1",
   updated_at: "2024-01-01T00:00:00Z",
@@ -66,268 +69,70 @@ const CREDS = {
   upstream_resource: "api://up",
 };
 
-const EXPECTED_BASE: Readonly<Record<string, unknown>> = {
-  alias: "srv_alias",
-  allow_all_keys: false,
-  auth_type: "none",
-  available_on_public_internet: true,
-  dcr_bridge: false,
-  delegate_auth_to_upstream: false,
-  description: "a server",
-  disallowed_tools: [],
-  env_json: undefined,
-  env_vars: [],
-  extra_headers: [],
-  max_concurrent_requests: undefined,
-  mcp_access_groups: [],
-  mcp_info: {
-    description: "a server",
-    logo_url: undefined,
-    mcp_server_cost_info: null,
-    server_name: "srv",
-    tool_allowlist_enforced: false,
-  },
-  oauth_passthrough: false,
-  rpm: undefined,
-  server_id: "srv_1",
-  server_name: "srv",
-  static_headers: {},
-  stdio_config: undefined,
-  tool_name_to_description: null,
-  tool_name_to_display_name: null,
-  transport: "http",
-  url: "https://example.com/mcp",
-};
+const editor = (server: MCPServer, editable?: ReadonlySet<EditGroup>) => (
+  <MCPServerEdit
+    mcpServer={server}
+    editable={editable}
+    accessToken="access-token"
+    userID="user-1"
+    onCancel={vi.fn()}
+    onSuccess={vi.fn()}
+    availableAccessGroups={[]}
+  />
+);
 
-const without = (keys: readonly string[]): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(EXPECTED_BASE).filter(([k]) => !keys.includes(k)));
+const renderEditor = (server: MCPServer = BASE, editable?: ReadonlySet<EditGroup>) => render(editor(server, editable));
 
-interface Case {
-  readonly label: string;
-  readonly server: MCPServer;
-  readonly expected: Record<string, unknown>;
-}
-
-const CASES: readonly Case[] = [
-  { label: "http + none", server: BASE, expected: { ...EXPECTED_BASE } },
-  {
-    label: "stdio drops auth_type and url and adds the stdio trio",
-    server: { ...BASE, transport: "stdio", url: null, command: "npx", args: ["-y", "pkg"], env: { A: "1" } },
-    expected: { ...without(["auth_type", "url"]), args: ["-y", "pkg"], command: "npx", env: {}, transport: "stdio" },
-  },
-  {
-    label: "openapi swaps url for spec_path",
-    server: { ...BASE, transport: "openapi", url: null, spec_path: "https://example.com/openapi.json" },
-    expected: { ...without(["url"]), spec_path: "https://example.com/openapi.json" },
-  },
-  {
-    label: "api_key sends only auth_value under credentials",
-    server: { ...BASE, auth_type: "api_key", credentials: CREDS },
-    expected: { ...EXPECTED_BASE, auth_type: "api_key", credentials: { auth_value: "secret-value" } },
-  },
-  {
-    label: "bearer_token sends only auth_value under credentials",
-    server: { ...BASE, auth_type: "bearer_token", credentials: CREDS },
-    expected: { ...EXPECTED_BASE, auth_type: "bearer_token", credentials: { auth_value: "secret-value" } },
-  },
-  {
-    label: "basic sends only auth_value under credentials",
-    server: { ...BASE, auth_type: "basic", credentials: CREDS },
-    expected: { ...EXPECTED_BASE, auth_type: "basic", credentials: { auth_value: "secret-value" } },
-  },
-  {
-    label: "authorization sends only auth_value under credentials",
-    server: { ...BASE, auth_type: "authorization", credentials: CREDS },
-    expected: { ...EXPECTED_BASE, auth_type: "authorization", credentials: { auth_value: "secret-value" } },
-  },
-  {
-    label: "oauth2 m2m mounts token_url and omits the interactive endpoints entirely",
-    server: {
+const CASES: readonly (readonly [string, MCPServer])[] = [
+  ["no authentication", BASE],
+  ["stdio", { ...BASE, transport: "stdio", url: null, command: "npx", args: ["-y", "pkg"], env: { A: "1" } }],
+  ["openapi", { ...BASE, transport: "openapi", url: null, spec_path: "https://example.com/openapi.json" }],
+  ["api_key", { ...BASE, auth_type: "api_key", credentials: CREDS }],
+  ["bearer_token", { ...BASE, auth_type: "bearer_token", credentials: CREDS }],
+  ["basic", { ...BASE, auth_type: "basic", credentials: CREDS }],
+  ["authorization", { ...BASE, auth_type: "authorization", credentials: CREDS }],
+  [
+    "oauth2 machine to machine",
+    {
       ...BASE,
       auth_type: "oauth2",
       oauth2_flow: "client_credentials",
       token_url: "https://idp/token",
       credentials: CREDS,
     },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "oauth2",
-      credentials: {
-        client_id: "cid",
-        client_secret: "csec",
-        token_endpoint_auth_method: "client_secret_basic",
-        upstream_resource: "api://up",
-      },
-      oauth2_flow: "client_credentials",
-      oauth_flow_type: "m2m",
-      token_url: "https://idp/token",
-    },
-  },
-  {
-    label: "oauth2 interactive mounts the full endpoint set, empty ones present as undefined",
-    server: {
-      ...BASE,
-      auth_type: "oauth2",
-      oauth2_flow: "authorization_code",
-      issuer: "https://idp",
-      credentials: CREDS,
-    },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "oauth2",
-      authorization_url: undefined,
-      credentials: {
-        client_id: "cid",
-        client_secret: "csec",
-        token_endpoint_auth_method: "client_secret_basic",
-        upstream_resource: "api://up",
-      },
-      issuer: "https://idp",
-      oauth2_flow: "authorization_code",
-      oauth_flow_type: "interactive",
-      registration_url: undefined,
-      token_storage_ttl_seconds: undefined,
-      token_url: undefined,
-    },
-  },
-  {
-    label: "token_exchange mounts audience and subject_token_type as undefined",
-    server: {
-      ...BASE,
-      auth_type: "oauth2_token_exchange",
-      token_exchange_endpoint: "https://idp/x",
-      credentials: CREDS,
-    },
-    expected: {
-      ...EXPECTED_BASE,
-      audience: undefined,
-      auth_type: "oauth2_token_exchange",
-      credentials: { client_id: "cid", client_secret: "csec" },
-      subject_token_type: undefined,
-      token_exchange_endpoint: "https://idp/x",
-      token_exchange_profile: undefined,
-    },
-  },
-  {
-    label: "token_exchange entra_obo omits audience and subject_token_type as keys",
-    server: {
+  ],
+  [
+    "oauth2 interactive",
+    { ...BASE, auth_type: "oauth2", oauth2_flow: "authorization_code", issuer: "https://idp", credentials: CREDS },
+  ],
+  [
+    "token exchange",
+    { ...BASE, auth_type: "oauth2_token_exchange", token_exchange_endpoint: "https://idp/x", credentials: CREDS },
+  ],
+  [
+    "token exchange with entra_obo",
+    {
       ...BASE,
       auth_type: "oauth2_token_exchange",
       token_exchange_profile: "entra_obo",
       token_exchange_endpoint: "https://idp/x",
       credentials: CREDS,
     },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "oauth2_token_exchange",
-      credentials: { client_id: "cid", client_secret: "csec" },
-      token_exchange_endpoint: "https://idp/x",
-      token_exchange_profile: "entra_obo",
-    },
-  },
-  {
-    label: "id_jag sends its seven credential fields",
-    server: { ...BASE, auth_type: "oauth2_id_jag", credentials: CREDS },
-    expected: {
-      ...EXPECTED_BASE,
-      audience: undefined,
-      auth_type: "oauth2_id_jag",
-      credentials: {
-        client_assertion_signing_alg: "RS256",
-        client_id: "cid",
-        client_private_key: "-----KEY-----",
-        client_private_key_id: "kid",
-        client_secret: "csec",
-        id_jag_resource: "api://res",
-        id_jag_resource_token_endpoint: "https://idp/jag",
-      },
-      subject_token_type: undefined,
-      token_exchange_endpoint: undefined,
-    },
-  },
-  {
-    label: "aws_sigv4 sends its seven credential fields",
-    server: { ...BASE, auth_type: "aws_sigv4", credentials: CREDS },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "aws_sigv4",
-      credentials: {
-        aws_access_key_id: "AKIA",
-        aws_region_name: "us-east-1",
-        aws_role_name: "role",
-        aws_secret_access_key: "shh",
-        aws_service_name: "bedrock",
-        aws_session_name: "sess",
-        aws_session_token: "tok",
-      },
-    },
-  },
-  {
-    label: "true_passthrough sends only the passthrough app credentials",
-    server: { ...BASE, auth_type: "true_passthrough", credentials: CREDS },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "true_passthrough",
-      credentials: { client_id: "cid", client_secret: "csec" },
-      authorization_url: undefined,
-      token_url: undefined,
-    },
-  },
-  {
-    label: "oauth_delegate sends only the passthrough app credentials",
-    server: { ...BASE, auth_type: "oauth_delegate", credentials: CREDS },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "oauth_delegate",
-      credentials: { client_id: "cid", client_secret: "csec" },
-      authorization_url: undefined,
-      token_url: undefined,
-    },
-  },
-  {
-    label: "an Authorization entry survives in extra_headers without enabling passthrough",
-    server: { ...BASE, auth_type: "none", extra_headers: ["Authorization"] },
-    expected: { ...EXPECTED_BASE, extra_headers: ["Authorization"] },
-  },
-  {
-    label: "dcr_bridge stays true for a client-forwarded mode",
-    server: { ...BASE, auth_type: "true_passthrough", dcr_bridge: true },
-    expected: {
-      ...EXPECTED_BASE,
-      auth_type: "true_passthrough",
-      dcr_bridge: true,
-      authorization_url: undefined,
-      token_url: undefined,
-    },
-  },
-  {
-    label: "an existing allowed_tools list enforces the allowlist and round-trips",
-    server: { ...BASE, allowed_tools: ["alpha"] },
-    expected: {
-      ...EXPECTED_BASE,
-      allowed_tools: ["alpha"],
-      mcp_info: { ...(EXPECTED_BASE.mcp_info as object), tool_allowlist_enforced: true },
-    },
-  },
-  {
-    label: "no allowed_tools key when the allowlist is not enforced",
-    server: { ...BASE, allowed_tools: [] },
-    expected: { ...EXPECTED_BASE },
-  },
+  ],
+  ["id_jag", { ...BASE, auth_type: "oauth2_id_jag", credentials: CREDS }],
+  ["aws_sigv4", { ...BASE, auth_type: "aws_sigv4", credentials: CREDS }],
+  ["true_passthrough", { ...BASE, auth_type: "true_passthrough", credentials: CREDS }],
+  ["oauth_delegate", { ...BASE, auth_type: "oauth_delegate", credentials: CREDS }],
+  ["a forwarded Authorization header", { ...BASE, auth_type: "none", extra_headers: ["Authorization"] }],
+  ["a stored dcr_bridge", { ...BASE, auth_type: "true_passthrough", dcr_bridge: true }],
+  ["a stored tool allowlist", { ...BASE, allowed_tools: ["alpha"] }],
+  ["an empty tool allowlist", { ...BASE, allowed_tools: [] }],
 ];
 
-const saveAndCapture = async (server: MCPServer): Promise<Record<string, unknown>> => {
+const editRpmAndCapture = async (server: MCPServer): Promise<Record<string, unknown>> => {
   vi.mocked(networking.updateMCPServer).mockResolvedValue(server as never);
-  render(
-    <MCPServerEdit
-      mcpServer={server}
-      accessToken="access-token"
-      userID="user-1"
-      onCancel={vi.fn()}
-      onSuccess={vi.fn()}
-      availableAccessGroups={[]}
-    />,
-  );
+  renderEditor(server);
+  fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
   await act(async () => {
     screen.getAllByRole("button", { name: "Save Changes" })[0].click();
   });
@@ -338,18 +143,83 @@ const saveAndCapture = async (server: MCPServer): Promise<Record<string, unknown
   return payload as Record<string, unknown>;
 };
 
-describe("mcp_server_edit save payload contract", () => {
+describe("MCPServerEdit saves only what was edited", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it.each(CASES.map((c) => [c.label, c] as const))("%s", async (_label, testCase) => {
-    const payload = await saveAndCapture(testCase.server);
-    expect(payload).toStrictEqual(testCase.expected);
+  it.each(CASES)("%s", async (_label, server) => {
+    expect(await editRpmAndCapture(server)).toStrictEqual({ server_id: "srv_1", rpm: 7 });
+  });
+
+  it("turns header pass-through off when a server moves to a sign-in type that cannot use it", async () => {
+    const server = { ...BASE, extra_headers: ["Authorization"], oauth_passthrough: true };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(server as never);
+    renderEditor(server);
+    await selectOption("Authentication", "API Key");
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({
+      server_id: "srv_1",
+      auth_type: "api_key",
+      oauth_passthrough: false,
+    });
+  });
+
+  it("leaves another person's change alone when the server is refetched behind an open form", async () => {
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
+    const { rerender } = render(editor(BASE));
+    rerender(editor({ ...BASE, url: "https://moved.example.com/mcp", description: "changed elsewhere" }));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({ server_id: "srv_1", rpm: 7 });
+  });
+
+  it.each([
+    ["clears the stored environment when an empty one is typed", "{}", {}],
+    ["replaces the stored environment", '{"B": "2"}', { B: "2" }],
+  ])("%s", async (_, typed, env) => {
+    const server: MCPServer = { ...BASE, transport: "stdio", url: null, command: "npx", args: ["-y", "pkg"] };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(server as never);
+    renderEditor(server);
+    fireEvent.change(screen.getByLabelText("Environment (JSON object)"), { target: { value: typed } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({ server_id: "srv_1", env });
+  });
+
+  it("sends only the new connection when a stdio server moves to HTTP", async () => {
+    const server: MCPServer = { ...BASE, transport: "stdio", url: null, command: "npx", args: ["-y", "pkg"] };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(server as never);
+    renderEditor(server);
+    await selectOption("Transport Type", "Streamable HTTP");
+    const url = "https://moved.example.com/mcp";
+    fireEvent.change(screen.getByLabelText(/MCP Server URL/), { target: { value: url } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
+    expect(payload).toMatchObject({ server_id: "srv_1", transport: "http", url });
+    ["rpm", "description", "mcp_info", "static_headers"].forEach((field) => expect(payload).not.toHaveProperty(field));
+  });
+
+  it("says nothing was saved when nothing was edited", async () => {
+    const info = vi.spyOn(toast, "info");
+    const success = vi.spyOn(toast, "success");
+    renderEditor();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(info).toHaveBeenCalledWith("Nothing to save"));
+    expect(success).not.toHaveBeenCalled();
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
   });
 
   it("never sends a server-owned field the form does not bind", async () => {
-    const payload = await saveAndCapture({
+    const payload = await editRpmAndCapture({
       ...BASE,
       status: "healthy",
       last_health_check: "2024-01-02T00:00:00Z",
@@ -399,18 +269,6 @@ describe("MCPServerEdit live tool preview", () => {
       ],
     });
   });
-
-  const renderEditor = (server: MCPServer = BASE) =>
-    render(
-      <MCPServerEdit
-        mcpServer={server}
-        accessToken="access-token"
-        userID="user-1"
-        onCancel={vi.fn()}
-        onSuccess={vi.fn()}
-        availableAccessGroups={[]}
-      />,
-    );
 
   it("replaces the saved connection failure with tools after correcting Basic Auth without saving", async () => {
     renderEditor();

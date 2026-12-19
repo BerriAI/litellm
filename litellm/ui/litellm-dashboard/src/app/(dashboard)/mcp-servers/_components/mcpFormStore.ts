@@ -1,4 +1,4 @@
-import { useWatch } from "react-hook-form";
+import { get, useWatch } from "react-hook-form";
 import type { Control, UseFormReturn } from "react-hook-form";
 
 import {
@@ -100,6 +100,10 @@ export const listControl = (control: Control<MountedFormValues>): Control<McpLis
 
 export const mountedPaths = (registry: MountRegistry): readonly string[] =>
   registry.mountedNames().map((name) => (Array.isArray(name) ? name.join(".") : (name as string)));
+
+export const savedMountedValues = (registry: MountRegistry, saved: MountedFormValues): MountedFormValues =>
+  projectMountedValues(registry, ((names: readonly string[]) =>
+    names.map((name) => get(saved, name))) as McpForm["getValues"]);
 
 export const useMountedValues = (form: McpForm, registry: MountRegistry): MountedFormValues => {
   useWatch({ control: form.control });

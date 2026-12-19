@@ -124,6 +124,8 @@ vi.mock("@/utils/mcpTokenStore", () => ({
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
 
+const editRpm = () => fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
+
 const interactiveOAuthServer = {
   server_id: "oauth_server_1",
   server_name: "OAuthServer",
@@ -254,10 +256,10 @@ describe("MCPServerEdit (stdio)", () => {
 
     const [_token, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
     expect(_token).toBe("access-token");
-    expect(payload.transport).toBe("stdio");
-    expect(payload.command).toBe("npx");
-    expect(payload.args).toEqual(["-y", "@circleci/mcp-server-circleci"]);
-    expect(payload.env).toEqual({ CIRCLECI_TOKEN: "new-token", CIRCLECI_BASE_URL: "https://circleci.com" });
+    expect(payload).toEqual({
+      server_id: "server-1",
+      env: { CIRCLECI_TOKEN: "new-token", CIRCLECI_BASE_URL: "https://circleci.com" },
+    });
   });
 });
 
@@ -316,7 +318,7 @@ describe("MCPServerEdit (delegate auth)", () => {
     vi.clearAllMocks();
   });
 
-  it("should clear delegate auth flag when saving a non-oauth2 server", async () => {
+  it("should clear delegate auth flag when switching an oauth2 server to another auth type", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue({
       ...interactiveOAuthServer,
       auth_type: "none",
@@ -327,7 +329,6 @@ describe("MCPServerEdit (delegate auth)", () => {
       <MCPServerEdit
         mcpServer={{
           ...interactiveOAuthServer,
-          auth_type: "none",
           delegate_auth_to_upstream: true,
         }}
         accessToken="access-token"
@@ -336,6 +337,8 @@ describe("MCPServerEdit (delegate auth)", () => {
         availableAccessGroups={[]}
       />,
     );
+
+    await selectOption("Authentication", "None");
 
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
@@ -349,41 +352,6 @@ describe("MCPServerEdit (delegate auth)", () => {
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
     expect(payload.auth_type).toBe("none");
     expect(payload.delegate_auth_to_upstream).toBe(false);
-  });
-
-  it("does not enable oauth_passthrough for an oauth2 server", async () => {
-    vi.mocked(networking.updateMCPServer).mockResolvedValue({
-      ...interactiveOAuthServer,
-      oauth_passthrough: false,
-    });
-
-    render(
-      <MCPServerEdit
-        mcpServer={{
-          ...interactiveOAuthServer,
-          extra_headers: ["Authorization"],
-          oauth_passthrough: true,
-        }}
-        accessToken="access-token"
-        onCancel={vi.fn()}
-        onSuccess={vi.fn()}
-        availableAccessGroups={[]}
-      />,
-    );
-
-    const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
-    await act(async () => {
-      fireEvent.click(saveButtons[0]);
-    });
-
-    await waitFor(() => {
-      expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
-    });
-
-    const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.auth_type).toBe("oauth2");
-    // oauth_passthrough is non-oauth2 only — must be forced false here.
-    expect(payload.oauth_passthrough).toBe(false);
   });
 });
 
@@ -548,6 +516,7 @@ describe("MCPServerEdit (auth type switch)", () => {
       />,
     );
 
+    editRpm();
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
       fireEvent.click(saveButtons[0]);
@@ -558,8 +527,7 @@ describe("MCPServerEdit (auth type switch)", () => {
     });
 
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.auth_type).toBe("oauth2");
-    expect(payload.token_url).toBe("https://idp.example.com/oauth/token");
+    expect(payload).toEqual({ server_id: "oauth_server_1", rpm: 7 });
   });
 });
 
@@ -903,7 +871,7 @@ describe("MCPServerEdit (tool allowlist)", () => {
     });
 
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.mcp_info.tool_allowlist_enforced).toBe(false);
+    expect(payload).not.toHaveProperty("mcp_info");
     expect(payload.allowed_tools).toBeUndefined();
     expect(payload.tool_name_to_display_name).toEqual({ read_user: "ReadUser" });
     expect(payload.tool_name_to_description).toEqual({ read_user: "Reads users" });
@@ -1072,6 +1040,7 @@ describe("MCPServerEdit (interactive OAuth)", () => {
       expect(screen.getByText("Token Endpoint Auth Method (optional)")).toBeInTheDocument();
     });
 
+    editRpm();
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
       fireEvent.click(saveButtons[0]);
@@ -1103,6 +1072,7 @@ describe("MCPServerEdit (interactive OAuth)", () => {
     });
 
     // Leave token_validation_json empty
+    editRpm();
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
       fireEvent.click(saveButtons[0]);
@@ -1210,6 +1180,7 @@ describe("MCPServerEdit (interactive OAuth)", () => {
       expect(screen.getByText("Token Storage TTL (seconds, optional)")).toBeInTheDocument();
     });
 
+    fireEvent.change(screen.getByLabelText(/^Token Storage TTL/), { target: { value: "3600" } });
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
       fireEvent.click(saveButtons[0]);
@@ -1220,7 +1191,7 @@ describe("MCPServerEdit (interactive OAuth)", () => {
     });
 
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.token_storage_ttl_seconds).toBe(7200);
+    expect(payload.token_storage_ttl_seconds).toBe(3600);
   });
 });
 
@@ -1266,8 +1237,9 @@ describe("MCPServerEdit (resource indicator)", () => {
   // change therefore wiped a configured resource indicator.
   it("leaves an untouched resource indicator alone instead of clearing it", async () => {
     const save = await renderAndSave();
+    editRpm();
     const payload = await save();
-    expect(payload.credentials?.upstream_resource).toBe("api://finance-api/.default");
+    expect(payload).not.toHaveProperty("credentials");
   });
 
   it("sends an explicit null when the admin empties the field, so the backend merge clears it", async () => {
@@ -1602,9 +1574,7 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
         );
       });
       expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
-      const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-      expect(payload.credentials).toBeUndefined();
-      expect(JSON.stringify(payload)).not.toContain("cf-tok");
+      expect(networking.updateMCPServer).not.toHaveBeenCalled();
     },
   );
 
@@ -1892,13 +1862,14 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     // The checkbox must have reset, so saving server B does not send the explicit-null delete write.
     expect(screen.getByRole("checkbox", { name: /Remove the saved OAuth app on save/ })).not.toBeChecked();
 
+    editRpm();
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
     });
 
     await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
     const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.credentials).not.toEqual({ client_id: null, client_secret: null });
+    expect(payload).toEqual({ server_id: "server-B", rpm: 7 });
   });
 
   it("forwards a newly authorized browser-held token for tool loading before the form is saved", async () => {
@@ -1978,6 +1949,7 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
       />,
     );
 
+    editRpm();
     await act(async () => {
       fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
     });
@@ -2008,6 +1980,7 @@ describe("MCPServerEdit oauth2_flow selector", () => {
       />,
     );
 
+    editRpm();
     const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
     await act(async () => {
       fireEvent.click(saveButtons[0]);
@@ -2029,20 +2002,20 @@ describe("MCPServerEdit oauth2_flow selector", () => {
     expect(payload).not.toHaveProperty("oauth2_flow");
   });
 
-  it("re-writes an explicit client_credentials row with its own prefilled value", async () => {
+  it("leaves a stored client_credentials flow alone when something else is edited", async () => {
     const payload = await saveAndGetPayload({
       oauth2_flow: "client_credentials",
       token_url: "https://idp.example.com/oauth/token",
     });
-    expect(payload.oauth2_flow).toBe("client_credentials");
+    expect(payload).not.toHaveProperty("oauth2_flow");
   });
 
-  it("re-writes the DCR authorization_code stamp with its own prefilled value", async () => {
+  it("leaves a stored authorization_code flow alone when something else is edited", async () => {
     const payload = await saveAndGetPayload({
       oauth2_flow: "authorization_code",
       token_url: "https://idp.example.com/oauth/token",
     });
-    expect(payload.oauth2_flow).toBe("authorization_code");
+    expect(payload).not.toHaveProperty("oauth2_flow");
   });
 
   it("persists client_credentials when the admin selects M2M on a legacy null-flow row", async () => {
@@ -2384,7 +2357,7 @@ describe("MCPServerEdit (dcr_bridge toggle)", () => {
     expect(toggle.compareDocumentPosition(authorizeButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("initializes unchecked from a null stored value and saves an explicit false", async () => {
+  it("initializes unchecked from a null stored value and saves an explicit true once turned on", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue({
       ...interactiveOAuthServer,
       auth_type: "true_passthrough",
@@ -2396,11 +2369,12 @@ describe("MCPServerEdit (dcr_bridge toggle)", () => {
     });
     expect(getDcrToggle()).toHaveAttribute("aria-checked", "false");
 
+    fireEvent.click(getDcrToggle()!);
     const payload = await saveAndGetPayload();
-    expect(payload.dcr_bridge).toBe(false);
+    expect(payload.dcr_bridge).toBe(true);
   });
 
-  it("initializes checked from a stored true and saves an explicit true", async () => {
+  it("initializes checked from a stored true and saves an explicit false once turned off", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue({
       ...interactiveOAuthServer,
       auth_type: "oauth_delegate",
@@ -2413,8 +2387,9 @@ describe("MCPServerEdit (dcr_bridge toggle)", () => {
     });
     expect(getDcrToggle()).toHaveAttribute("aria-checked", "true");
 
+    fireEvent.click(getDcrToggle()!);
     const payload = await saveAndGetPayload();
-    expect(payload.dcr_bridge).toBe(true);
+    expect(payload.dcr_bridge).toBe(false);
   });
 
   it("saves an explicit false after the admin unchecks a stored true", async () => {
@@ -2481,7 +2456,8 @@ describe("MCPServerEdit (dcr_bridge toggle)", () => {
     expect(getDcrToggle()).toHaveAttribute("aria-checked", "true");
 
     const payload = await saveAndGetPayload();
-    expect(payload.dcr_bridge).toBe(true);
+    expect(payload.auth_type).toBe("oauth_delegate");
+    expect(payload).not.toHaveProperty("dcr_bridge");
   });
 });
 
