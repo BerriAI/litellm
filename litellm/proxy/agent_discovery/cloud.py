@@ -7,7 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from typing import Final
+from importlib import import_module
+from typing import Final, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
 import httpx
@@ -17,6 +18,7 @@ from .contracts import (
     DiscoverySource,
     FoundryObjects,
     Page,
+    check_vertex_project,
     parse,
     unique_fields,
 )
@@ -127,6 +129,12 @@ class _RefreshResponse:
     status: int
 
 
+def refresh_vertex_token(url: str, method: str, headers: Mapping[str, str], body: bytes) -> _RefreshResponse:
+    if url != "https://oauth2.googleapis.com/token" or method != "POST":
+        raise PermissionError
+    return _post_token(url, headers, body)
+
+
 def _post_token(url: str, headers: Mapping[str, str], body: bytes) -> _RefreshResponse:
     try:
         with httpx.stream("POST", url, headers=headers, content=body, timeout=4, follow_redirects=False) as response:
@@ -141,6 +149,54 @@ def _post_token(url: str, headers: Mapping[str, str], body: bytes) -> _RefreshRe
         raise OSError from None
 
 
+@runtime_checkable
+class _Credentials(Protocol):
+    token: object
+
+    def refresh(self, request: object) -> None: ...
+
+
+@runtime_checkable
+class _ServiceAccounts(Protocol):
+    def from_service_account_file(self, filename: str, *, scopes: tuple[str, ...]) -> object: ...
+
+
+def _vertex(source: DiscoverySource, cursor: str | None, authorize: Callable[[], None]) -> object:
+    from google.auth.exceptions import DefaultCredentialsError, RefreshError
+
+    factory: Final[object] = getattr(import_module("google.oauth2.service_account"), "Credentials", None)
+    if not isinstance(factory, _ServiceAccounts):
+        raise TypeError("Missing Google credentials")
+    try:
+        credentials: Final = factory.from_service_account_file(
+            os.environ["GOOGLE_APPLICATION_CREDENTIALS"],
+            scopes=("https://www.googleapis.com/auth/cloud-platform",),
+        )
+        if not isinstance(credentials, _Credentials):
+            raise PermissionError
+        authorize()
+        credentials.refresh(refresh_vertex_token)
+    except (DefaultCredentialsError, RefreshError):
+        raise PermissionError("identity provider denied refresh") from None
+    token: Final = credentials.token
+    if not isinstance(token, str) or not token.strip():
+        raise PermissionError("missing token")
+    authorize()
+    project: Final = _get(f"https://cloudresourcemanager.googleapis.com/v3/projects/{source.project}", {}, token)
+    check_vertex_project(source, project)
+    url: Final = (
+        f"https://{source.region}-aiplatform.googleapis.com/v1/projects/{source.project}"
+        f"/locations/{source.region}/reasoningEngines"
+    )
+    params: Final = {"pageSize": "100", **({"pageToken": cursor} if cursor else {})}
+    authorize()
+    try:
+        return _get(url, params, token)
+    except _TooLarge:
+        authorize()
+        return _get(url, {**params, "pageSize": "1"}, token)
+
+
 _RECORD: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -153,4 +209,4 @@ class Reader:
     def read_page(self, cursor: str | None) -> Page:
         if self.source.provider == "azure_foundry":
             return parse(self.source, cursor, _foundry(self.source, cursor, self.authorize), self._foundry_objects)
-        raise ValueError("unsupported provider")
+        return parse(self.source, cursor, _vertex(self.source, cursor, self.authorize))
