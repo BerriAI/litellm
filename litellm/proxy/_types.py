@@ -575,6 +575,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
         "/v1/change_requests",
         "/v1/change_requests/{id}",
+        "/v1/change_requests/{id}/decide",
         "/v1/change_requests/{id}/withdraw",
     )
 

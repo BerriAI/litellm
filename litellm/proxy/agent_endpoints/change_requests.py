@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -10,15 +10,16 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictStr,
     ValidationInfo,
     field_validator,
 )
 
-from litellm.proxy.agent_endpoints import agent_history, proposal_config, team_grant
-from litellm.proxy.agent_endpoints.agent_commit import read_live, transaction
-from litellm.proxy.agent_endpoints.agent_destinations import check_resolution
-from litellm.proxy.agent_endpoints.agent_history import Revision, Version
+from litellm.proxy.agent_endpoints import agent_commit, agent_history, proposal_config, team_grant
+from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, read_live, transaction
+from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_resolution
+from litellm.proxy.agent_endpoints.agent_history import Revision, TeamIdentity, Version
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused, explain, stale, storable
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, detail
@@ -68,6 +69,19 @@ class Submit(BaseModel):
         return value
 
 
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    deploy: StrictBool
+    note: Annotated[Text | None, Field(max_length=2000, validate_default=True)] = None
+
+    @field_validator("note")
+    @classmethod
+    def _reason(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if info.data.get("deploy") is False and not (value or "").strip():
+            raise explain("Enter a reason for rejection.")
+        return value
+
+
 @dataclass(frozen=True, slots=True)
 class _Plan:
     agent_id: str
@@ -75,6 +89,17 @@ class _Plan:
     live: AgentSnapshot | None = field(repr=False)
     candidate: AgentSnapshot = field(repr=False)
     access: TeamAccess | None = field(repr=False, default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class _Deployed:
+    detail: AgentChangeDetail
+    saved: Saved
+    team_cache_keys: tuple[str, ...] = ()
+
+    async def publish(self, client: PrismaClient, registry: AgentRegistry) -> AgentChangeDetail:
+        await self.saved.publish(client, registry, team_cache_keys=self.team_cache_keys)
+        return self.detail
 
 
 _Prepare: TypeAlias = Callable[["PrismaTransaction"], Awaitable[_Plan | Refused]]
@@ -101,6 +126,11 @@ async def _resolved(client: PrismaClient, prepare: _Prepare) -> _Prepare | Refus
         return current if same_configuration(current.candidate, plan.candidate) else _REVIEW_REQUIRED
 
     return again
+
+
+def _needs_review(refusal: Refused) -> Refused:
+    """A reviewer did not write the configuration, so a problem in it is not a mistake in their request."""
+    return replace(refusal, code="review_required") if refusal.code == "invalid_field" else refusal
 
 
 async def propose(
@@ -181,3 +211,73 @@ async def _close(
 
 async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
     return await _close(client, actor, proposal_id, "withdrawn", None)
+
+
+async def decide(
+    client: PrismaClient, registry: AgentRegistry, actor: Actor, proposal_id: str, decision: Decision
+) -> AgentChangeDetail | Refused:
+    """Reject a proposal, or deploy exactly the configuration it holds if its agent and team have not changed."""
+    if not decision.deploy:
+        return await _close(client, actor, proposal_id, "rejected", decision.note)
+    deployed: Final = await _deploy(client, registry, actor, proposal_id, decision.note)
+    if isinstance(deployed, Refused):
+        return _needs_review(deployed)
+    return await deployed.publish(client, registry)
+
+
+async def _deploy(
+    client: PrismaClient, registry: AgentRegistry, actor: Actor, proposal_id: str, note: str | None
+) -> _Deployed | Refused:
+    async def prepare(tx: PrismaTransaction) -> _Plan | Refused:
+        found: Final = await agent_history.find(tx, proposal_id, author=actor.author_scope)
+        revision: Final = _decidable(found, actor, withdrawing=False)
+        if isinstance(revision, Refused):
+            return revision
+        if revision.team_id is None or revision.team_created_at is None:
+            return TEAM_CHANGED
+        team: Final = TeamIdentity(revision.team_id, revision.team_created_at)
+        live: Final = await read_live(tx, revision.resource_id)
+        current_version: Final = None if live is None else live.version
+        if current_version != revision.made_from:
+            return stale(current_version)
+        access: Final = await team_grant.access_at_review(
+            tx, team, revision.created_by, revision.resource_id, creating=live is None
+        )
+        if isinstance(access, Refused):
+            return access
+        base: Final = None if live is None else live.snapshot()
+        candidate: Final = revision.snapshot()
+        plan: Final = _Plan(revision.resource_id, revision.made_from, base, candidate, access)
+        return check_destinations(base, candidate) or plan
+
+    prepared: Final = await _resolved(client, prepare)
+    if isinstance(prepared, Refused):
+        return prepared
+
+    async def promote(tx: PrismaTransaction, version: int) -> Revision | Refused:
+        promoted: Final = await agent_history.promote(
+            tx, proposal_id, version=version, reviewer=actor.user_id, note=note
+        )
+        return promoted or _ALREADY_DECIDED
+
+    async def save(tx: PrismaTransaction) -> _Deployed | Refused:
+        # Held only now, so that a withdrawal does not wait while the addresses resolve.
+        await agent_history.hold(tx, proposal_id, author=actor.author_scope)
+        plan: Final = await prepared(tx)
+        if isinstance(plan, Refused):
+            return plan
+        reviewed: Final = Reviewed(plan.agent_id, plan.made_from, plan.candidate)
+        outcome: Final = await agent_commit.deploy(tx, registry, reviewed, actor.user_id, promote)
+        if isinstance(outcome, Refused):
+            return outcome
+        saved, promoted = outcome
+        granted: Final = (
+            await team_grant.grant(tx, plan.access, plan.agent_id)
+            if plan.made_from is None and plan.access is not None
+            else ()
+        )
+        if isinstance(granted, Refused):
+            return granted
+        return _Deployed(await detail(tx, actor, promoted), saved, granted)
+
+    return await transaction(client, save)

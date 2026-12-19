@@ -12,7 +12,7 @@ from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.change_refusal import EXPLAINED, Refused
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
-from litellm.proxy.agent_endpoints.change_requests import Submit
+from litellm.proxy.agent_endpoints.change_requests import Decision, Submit
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail
 from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, check_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -89,6 +89,8 @@ def _invalid(error: ValidationError, model: type[BaseModel]) -> Refused:
     if model is _Withdraw:
         return Refused("invalid_body", "Send an empty body or an empty JSON object.", "body")
     explanation: Final = first["msg"] if first["type"] == EXPLAINED else None
+    if model is Decision and name == "note":
+        return Refused("invalid_note", explanation or "Enter a note of at most 2,000 characters.", name)
     return Refused("invalid_field", explanation or "Check this field and try again.", name)
 
 
@@ -122,6 +124,12 @@ async def propose_agent_change(request: Request, caller: Caller) -> AgentChangeD
 @router.get(_ROOT + "/{id}")
 async def get_agent_change(id: str, caller: Caller) -> AgentChangeDetail:
     return _result(await transaction(caller.client, lambda tx: change_views.read(tx, caller.actor, id)))
+
+
+@router.post(_ROOT + "/{id}/decide", openapi_extra=_schema(Decision))
+async def decide_agent_change(id: str, request: Request, caller: Caller) -> AgentChangeDetail:
+    decision: Final = await _body(request, Decision)
+    return _result(await change_requests.decide(caller.client, global_agent_registry, caller.actor, id, decision))
 
 
 @router.post(_ROOT + "/{id}/withdraw", openapi_extra=_schema(_Withdraw))
