@@ -992,6 +992,70 @@ def test_ambiguous_member_uid_fails_its_group():
     )
 
 
+def test_member_uid_shared_by_two_accounts_fails_its_group_without_searching_the_name_again():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob"])], [person("alice"), person("alice2", uid=["alice"]), person("bob")]
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a")),
+    )
+    assert len(member_searches(connection)) == 1
+
+
+def test_member_uid_listed_with_and_without_padding_is_still_looked_up_in_one_search():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=["alice ", "alice", "bob"])], [person("alice"), person("bob")])
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    assert len(member_searches(connection)) == 1
+
+
+def test_member_uid_matched_only_by_a_contact_never_resolves_to_an_account_spelled_in_another_case():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    contact: Final = person("alice-c", uid=["alice"], objectClass=["top", "person", "organizationalPerson", "contact"])
+    connection: Final = Connection(
+        [group(memberUid=["Alice", "alice"])], [person("Alice"), contact], case_exact=frozenset({"uid"})
+    )
+    stored_contact: Final = DirectoryUser("alice-c@example.org", f"uid=alice-c,{PEOPLE}", provisionable=False)
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", (found("Alice"), stored_contact), group_dn("project-a")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_exact", "expected"),
+    [
+        (frozenset({"uid"}), team("project-a", "Alice", "alice")),
+        (frozenset(), DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a"))),
+    ],
+    ids=["case_exact_lookup_attribute", "case_ignore_lookup_attribute"],
+)
+def test_member_uid_names_differing_only_in_case_resolve_as_the_server_matches_each_name(
+    case_exact: frozenset[str], expected: DirectoryGroup | DirectoryError
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["Alice", "alice"])], [person("Alice"), person("alice")], case_exact=case_exact
+    )
+    assert read_directory(settings, connection) == (expected,)
+
+
+@pytest.mark.parametrize(
+    ("case_exact", "expected"),
+    [
+        (frozenset({"uid"}), team("project-a", "alice", ignored=("Alice",))),
+        (frozenset(), team("project-a", "alice")),
+    ],
+    ids=["case_exact_lookup_attribute", "case_ignore_lookup_attribute"],
+)
+def test_member_uid_spelling_folded_onto_one_entry_resolves_only_when_the_server_matches_it(
+    case_exact: frozenset[str], expected: DirectoryGroup
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=["Alice", "alice"])], [person("alice")], case_exact=case_exact)
+    assert read_directory(settings, connection) == (expected,)
+
+
 def test_users_matching_keeps_only_dns_the_server_side_filter_accepts():
     connection: Final = Connection(
         [], [person("alice", employeeType=["staff"]), person("bob", employeeType=["contractor"])]
