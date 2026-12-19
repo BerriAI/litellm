@@ -41,7 +41,6 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
     AnthropicMessagesRequest,
-    AnthropicThinkingParam,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
@@ -114,14 +113,6 @@ def messages_carry_output_config(messages: Sequence[object]) -> bool:
 
 
 _messages_carry_output_config = messages_carry_output_config
-
-
-def _absent_or_adaptive(thinking: object) -> bool:
-    match thinking:
-        case None | {"type": "adaptive"}:
-            return True
-        case _:
-            return False
 
 
 def _ensure_stop_sequence(response: AnthropicMessagesResponse) -> AnthropicMessagesResponse:
@@ -689,6 +680,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ``output_config``; any residual (e.g. ``format``) is left for provider
         subclasses to handle.
         """
+        from litellm.exceptions import BadRequestError as _BadRequestError
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
         if "supports_adaptive_thinking" in self._deployment_thinking_capabilities or (
@@ -716,21 +708,21 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
             return
 
-        deployment_reasoning: Final = (
-            "supports_reasoning" in self._deployment_thinking_capabilities
-            and "thinking_always_on" not in self._deployment_thinking_capabilities
-            and _absent_or_adaptive(optional_params.get("thinking"))
-        )
-        registry_reasoning: Final = AnthropicModelInfo.supports_model_capability(
+        supports_thinking: Final = AnthropicModelInfo.supports_model_capability(
             model, "supports_reasoning", custom_llm_provider
         )
-        legacy_thinking: Final = (
-            self._map_effort_to_legacy_thinking(
-                model, effort or "medium", custom_llm_provider, registry_reasoning=registry_reasoning
+        try:
+            legacy_thinking: Final = (
+                AnthropicConfig.map_reasoning_effort(
+                    reasoning_effort=effort or "medium",
+                    model=model,
+                    custom_llm_provider=custom_llm_provider,
+                )
+                if supports_thinking
+                else None
             )
-            if deployment_reasoning or registry_reasoning
-            else None
-        )
+        except _BadRequestError as e:
+            raise AnthropicError(message=str(e.message), status_code=400)
         capped_thinking: Final = (
             AnthropicConfig.cap_thinking_budget_to_max_tokens(legacy_thinking, max_tokens)
             if legacy_thinking is not None
@@ -749,22 +741,6 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 optional_params["output_config"] = residual
             else:
                 optional_params.pop("output_config", None)
-
-    @staticmethod
-    def _map_effort_to_legacy_thinking(
-        model: str, effort: str, custom_llm_provider: str, *, registry_reasoning: bool
-    ) -> AnthropicThinkingParam | None:
-        from litellm.exceptions import BadRequestError
-        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-
-        try:
-            return AnthropicConfig.map_reasoning_effort(
-                reasoning_effort=effort, model=model, custom_llm_provider=custom_llm_provider
-            )
-        except BadRequestError as e:
-            if registry_reasoning:
-                raise AnthropicError(message=str(e.message), status_code=400)
-            return None
 
     @staticmethod
     def _drop_incompatible_temperature_for_thinking(

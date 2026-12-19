@@ -366,7 +366,6 @@ _DEPLOYMENT_THINKING_CAPABILITIES: Final = (
     "thinking_always_on",
     "supports_between_tools_thinking",
     "supports_adaptive_thinking",
-    "supports_reasoning",
 )
 
 

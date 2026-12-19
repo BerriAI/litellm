@@ -20,7 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface import messages
-from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
+from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1895,60 +1895,25 @@ _CLAUDE_CODE_EFFORT_REQUEST: Final = {
             {"supports_reasoning": True},
             "declared",
             _CLAUDE_CODE_EFFORT_REQUEST,
-            ({"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, None, None),
-            id="reasoning-translates-to-budget",
+            (None, None, 0.2),
+            id="reasoning-only-strips-like-base",
         ),
         pytest.param(
             {"supports_reasoning": True},
             "declared",
-            {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}},
-            (None, None, None),
-            id="reasoning-keeps-explicitly-disabled-thinking-off",
+            {"thinking": {"type": "adaptive"}, "temperature": 0.2},
+            (None, None, 0.2),
+            id="reasoning-only-drops-effortless-adaptive-thinking-like-base",
         ),
         pytest.param(
-            {"thinking_always_on": True, "supports_reasoning": True},
-            "declared",
-            {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}},
-            (None, None, None),
-            id="always-on-reasoning-keeps-disabled-thinking-off",
-        ),
-        pytest.param(
-            {"thinking_always_on": True, "supports_reasoning": True, "supports_between_tools_thinking": True},
-            "declared",
-            {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}},
-            (None, None, None),
-            id="always-on-between-tools-reasoning-keeps-disabled-thinking-off",
-        ),
-        pytest.param(
-            {"supports_reasoning": True},
-            "declared",
-            {"thinking": {"type": "between_tools"}, "output_config": {"effort": "low"}},
-            (None, None, None),
-            id="reasoning-leaves-between-tools-thinking-to-base",
-        ),
-        pytest.param(
-            {"supports_reasoning": True},
-            "declared",
-            {"thinking": {"type": "enabled", "budget_tokens": 4096}, "output_config": {"effort": "low"}},
-            (None, None, None),
-            id="reasoning-leaves-legacy-thinking-to-base",
-        ),
-        pytest.param(
-            {"supports_reasoning": True},
-            "declared",
-            {"output_config": {"effort": "bogus"}, "drop_params": True},
-            (None, None, None),
-            id="reasoning-drops-unknown-effort-like-base",
-        ),
-        pytest.param(
-            {"supports_adaptive_thinking": True, "supports_reasoning": True},
+            {"supports_adaptive_thinking": True},
             "undeclared-twin",
             _CLAUDE_CODE_EFFORT_REQUEST,
             (None, None, 0.2),
             id="undeclared-twin-strips",
         ),
         pytest.param(
-            {"supports_adaptive_thinking": False, "supports_reasoning": False},
+            {"supports_adaptive_thinking": False},
             "declared",
             _CLAUDE_CODE_EFFORT_REQUEST,
             (None, None, 0.2),

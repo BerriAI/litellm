@@ -9,20 +9,13 @@ from integration._support.safeguards_rig import native_message, native_stream_fr
 from integration._support.wire import Reply, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
-from litellm.constants import (
-    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
-    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
-)
+from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _ADAPTIVE: Final[dict[str, JsonValue]] = {"type": "adaptive"}
 _LEGACY: Final[dict[str, JsonValue]] = {"type": "enabled", "budget_tokens": 1024}
 _EFFORT_LOW: Final[dict[str, JsonValue]] = {"effort": "low"}
 _CLAUDE_CODE_FIELDS: Final[dict[str, JsonValue]] = {"output_config": _EFFORT_LOW, "temperature": 0.2}
-_LOW_BUDGET: Final[dict[str, JsonValue]] = {
-    "type": "enabled",
-    "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
-}
 _MAX_TOKENS: Final = 4096
 _HIGH_BUDGET: Final[dict[str, JsonValue]] = {
     "type": "enabled",
@@ -70,11 +63,11 @@ def _only_body(wire: Wire) -> dict[str, JsonValue]:
             _ADAPTIVE,
             _CLAUDE_CODE_FIELDS,
             False,
-            (_LOW_BUDGET, None, None),
-            id="reasoning-flag-translates-to-budget",
+            (None, None, 0.2),
+            id="reasoning-flag-alone-strips-like-base",
         ),
         pytest.param(
-            {"supports_adaptive_thinking": True, "supports_reasoning": True},
+            {"supports_adaptive_thinking": True},
             False,
             _ADAPTIVE,
             _CLAUDE_CODE_FIELDS,
@@ -103,29 +96,11 @@ def _only_body(wire: Wire) -> dict[str, JsonValue]:
         pytest.param(
             {"supports_reasoning": True},
             True,
-            None,
-            _CLAUDE_CODE_FIELDS,
+            _ADAPTIVE,
+            {"temperature": 0.2},
             False,
-            (_LOW_BUDGET, None, None),
-            id="reasoning-flag-translates-effort-only-to-budget",
-        ),
-        pytest.param(
-            {"supports_reasoning": True},
-            True,
-            {"type": "disabled"},
-            {"output_config": _EFFORT_LOW},
-            False,
-            (None, None, None),
-            id="reasoning-flag-keeps-disabled-thinking",
-        ),
-        pytest.param(
-            {"supports_reasoning": True},
-            True,
-            None,
-            {"output_config": {"effort": "unreleased-effort-level"}},
-            False,
-            (None, None, None),
-            id="reasoning-flag-drops-unknown-effort",
+            (None, None, 0.2),
+            id="reasoning-flag-drops-effortless-adaptive-thinking-like-base",
         ),
     ],
 )
