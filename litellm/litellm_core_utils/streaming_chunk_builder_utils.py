@@ -344,6 +344,18 @@ def _join_name_pieces(pieces: Sequence[str]) -> str:
     return pieces[0] if len(set(pieces)) == 1 else "".join(pieces)
 
 
+def _tool_call_kind_switched(
+    name_pieces: _NamePieces,
+    index: _ToolCallKey,
+    delta_names: tuple[tuple[Literal["name", "custom_name"], str], ...],
+) -> bool:
+    """Whether a delta brings name pieces of the other tool-call kind than the ones accumulated for the index."""
+    accumulated_kinds: Final = {
+        name_kind for (piece_index, name_kind), pieces in name_pieces.items() if piece_index == index and pieces
+    }
+    return bool(accumulated_kinds) and not any(name_kind in accumulated_kinds for name_kind, _ in delta_names)
+
+
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
 
@@ -808,21 +820,29 @@ class ChunkProcessor:
 
                     delta_id = _field_of(tool_call, "id")
                     delta_names = tuple(_iter_name_pieces(tool_call))
-                    if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
-                        name_pieces.pop((index, "name"), None)
-                        name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+                    accumulated_id = tool_call_map[index].id
+                    if delta_id and delta_id != accumulated_id:
+                        if not delta_names:
+                            # An id on a delta without name pieces updates the id of the call in flight
+                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
+                        elif _tool_call_kind_switched(name_pieces, index, delta_names):
+                            # A delta of the other tool-call kind reuses the index for a new call
+                            name_pieces.pop((index, "name"), None)
+                            name_pieces.pop((index, "custom_name"), None)
+                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id, type=None, caller=None)
+                        elif isinstance(delta_id, str):
+                            # Any other differing id on a delta with name pieces streams as fragments of the id
+                            joined_id = f"{accumulated_id}{delta_id}" if accumulated_id else delta_id
+                            tool_call_map[index] = replace(tool_call_map[index], id=joined_id)
+                        else:
+                            tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
                     if isinstance(tool_call, dict):
-                        if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
                         if fragment_type := tool_call.get("type"):
                             tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
                     else:
-                        if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
 
