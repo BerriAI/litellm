@@ -308,6 +308,12 @@ def _redacted_text(spans: tuple[_RedactionSpan, ...], redaction_format: str) -> 
     return _RedactedText(spans, tags, tuple(span.start + shift for span, shift in zip(spans, shifts)))
 
 
+@cache
+def _exception_finder(exceptions: frozenset[str]) -> Pattern[str]:
+    alternatives: Final = "|".join(map(re.escape, sorted(exceptions, key=len, reverse=True)))
+    return re.compile(f"(?=({alternatives}))", re.IGNORECASE | re.ASCII)
+
+
 class CategoryFileData(TypedDict, total=False):
     category_name: str
     description: str
@@ -346,6 +352,9 @@ class CategoryConfig:
         # New fields for conditional child safety logic
         self.identifier_words = [w.lower() for w in identifier_words] if identifier_words else []
         self.always_block_keywords = always_block_keywords or []
+        self.listed_keywords = frozenset(
+            entry["keyword"].lower() for entry in itertools.chain(keywords, always_block_keywords or ())
+        )
         self.inherit_from = inherit_from
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
         # Phrase patterns: regex patterns for catching paraphrases
@@ -1226,34 +1235,41 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return None
 
-    def _keyword_found(self, keyword: str, text_lower: str) -> bool:
+    def _keyword_matches(self, keyword: str, text_lower: str) -> tuple[re.Match[str], ...]:
         pattern: Final = self._keyword_to_regex_pattern(keyword)
-        return re.search(pattern if " " in keyword else rf"\b{pattern}\b", text_lower) is not None
+        return tuple(re.finditer(pattern if " " in keyword else rf"\b{pattern}\b", text_lower))
 
-    def _without_exceptions(self, text: str, category: str) -> str:
+    def _exception_positions(self, keyword: str, text: str) -> frozenset[int]:
         """
-        The text with the category's exception phrases blanked out with newlines, keeping its length,
-        so a keyword an exception phrase overlaps is no longer found, even through a "*" wildcard.
+        The character positions an exception phrase covers, taking the phrases of every
+        loaded category that lists the keyword, so the order categories load in never matters.
         """
-        category_obj: Final = self.loaded_categories.get(category)
-        if category_obj is None or not category_obj.exceptions:
-            return text
-        phrases: Final = "|".join(
-            re.escape(phrase) for phrase in sorted(category_obj.exceptions, key=len, reverse=True)
-        )
-        covered: Final = frozenset(
+        exceptions: Final = frozenset(
             itertools.chain.from_iterable(
-                range(*found.span(1)) for found in re.finditer(f"(?=({phrases}))", text, flags=re.IGNORECASE)
+                category.exceptions
+                for category in self.loaded_categories.values()
+                if keyword in category.listed_keywords
             )
         )
-        return "".join("\n" if index in covered else char for index, char in enumerate(text))
+        if not exceptions:
+            return frozenset()
+        return frozenset(
+            itertools.chain.from_iterable(
+                range(*found.span(1)) for found in _exception_finder(exceptions).finditer(text)
+            )
+        )
+
+    def _has_unexcused_match(self, keyword: str, text_lower: str) -> bool:
+        matches: Final = self._keyword_matches(keyword, text_lower)
+        covered: Final = self._exception_positions(keyword, text_lower) if matches else frozenset[int]()
+        return any(covered.isdisjoint(range(*found.span())) for found in matches)
 
     def _check_category_keywords(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
 
-        An always-block keyword is excused when its own category lists an exception phrase anywhere in the text.
-        Any other keyword occurrence is excused only when one of its own category's exception phrases overlaps it.
+        An always-block keyword is excused when a category that lists it has an exception phrase anywhere in the text.
+        Any other keyword occurrence is excused only when such an exception phrase overlaps it.
 
         Args:
             text: Text to check
@@ -1262,15 +1278,14 @@ class ContentFilterGuardrail(CustomGuardrail):
             Tuple of (keyword, category, severity, action) if match found, None otherwise
         """
         text_lower: Final = text.lower()
-        unexcused_text: Final = cache(partial(self._without_exceptions, text_lower))
 
         for keyword, (category, severity, action) in self.always_block_category_keywords.items():
-            if self._keyword_found(keyword, text_lower) and unexcused_text(category) == text_lower:
+            if self._keyword_matches(keyword, text_lower) and not self._exception_positions(keyword, text_lower):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
         for keyword, (category, severity, action) in self.category_keywords.items():
-            if self._keyword_found(keyword, text_lower) and self._keyword_found(keyword, unexcused_text(category)):
+            if self._has_unexcused_match(keyword, text_lower):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
                 )
@@ -1399,14 +1414,10 @@ class ContentFilterGuardrail(CustomGuardrail):
             )
         elif action == ContentFilterAction.MASK:
             keyword_pattern_for_masking: Final = self._keyword_to_regex_pattern(keyword)
-            unexcused_text: Final = self._without_exceptions(text, category_name)
+            covered: Final = self._exception_positions(keyword, text)
             text = re.sub(
                 keyword_pattern_for_masking,
-                lambda found: (
-                    self.keyword_redaction_tag
-                    if unexcused_text[found.start() : found.end()] == found.group()
-                    else found.group()
-                ),
+                lambda found: self.keyword_redaction_tag if covered.isdisjoint(range(*found.span())) else found.group(),
                 text,
                 flags=re.IGNORECASE,
             )
@@ -2135,9 +2146,9 @@ class ContentFilterGuardrail(CustomGuardrail):
         Per-stream inputs for buffer trimming: the retained tail length (the default
         context, widened to the longest configured keyword), the unreleased tail length
         (widened to the longest holdback a configured prebuilt pattern declares, since
-        provider keys run longer than the default), the category exception
-        phrases, which can suppress their own category's matches, and the conditional
-        category words, which only match when paired inside one sentence.
+        provider keys run longer than the default), the exception phrases of categories
+        whose exceptions excuse matches anywhere in the text, and the conditional category
+        words, which only match when paired inside one sentence.
         """
         longest_keyword: Final = max(
             map(len, (*self.blocked_words, *self.category_keywords, *self.always_block_category_keywords)),
@@ -2153,7 +2164,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                 default=CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
             ),
             exception_phrases=tuple(
-                phrase for category in self.loaded_categories.values() for phrase in category.exceptions
+                itertools.chain.from_iterable(
+                    category.exceptions
+                    for name, category in self.loaded_categories.items()
+                    if category.always_block_keywords or category.phrase_patterns or name in self.conditional_categories
+                )
             ),
             conditional_words=tuple(
                 word
