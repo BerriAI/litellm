@@ -2654,8 +2654,8 @@ def _response_create_params(msg_obj: Mapping[str, object]) -> Mapping[str, objec
     )
 
 
-def _extract_frame_quota_estimate_inputs(msg_obj: Mapping[str, object]) -> tuple[int, int | None]:
-    """Extract a rough input-token count and any explicit max_output_tokens from a ``response.create`` frame."""
+def _frame_quota_estimate(msg_obj: Mapping[str, object]) -> tuple[int, int]:
+    """Estimate a ``response.create`` frame's input tokens and the output tokens it may generate."""
     params: Final = _response_create_params(msg_obj)
     text_parts: Final[list[str]] = []  # mutable-ok: local accumulator built in one pass, not shared
     pending: Final[list[object]] = [  # mutable-ok: explicit worklist avoids recursion
@@ -2675,9 +2675,14 @@ def _extract_frame_quota_estimate_inputs(msg_obj: Mapping[str, object]) -> tuple
                     pending.append(item.get("text"))
     total_chars: Final = sum(len(part) for part in text_parts)
     estimated_input_tokens: Final = max(1, total_chars // _FRAME_CHARS_PER_TOKEN_ESTIMATE) if total_chars else 0
+    return estimated_input_tokens, _frame_output_token_allowance(params)
 
+
+def _frame_output_token_allowance(params: Mapping[str, object]) -> int:
+    if params.get("generate") is False:
+        return 0
     max_output_tokens: Final = params.get("max_output_tokens")
-    return estimated_input_tokens, max_output_tokens if isinstance(max_output_tokens, int) else None
+    return max_output_tokens if isinstance(max_output_tokens, int) else _FRAME_NO_MAX_OUTPUT_TOKENS_FLOOR
 
 
 def _connection_model_group(litellm_metadata: Mapping[str, object]) -> str | None:
@@ -2702,10 +2707,7 @@ async def _enforce_frame_project_quota(
         return ()
     if not _is_json_object(msg_obj) or msg_obj.get("type") != "response.create":
         return ()
-    estimated_input_tokens, explicit_max_output_tokens = _extract_frame_quota_estimate_inputs(msg_obj)
-    estimated_output_tokens: Final = (
-        explicit_max_output_tokens if explicit_max_output_tokens is not None else _FRAME_NO_MAX_OUTPUT_TOKENS_FLOOR
-    )
+    estimated_input_tokens, estimated_output_tokens = _frame_quota_estimate(msg_obj)
     refunds: Final = tuple(
         [
             await callback.enforce_project_io_token_quota_for_frame(

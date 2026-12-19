@@ -63,7 +63,11 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, ResponsesWsTurnAdmission
+    from litellm.responses.streaming_iterator import (
+        ManagedResponsesWebSocketHandler,
+        ResponsesWebSocketStreaming,
+        ResponsesWsTurnAdmission,
+    )
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -2349,34 +2353,8 @@ class TestWebSocketProjectQuotaEnforcement:
     async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_the_model_the_caller_sent(
         self, litellm_metadata: Mapping[str, str], caller_model: str | None, limited_model: str
     ):
-        from unittest.mock import AsyncMock
-
-        from litellm.caching.dual_cache import DualCache
-        from litellm.proxy._types import UserAPIKeyAuth
-        from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
-        from litellm.proxy.utils import InternalUsageCache
-        from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
-
-        limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
-            internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
-        )
-        mock_backend_ws: Final = MagicMock()
-        mock_backend_ws.send = AsyncMock()
-        mock_websocket: Final = MagicMock()
-        mock_websocket.send_text = AsyncMock()
-        handler: Final = ResponsesWebSocketStreaming(
-            websocket=mock_websocket,
-            backend_ws=mock_backend_ws,
-            logging_obj=MagicMock(),
-            user_api_key_dict=UserAPIKeyAuth(
-                api_key="hashed-ws-project-key",
-                project_id="ws-project",
-                project_metadata={"model_itpm_limit": {limited_model: 100}},
-            ),
-            request_data={"litellm_metadata": dict(litellm_metadata)},
-            authorized_model="gpt-6.1-sol",
-            caller_model=caller_model,
-            quota_callbacks=[limiter],
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_itpm_limit": {limited_model: 100}}, litellm_metadata, caller_model
         )
 
         quota_refunds: Final = await handler._enforce_or_reject_frame(
@@ -2384,9 +2362,66 @@ class TestWebSocketProjectQuotaEnforcement:
         )
 
         assert quota_refunds is None
-        error_event: Final = json.loads(mock_websocket.send_text.call_args[0][0])
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
         assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
         assert f"ws-project:{limited_model}" in error_event["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame", "refused"),
+        [
+            ({"type": "response.create", "input": "hi", "generate": False}, False),
+            ({"type": "response.create", "response": {"input": "hi", "generate": False}}, False),
+            ({"type": "response.create", "input": "hi"}, True),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_native_warmup_frame_holds_none_of_the_project_otpm_limit(
+        self, frame: Mapping[str, object], refused: bool
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}, None
+        )
+
+        quota_refunds: Final = await handler._enforce_or_reject_frame(json.dumps(frame))
+
+        assert (quota_refunds is None) is refused
+        assert websocket.send_text.await_count == (1 if refused else 0)
+
+
+def _native_handler_on_a_project_limit(
+    project_metadata: Mapping[str, Mapping[str, int]],
+    litellm_metadata: Mapping[str, str],
+    caller_model: str | None,
+) -> "tuple[ResponsesWebSocketStreaming, MagicMock]":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ResponsesWebSocketStreaming(
+        websocket=websocket,
+        backend_ws=backend_ws,
+        logging_obj=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-ws-project-key",
+            project_id="ws-project",
+            project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+        ),
+        request_data={"litellm_metadata": dict(litellm_metadata)},
+        authorized_model="gpt-6.1-sol",
+        caller_model=caller_model,
+        quota_callbacks=[limiter],
+    )
+    return handler, websocket
 
 
 _TURN_USAGE: Final = {"input_tokens": 20, "output_tokens": 15, "total_tokens": 35}
