@@ -1377,6 +1377,85 @@ def test_listing_entries_passthrough_when_disabled():
     ]
 
 
+def test_listing_entries_deduplicates_when_internal_to_public_is_empty():
+    """Duplicate model_names must still deduplicate in order when no team mappings exist."""
+    router = route_entry_points_to_stubs(MagicMock())
+    router.get_model_list.return_value = [
+        {"model_name": "gpt-4o-mini", "model_info": {"db_model": False}},
+        {"model_name": "gpt-4o-mini", "model_info": {"db_model": False}},
+        {"model_name": "gpt-4o", "model_info": {"db_model": False}},
+    ]
+
+    assert TeamModelNameTranslator.listing_entries(
+        ["gpt-4o-mini", "gpt-4o", "gpt-4o-mini"], None, {}
+    ) == [("gpt-4o-mini", "gpt-4o-mini"), ("gpt-4o", "gpt-4o")]
+    assert TeamModelNameTranslator.listing_entries(
+        ["gpt-4o-mini", "gpt-4o", "gpt-4o-mini"], router, {}
+    ) == [("gpt-4o-mini", "gpt-4o-mini"), ("gpt-4o", "gpt-4o")]
+
+
+@pytest.mark.asyncio
+async def test_model_list_deduplicates_duplicate_model_names(monkeypatch):
+    """GET /v1/models must not return duplicate model ids for shared model_name deployments."""
+    from litellm.proxy import utils as proxy_utils
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.auth import model_checks
+    from litellm.proxy.management_endpoints import common_utils
+
+    router = route_entry_points_to_stubs(MagicMock())
+    router.get_model_list.return_value = [
+        {"model_name": "gpt-4o-mini", "model_info": {"db_model": False}},
+        {"model_name": "gpt-4o-mini", "model_info": {"db_model": False}},
+        {"model_name": "gpt-4o", "model_info": {"db_model": False}},
+    ]
+    router.get_model_names = MagicMock(return_value=["gpt-4o-mini", "gpt-4o-mini", "gpt-4o"])
+    router.get_model_access_groups = MagicMock(return_value={})
+    router.registry.return_value.names.return_value = ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o"]
+    router.registry.return_value.access_groups.return_value = {}
+    router.health.return_value.fully_blocked_model_names = MagicMock(return_value=set())
+
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "user_model", None)
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    async def _fake_available(**kwargs):
+        return ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o"]
+
+    monkeypatch.setattr(proxy_utils, "get_available_models_for_user", _fake_available)
+    monkeypatch.setattr(
+        proxy_utils,
+        "create_model_info_response",
+        lambda model_id, provider="openai", **kwargs: {
+            "id": model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": provider,
+        },
+    )
+
+    resp = await ps.model_list(user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"))
+    assert [m["id"] for m in resp["data"]] == ["gpt-4o-mini", "gpt-4o"]
+
+    async def _fake_admin(**kwargs):
+        return True
+
+    monkeypatch.setattr(common_utils, "user_has_admin_privileges", _fake_admin)
+    monkeypatch.setattr(
+        model_checks,
+        "get_complete_model_list",
+        lambda **kwargs: ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o"],
+    )
+    expanded = await ps.model_list(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-admin",
+            user_id="admin",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        ),
+        scope="expand",
+    )
+    assert [m["id"] for m in expanded["data"]] == ["gpt-4o-mini", "gpt-4o"]
+
+
 def test_translate_team_model_names_for_listing_leaves_unmapped_names():
     """Names with no team mapping (globals, access-group keys) pass through."""
     router = route_entry_points_to_stubs(MagicMock())
