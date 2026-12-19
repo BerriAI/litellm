@@ -589,7 +589,7 @@ def _user(settings: LDAPSyncSettings, entry: _Entry) -> DirectoryUser | Director
         entry.dn,
         _optional_one(entry, settings.user_id_attribute),
         _optional_one(entry, settings.user_email_attribute),
-        account,
+        account and bool(_values(entry, "objectClass")),
     )
 
 
