@@ -618,8 +618,8 @@ pub enum RouterEvent {
     /// The order fallback chain of the level at `level` served nothing, so the level raises from
     /// `async_function_with_fallbacks_common_utils`' order path, with no outcome message: what the
     /// chain's last hop raised when `last_hop`, else its own error (a context window error, a
-    /// refusal raised while picking when the last tier had no deployment to try, or a chain no hop
-    /// of which ran). Weighted failover raising what it does not catch
+    /// refusal with its own status raised while picking when no tier reached a deployment and the
+    /// last one had none to try, or a chain no hop of which ran). Weighted failover raising what it does not catch
     /// (`_maybe_run_weighted_failover`) ends the level the same way.
     OrderChainFailed {
         level: u32,

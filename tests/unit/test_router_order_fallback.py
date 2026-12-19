@@ -7,7 +7,7 @@ when lower order deployments fail.
 """
 
 import json
-from typing import Final, Optional
+from typing import Callable, Final, Optional
 
 import httpx
 import pytest
@@ -476,8 +476,42 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
         litellm.callbacks.remove(drop_order_2)
 
 
+def _capacity_refusal() -> Exception:
+    return HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+@pytest.mark.parametrize(
+    ("refusal", "later_tiers", "raised"),
+    [
+        pytest.param(
+            _capacity_refusal,
+            [("second", "provider:second", "never reached")],
+            (HTTPException, 429, "capacity_limit", {"Retry-After": "7"}),
+            id="a refusal with a status stays when the next order has no matching deployment",
+        ),
+        pytest.param(
+            lambda: ValueError("filter bug"),
+            [("second", "provider:second", "never reached")],
+            (RouterRateLimitError, 429, None, None),
+            id="a plain error from the filter gives way to the empty order",
+        ),
+        pytest.param(
+            _capacity_refusal,
+            [
+                ("second", "provider:first", "litellm.InternalServerError"),
+                ("third", "provider:third", "never reached"),
+            ],
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal gives way once a later order called a deployment that failed",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_has_no_matching_deployment():
+async def test_router_order_fallback_ending_on_an_order_with_no_matching_deployment_after_a_filter_refusal(
+    refusal: Callable[[], Exception],
+    later_tiers: list[tuple[str, str, str]],
+    raised: tuple[type[Exception], int, Optional[str], Optional[dict[str, str]]],
+):
     class _RefuseOrder1(CustomLogger):
         async def async_filter_deployments(
             self,
@@ -487,8 +521,8 @@ async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_
             request_kwargs: Optional[dict[str, object]] = None,
             parent_otel_span: Optional[Span] = None,
         ) -> list[dict[str, object]]:
-            if (request_kwargs or {}).get("_target_order") != 2:
-                raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+            if (request_kwargs or {}).get("_target_order") in (None, 1):
+                raise refusal()
             return healthy_deployments
 
     refuse_order_1: Final = _RefuseOrder1()
@@ -499,20 +533,23 @@ async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_
                 "litellm_params": {
                     "model": "gpt-4o",
                     "api_key": "key",
-                    "mock_response": f"success from {name}",
+                    "mock_response": mock_response,
                     "order": order,
-                    "tags": [f"provider:{name}"],
+                    "tags": [tag],
                 },
                 "model_info": {"id": name},
             }
-            for order, name in enumerate(("first", "second"), 1)
+            for order, (name, tag, mock_response) in enumerate(
+                [("first", "provider:first", "never reached"), *later_tiers], 1
+            )
         ],
         enable_tag_filtering=True,
         num_retries=0,
+        disable_cooldowns=True,
     )
     litellm.callbacks.append(refuse_order_1)
     try:
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(raised[0]) as exc_info:
             await router.acompletion(
                 model="test-model",
                 messages=[{"role": "user", "content": "hi"}],
@@ -520,11 +557,13 @@ async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_
             )
     finally:
         litellm.callbacks.remove(refuse_order_1)
-    assert (exc_info.value.status_code, exc_info.value.detail, exc_info.value.headers) == (
-        429,
-        "capacity_limit",
-        {"Retry-After": "7"},
-    )
+    error: Final = exc_info.value
+    assert (
+        type(error),
+        getattr(error, "status_code", None),
+        getattr(error, "detail", None),
+        getattr(error, "headers", None),
+    ) == raised
 
 
 @pytest.mark.asyncio

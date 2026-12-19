@@ -97,6 +97,7 @@ struct FallbackChain {
     attempted: Vec<Tried>,
     scopes: u32,
     provider_refused_window: bool,
+    reached_a_deployment: bool,
 }
 
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
@@ -492,8 +493,8 @@ impl<H: RouterHost> Call<'_, H> {
     /// fallback targets. A level that fails raises its own error, whatever its fallbacks raised,
     /// except an order chain's failure, which raises what the chain's last hop raised
     /// ([`RouterEvent::OrderChainFailed`]) unless the level's error is a context window or content
-    /// policy one, or the host raised it before any deployment was picked and the last tier had
-    /// none to try.
+    /// policy one, or a refusal with its own status that the host raised while picking, when no
+    /// tier reached a deployment and the last one had none to try.
     /// A stream that fails before content re-enters here (`fallback_stream`), so the group's
     /// retry loop does not run again.
     async fn fall_back(
@@ -509,6 +510,8 @@ impl<H: RouterHost> Call<'_, H> {
             raised_while_picking,
         } = failed;
         let error = *error;
+        level.chain.reached_a_deployment |=
+            !raised_while_picking && matches!(error, Error::Attempt { .. });
         let last_resort = matches!(
             error,
             Error::ContextWindowExceeded {
@@ -616,11 +619,12 @@ impl<H: RouterHost> Call<'_, H> {
             return Err(last_hop_error.filter(may_have_created).unwrap_or(error));
         }
         // The order path's `raise`, outside the `try` that re-raises the original error: a context
-        // window or content policy error stays the one the caller sees, and so does what the host
-        // raised while picking (a routing filter's refusal, with its status and headers) when the
-        // chain's last tier had no deployment to try.
-        let refused_before_any_attempt =
-            raised_while_picking && matches!(error, Error::Attempt { .. });
+        // window or content policy error stays the one the caller sees, and so does a refusal with
+        // its own status that the host raised while picking (a routing filter's, with its headers)
+        // when no tier of the chain reached a deployment and the last one had none to try.
+        let refused_before_any_attempt = raised_while_picking
+            && !level.chain.reached_a_deployment
+            && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
         let keeps_original = (refused_before_any_attempt && last_tier_was_empty)

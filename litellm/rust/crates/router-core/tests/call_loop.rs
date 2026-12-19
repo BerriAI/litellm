@@ -2023,22 +2023,26 @@ async fn a_failed_order_chain_raises_by_the_error_that_started_it(
 
 /// Order 2 of `primary` is cooling down, so the order chain's last tier has nothing to try.
 #[rstest]
-#[case::a_refusal_raised_while_picking_stays(true, None, true)]
-#[case::a_failed_attempt_gives_way_to_the_empty_tier(false, None, false)]
-#[case::a_mocked_failure_gives_way_to_the_empty_tier(false, Some(MockFailure::Fallbacks), false)]
+#[case::a_refusal_with_a_status_raised_while_picking_stays(Some(rate_limited()), None, true)]
+#[case::a_plain_error_raised_while_picking_gives_way_to_the_empty_tier(
+    Some(AttemptError::host_raised(&["ValueError"])),
+    None,
+    false
+)]
+#[case::a_failed_attempt_gives_way_to_the_empty_tier(None, None, false)]
+#[case::a_mocked_failure_gives_way_to_the_empty_tier(None, Some(MockFailure::Fallbacks), false)]
 #[tokio::test]
 async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_was_tried(
-    #[case] refused_while_picking: bool,
+    #[case] raised_while_picking: Option<AttemptError>,
     #[case] mock_failure: Option<MockFailure>,
     #[case] keeps_original: bool,
 ) {
-    let host = Arc::new(if refused_while_picking {
-        ScriptedHost {
-            pick_failures: Mutex::new([rate_limited()].into()),
+    let host = Arc::new(match raised_while_picking {
+        Some(raised) => ScriptedHost {
+            pick_failures: Mutex::new([raised].into()),
             ..ScriptedHost::default()
-        }
-    } else {
-        ScriptedHost::failing("primary", vec![rate_limited()])
+        },
+        None => ScriptedHost::failing("primary", vec![rate_limited()]),
     });
     let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
     router
