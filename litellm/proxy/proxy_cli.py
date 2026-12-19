@@ -1347,7 +1347,12 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     default=False,
     help="Use prisma db push instead of prisma migrate for database schema updates",
 )
-@click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Zero-config DB-free local mode on 127.0.0.1: auto-discovers provider API keys in env and local Ollama models.",
+)
 @click.option(
     "--skip_server_startup",
     is_flag=True,
@@ -1629,6 +1634,40 @@ def run_server(
             max_request_header_size=max_request_header_size,
         )
         return
+
+    if local and not utility_command:
+        from litellm.proxy.local_mode import (
+            DEFAULT_LOCAL_HOST,
+            LOCAL_MODE_ENV_VAR,
+            LocalModeError,
+            discover_local_providers,
+            format_local_banner,
+            is_loopback_host,
+            validate_local_host,
+            write_ephemeral_local_config,
+        )
+
+        host_source: Final = ctx.get_parameter_source("host")
+        if host_source is click.core.ParameterSource.DEFAULT:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback
+        master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
+        try:
+            validate_local_host(host, master_key_env)
+        except LocalModeError as err:
+            raise click.ClickException(str(err)) from None
+
+        os.environ[LOCAL_MODE_ENV_VAR] = "true"
+        if is_loopback_host(host) and not (master_key_env and master_key_env.strip()):
+            os.environ.setdefault("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+        if config is None:
+            os.environ.pop("DATABASE_URL", None)
+            os.environ.pop("DIRECT_URL", None)
+            try:
+                discovery: Final = discover_local_providers(os.environ)
+                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+            except LocalModeError as err:
+                raise click.ClickException(str(err)) from None
+            click.echo(format_local_banner(discovery, host=host, port=port))
 
     from pydantic import ValidationError
 

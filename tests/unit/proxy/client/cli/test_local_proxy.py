@@ -1,0 +1,188 @@
+"""Unit tests for `lite --local` local proxy attach/spawn and interactive model picker."""
+
+import io
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+
+from litellm.proxy.client.cli.commands.local_proxy import (
+    LOCAL_API_KEY,
+    LocalProxyError,
+    ensure_local_proxy,
+    fetch_local_models,
+    has_explicit_model_arg,
+    is_local_proxy_running,
+    local_model_launch_overrides,
+    local_proxy_url,
+    pick_local_model,
+)
+
+
+def _response(status_code: int, payload: dict[str, object] | None = None) -> MagicMock:
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = status_code
+    resp.json.return_value = payload if payload is not None else {}
+    if status_code >= 400:
+        resp.raise_for_status.side_effect = requests.HTTPError(f"HTTP {status_code}")
+    return resp
+
+
+def test_is_local_proxy_running_returns_true_on_healthy_liveliness() -> None:
+    calls: list[str] = []
+
+    def fake_get(url: str, *, timeout: float) -> MagicMock:
+        calls.append(url)
+        return _response(200)
+
+    assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is True
+    assert calls == ["http://127.0.0.1:4000/health/liveliness"]
+
+
+def test_is_local_proxy_running_returns_false_on_connection_error() -> None:
+    def fake_get(url: str, *, timeout: float) -> MagicMock:
+        raise requests.ConnectionError("refused")
+
+    assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is False
+
+
+def test_ensure_local_proxy_attaches_when_already_running() -> None:
+    url, proc = ensure_local_proxy(
+        port=4321,
+        is_running=lambda candidate: candidate == "http://127.0.0.1:4321",
+        has_proxy_runtime=lambda: False,
+    )
+    assert url == "http://127.0.0.1:4321"
+    assert proc is None
+
+
+def test_ensure_local_proxy_fails_with_uvx_hint_when_cli_only() -> None:
+    with pytest.raises(LocalProxyError, match=r"uvx 'litellm\[proxy\]' --local --port 4567"):
+        ensure_local_proxy(
+            port=4567,
+            is_running=lambda _: False,
+            has_proxy_runtime=lambda: False,
+        )
+
+
+def test_ensure_local_proxy_spawns_and_waits_for_readiness() -> None:
+    checks = iter([False, False, True])
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+
+    url, proc = ensure_local_proxy(
+        port=4000,
+        poll_interval_s=0.0,
+        is_running=lambda _: next(checks),
+        has_proxy_runtime=lambda: True,
+        popen=lambda cmd, **kwargs: fake_proc,
+    )
+    assert url == local_proxy_url(4000)
+    assert proc is fake_proc
+
+
+def test_ensure_local_proxy_reports_early_exit_stderr() -> None:
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = 1
+    fake_proc.stderr = io.BytesIO(b"No provider API keys were detected")
+
+    with pytest.raises(LocalProxyError, match="No provider API keys were detected"):
+        ensure_local_proxy(
+            port=4000,
+            poll_interval_s=0.0,
+            is_running=lambda _: False,
+            has_proxy_runtime=lambda: True,
+            popen=lambda cmd, **kwargs: fake_proc,
+        )
+
+
+def test_fetch_local_models_parses_sorted_ids() -> None:
+    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> MagicMock:
+        assert headers == {"Authorization": f"Bearer {LOCAL_API_KEY}"}
+        return _response(200, {"data": [{"id": "openai/*"}, {"id": "anthropic/*"}, {"id": "ollama/llama3.2"}]})
+
+    assert fetch_local_models("http://127.0.0.1:4000", get=fake_get) == (
+        "anthropic/*",
+        "ollama/llama3.2",
+        "openai/*",
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--model", "openai/gpt-4o"], True),
+        (["-m", "openai/gpt-4o"], True),
+        (["--model=anthropic/claude-sonnet-4-6"], True),
+        (["--verbose", "fix", "tests"], False),
+        ([], False),
+    ],
+)
+def test_has_explicit_model_arg(args: list[str], expected: bool) -> None:
+    assert has_explicit_model_arg(args) is expected
+
+
+def test_pick_local_model_returns_none_non_interactively() -> None:
+    assert (
+        pick_local_model(
+            "http://127.0.0.1:4000",
+            binary="claude",
+            interactive=False,
+            fetch_models=lambda _u, _k: ("openai/*",),
+        )
+        is None
+    )
+
+
+def test_pick_local_model_prompts_for_model_name_when_wildcard_selected() -> None:
+    fuzzy_prompt = MagicMock()
+    fuzzy_prompt.execute.return_value = "openai/*"
+    text_prompt = MagicMock()
+    text_prompt.execute.return_value = "gpt-4o"
+
+    with (
+        patch("InquirerPy.inquirer.fuzzy", return_value=fuzzy_prompt),
+        patch("InquirerPy.inquirer.text", return_value=text_prompt),
+    ):
+        chosen = pick_local_model(
+            "http://127.0.0.1:4000",
+            binary="claude",
+            interactive=True,
+            fetch_models=lambda _u, _k: ("openai/*", "ollama/llama3.2"),
+        )
+
+    assert chosen == "openai/gpt-4o"
+
+
+def test_pick_local_model_returns_exact_model_without_second_prompt() -> None:
+    fuzzy_prompt = MagicMock()
+    fuzzy_prompt.execute.return_value = "ollama/llama3.2"
+
+    with patch("InquirerPy.inquirer.fuzzy", return_value=fuzzy_prompt):
+        chosen = pick_local_model(
+            "http://127.0.0.1:4000",
+            binary="codex",
+            interactive=True,
+            fetch_models=lambda _u, _k: ("openai/*", "ollama/llama3.2"),
+        )
+
+    assert chosen == "ollama/llama3.2"
+
+
+def test_local_model_launch_overrides_maps_each_harness() -> None:
+    claude_env, claude_args = local_model_launch_overrides("claude", "openai/gpt-4o")
+    assert claude_env == {
+        "ANTHROPIC_MODEL": "openai/gpt-4o",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "openai/gpt-4o",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "openai/gpt-4o",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "openai/gpt-4o",
+    }
+    assert claude_args == ()
+
+    codex_env, codex_args = local_model_launch_overrides("codex", "anthropic/claude-sonnet-4-6")
+    assert codex_env == {}
+    assert codex_args == ("--model", "anthropic/claude-sonnet-4-6")
+
+    opencode_env, opencode_args = local_model_launch_overrides("opencode", "ollama/llama3.2")
+    assert opencode_env == {}
+    assert opencode_args == ("--model", "litellm/ollama/llama3.2")
