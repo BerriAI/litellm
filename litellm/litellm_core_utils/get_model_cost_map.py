@@ -13,7 +13,7 @@ Invariant: the Rust core holds the logic every host shares, and each host owns i
 A rule the Rust gateway would also need does not belong in this file.
 
 ``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off. The ``lite`` and ``litellm-proxy`` CLI
-entry points also serve the bundled map without fetching.
+entry points also serve the local map without fetching. The local map is the packaged backup file.
 """
 
 import atexit
@@ -56,6 +56,7 @@ from litellm.rust_bridge._rust import (
     RustFetchFailed,
     RustInstalled,
     RustRejected,
+    bundled_model_cost_map,
 )
 
 _CLI_ENTRYPOINT_NAMES: Final = frozenset({"lite", "litellm-proxy"})
@@ -81,7 +82,7 @@ def _is_uwsgi_process() -> bool:
 
 
 def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
-    """The remote cost map, or ``None`` when this process serves the bundled one only."""
+    """The remote cost map, or ``None`` when this process serves the local one only."""
     # Can't use get_secret_bool here: this runs during litellm.__init__ before litellm._key_management_settings is set
     return CostMapSource.remote(
         url,
@@ -307,6 +308,40 @@ def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object
     return installed.rows
 
 
+def _packaged_model_cost_map() -> bytes | None:
+    """The packaged backup file, or ``None`` in an install that ships without it. A file that is there and cannot be
+    read raises ``OSError``: it can be a changed file, so the compiled map does not take its place."""
+    try:
+        return GetModelCostMap.read_local_model_cost_map_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _local_model_cost_map() -> RustInstalled | RustRejected:
+    """Installs the packaged backup file, so the map that is served without a fetch is the file on disk. An untouched
+    file has the bytes of the map compiled into the core and installs that copy without a parse of its own, and so does
+    an install that ships without the file. A changed file is parsed, and one the core rejects installs nothing: the
+    compiled map never takes its place."""
+    body: Final = _packaged_model_cost_map()
+    if body is None or body == bundled_model_cost_map():
+        return model_cost_inputs.install_bundled()
+    return model_cost_inputs.install(body)
+
+
+def _packaged_file_rejected(rejected: RustRejected) -> str:
+    return f"the packaged model cost map was rejected: {rejected.reason}"
+
+
+def _install_local_model_cost_map() -> RustInstalled:
+    """The local map for a load that can only raise: ``ValueError`` when the core rejects the packaged file, and the
+    ``OSError`` of a file that cannot be read."""
+    match _local_model_cost_map():
+        case RustRejected() as rejected:
+            raise ValueError(_packaged_file_rejected(rejected))
+        case installed:
+            return installed
+
+
 def adopt_model_cost_map(new_model_cost_map: dict) -> int:  # mutable-ok: main's signature, the dict goes live
     """Publishes the table, then writes router rows and kept registrations onto it."""
     import litellm
@@ -351,6 +386,11 @@ def _warn_ignored_fetch_hooks(sleep: object, rng: object, client: object) -> Non
         )
 
 
+def _local_reload_unavailable(reason: str) -> ModelCostMapReloadUnavailable:
+    verbose_logger.warning("LiteLLM: model cost map reload failed: %s. Keeping the currently loaded map.", reason)
+    return ModelCostMapReloadUnavailable(reason=reason)
+
+
 async def refetch_model_cost_map(
     url: str,
     timeout: float | None = None,
@@ -362,17 +402,27 @@ async def refetch_model_cost_map(
     """
     Re-fetch the model cost map for a runtime reload, retrying transient HTTP
     errors (429/5xx/transport) with Retry-After-aware backoff, and install it.
+    When the remote map is off, install the packaged backup without a fetch.
 
-    Unlike ``get_model_cost_map`` this never falls back to the packaged backup:
-    on failure it returns ``ModelCostMapReloadUnavailable`` and the map already
-    installed stays.
+    Unlike ``get_model_cost_map`` a failed fetch never falls back to the
+    packaged backup: on any failure, a packaged backup that cannot be read or
+    that the core rejects included, it returns ``ModelCostMapReloadUnavailable``
+    and the map already installed stays.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
 
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
-        _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-        return ModelCostMapReloaded(model_count=_install(model_cost_inputs.install_bundled()))
+        try:
+            local: Final = _local_model_cost_map()
+        except OSError as unreadable:
+            return _local_reload_unavailable(f"the packaged model cost map could not be read: {unreadable}")
+        match local:
+            case RustRejected() as rejected:
+                return _local_reload_unavailable(_packaged_file_rejected(rejected))
+            case installed:
+                _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
+                return ModelCostMapReloaded(model_count=_install(installed))
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
@@ -501,13 +551,17 @@ def get_model_cost_map(
        (429/5xx/transport) with Retry-After-aware backoff in a background
        thread, validates integrity, and falls back to the local backup on any
        failure.
+
+    A local backup the core rejects raises ``ValueError``, and one that is
+    there but cannot be read raises ``OSError``.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
     started: Final = datetime.now(timezone.utc)
     source: Final = None if _is_cli_process() else _remote(url, use_http_settings=False)
     if source is None:
+        forced: Final = _install_local_model_cost_map()
         _mark_rows_with_rules_set("local", None, True, None, started)
-        return _rows_with_rules_set(model_cost_inputs.install_bundled())
+        return _rows_with_rules_set(forced)
 
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     refreshed: Final = _refreshed(_BootRefresh(source, timeout, 1, started, _Installs.count))
@@ -515,22 +569,23 @@ def get_model_cost_map(
         _mark_rows_with_rules_set("remote", source.shown_url, False, None, started)
         return _rows_with_rules_set(model_cost_inputs.install_refreshed(refreshed))
     retries: Final = fetch_policy(timeout, max_attempts).max_attempts - 1
+    fallback: Final = _install_local_model_cost_map()
     if isinstance(refreshed, CostMapKept) and refreshed.retryable and retries > 0:
         _start_refresh(source, timeout, retries, started)
-    return _rows_with_rules_set(model_cost_inputs.install_bundled())
+    return _rows_with_rules_set(fallback)
 
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
-    """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
+    """``litellm.model_cost`` at import: the local map, while a background thread fetches ``url`` and installs it.
     uWSGI forks its workers without that thread, so there the import waits for one attempt instead."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
     if source is None:
         return get_model_cost_map(url, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
-    bundled: Final = model_cost_inputs.install_bundled()
+    local: Final = _install_local_model_cost_map()
     _start_refresh(source, None, None, started)
-    return _rows_with_rules_set(bundled)
+    return _rows_with_rules_set(local)
 
 
 def registration_rows(body: bytes) -> dict[str, dict[str, object]]:  # mutable-ok: register_model merges these rows
