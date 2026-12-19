@@ -813,9 +813,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             _sanitize_empty_content(cast(dict[str, object], _message))
             if _is_bare_assistant_message(_message):
                 continue
-            normalized_message = _normalize_empty_tool_call_arguments(_message)
             new_messages.append(
-                _collapse_single_text_block(normalized_message) if "claude" not in model else normalized_message
+                _normalize_empty_tool_call_arguments(
+                    _collapse_single_text_block(_message) if "claude" not in model else _message
+                )
             )
 
         if "claude" not in model:

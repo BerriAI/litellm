@@ -501,7 +501,7 @@ def test_transform_messages_normalizes_empty_tool_call_arguments(
     model: str,
     function_payload: dict[str, object],
 ) -> None:
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "What time is it?"},
         {
             "role": "assistant",
@@ -511,9 +511,9 @@ def test_transform_messages_normalizes_empty_tool_call_arguments(
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
     ]
-    original = copy.deepcopy(messages)
+    original: Final = copy.deepcopy(messages)
 
-    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
 
     assert result == [
         {"role": "user", "content": "What time is it?"},
@@ -546,7 +546,7 @@ def test_transform_messages_preserves_non_empty_tool_call_arguments_and_plain_me
     model: str,
     arguments: str,
 ) -> None:
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "What is the weather in Madrid?"},
         {
             "role": "assistant",
@@ -557,9 +557,9 @@ def test_transform_messages_preserves_non_empty_tool_call_arguments_and_plain_me
         {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
         {"role": "assistant", "content": "It is sunny in Madrid."},
     ]
-    original = copy.deepcopy(messages)
+    original: Final = copy.deepcopy(messages)
 
-    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
 
     assert result == original
     assert messages == original
@@ -619,7 +619,7 @@ def test_transform_messages_normalizes_only_empty_arguments_in_mixed_parallel_to
     model: str,
     expected: list[dict[str, object]],
 ) -> None:
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "Run both tools"},
         {
             "role": "assistant",
@@ -631,9 +631,9 @@ def test_transform_messages_normalizes_only_empty_arguments_in_mixed_parallel_to
         {"role": "tool", "tool_call_id": "call_empty", "content": "pong"},
         {"role": "tool", "tool_call_id": "call_param", "content": "found"},
     ]
-    original = copy.deepcopy(messages)
+    original: Final = copy.deepcopy(messages)
 
-    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
 
     assert result == expected
     assert messages == original
@@ -647,18 +647,18 @@ def test_transform_messages_normalizes_only_empty_arguments_in_mixed_parallel_to
     ],
 )
 def test_transform_messages_normalizes_basemodel_tool_calls_in_dict_message(model: str) -> None:
-    tool_call = ChatCompletionMessageToolCall(
+    tool_call: Final = ChatCompletionMessageToolCall(
         id="call_1",
         type="function",
         function=Function(name="get_time", arguments=""),
     )
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "What time is it?"},
         {"role": "assistant", "tool_calls": [tool_call]},
         {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
     ]
 
-    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
 
     assert result == [
         {"role": "user", "content": "What time is it?"},
@@ -682,7 +682,7 @@ def test_transform_messages_normalizes_basemodel_tool_calls_in_dict_message(mode
     ],
 )
 def test_transform_messages_normalizes_tuple_tool_calls(model: str) -> None:
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "What time is it?"},
         {
             "role": "assistant",
@@ -690,9 +690,9 @@ def test_transform_messages_normalizes_tuple_tool_calls(model: str) -> None:
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"},
     ]
-    original = copy.deepcopy(messages)
+    original: Final = copy.deepcopy(messages)
 
-    result = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
+    result: Final = DatabricksConfig().transform_messages(messages=messages, model=model, is_async=False)
 
     assert result == [
         {"role": "user", "content": "What time is it?"},
