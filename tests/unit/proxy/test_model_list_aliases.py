@@ -579,8 +579,9 @@ async def test_an_alias_to_an_unlisted_model_a_listing_callback_hides_is_not_des
 
 @pytest.mark.asyncio
 @_LISTING_GATES
+@pytest.mark.parametrize("models", [["gpt-4.1-mini", "gpt-4.1"], ["gpt-4.1-mini", "gpt-4.1", "legacy"]])
 async def test_an_alias_named_like_a_router_alias_to_a_hidden_model_is_listed_as_its_own_target(
-    router: Router, monkeypatch: pytest.MonkeyPatch, gate: type[_ListingGate | _V2ListingGate]
+    router: Router, monkeypatch: pytest.MonkeyPatch, gate: type[_ListingGate | _V2ListingGate], models: list[str]
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [gate(frozenset({"gpt-4.1"}))])
     ProxyLogging._callback_capabilities_cache.clear()
@@ -588,7 +589,7 @@ async def test_an_alias_named_like_a_router_alias_to_a_hidden_model_is_listed_as
         api_key="sk-test",
         user_id="u",
         user_role=LitellmUserRoles.INTERNAL_USER,
-        models=["gpt-4.1-mini", "gpt-4.1"],
+        models=models,
         aliases={"legacy": "gpt-4.1-mini"},
     )
 
@@ -619,3 +620,219 @@ async def test_model_group_info_for_one_group_offers_listing_callbacks_only_the_
     assert list(rows) == [model_group]
     assert set(chain.from_iterable(recorder.offered)) == offered
     assert rows[model_group] == (await _model_group_rows(caller))[model_group]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["mine", "legacy"])
+@pytest.mark.parametrize("gate", [None, _ListingGate, _V2ListingGate])
+async def test_model_group_info_for_a_name_that_reaches_a_router_alias_agrees_with_the_full_listing(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: type[_ListingGate | _V2ListingGate] | None,
+    model_group: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [] if gate is None else [gate(frozenset({"gpt-4.1"}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["gpt-4.1-mini", "gpt-4.1", "legacy"],
+        aliases={"mine": "legacy"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert (model_group in rows) == (gate is None)
+    assert await _model_group_rows(caller, model_group=model_group) == {
+        name: row for name, row in rows.items() if name == model_group
+    }
+
+
+def _shared_name_router(monkeypatch: pytest.MonkeyPatch, **global_model_info: str | bool) -> Router:
+    shared_name_router: Final = Router(
+        model_list=[
+            _deployment(
+                "model_name_team1_abc",
+                model="anthropic/claude-sonnet-4-5",
+                team_id="team1",
+                team_public_model_name="shared",
+            ),
+            _deployment("shared", **global_model_info),
+            _deployment("visible", model="gemini/gemini-2.5-flash"),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", shared_name_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", shared_name_router.model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    return shared_name_router
+
+
+@pytest.fixture
+def shared_name_router(monkeypatch: pytest.MonkeyPatch) -> Router:
+    return _shared_name_router(monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize(("team_id", "provider"), [(None, "openai"), ("team1", "anthropic")])
+async def test_model_group_info_describes_a_name_shared_by_a_global_and_a_team_model_as_the_caller_reaches_it(
+    shared_name_router: Router, models: list[str], team_id: str | None, provider: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team_id,
+        team_models=models if team_id else [],
+        models=models,
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["shared"]["providers"] == [provider]
+    assert await _model_group_rows(caller, model_group="shared") == {"shared": rows["shared"]}
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_lists_a_key_alias_to_a_team_model_whose_public_name_a_global_also_uses(
+    shared_name_router: Router,
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["model_name_team1_abc", "shared"],
+        aliases={"x": "model_name_team1_abc"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["x"]["providers"] == ["anthropic"]
+    assert await _model_group_rows(caller, model_group="x") == {"x": rows["x"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize("listed_target", [[], ["visible"]])
+@pytest.mark.parametrize("alias_field", ["aliases", "router_settings"])
+@pytest.mark.parametrize(("team_id", "provider"), [(None, "openai"), ("team1", "anthropic")])
+async def test_model_group_info_describes_a_listed_shared_name_by_itself_when_the_key_aliases_it_elsewhere(
+    shared_name_router: Router,
+    models: list[str],
+    listed_target: list[str],
+    alias_field: str,
+    team_id: str | None,
+    provider: str,
+) -> None:
+    aliases: Final = {"shared": "visible"}
+    caller: Final = UserAPIKeyAuth.model_validate(
+        {
+            "api_key": "<API_KEY>",
+            "user_id": "u",
+            "user_role": LitellmUserRoles.INTERNAL_USER,
+            "team_id": team_id,
+            "team_models": [*models, *listed_target] if team_id else [],
+            "models": [*models, *listed_target],
+            alias_field: aliases if alias_field == "aliases" else {"model_group_alias": aliases},
+        }
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["shared"]["providers"] == [provider]
+    assert await _model_group_rows(caller, model_group="shared") == {"shared": rows["shared"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize(("team_id", "provider"), [(None, "openai"), ("team1", "anthropic")])
+async def test_model_group_info_describes_a_key_alias_to_a_shared_name_as_the_caller_reaches_that_name(
+    shared_name_router: Router, models: list[str], team_id: str | None, provider: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team_id,
+        team_models=models if team_id else [],
+        models=models,
+        aliases={"y": "shared"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["y"]["providers"] == [provider]
+    assert await _model_group_rows(caller, model_group="y") == {"y": rows["y"]}
+
+
+@pytest.mark.asyncio
+async def test_model_group_info_describes_a_paused_global_by_itself_when_a_team_model_shares_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _shared_name_router(monkeypatch, blocked=True)
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["model_name_team1_abc", "shared"],
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["shared"]["providers"] == ["openai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["visible", "shared"], ["shared", "visible"]])
+@pytest.mark.parametrize(
+    "alias_settings",
+    [
+        {"aliases": {"visible": "shared"}},
+        {"router_settings": {"model_group_alias": {"visible": "shared"}}},
+        {"team_id": "team9", "team_model_aliases": {"visible": "shared"}},
+    ],
+)
+async def test_model_group_info_describes_a_listed_model_by_itself_when_an_alias_reuses_its_name(
+    shared_name_router: Router, models: list[str], alias_settings: dict[str, object]
+) -> None:
+    caller: Final = UserAPIKeyAuth.model_validate(
+        {
+            "api_key": "<API_KEY>",
+            "user_id": "u",
+            "user_role": LitellmUserRoles.INTERNAL_USER,
+            "models": models,
+            "team_models": models,
+            **alias_settings,
+        }
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["visible"]["providers"] == ["gemini"]
+    assert await _model_group_rows(caller, model_group="visible") == {"visible": rows["visible"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize(("team_id", "providers"), [(None, None), ("team1", ["anthropic"])])
+async def test_model_group_info_lists_a_key_alias_to_a_paused_shared_name_only_where_its_calls_still_go(
+    monkeypatch: pytest.MonkeyPatch, models: list[str], team_id: str | None, providers: list[str] | None
+) -> None:
+    _ = _shared_name_router(monkeypatch, blocked=True)
+    caller: Final = UserAPIKeyAuth(
+        api_key="<API_KEY>",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team_id,
+        team_models=models if team_id else [],
+        models=models,
+        aliases={"z": "shared"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert (rows["z"]["providers"] if "z" in rows else None) == providers
+    assert await _model_group_rows(caller, model_group="z") == {name: row for name, row in rows.items() if name == "z"}
