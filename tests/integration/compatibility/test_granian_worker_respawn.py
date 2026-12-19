@@ -19,7 +19,7 @@ from tests._master_key import MASTER_KEY
 from tests._wait_helpers import wait_until
 from tests.integration._support.database import scratch_database
 from tests.integration._support.ports import allocate_port
-from tests.integration._support.process import kill_stray_process, paused, stop_child
+from tests.integration._support.process import kill_stray_process, paused, stop_child, stop_process_group
 
 WORKERS: Final = 2
 MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
@@ -105,6 +105,7 @@ def _start_proxy(
             env={**inherited, **database, "LITELLM_MASTER_KEY": MASTER_KEY},
             stdout=sink,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
 
 
@@ -197,7 +198,7 @@ def test_granian_replaces_each_killed_worker_and_the_replacement_serves(tmp_path
         assert stop_child(proxy, grace_seconds=60) == 0
         assert CRASH_LOOP_WARNING not in _console(log)
     finally:
-        stop_child(proxy)
+        stop_process_group(proxy, 10)
 
 
 def test_granian_stops_the_query_engine_a_killed_worker_leaves_behind(tmp_path: Path) -> None:
@@ -205,7 +206,7 @@ def test_granian_stops_the_query_engine_a_killed_worker_leaves_behind(tmp_path: 
     log: Final = tmp_path / "proxy.log"
     with scratch_database("granian_reaper") as database_url, ExitStack() as cleanup:
         proxy: Final = _start_proxy(tmp_path, port, log, database_url)
-        _ = cleanup.callback(stop_child, proxy)
+        _ = cleanup.callback(stop_process_group, proxy, 10)
         _wait_until_replacing_workers(log, port)
         worker: Final = psutil.Process(min(_worker_pids(psutil.Process(proxy.pid))))
         engines: Final = _query_engine_pids(worker)
@@ -234,7 +235,7 @@ def test_granian_stops_instead_of_retrying_workers_that_fail_their_startup(tmp_p
             interval_s=0.5,
         )
     finally:
-        stop_child(proxy)
+        stop_process_group(proxy, 10)
     assert proxy.returncode == 1
     assert "Respawning worker" not in _console(log)
 
@@ -255,7 +256,7 @@ def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path) -> N
             interval_s=0.5,
         )
     finally:
-        stop_child(proxy)
+        stop_process_group(proxy, 10)
     assert proxy.returncode == 1
     assert _console(log).count("Respawning worker-") == 1
     assert STOP_WARNING in _console(log)
@@ -315,7 +316,7 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
             interval_s=0.5,
         )
     finally:
-        stop_child(proxy)
+        stop_process_group(proxy, 10)
     assert proxy.returncode == 1
     assert CRASH_LOOP_WARNING in _console(log)
     assert _console(log).count("Respawning worker-") <= 2
@@ -351,4 +352,4 @@ def test_granian_replaces_a_worker_that_dies_while_another_is_still_starting(tmp
         _wait_until_serving(log, port, started=started_before_the_kill + 2)
         assert proxy.poll() is None
     finally:
-        stop_child(proxy)
+        stop_process_group(proxy, 10)
