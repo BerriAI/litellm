@@ -1,9 +1,10 @@
 import importlib
 import re
 import ssl
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, repeat
+from itertools import accumulate, chain, groupby, repeat
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
@@ -87,6 +88,7 @@ _Members: TypeAlias = tuple[str, ...] | DirectoryError
 _Outcomes: TypeAlias = tuple[DirectoryUser | DirectoryError | _Ignored, ...]
 _INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incomplete")
 _REFERRED: Final = DirectoryError("LDAP member entry is in a referred partition")
+_AMBIGUOUS: Final = DirectoryError("LDAP member lookup was ambiguous")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
 
 
@@ -219,6 +221,11 @@ def _values(entry: _Entry, attribute: str) -> tuple[str, ...]:
     return _strings(next((value for key, value in entry.attributes.items() if key.lower() == attribute.lower()), ()))
 
 
+def _fold(value: str) -> str:
+    lowered: Final = "".join(char.lower() for char in unicodedata.normalize("NFKC", value))
+    return " ".join(part for part in lowered.split(" ") if part)
+
+
 def _one(entry: _Entry, attribute: str) -> str | None:
     values: Final = _values(entry, attribute)
     return values[0] if len(values) == 1 and values[0].strip() else None
@@ -293,7 +300,7 @@ def _parse_dn(dn: str) -> _Dn | None:
     values: Final = tuple(unescaped for ava in avas if (unescaped := _dn_value(ava["value"])) is not None)
     if len(values) != len(avas):
         return None
-    normalized: Final = tuple((ava["type"].lower(), value.casefold()) for ava, value in zip(avas, values))
+    normalized: Final = tuple((ava["type"].lower(), _fold(value)) for ava, value in zip(avas, values))
     ends: Final = tuple(index + 1 for index, ava in enumerate(avas) if ava["separator"] != "+")
     return _Dn(
         tuple(tuple(sorted(normalized[start:end])) for start, end in zip((0, *ends), ends)),
@@ -365,26 +372,35 @@ def _lookup_batch(
     batch: Sequence[_Dn],
     attributes: Sequence[str],
     stop: Event,
-) -> Mapping[DnKey, _Entry | DirectoryError]:
+) -> tuple[tuple[DnKey, _Entry | DirectoryError], ...]:
     items: Final = _search_members(
         client, settings, base, f"(&{object_filter}{_any_of(dn.term for dn in batch)})", attributes, stop
     )
     if isinstance(items, DirectoryError):
-        return MappingProxyType(dict.fromkeys((dn.key for dn in batch), items))
+        return tuple((dn.key, items) for dn in batch)
     wanted: Final = frozenset(dn.key for dn in batch)
-    found: Final = MappingProxyType(
-        {
-            parsed.key: item
-            for item in items
-            if item.type == "searchResEntry" and (parsed := _parse_dn(item.dn)) is not None and parsed.key in wanted
-        }
+    found: Final = tuple(
+        (parsed.key, item)
+        for item in items
+        if item.type == "searchResEntry" and (parsed := _parse_dn(item.dn)) is not None and parsed.key in wanted
     )
+    returned: Final = frozenset(key for key, _ in found)
     search_base: Final = _parse_dn(base)
     base_key: Final = search_base.key if search_base is not None else None
     referred: Final = tuple(_referred_dn(uri, base_key) for uri in chain.from_iterable(item.uri for item in items))
-    return MappingProxyType(
-        {**{dn.key: _REFERRED for dn in batch if dn.key not in found and _in_referral(dn.key, referred)}, **found}
+    return (*found, *((dn.key, _REFERRED) for dn in batch if dn.key not in returned and _in_referral(dn.key, referred)))
+
+
+def _settled(results: Sequence[_Entry | DirectoryError]) -> _Entry | DirectoryError:
+    failure: Final = next(
+        (result for result in results if isinstance(result, DirectoryError) and result != _REFERRED), None
     )
+    if failure is not None:
+        return failure
+    entries: Final = tuple(result for result in results if isinstance(result, _Entry))
+    if len(frozenset(entry.dn for entry in entries)) > 1:
+        return _AMBIGUOUS
+    return entries[0] if entries else _REFERRED
 
 
 def _lookup(
@@ -396,13 +412,17 @@ def _lookup(
     attributes: Sequence[str],
     stop: Event,
 ) -> Mapping[DnKey, _Entry | DirectoryError]:
+    results: Final = sorted(
+        chain.from_iterable(
+            _lookup_batch(client, settings, base, object_filter, batch, attributes, stop) for batch in _batches(dns)
+        ),
+        key=lambda result: result[0],
+    )
     return MappingProxyType(
-        dict(
-            chain.from_iterable(
-                _lookup_batch(client, settings, base, object_filter, batch, attributes, stop).items()
-                for batch in _batches(dns)
-            )
-        )
+        {
+            key: _settled(tuple(result for _, result in group))
+            for key, group in groupby(results, key=lambda result: result[0])
+        }
     )
 
 
@@ -516,7 +536,7 @@ def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Membe
     accounts: Final = tuple(entry for entry in matches if not _is_computer_or_contact(entry))
     candidates: Final = accounts or tuple(matches)
     if len(candidates) > 1:
-        return DirectoryError("LDAP member lookup was ambiguous")
+        return _AMBIGUOUS
     return _user(settings, candidates[0]) if candidates else None
 
 
@@ -536,10 +556,10 @@ def _uid_batch(
     )
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
-    keyed: Final = tuple((frozenset(value.casefold() for value in _values(entry, lookup)), entry) for entry in entries)
+    keyed: Final = tuple((frozenset(_fold(value) for value in _values(entry, lookup)), entry) for entry in entries)
     return MappingProxyType(
         {
-            name: _uid_member(settings, tuple(entry for keys, entry in keyed if name.casefold() in keys))
+            name: _uid_member(settings, tuple(entry for keys, entry in keyed if _fold(name.strip()) in keys))
             for name in names
         }
     )
@@ -590,7 +610,7 @@ def _next_level(
     groups: Final = walk.groups
     user_base, group_base = bases
     parsed: Final = MappingProxyType({value: _parse_dn(value) for value in walk.pending})
-    unknown: Final = tuple({dn.key: dn for dn in parsed.values() if dn is not None and dn.key not in groups}.values())
+    unknown: Final = tuple(dict.fromkeys(dn for dn in parsed.values() if dn is not None and dn.key not in groups))
     users: Final = _lookup(
         client,
         settings,
