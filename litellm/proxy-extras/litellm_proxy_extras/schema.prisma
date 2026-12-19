@@ -279,6 +279,7 @@ model LiteLLM_AgentsTable {
   object_permission_id String?
   object_permission LiteLLM_ObjectPermissionTable? @relation(fields: [object_permission_id], references: [object_permission_id])
   spend      Float    @default(0.0)
+  version    Int      @default(0)
   identity_managed Boolean @default(false)
   enabled Boolean @default(true)
   execution_mode String @default("autonomous")
@@ -292,6 +293,21 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+// One row per version of a versioned resource, written in the same transaction as the change. A tombstone has no config.
+model LiteLLM_ResourceVersion {
+  id            String   @id @default(uuid())
+  resource_type String
+  resource_id   String
+  version       Int
+  kind          String   @default("deployed")
+  config        Json?
+  created_by    String
+  created_at    DateTime @default(now())
+
+  @@unique([resource_type, resource_id, version])
+  @@index([resource_type, resource_id, created_at])
 }
 
 model LiteLLM_AgentIdentity {
