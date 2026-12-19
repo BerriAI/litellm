@@ -957,6 +957,17 @@ if MCP_AVAILABLE:
     ############### MCP Server Routes #######################
     ########################################################
 
+    def _single_server_endpoint(request: object, servers: Sequence[str] | None) -> bool:
+        if servers is None or len(servers) != 1 or mcp_active_toolset_id.get() is not None:
+            return False
+        if not isinstance(request, StarletteRequest):
+            return False
+        # /{a,b}/mcp can rewrite to /mcp/a after resolving the known names.
+        if "," in get_route_relative_request_path(request.scope):
+            return False
+        selectors: Final = request.headers.getlist(MCPRequestHandler.LITELLM_MCP_SERVERS_HEADER_NAME)
+        return not selectors or (len(selectors) == 1 and selectors[0].strip() == servers[0])
+
     @contextlib.asynccontextmanager
     async def _legacy_operation_context(ctx: ServerRequestContext, *, trace: bool) -> AsyncGenerator[OperationContext]:
         if ctx.protocol_version != "2026-07-28" and ctx.method in ("tools/list", "prompts/list", "resources/list"):
@@ -993,6 +1004,7 @@ if MCP_AVAILABLE:
                 _mcp_proxy_mode.get(),
                 wire_compat_for(ctx.protocol_version),
                 ctx.protocol_version,
+                single_server_endpoint=_single_server_endpoint(request or legacy_subscription_request.get(), servers),
                 incoming_bearer_token=(
                     MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth)
                     if isinstance(request, StarletteRequest)
@@ -1218,6 +1230,7 @@ if MCP_AVAILABLE:
                     False,
                     initial.wire_compat,
                     initial.protocol_version,
+                    single_server_endpoint=_single_server_endpoint(request, servers),
                     incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth),
                 )
 

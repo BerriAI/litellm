@@ -3598,8 +3598,16 @@ class MCPServerManager:
         }
 
     def server_owning_tool_name_prefix(self, tool_name: str) -> MCPServer | None:
+        return self.tool_prefix_lookup()(tool_name)
+
+    def tool_prefix_lookup(self) -> Callable[[str], MCPServer | None]:
+        """Resolve a page of names against one index of current and historical server prefixes."""
         prefix_to_server: Final = self._known_prefix_to_server()
-        return self._prefix_owner(tool_name, prefix_to_server, max(map(len, prefix_to_server), default=0))
+        return partial(
+            self._prefix_owner,
+            prefix_to_server=prefix_to_server,
+            longest_prefix=max(map(len, prefix_to_server), default=0),
+        )
 
     @staticmethod
     def _prefix_owner(
@@ -6648,12 +6656,11 @@ class MCPServerManager:
     ) -> None:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
+        if not tools:
+            return
         prefix: Final = get_server_prefix(server)
-        known_prefixes: Final = tuple(iter_known_server_prefixes(server)) if tools else ()
-        prefix_to_server: Final[Mapping[str, MCPServer]] = (
-            self._known_prefix_to_server() if tools else MappingProxyType({})
-        )
-        longest_prefix: Final = max(map(len, prefix_to_server), default=0)
+        known_prefixes: Final = tuple(iter_known_server_prefixes(server))
+        prefix_owner: Final = self.tool_prefix_lookup()
 
         for tool in tools:
             # Register every known prefix form (alias, server_name, server_id,
@@ -6662,9 +6669,8 @@ class MCPServerManager:
             for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
                 if not register_bare_names and spelling == tool.name:
                     continue
-                if (namespace_owner := self._prefix_owner(spelling, prefix_to_server, longest_prefix)) is not None and (
-                    namespace_owner.server_id != server.server_id
-                ):
+                namespace_owner = prefix_owner(spelling)
+                if namespace_owner is not None and namespace_owner.server_id != server.server_id:
                     continue
                 if namespace_owner is None and global_mcp_tool_registry.get_tool(spelling) is not None:
                     continue

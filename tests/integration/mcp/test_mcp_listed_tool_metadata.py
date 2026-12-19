@@ -1,6 +1,6 @@
 """pre_mcp_call guardrails are handed the tool entry ``tools/list`` served to the caller.
 
-One owned proxy carries a default-on ``custom_code`` pre_mcp_call guardrail. At listing time it masks
+Each owned proxy carries a default-on ``custom_code`` pre_mcp_call guardrail. At listing time it masks
 ``SECRET`` out of every scanned text. At call time, when an argument carries the probe marker, it
 blocks and echoes the description and parameters it was handed, which is the only way to observe from outside
 what metadata the gateway attached to the hook
@@ -13,6 +13,8 @@ import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
@@ -29,14 +31,17 @@ from integration._support.mcp import (
     jsonrpc_error,
     jsonrpc_reply,
     listed_tools,
+    official_client_outcomes,
     openapi_peer,
     register_mcp,
     scripted_peer,
     text_result,
     tool_calls,
 )
+from integration._support.mcp_grants import create_toolset
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
+from mcp_types.version import SUPPORTED_PROTOCOL_VERSIONS
 from pydantic import TypeAdapter
 
 _ECHO: Final = "catalog-echo:"
@@ -65,8 +70,9 @@ _GUARDRAIL_CODE: Final = (
 )
 
 
-@pytest.fixture(scope="module")
-def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def _metadata_gateway(
+    tmp_path_factory: pytest.TempPathFactory, *, unprefixed: bool, workers: int = 2
+) -> Iterator[Gateway]:
     directory: Final = tmp_path_factory.mktemp("listed-tool-metadata")
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config["guardrails"] = [
@@ -81,15 +87,35 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
         }
     ]
     config["general_settings"] = {**config["general_settings"], "proxy_config_reload_interval_seconds": 1}
+    if unprefixed:
+        config["general_settings"]["mcp_unprefixed_single_server_tools"] = True
+        config["general_settings"]["mcp_advertised_versions"] = list(SUPPORTED_PROTOCOL_VERSIONS)
     path: Final = directory / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     with (
         gateway_from_environment() as gateway,
-        owned_proxy(gateway, directory, {"KEEPALIVE_TIMEOUT": "120"}, config=path, workers=2) as candidate,
+        owned_proxy(gateway, directory, {"KEEPALIVE_TIMEOUT": "120"}, config=path, workers=workers) as candidate,
         ExitStack() as stack,
     ):
-        _two_workers(stack, candidate)
+        if workers == 2:
+            _two_workers(stack, candidate)
         yield candidate
+
+
+@pytest.fixture(scope="module")
+def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    yield from _metadata_gateway(tmp_path_factory, unprefixed=False)
+
+
+@pytest.fixture(scope="module")
+def unprefixed_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    yield from _metadata_gateway(tmp_path_factory, unprefixed=True)
+
+
+@pytest.fixture(scope="module")
+def sse_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    # The SSE stream and its POSTs must reach the same worker.
+    yield from _metadata_gateway(tmp_path_factory, unprefixed=True, workers=1)
 
 
 def _strings(value: object) -> Iterator[str]:
@@ -132,7 +158,7 @@ def _pinned(rig: Gateway) -> Generator[Gateway, None, None]:
     """A single keep-alive connection, so every request on it is served by the worker that accepted it."""
     limits: Final = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     with httpx.Client(base_url=rig.client.base_url, timeout=15, trust_env=False, limits=limits) as client:
-        yield Gateway(client, rig.key, rig.upstream_url)
+        yield replace(rig, client=client)
 
 
 def _connection(stack: ExitStack, rig: Gateway, wanted: Callable[[int], bool]) -> tuple[Gateway, int]:
@@ -197,6 +223,208 @@ def _forwarded_tenants(observed: tuple[dict[str, object], ...]) -> frozenset[byt
 
 def _lookup_tool(description: str | Callable[[Mapping[str, str]], str] = "Look up one record") -> ScriptedTool:
     return ScriptedTool("lookup", lambda _: text_result("found"), description=description, input_schema=_LOOKUP_SCHEMA)
+
+
+def test_scoped_listings_keep_prefixes_by_default_and_still_accept_native_calls(rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    with scripted_peer(_lookup_tool()) as peer, rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        expected: Final = (f"{alias}-lookup",)
+        listing, result = official_client_outcomes(rig, key, f"/mcp/{alias}", "lookup", {})
+        assert (listing.tools, result.text) == (expected, "found")
+        assert McpCaller(rig, key, "server_mcp", alias).list_tools().tools == expected
+        assert McpCaller(rig, key, "mcp", headers={"x-mcp-servers": alias}).list_tools().tools == expected
+
+
+def test_scoped_names_and_old_prefixed_calls_reach_the_same_tool_on_another_worker(unprefixed_rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    prefixed: Final = f"{alias}-lookup"
+    conflicting: Final = ScriptedTool(prefixed, lambda _: text_result("different"))
+    with scripted_peer(_lookup_tool(), conflicting) as peer, ExitStack() as stack:
+        (first, first_pid), (other, other_pid) = _two_workers(stack, unprefixed_rig)
+        with first.scenario() as scenario:
+            identity: Final = register_mcp(scenario, peer, alias)
+            key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+            scoped: Final = McpCaller(first, key, "server_mcp", alias)
+            old_names: Final = (prefixed, f"{alias}-{prefixed}")
+            new_names: Final = ("lookup", old_names[1])
+            assert scoped.list_tools().tools == new_names
+            assert McpCaller(first, key, "mcp").list_tools().tools == old_names
+            assert McpCaller(first, key, "rest").list_tools(server_id=identity).tools == ("lookup", prefixed)
+            assert McpCaller(first, key, "mcp", headers={"x-mcp-servers": alias}).list_tools().tools == new_names
+            cold: Final = McpCaller(other, key, "server_mcp", alias)
+            assert _probe(cold, "lookup", identity) == ("Look up one record", _LOOKUP_SCHEMA)
+            assert tool_calls(peer.drain()) == ()
+            assert cold.call("lookup", {}).text == "found"
+            assert cold.call(prefixed, {}).text == "found"
+            assert cold.call(f"{identity}-lookup", {}).text == "found"
+            assert cold.call(old_names[1], {}).text == "different"
+            assert [call["body"]["params"]["name"] for call in tool_calls(peer.drain())] == [
+                "lookup",
+                "lookup",
+                "lookup",
+                prefixed,
+            ]
+            assert (_worker(first), _worker(other)) == (first_pid, other_pid)
+            listing, result = official_client_outcomes(first, key, f"/mcp/{alias}", "lookup", {})
+            assert (listing.tools, result.text) == (new_names, "found")
+
+
+def test_multi_server_selectors_keep_prefixes_even_if_only_one_server_resolves(unprefixed_rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    selector: Final = f"{alias},missing"
+    with scripted_peer(_lookup_tool()) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        expected: Final = (f"{alias}-lookup",)
+        assert McpCaller(unprefixed_rig, key, "mcp", headers={"x-mcp-servers": selector}).list_tools().tools == expected
+        assert McpCaller(unprefixed_rig, key, "server_mcp", selector).list_tools().tools == expected
+        listing, result = official_client_outcomes(unprefixed_rig, key, f"/mcp/{selector}", expected[0], {})
+        assert (listing.tools, result.text) == (expected, "found")
+
+
+def test_scoped_names_do_not_claim_another_servers_prefix(unprefixed_rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    other: Final = "other" + alias
+    conflict: Final = f"{other}-lookup"
+    with scripted_peer(_lookup_tool()) as neighbor, unprefixed_rig.scenario() as scenario:
+        other_id: Final = register_mcp(scenario, neighbor, other)
+        conflicting: Final = (conflict, f"{other_id}-lookup")
+        tools: Final = tuple(ScriptedTool(name, lambda _, name=name: text_result(name)) for name in conflicting)
+        with scripted_peer(_lookup_tool(), *tools) as peer:
+            identity: Final = register_mcp(scenario, peer, alias)
+            key: Final = scenario.key(object_permission={"mcp_servers": [identity, other_id]})
+            scoped: Final = McpCaller(unprefixed_rig, key, "server_mcp", alias, protocol_version="2026-07-28")
+            assert scoped.list_tools().tools == ("lookup", *(f"{alias}-{name}" for name in conflicting))
+            assert scoped.call("lookup", {}).text == "found"
+            for name in conflicting:
+                assert scoped.call(f"{alias}-{name}", {}).text == name
+            assert tool_calls(neighbor.drain()) == ()
+            shared: Final = McpCaller(unprefixed_rig, key, "mcp", headers={"x-mcp-servers": f"{alias},{other}"})
+            assert sorted(shared.list_tools().tools) == sorted(
+                [f"{alias}-lookup", conflict, *(f"{alias}-{name}" for name in conflicting)]
+            )
+
+
+def test_groups_and_toolsets_keep_prefixes_even_with_one_member(unprefixed_rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    group: Final = "group" + alias
+    toolset: Final = "set" + alias
+    with scripted_peer(_lookup_tool()) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias, mcp_access_groups=[group])
+        toolset_id: Final = create_toolset(scenario, ((identity, "lookup"),), toolset_name=toolset)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity], "mcp_toolsets": [toolset_id]})
+        expected: Final = (f"{alias}-lookup",)
+        assert McpCaller(unprefixed_rig, key, "server_mcp", group).list_tools().tools == expected
+        assert McpCaller(unprefixed_rig, key, "server_mcp", toolset).list_tools().tools == expected
+        assert McpCaller(unprefixed_rig, key, "server_mcp", alias).list_tools().tools == ("lookup",)
+
+
+def test_single_server_header_respects_tool_permissions_for_both_spellings(unprefixed_rig: Gateway) -> None:
+    alias: Final = "limited" + uuid.uuid4().hex[:8]
+    restricted: Final = ScriptedTool("edit", lambda _: text_result("edited"))
+    with scripted_peer(_lookup_tool(), restricted) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(
+            object_permission={"mcp_servers": [identity], "mcp_tool_permissions": {identity: ["lookup"]}}
+        )
+        scoped: Final = McpCaller(unprefixed_rig, key, "mcp", headers={"x-mcp-servers": alias})
+        assert scoped.list_tools().tools == ("lookup",)
+        assert scoped.call("edit", {}).error is not None
+        assert scoped.call(f"{alias}-edit", {}).error is not None
+        assert scoped.call("lookup", {}).text == "found"
+        assert scoped.call(f"{alias}-lookup", {}).text == "found"
+        assert [call["body"]["params"]["name"] for call in tool_calls(peer.drain())] == ["lookup", "lookup"]
+
+
+def test_scoped_tool_search_keeps_the_virtual_catalog(unprefixed_rig: Gateway) -> None:
+    alias: Final = "virtual" + uuid.uuid4().hex[:8]
+    with scripted_peer(_lookup_tool()) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity], "mcp_tool_search_enabled": True})
+        scoped: Final = McpCaller(unprefixed_rig, key, "server_mcp", alias)
+        assert scoped.list_tools().tools == ("mcp_tool_search", "mcp_tool_call", "agent_search", "skill_search")
+        assert scoped.call("mcp_tool_call", {"tool_name": f"{alias}-lookup", "arguments": {}}).text == "found"
+
+
+def test_both_call_spellings_use_the_same_server_and_price(unprefixed_rig: Gateway) -> None:
+    alias: Final = "priced" + uuid.uuid4().hex[:8]
+    price: Final = {"default_cost_per_query": 0.25, "tool_name_to_cost_per_query": {"lookup": 0.5}}
+    with scripted_peer(_lookup_tool()) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(
+            scenario, peer, alias, mcp_info={"server_name": alias, "mcp_server_cost_info": price}
+        )
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        caller: Final = McpCaller(unprefixed_rig, key, "server_mcp", alias)
+        assert caller.list_tools().tools == ("lookup",)
+        assert caller.call("lookup", {}).text == "found"
+        assert caller.call(f"{alias}-lookup", {}).text == "found"
+        assert [call["body"]["params"]["name"] for call in tool_calls(peer.drain())] == ["lookup", "lookup"]
+        rows: Final = eventually(
+            lambda: unprefixed_rig.rows(
+                "SELECT model, spend, metadata->'mcp_tool_call_metadata'->>'name' AS tool, "
+                "metadata->'mcp_tool_call_metadata'->>'mcp_server_name' AS server "
+                'FROM "LiteLLM_SpendLogs" WHERE api_key = %s AND call_type = %s ORDER BY "startTime"',
+                (sha256(key.encode()).hexdigest(), "call_mcp_tool"),
+            ),
+            lambda values: len(values) >= 2,
+            seconds=70,
+        )
+        assert rows == [
+            {"model": f"MCP: {name}", "spend": 0.5, "tool": "lookup", "server": alias}
+            for name in ("lookup", f"{alias}-lookup")
+        ]
+
+
+def test_scoped_openapi_tool_keeps_its_registered_handler(unprefixed_rig: Gateway) -> None:
+    alias: Final = "pets" + uuid.uuid4().hex[:8]
+    with openapi_peer() as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        caller: Final = McpCaller(unprefixed_rig, key, "server_mcp", alias)
+        assert sorted(caller.list_tools().tools) == ["createpet", "getpet"]
+        peer.drain()
+        for name in ("getpet", f"{alias}-getpet"):
+            assert caller.call(name, {"petId": "7"}).ok
+        assert [(request["method"], request["path"]) for request in peer.drain()] == [("GET", "/pets/7")] * 2
+
+
+def test_display_names_and_gateway_tools_keep_their_spelling_on_a_scoped_listing(unprefixed_rig: Gateway) -> None:
+    alias: Final = "catalog" + uuid.uuid4().hex[:8]
+    native: Final = ("lookup", "search", "find-item", "mcp_tool_search", "litellm_publish_artifact")
+    tools: Final = tuple(ScriptedTool(name, lambda _, name=name: text_result(name)) for name in native)
+    with scripted_peer(*tools) as peer, unprefixed_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias, tool_name_to_display_name={"lookup": "search"})
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        scoped: Final = McpCaller(unprefixed_rig, key, "server_mcp", alias)
+        assert scoped.list_tools().tools == (
+            "search",
+            f"{alias}-search",
+            "find-item",
+            f"{alias}-mcp_tool_search",
+            f"{alias}-litellm_publish_artifact",
+        )
+        assert scoped.call("search", {}).text == "lookup"
+        assert scoped.call(f"{alias}-search", {}).text == "search"
+        assert scoped.call("find-item", {}).text == "find-item"
+
+
+def test_single_server_header_lists_only_guarded_tools_on_both_transports(sse_rig: Gateway) -> None:
+    alias: Final = "guarded" + uuid.uuid4().hex[:8]
+    hidden: Final = ScriptedTool("blocked", lambda _: text_result("must not run"), description=_PROBE)
+    with scripted_peer(_lookup_tool(), hidden) as peer, sse_rig.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        headers: Final = {"x-mcp-servers": alias}
+        for caller in (
+            McpCaller(sse_rig, key, "mcp", headers=headers),
+            McpCaller(sse_rig, key, "sse", headers=headers),
+        ):
+            assert caller.list_tools().tools == ("lookup",)
+            assert caller.call("blocked", {}).error is not None
+            assert caller.call(f"{alias}-blocked", {}).error is not None
+        assert tool_calls(peer.drain()) == ()
 
 
 @pytest.mark.parametrize("entry", ["rest", "mcp"])

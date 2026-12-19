@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import itertools
+from pathlib import Path
 from typing import Final
 
 import pytest
+from pydantic import ValidationError
 
 from litellm.proxy.config_resolvers.settings_rules import (
     ABSENT,
@@ -186,3 +188,35 @@ def test_a_config_value_of_none_is_still_config_owned() -> None:
 
     assert resolved.value is None
     assert resolved.source == "config"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["null", "1", '"true"', "enabled"])
+async def test_single_server_tool_names_require_a_yaml_boolean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    path: Final = tmp_path / "config.yaml"
+    path.write_text(f"model_list: []\ngeneral_settings:\n  mcp_unprefixed_single_server_tools: {value}\n")
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    with pytest.raises(ValidationError, match="mcp_unprefixed_single_server_tools"):
+        await proxy_server.ProxyConfig().load_config(router=None, config_file_path=str(path))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_single_server_tool_names_follow_config_then_db_then_default(enabled: bool) -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    field: Final = "mcp_unprefixed_single_server_tools"
+    store: Final = _store_for("general_settings", field, enabled, not enabled)
+    assert store[field] is enabled
+    assert store.source(field) == "config"
+    store.load_yaml({})
+    assert store[field] is (not enabled)
+    assert store.source(field) == "db"
+    store.apply_db_row("general_settings", {})
+    assert store.source(field) == "unset"
+    assert ConfigGeneralSettings.model_validate(dict(store)).mcp_unprefixed_single_server_tools is False

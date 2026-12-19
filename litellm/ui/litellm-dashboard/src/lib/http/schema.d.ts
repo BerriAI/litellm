@@ -34394,6 +34394,12 @@ export interface components {
              */
             mcp_trusted_proxy_ranges?: string[] | null;
             /**
+             * Mcp Unprefixed Single Server Tools
+             * @description List tools by their upstream names when the MCP URL or x-mcp-servers header names one server. Shared lists and ambiguous names keep their prefixes. Existing prefixed calls still work.
+             * @default false
+             */
+            mcp_unprefixed_single_server_tools: boolean;
+            /**
              * Mcp Xff Num Trusted Hops
              * @description Number of trusted reverse proxies/load balancers in front of the gateway that append to X-Forwarded-For. When set (and mcp_trusted_proxy_ranges validates the direct peer), the client IP for MCP access control is read this many entries from the right of the chain instead of the spoofable leftmost value, defeating append-style X-Forwarded-For forgery.
              */

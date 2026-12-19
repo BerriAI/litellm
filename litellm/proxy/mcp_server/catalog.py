@@ -8,7 +8,7 @@ import hashlib
 import json
 import time
 from collections import UserDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -31,7 +31,7 @@ from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
-    from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
+    from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult, Tool
 
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult, OperationContext
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
@@ -1099,6 +1099,50 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _unprefixed_tool_server(
+    context: OperationContext, allowed: Sequence[MCPServer], snapshot: CatalogSnapshot
+) -> MCPServer | None:
+    from litellm.proxy.mcp_server.utils import server_answers_to
+    from litellm.proxy.proxy_server import current_general_settings
+
+    if not context.single_server_endpoint or context.mcp_proxy_mode:
+        return None
+    if current_general_settings().get("mcp_unprefixed_single_server_tools") is not True:
+        return None
+    scope: Final = context.mcp_servers
+    if scope is None or len(scope) != 1 or len(allowed) != 1:
+        return None
+    caller: Final = context.user_api_key_auth
+    if caller is not None and caller.mcp_toolset_id is not None:
+        return None
+    server: Final = allowed[0]
+    if isinstance(server, (BuiltinArtifactsServer, BuiltinLensServer)):
+        return None
+    # Scope resolution takes the first match. An alias can also be another server's name.
+    owners: Final = tuple(s.server_id for s in snapshot.servers.values() if server_answers_to(s, scope[0]))
+    return server if owners == (server.server_id,) else None
+
+
+def _single_server_tools(tools: Sequence[Tool], server: MCPServer, snapshot: CatalogSnapshot) -> Iterator[Tool]:
+    """Only advertise a bare spelling if dispatch cannot interpret it as another tool, even on another page."""
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACT_TOOL_NAMES
+    from litellm.proxy.mcp_server.tool_search import MCP_PROXY_TOOL_NAMES, VIRTUAL_TOOL_NAMES
+    from litellm.proxy.mcp_server.utils import add_server_prefix_to_name, get_server_prefix
+
+    prefix: Final = add_server_prefix_to_name("", get_server_prefix(server))
+    display_names: Final = frozenset((server.tool_name_to_display_name or {}).values())
+    reserved: Final = display_names | ARTIFACT_TOOL_NAMES | VIRTUAL_TOOL_NAMES | MCP_PROXY_TOOL_NAMES
+    prefix_owner: Final = global_manager().tool_prefix_lookup()
+
+    for tool in tools:
+        name = tool.name.removeprefix(prefix)
+        if not name or name == tool.name or tool.name in display_names:
+            yield tool
+            continue
+        ambiguous = name in reserved or name in snapshot.tools or prefix_owner(name) is not None
+        yield tool if ambiguous else tool.model_copy(update={"name": name})
+
+
 async def aggregate_gateway_tools(
     context: OperationContext,
     params: PaginatedRequestParams,
@@ -1170,10 +1214,11 @@ async def aggregate_gateway_tools(
                 }
             )
 
+        unprefixed: Final = _unprefixed_tool_server(context, allowed, snapshot)
         result: Final = await list_tools_page(
             cursor=params.cursor,
             caller_scope=_caller_scope(context, allowed),
-            snapshot=snapshot.identity,
+            snapshot=snapshot.identity if unprefixed is None else f"{snapshot.identity}:unprefixed",
             server_ids=tuple(servers),
             fetch=fetch,
             now=int(time.time()),
@@ -1185,7 +1230,9 @@ async def aggregate_gateway_tools(
         )
         listing_updates.close()
         return AggregateToolListing(
-            tools=result.tools,
+            tools=result.tools
+            if unprefixed is None
+            else list(_single_server_tools(result.tools, unprefixed, snapshot)),
             outcomes=outcomes,
             next_cursor=result.next_cursor,
             ttl_ms=result.ttl_ms,
@@ -1222,6 +1269,7 @@ async def list_gateway_tools(
         log_list_tools_to_spendlogs=log_list_tools_to_spendlogs,
         record_listing=True,
         list_tools_log_source="mcp_protocol",
+        single_server_endpoint=context.single_server_endpoint,
     )
     wire_outcomes: Final = (
         {key: outcome_wire_value(outcome) for key, outcome in listing.outcomes.items()} if listing.outcomes else None
