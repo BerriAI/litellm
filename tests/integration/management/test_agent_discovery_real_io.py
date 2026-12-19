@@ -2,7 +2,9 @@ import asyncio
 import base64
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+import sys
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
@@ -14,11 +16,13 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource
-from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Transaction, Unavailable
 from litellm.proxy.agent_discovery.inventory import inventory
 from litellm.proxy.agent_discovery.registration import registration, registrations
 from litellm.proxy.agent_discovery.scans import Claim, Failure, claim, finish, purge, renew
+from litellm.proxy.agent_discovery.scheduler import attempt_scan, execute, monitor
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, resolve, stop, sync
+from litellm.proxy.agent_discovery.supervisor import Outcome
 
 pytestmark: Final = pytest.mark.asyncio
 AWS: Final = DiscoverySource(
@@ -313,6 +317,43 @@ async def test_repeating_a_claim_returns_it_or_releases_it_once_it_ended(store: 
     assert (await require_claim(store)).record.source_id == source.source_id
 
 
+async def test_scheduler_scans_after_the_database_loses_the_reply_to_its_claim(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.agent_discovery.scheduler import schedule
+
+    monkeypatch.delenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", raising=False)
+    source: Final = await create(store, AWS)
+    lost: Final = asyncio.Event()
+
+    class LostReply(Store):
+        @asynccontextmanager
+        async def transaction(self, *, read: bool = False, setup: bool = False) -> AsyncGenerator[Transaction, None]:
+            async with Store.transaction(self, read=read, setup=setup) as tx:
+                yield tx
+            if not lost.is_set():
+                lost.set()
+                raise psycopg.OperationalError("the reply to COMMIT was lost")
+
+    async def scanned() -> Record:
+        while True:
+            async with store.transaction(read=True) as tx:
+                if tx.get(source.source_id).error:
+                    return tx.get(source.source_id)
+            await asyncio.sleep(0.1)
+
+    task: Final = asyncio.create_task(
+        schedule(LostReply(store.connection, store.installation, store.slots, store.identities))
+    )
+    try:
+        saved: Final = await asyncio.wait_for(scanned(), 20)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert lost.is_set()
+    assert (saved.error, saved.pending) == ("denied", None)
+
+
 async def test_lost_wait_blocks_alias_but_another_quota_proceeds(store: Store):
     first: Final = await create(store, AWS)
     work: Final = await require_claim(store)
@@ -553,6 +594,100 @@ async def test_page_link_with_a_nul_character_is_invalid_input(store: Store):
         await page(store, base64.urlsafe_b64encode(json.dumps(edited).encode()).decode())
 
 
+async def test_identity_with_a_hyphen_reads_variables_that_a_shell_can_export(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.agent_discovery.scheduler import environment
+
+    monkeypatch.setenv("LITELLM_DISCOVERY_AWS_PROD_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_AWS_PROD_AWS_SECRET_ACCESS_KEY", "stub")
+    named: Final = replace(store, identities={"aws-prod": "aws_agentcore"})
+    await create(named, AWS.model_copy(update={"identity_ref": "aws-prod"}))
+    credentials: Final = environment(named, await require_claim(named))
+    assert credentials == {"AWS_ACCESS_KEY_ID": "stub", "AWS_SECRET_ACCESS_KEY": "stub"}
+
+
+async def test_initial_renewal_timeout_releases_unused_reservation(store: Store, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    first: Final = await create(store, AWS)
+    west: Final = await create(store, AWS.model_copy(update={"name": "west", "region": "us-west-2"}))
+    work: Final = await require_claim(store)
+    assert work.record.source_id == first.source_id
+    async with store.transaction():
+        outcome: Final = await attempt_scan(store, work)
+    assert outcome == Outcome("internal", receipt=True)
+    assert outcome is not None
+    assert await finish(store, work, failure=outcome.failure, receipt=outcome.receipt)
+    assert (await require_claim(store)).record.source_id == west.source_id
+
+
+@pytest.mark.parametrize("interruption", ["stop", "cancel", "crash"])
+async def test_stop_during_launch_releases_only_unsent_work(
+    store: Store, monkeypatch: pytest.MonkeyPatch, interruption: str
+):
+    from tests.integration._support.process import kill_stray_process
+
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    first: Final = await create(store, AWS)
+    west: Final = await create(store, AWS.model_copy(update={"name": "west", "region": "us-west-2"}))
+    work: Final = await require_claim(store)
+    assert work.record.source_id == first.source_id
+    child: Final = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-c",
+        """
+import sys
+assert sys.stdin.readline() and sys.stdin.readline()
+print("continue", flush=True)
+sys.exit(42 if sys.stdin.readline().strip() == "go" else 1)
+""",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        env={},
+    )
+    launched: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed_handle(
+        *args: str, env: object, stdin: int, stdout: int, stderr: int, limit: int, close_fds: bool
+    ):
+        launched.set()
+        await release.wait()
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_handle)
+    task: Final = asyncio.create_task(execute(store, work))
+    try:
+        await asyncio.wait_for(launched.wait(), 5)
+        if interruption == "crash":
+            release.set()
+            await task
+            assert child.returncode == 42
+            with pytest.raises(Conflict, match="Provider wait unknown"):
+                await sync(store, west.source_id)
+            return
+        await stop(store, True, "operator")
+        if interruption == "cancel":
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            await task
+        assert child.returncode is not None and child.returncode < 0
+        await stop(store, False, "operator")
+        assert await sync(store, west.source_id)
+    finally:
+        release.set()
+        if child.returncode is None:
+            await asyncio.to_thread(kill_stray_process, child.pid)
+        await child.wait()
+
+
 @pytest.mark.parametrize("interruption", ["failed_commit", "waiting_stop", "none"])
 async def test_dispatch_requires_a_committed_renewal_and_current_ownership(
     source_schema: tuple[Store, psycopg.Connection], interruption: str
@@ -615,6 +750,437 @@ async def test_dispatch_requires_a_committed_renewal_and_current_ownership(
         assert tx.get(source.source_id).pending == work.scan_id
 
 
+@pytest.mark.parametrize("failure,attempts", [("crash", 3), ("limit", 1)])
+async def test_child_failure_before_permission_pauses_source_and_releases_quota(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, attempts: int
+) -> None:
+    from litellm.proxy.agent_discovery import supervisor
+
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    program: Final = "sys.exit(42)" if failure == "crash" else "data = bytearray(265 * 1024 * 1024)\ntime.sleep(15)"
+    (tmp_path / "child.py").write_text("import sys, time\nsys.stdin.readline()\nsys.stdin.readline()\n" + program)
+    monkeypatch.setattr(supervisor, "__file__", str(tmp_path / "supervisor.py"))
+    source: Final = await create(store, AWS)
+    for attempt in range(1, attempts + 1):
+        await sync(store, source.source_id)
+        await execute(store, await require_claim(store))
+        async with store.transaction(read=True) as tx:
+            saved = tx.get(source.source_id)
+            assert (saved.error, saved.pending, saved.failures) == (failure, None, attempt)
+            assert saved.crashes == (attempt if failure == "crash" else 0)
+            assert saved.state == ("paused" if attempt == attempts else "active")
+
+
+@pytest.mark.parametrize("reply", ['{"agents":[],"cursor":"next"}', "continue", "before_permission"])
+async def test_stop_between_pages_blocks_continuation_and_releases_wait(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reply: str
+) -> None:
+    from tests.integration._support.process import kill_stray_process
+
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    stopped: Final = tmp_path / "stopped"
+    second: Final = tmp_path / "second"
+    child: Final = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-c",
+        """
+import sys, time
+from pathlib import Path
+stopped, second = map(Path, sys.argv[1:3])
+assert sys.stdin.readline() and sys.stdin.readline()
+print("listing", file=sys.stderr, flush=True)
+if sys.argv[3] == "before_permission":
+    sys.stdin.readline()
+    sys.exit()
+while not stopped.exists():
+    time.sleep(0.01)
+print(sys.argv[3], flush=True)
+if sys.stdin.readline():
+    second.touch()
+    print("throttled 900")
+""",
+        str(stopped),
+        str(second),
+        reply,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={},
+    )
+
+    async def launch(
+        *args: str, env: object, stdin: int, stdout: int, stderr: int, limit: int, close_fds: bool
+    ) -> asyncio.subprocess.Process:
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task: Final = asyncio.create_task(execute(store, work))
+    try:
+        assert child.stderr is not None
+        assert await asyncio.wait_for(child.stderr.readline(), 4) == b"listing\n"
+        assert (await stop(replace(store, slots=asyncio.Semaphore(2)), True, "operator")).stopped
+        stopped.touch()
+        await asyncio.wait_for(task, 10)
+        assert child.returncode is not None
+        assert not second.exists()
+        async with store.transaction(read=True) as tx:
+            saved: Final = tx.get(source.source_id)
+            assert (saved.result, saved.pending, saved.retry_after) == ("cancelled", None, None)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if child.returncode is None:
+            await asyncio.to_thread(kill_stray_process, child.pid)
+        await child.wait()
+
+
+async def blocked_backend(blocker: Transaction, previous: int = 0) -> int:
+    waiting: Final = """SELECT pid FROM pg_locks WHERE NOT granted AND pid<>%s
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"""
+    while not (row := await (await blocker.db.execute(waiting, (previous,))).fetchone()):
+        await asyncio.sleep(0.01)
+    return TypeAdapter(int).validate_python(row["pid"])
+
+
+@pytest.mark.parametrize("cancel_renewal", [True, False])
+@pytest.mark.parametrize("lose_switch", [True, False])
+async def test_cancellation_waits_for_unused_reservation_settlement(
+    store: Store, monkeypatch: pytest.MonkeyPatch, cancel_renewal: bool, lose_switch: bool
+):
+    if cancel_renewal:
+        monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+        monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    else:
+        monkeypatch.delenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", raising=False)
+    first: Final = await create(store, AWS)
+    west: Final = await create(store, AWS.model_copy(update={"name": "west", "region": "us-west-2"}))
+    work: Final = await require_claim(store)
+    assert work.record.source_id == first.source_id
+    async with store.transaction() as blocker:
+        task: Final = asyncio.create_task(execute(store, work))
+        if cancel_renewal:
+            backend: Final = await asyncio.wait_for(blocked_backend(blocker), 4)
+            task.cancel()
+            await asyncio.wait_for(blocked_backend(blocker, backend), 4)
+        else:
+            await asyncio.wait_for(blocked_backend(blocker), 4)
+        if lose_switch:
+            await blocker.db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
+        if not (cancel_renewal and lose_switch):
+            task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if lose_switch:
+        return
+    assert await sync(store, west.source_id)
+    async with store.transaction(read=True) as tx:
+        assert tx.get(first.source_id).pending is None
+
+
+@pytest.mark.parametrize("interrupt", ["shutdown", "stop", "both", "kill_denied", "contention", "completed", "invalid"])
+async def test_terminal_result_survives_child_reaping(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interrupt: str
+) -> None:
+    from tests.integration._support.process import kill_stray_process
+
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    stopping: Final = tmp_path / "stopping"
+    reply: Final = {
+        "completed": '{"agents":[{"name":"Billing","external_id":"billing"}]}',
+        "invalid": "not-json",
+    }.get(interrupt, "throttled 900")
+    child: Final = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-c",
+        f"""
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: Path({str(stopping)!r}).touch())
+sys.stdin.readline()
+sys.stdin.readline()
+print({reply!r}, flush=True)
+time.sleep(60)
+""",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        env={},
+    )
+
+    async def launch(
+        *args: str, env: object, stdin: int, stdout: int, stderr: int, limit: int, close_fds: bool
+    ) -> asyncio.subprocess.Process:
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    denied: Final = asyncio.Event()
+
+    def deny_kill() -> None:
+        denied.set()
+        raise PermissionError
+
+    if interrupt == "kill_denied":
+        monkeypatch.setattr(child, "kill", deny_kill)
+    task: Final = asyncio.create_task(execute(store, work))
+    try:
+        while not stopping.exists() and not task.done():
+            await asyncio.sleep(0.01)
+        assert stopping.exists()
+        if interrupt == "kill_denied":
+            await asyncio.wait_for(denied.wait(), 5)
+            await asyncio.wait((task,), timeout=0.5)
+            async with store.transaction(read=True) as tx:
+                assert tx.get(source.source_id).pending == work.scan_id
+            assert not task.done()
+            await asyncio.to_thread(kill_stray_process, child.pid)
+        elif interrupt == "contention":
+            async with store.transaction() as blocker:
+                first: Final = await asyncio.wait_for(blocked_backend(blocker), 5)
+                second: Final = await asyncio.wait_for(blocked_backend(blocker, first), 5)
+                third: Final = await asyncio.wait_for(blocked_backend(blocker, second), 5)
+                await asyncio.wait_for(blocked_backend(blocker, third), 5)
+        elif interrupt not in ("shutdown", "completed", "invalid"):
+            await stop(store, True, "operator")
+        if interrupt in ("shutdown", "both", "completed", "invalid"):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        assert child.returncode is not None
+        async with store.transaction(read=True) as tx:
+            record: Final = tx.get(source.source_id)
+            assert record.pending is None
+            if interrupt == "invalid":
+                assert (record.result, record.error) == ("failed", "invalid")
+                return
+            if interrupt == "completed":
+                assert record.result == "succeeded"
+                assert (await page(store))["rows"][0]["external_id"] == "billing"
+                return
+            assert record.retry_after is not None and 895 < (record.retry_after - tx.now).total_seconds() <= 900
+    finally:
+        if child.returncode is None:
+            await asyncio.to_thread(kill_stray_process, child.pid)
+        await child.wait()
+
+
+async def test_shutdown_settlement_respects_budget_under_lock(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as blocker:
+        task: Final = asyncio.create_task(execute(store, work))
+        await asyncio.wait_for(blocked_backend(blocker), 4)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 12)
+
+
+async def test_settlement_cannot_spend_a_fresh_transaction_budget_under_lock(store: Store) -> None:
+    from litellm.proxy.agent_discovery.scheduler import settle
+
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as blocker:
+        waiting: Final = asyncio.create_task(settle(store, work, Outcome("throttled", wait=90), budget=0.5))
+        await asyncio.wait_for(blocked_backend(blocker), 2)
+        done, _ = await asyncio.wait((waiting,), timeout=1)
+    try:
+        assert waiting in done
+        with pytest.raises(asyncio.TimeoutError):
+            await waiting
+    finally:
+        await asyncio.gather(waiting, return_exceptions=True)
+    async with store.transaction(read=True) as tx:
+        assert tx.get(work.record.source_id).pending == work.scan_id
+
+
+async def test_settlement_cannot_retry_after_backoff_exhausts_the_budget(store: Store) -> None:
+    from litellm.proxy.agent_discovery.scheduler import settle
+
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    attempted: Final = asyncio.Event()
+
+    def offline() -> tuple[str, str | None]:
+        assert not attempted.is_set(), "a new transaction started after the deadline"
+        attempted.set()
+        raise psycopg.OperationalError("offline")
+
+    with pytest.raises(psycopg.OperationalError, match="offline"):
+        await settle(replace(store, connection=offline), work, Outcome("throttled", wait=90), budget=0.05)
+    assert attempted.is_set()
+
+
+async def test_repeated_cancellation_does_not_interrupt_reaping(store: Store) -> None:
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    reaping: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    reaped: Final = asyncio.Event()
+
+    async def worker() -> Outcome:
+        try:
+            await asyncio.Future()
+        finally:
+            reaping.set()
+            await release.wait()
+            reaped.set()
+        return Outcome("internal")
+
+    task: Final = asyncio.create_task(worker())
+    pending: Final = asyncio.create_task(monitor(store, work, task, asyncio.get_running_loop().time()))
+    await asyncio.sleep(0)
+    pending.cancel()
+    await asyncio.wait_for(reaping.wait(), 1)
+    pending.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert reaped.is_set() and task.done()
+
+
+async def test_finished_scan_survives_database_error_during_renewal(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    isolated, db = source_schema
+    db.execute((MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql").read_bytes())
+    await create(isolated, AWS)
+    work: Final = await require_claim(isolated)
+    db.execute("""
+        CREATE FUNCTION reject_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'renewal failed'; END $$;
+        CREATE TRIGGER reject_renewal BEFORE UPDATE OF expires ON "LiteLLM_ResourceDiscoverySource"
+        FOR EACH ROW EXECUTE PROCEDURE reject_renewal()
+    """)
+    async with isolated.transaction() as blocker:
+
+        async def completed() -> Outcome:
+            await blocked_backend(blocker)
+            return Outcome(None, ROWS)
+
+        task: Final = asyncio.create_task(completed())
+        watching: Final = asyncio.create_task(monitor(isolated, work, task, asyncio.get_running_loop().time()))
+        assert await asyncio.wait_for(task, 10) == Outcome(None, ROWS)
+    assert await asyncio.wait_for(watching, 5) == Outcome(None, ROWS)
+
+
+async def test_failed_renewal_does_not_end_a_scan_that_still_holds_its_claim(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    isolated, db = source_schema
+    db.execute(INVENTORY_SQL.read_bytes())
+    await create(isolated, AWS)
+    work: Final = await require_claim(isolated)
+    db.execute("""
+        CREATE SEQUENCE renewals;
+        CREATE FUNCTION reject_first_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF nextval('renewals')=1 THEN RAISE EXCEPTION 'renewal failed'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER reject_first_renewal BEFORE UPDATE OF expires ON "LiteLLM_ResourceDiscoverySource"
+        FOR EACH ROW EXECUTE PROCEDURE reject_first_renewal()
+    """)
+
+    async def second_renewal() -> Outcome:
+        while db.execute("SELECT last_value FROM renewals").fetchone() != (2,):
+            await asyncio.sleep(0.05)
+        return Outcome(None, ROWS)
+
+    task: Final = asyncio.create_task(second_renewal())
+    watching: Final = monitor(isolated, work, task, asyncio.get_running_loop().time())
+    assert await asyncio.wait_for(watching, 15) == Outcome(None, ROWS)
+
+
+async def test_scan_ends_before_a_slow_renewal_lets_its_claim_run_out(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    isolated, db = source_schema
+    db.execute(INVENTORY_SQL.read_bytes())
+    await create(isolated, AWS)
+    work: Final = await require_claim(isolated)
+    db.execute("""
+        CREATE FUNCTION slow_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(9); RETURN NEW; END $$;
+        CREATE TRIGGER slow_renewal BEFORE UPDATE OF expires ON "LiteLLM_ResourceDiscoverySource"
+        FOR EACH ROW EXECUTE PROCEDURE slow_renewal()
+    """)
+
+    async def endless() -> Outcome:
+        await asyncio.Future()
+        return Outcome("internal")
+
+    loop: Final = asyncio.get_running_loop()
+    renewed: Final = loop.time() - 18
+    task: Final = asyncio.create_task(endless())
+    with pytest.raises(asyncio.TimeoutError):
+        await monitor(isolated, work, task, renewed)
+    assert task.cancelled()
+    assert loop.time() - renewed < 30
+
+
+async def test_unpublishable_result_releases_its_quota_and_keeps_the_old_inventory(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    from litellm.proxy.agent_discovery.scheduler import settle
+
+    isolated, db = source_schema
+    db.execute(INVENTORY_SQL.read_bytes())
+    source: Final = await create(isolated, AWS)
+    await scan(isolated, source, ROWS[:1])
+    await sync(isolated, source.source_id)
+    work: Final = await require_claim(isolated)
+    db.execute("""
+        CREATE FUNCTION reject_inventory() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'cannot publish'; END $$;
+        CREATE TRIGGER reject_inventory BEFORE INSERT ON "LiteLLM_ResourceDiscoveryInventory"
+        FOR EACH ROW EXECUTE PROCEDURE reject_inventory()
+    """)
+    await settle(isolated, work, Outcome(None, ROWS))
+    async with isolated.transaction(read=True) as tx:
+        record: Final = tx.get(source.source_id)
+    assert (record.pending, record.result, record.error) == (None, "failed", "internal")
+    assert db.execute('SELECT external_id FROM "LiteLLM_ResourceDiscoveryInventory"').fetchall() == [("000",)]
+
+
+@pytest.mark.parametrize(
+    "error", [psycopg.OperationalError("down"), psycopg.errors.ReadOnlySqlTransaction("old primary"), Unavailable()]
+)
+async def test_known_receipt_is_saved_after_an_outage_longer_than_the_claim(
+    store: Store, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.agent_discovery.scheduler import settle
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    loop: Final = asyncio.get_running_loop()
+    clock: Final = loop.time
+    outage: Final = iter([error, error])
+
+    def recovering() -> tuple[str, str | None]:
+        if failure := next(outage, None):
+            monkeypatch.setattr(loop, "time", lambda: clock() + 60)
+            raise failure
+        return store.connection()
+
+    await asyncio.wait_for(settle(replace(store, connection=recovering), work, Outcome("denied")), 120)
+    async with store.transaction(read=True) as tx:
+        saved: Final = tx.get(work.record.source_id)
+    assert (saved.pending, saved.error) == (None, "denied")
+    assert f"Discovery is retrying to save a scan ({type(error).__name__})" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("failure", "delays"),
     [
@@ -644,6 +1210,80 @@ async def test_retry_backs_off_for_temporary_failures_and_waits_an_interval_for_
             assert due == work.record.due
         else:
             assert timedelta(seconds=delay - 10) < due - tx.now <= timedelta(seconds=delay)
+
+
+async def test_scheduler_scans_publishes_and_purges_once_the_child_can_run(
+    store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.agent_discovery import supervisor
+    from litellm.proxy.agent_discovery.scheduler import schedule
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_ACCESS_KEY_ID", "stub")
+    monkeypatch.setenv("LITELLM_DISCOVERY_QA_AWS_SECRET_ACCESS_KEY", "stub")
+    monkeypatch.setattr(supervisor, "__file__", str(tmp_path / "supervisor.py"))
+    source: Final = await create(store, AWS)
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
+            (source_id,resource_type,external_id,name,first_seen,last_seen,missing_since)
+            SELECT %s,'agent','expired','Old',now(),now(),now()-interval '31 days'""",
+            (source.source_id,),
+        )
+
+    async def until(condition: Callable[[], Awaitable[bool]]) -> None:
+        while not await condition():
+            await asyncio.sleep(0.05)
+
+    async def warned() -> bool:
+        return "Discovery cannot scan" in caplog.text
+
+    async def scanned() -> bool:
+        return [row["name"] for row in (await page(store))["rows"]] == ["Billing"]
+
+    async def purged() -> bool:
+        return not (await page(store, missing=True))["rows"]
+
+    task: Final = asyncio.create_task(schedule(store, probe_interval=0.1))
+    try:
+        await asyncio.wait_for(until(warned), 5)
+        (tmp_path / "child.py").write_text(
+            "import sys\n"
+            "if not sys.stdin.readline(): sys.exit(0)\n"
+            "sys.stdin.readline()\n"
+            "print('continue', flush=True)\n"
+            "sys.stdin.readline()\n"
+            """print('{"agents":[{"external_id":"cloud","name":"Billing"}]}', flush=True)\n"""
+        )
+        await asyncio.wait_for(until(scanned), 10)
+        await asyncio.wait_for(until(purged), 5)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    async with store.transaction(read=True) as tx:
+        assert tx.get(source.source_id).pending is None
+
+
+async def test_throttle_received_while_renewal_times_out_survives_lock_contention(store: Store):
+    await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as blocker:
+
+        async def reply_during_renewal():
+            await blocked_backend(blocker)
+            return Outcome("throttled", wait=90)
+
+        task: Final = asyncio.create_task(reply_during_renewal())
+        renewed: Final = asyncio.get_running_loop().time()
+        outcome: Final = await asyncio.wait_for(monitor(store, work, task, renewed), 12)
+    assert outcome is not None
+    assert outcome == Outcome("throttled", wait=90)
+    assert await finish(store, work, failure=outcome.failure, wait=outcome.wait, receipt=outcome.receipt)
+    async with store.transaction(read=True) as tx:
+        source: Final = tx.get(work.record.source_id)
+        assert source.pending is None
+        assert source.retry_after is not None and source.retry_after > tx.now
 
 
 async def test_sync_flood_preserves_the_first_pending_request(store: Store):
