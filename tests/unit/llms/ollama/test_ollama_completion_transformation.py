@@ -861,14 +861,16 @@ def test_transform_request_sends_png_and_jpeg_images_without_pillow(
     assert data["images"] == [image_base64]
 
 
-def test_transform_request_without_pillow_says_how_to_convert_other_image_formats(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("image_format", ["GIF", "WEBP", "BMP"])
+def test_transform_request_sends_other_image_formats_as_received_without_pillow(
+    image_format: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gif_base64 = _image_base64("GIF")
+    image_base64: Final = _image_base64(image_format)
     monkeypatch.setitem(sys.modules, "PIL", None)
 
-    with pytest.raises(Exception, match="pip install Pillow"):
-        _transform_image_request(gif_base64, "gif")
+    data: Final = _transform_image_request(image_base64, image_format.lower())
+
+    assert data["images"] == [image_base64]
 
 
 def test_transform_request_reencodes_other_image_formats_as_jpeg() -> None:
@@ -992,6 +994,32 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "http://gateway.example.com/ollama/api/generate"
     )
+
+
+@pytest.mark.parametrize(
+    "sampling_params",
+    [
+        {"frequency_penalty": 0},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+    ],
+)
+def test_penalties_reach_ollama_generate_under_their_own_names(sampling_params: dict[str, float]):
+    optional_params: Final = litellm.utils.get_optional_params(
+        model="test-model",
+        custom_llm_provider="ollama",
+        **sampling_params,
+    )
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["options"] == sampling_params
 
 
 _DEEPWIKI_MCP_TOOL: Final = {

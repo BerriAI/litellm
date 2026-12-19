@@ -1,14 +1,35 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_object_permission
+from litellm.proxy.auth.auth_checks import ObjectPermissionNotFoundError, TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
+
+
+@dataclass(frozen=True, slots=True)
+class OmittedCustomAuthGrants(UnreadableGrants):
+    """A custom auth handler supplied a permission with no stored row and no profile field."""
+
+    other_carriers: tuple[ProfileGrants, ...]
+
+
+def _supplied_permission(caller: UserAPIKeyAuth) -> LiteLLM_ObjectPermissionTable | None:
+    if not caller.authenticated_by_custom_auth or caller.via_virtual_key:
+        return None
+    permission: Final = caller.object_permission
+    return None if _is_unreadable(caller.object_permission_id, permission) else permission
+
+
+def _is_database_free() -> bool:
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client
+
+    return not database_url_configured and prisma_client is None
 
 
 def _is_unreadable(link: str | None, permission: LiteLLM_ObjectPermissionTable | None) -> bool:
@@ -68,6 +89,17 @@ async def _with_grant_column(permission_id: str, *, fresh: bool) -> LiteLLM_Obje
     )
 
 
+async def _stored_or_supplied(
+    supplied: LiteLLM_ObjectPermissionTable, *, fresh: bool
+) -> LiteLLM_ObjectPermissionTable | None:
+    if _is_database_free() or (not fresh and "mcp_auth_profiles" in supplied.model_fields_set):
+        return supplied
+    try:
+        return await _with_grant_column(supplied.object_permission_id, fresh=fresh)
+    except ObjectPermissionNotFoundError:
+        return supplied
+
+
 async def _stored_grants(permission: LiteLLM_ObjectPermissionTable, *, fresh: bool) -> ProfileGrants | UnreadableGrants:
     read: Final = (
         permission
@@ -89,23 +121,32 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
     try:
         admitted_subject: Final = is_mcp_admitted_user_subject(caller)
         key_id: Final = None if admitted_subject or caller.is_session_token else caller.object_permission_id
+        supplied: Final = _supplied_permission(caller) if key_id else None
         key: Final = (
-            await MCPRequestHandler.key_object_permission_hydrated(caller.take_catalog_key_permission())
+            await _stored_or_supplied(supplied, fresh=caller.requires_fresh_policy)
+            if supplied is not None
+            else await MCPRequestHandler.key_object_permission_hydrated(caller.take_catalog_key_permission())
             if key_id
             else None
         )
         if _is_unreadable(key_id, key):
             return UnreadableGrants()
+        omitted: Final = key is not None and key is supplied and "mcp_auth_profiles" not in key.model_fields_set
         team: Final = (
             await _optional_permission_team(caller) if not admitted_subject and _inherits_one_team(caller) else None
         )
         team_permission: Final = _team_permission(team) if team is not None else None
         if team is not None and _is_unreadable(team.object_permission_id, team_permission):
             return UnreadableGrants()
-        carriers: Final = tuple(found for found in (await _agent_permission(caller), key, team_permission) if found)
+        key_carrier: Final = None if omitted else key
+        carriers: Final = tuple(
+            found for found in (await _agent_permission(caller), key_carrier, team_permission) if found
+        )
         grants: Final = [await _stored_grants(carrier, fresh=caller.requires_fresh_policy) for carrier in carriers]
         readable: Final = tuple(grant for grant in grants if not isinstance(grant, UnreadableGrants))
-        return readable if len(readable) == len(grants) else UnreadableGrants()
+        if len(readable) != len(grants):
+            return UnreadableGrants()
+        return OmittedCustomAuthGrants(other_carriers=readable) if omitted else readable
     except Exception as exc:  # noqa: BLE001  # store and cache backends can raise different read failures
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)

@@ -377,7 +377,7 @@ def relayed(value: JsonValue, location: Location = ()) -> tuple[tuple[Location, 
     return (*here, *chain.from_iterable(relayed(item, (*location, name)) for name, item in value.items()))
 
 
-_CACHE_KEY: Final = re.compile(r"[0-9a-f]{64}")
+_CACHE_KEY: Final = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}")
 _STORED: Final = TypeAdapter(bytes | None)
 STALE_ID_SUFFIX: Final = "-stale"
 
