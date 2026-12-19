@@ -123,6 +123,11 @@ def test_request_header_size_preserves_parser_selection(server: str, limit: int 
     assert config.h11_max_incomplete_event_size == (limit if limit is not None else DEFAULT_MAX_REQUEST_HEADER_SIZE)
 
 
+@pytest.mark.parametrize("server", ["uvicorn", "gunicorn"])
+def test_server_access_line_is_off_so_the_proxy_access_facility_is_the_only_access_log(server: str) -> None:
+    assert _request_header_test_config(server, None).access_log is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("server", ["uvicorn", "gunicorn"])
 @pytest.mark.parametrize("parser", ["h11", "httptools"])

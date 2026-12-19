@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from typing_extensions import Self
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.integrations.otel.runtime import background_job_span
 from litellm.proxy.db.autorouter_session_rollup import (
     AutoRouterTurnTransaction,
@@ -530,7 +530,7 @@ class BaselineAccountingStore:
                     )
             return "recorded"
         except Exception:  # noqa: BLE001  # accounting failure must not change inference or actual billing
-            verbose_proxy_logger.warning("Auto-router baseline observation could not be persisted")
+            verbose_db_logger.warning("Auto-router baseline observation could not be persisted")
             return "unavailable"
 
     async def _pages(
@@ -632,7 +632,7 @@ class BaselineAccountingStore:
                 )
             return "published"
         except Exception:  # noqa: BLE001  # rollback leaves the durable revision dirty for a later flush
-            verbose_proxy_logger.warning("Auto-router baseline projection remains pending")
+            verbose_db_logger.warning("Auto-router baseline projection remains pending")
             return "unavailable"
 
 
@@ -717,4 +717,4 @@ async def _flush_baseline_batch(
                 client.baseline_accounting_recovery_due_at = 0.0  # rebind-ok: a full claim may have more work ready
             request_spend_log_flush(client)
     except Exception:  # noqa: BLE001  # durable dirty comparisons remain eligible after the retry interval
-        verbose_proxy_logger.warning("Auto-router baseline projection will retry on a later spend flush")
+        verbose_db_logger.warning("Auto-router baseline projection will retry on a later spend flush")

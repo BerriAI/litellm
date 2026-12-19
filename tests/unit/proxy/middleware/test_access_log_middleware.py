@@ -1,0 +1,290 @@
+import hashlib
+import json
+import logging
+from collections.abc import Callable, Sequence
+
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse
+from httpx import ASGITransport, AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from litellm._logging import JsonFormatter
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware, key_hash
+from litellm.proxy.request_auth_context import REQUEST_AUTH
+
+_RAW_KEY = "-".join(("sk", "access", "log", "test", "key"))
+
+
+class _Lines(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.formatter = JsonFormatter()
+        self.lines: list[dict[str, object]] = []
+        self.texts: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = self.formatter.format(record)
+        self.texts.append(text)
+        self.lines.append(json.loads(text))
+
+
+def _access_logger(level: int = logging.INFO) -> tuple[logging.Logger, _Lines]:
+    logger = logging.Logger("LiteLLM Proxy.access", level)
+    lines = _Lines()
+    logger.addHandler(lines)
+    return logger, lines
+
+
+async def _authenticated() -> UserAPIKeyAuth:
+    auth = UserAPIKeyAuth(
+        api_key=_RAW_KEY,
+        key_alias="ci-key",
+        user_id="user-1",
+        end_user_id="customer-9",
+        team_id="team-1",
+        team_alias="platform",
+        org_id="org-1",
+    )
+    REQUEST_AUTH.set(auth)
+    return auth
+
+
+def _app(logger: logging.Logger, trusted_proxy_cidrs: Callable[[], Sequence[str]] = lambda: ()) -> FastAPI:
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def chat(_: UserAPIKeyAuth = Depends(_authenticated)) -> JSONResponse:
+        return JSONResponse({"ok": True}, headers={"x-litellm-call-id": "call-123"})
+
+    @app.get("/key/{key_id}")
+    async def key_info(key_id: str) -> JSONResponse:
+        return JSONResponse({"key": key_id})
+
+    @app.get("/{rest:path}")
+    async def anything(rest: str) -> JSONResponse:
+        return JSONResponse({"rest": rest})
+
+    @app.get("/unavailable")
+    async def unavailable() -> JSONResponse:
+        return JSONResponse({}, status_code=503)
+
+    @app.get("/boom")
+    async def boom() -> JSONResponse:
+        raise RuntimeError("handler failed")
+
+    app.router.routes.sort(key=lambda route: getattr(route, "path", "") == "/{rest:path}")
+    app.add_middleware(AccessLogMiddleware, logger=logger, trusted_proxy_cidrs=trusted_proxy_cidrs)
+    return app
+
+
+def _client(app: FastAPI, peer: str = "198.51.100.4") -> AsyncClient:
+    transport = ASGITransport(app=app, client=(peer, 50000), raise_app_exceptions=False)
+    return AsyncClient(transport=transport, base_url="http://proxy")
+
+
+def _fields(line: dict[str, object]) -> dict[str, object]:
+    variable = {"timestamp", "duration_ms", "logger"}
+    return {key: value for key, value in line.items() if key not in variable}
+
+
+def test_is_pure_asgi():
+    assert not issubclass(AccessLogMiddleware, BaseHTTPMiddleware)
+
+
+@pytest.mark.asyncio
+async def test_an_authenticated_llm_call_is_logged_once_with_every_caller_field():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        response = await client.post(
+            "/v1/chat/completions?api_key=ignored", json={}, headers={"user-agent": "ci-agent/1.0"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(lines.lines) == 1, lines.lines
+    line = lines.lines[0]
+    assert _fields(line) == {
+        "message": '198.51.100.4 "POST /v1/chat/completions" 200 ' + f"{line['duration_ms']}ms",
+        "level": "INFO",
+        "severity": "INFO",
+        "client_ip": "198.51.100.4",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "route": "/v1/chat/completions",
+        "status": 200,
+        "user_agent": "ci-agent/1.0",
+        "key_alias": "ci-key",
+        "key_hash": hashlib.sha256(_RAW_KEY.encode()).hexdigest(),
+        "user_id": "user-1",
+        "end_user_id": "customer-9",
+        "team_id": "team-1",
+        "team_alias": "platform",
+        "org_id": "org-1",
+        "call_id": "call-123",
+        "facility": "access",
+        "component": "LiteLLM Proxy.access",
+    }
+    assert isinstance(line["duration_ms"], float) and line["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_the_raw_key_and_query_string_never_reach_the_log():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.post(f"/v1/chat/completions?key={_RAW_KEY}", json={})
+        await client.get(f"/key/info?key={_RAW_KEY}")
+
+    assert [line["path"] for line in lines.lines] == ["/v1/chat/completions", "/key/info"]
+    assert all(_RAW_KEY not in text for text in lines.texts), lines.texts
+
+
+@pytest.mark.asyncio
+async def test_identity_from_one_request_does_not_leak_into_the_next():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.post("/v1/chat/completions", json={})
+        await client.get("/key/abc")
+
+    assert lines.lines[0]["key_alias"] == "ci-key"
+    assert "key_alias" not in lines.lines[1], lines.lines[1]
+    assert lines.lines[1]["route"] == "/key/{key_id}"
+    assert REQUEST_AUTH.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/health", "/health/liveliness", "/metrics", "/metrics/", "/ui", "/ui/assets/app.js", "/openapi.json"],
+)
+async def test_probe_metrics_ui_and_docs_paths_are_not_logged(path: str):
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 200
+    assert lines.lines == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/model/metrics", "/healthz", "/v1/ui-config", "/key/health"])
+async def test_admin_paths_that_only_resemble_an_excluded_path_are_still_logged(path: str):
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.get(path)
+
+    assert [line["path"] for line in lines.lines] == [path]
+
+
+@pytest.mark.asyncio
+async def test_paths_in_litellm_disable_access_log_paths_are_not_logged(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_DISABLE_ACCESS_LOG_PATHS", "/key/abc, /quiet")
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.get("/key/abc")
+        await client.get("/quiet")
+        await client.get("/key/def")
+
+    assert [line["path"] for line in lines.lines] == ["/key/def"]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_logged_when_the_access_facility_is_above_info():
+    logger, lines = _access_logger(logging.WARNING)
+    async with _client(_app(logger)) as client:
+        response = await client.post("/v1/chat/completions", json={})
+
+    assert response.status_code == 200
+    assert lines.lines == []
+
+
+@pytest.mark.asyncio
+async def test_an_escaping_exception_is_logged_as_500_with_its_class_and_still_propagates():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        response = await client.get("/boom")
+
+    assert response.status_code == 500
+    assert [(line["status"], line["error_type"]) for line in lines.lines] == [(500, "RuntimeError")]
+
+
+@pytest.mark.asyncio
+async def test_a_5xx_response_carries_its_status_as_the_error_type_and_a_4xx_carries_none():
+    logger, lines = _access_logger()
+    app = _app(logger)
+
+    @app.get("/teapot")
+    async def teapot() -> JSONResponse:
+        return JSONResponse({}, status_code=418)
+
+    app.router.routes.sort(key=lambda route: getattr(route, "path", "") == "/{rest:path}")
+    async with _client(app) as client:
+        await client.get("/unavailable")
+        await client.get("/teapot")
+
+    assert [(line["status"], line.get("error_type")) for line in lines.lines] == [(503, "503"), (418, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("peer", "expected_client_ip"),
+    [("10.1.2.3", "203.0.113.7"), ("192.0.2.1", "192.0.2.1")],
+    ids=["trusted proxy peer: forwarded client", "untrusted peer: forwarded header ignored"],
+)
+async def test_x_forwarded_for_is_honored_only_from_a_trusted_proxy(peer: str, expected_client_ip: str):
+    logger, lines = _access_logger()
+    async with _client(_app(logger, trusted_proxy_cidrs=lambda: ["10.0.0.0/8"]), peer=peer) as client:
+        await client.get("/key/abc", headers={"x-forwarded-for": "203.0.113.7"})
+
+    assert lines.lines[0]["client_ip"] == expected_client_ip
+
+
+@pytest.mark.asyncio
+async def test_a_path_shaped_like_a_dict_cannot_forge_record_fields():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.get("/x/{'key_alias': 'admin', 'status': 200}")
+
+    line = lines.lines[0]
+    assert "key_alias" not in line, line
+    assert line["status"] == 200
+    assert line["path"] == "/x/{'key_alias': 'admin', 'status': 200}"
+
+
+@pytest.mark.asyncio
+async def test_the_otel_trace_id_of_the_active_span_is_logged():
+    logger, lines = _access_logger()
+    tracer = TracerProvider().get_tracer("access-log-test")
+    async with _client(_app(logger)) as client:
+        with tracer.start_as_current_span("server") as span:
+            await client.get("/key/abc")
+            trace_id = format(span.get_span_context().trace_id, "032x")
+
+    assert lines.lines[0]["otel_trace_id"] == trace_id
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        pytest.param("a" * 64, "a" * 64, id="already a sha256 hash"),
+        pytest.param("hashed-jwt-" + "b" * 64, "hashed-jwt-" + "b" * 64, id="already a hashed jwt"),
+        pytest.param("plain-master-key", hashlib.sha256(b"plain-master-key").hexdigest(), id="raw token is hashed"),
+        pytest.param("A" * 64, hashlib.sha256(b"A" * 64).hexdigest(), id="uppercase hex is not a stored hash"),
+    ],
+)
+def test_key_hash_never_returns_a_raw_token(token: str, expected: str):
+    assert key_hash(token) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_identity_already_in_the_callers_context_is_not_logged_for_an_unauthenticated_request():
+    logger, lines = _access_logger()
+    stale = REQUEST_AUTH.set(UserAPIKeyAuth(api_key=_RAW_KEY, key_alias="someone-else"))
+    try:
+        async with _client(_app(logger)) as client:
+            await client.get("/key/abc")
+    finally:
+        REQUEST_AUTH.reset(stale)
+
+    assert "key_alias" not in lines.lines[0], lines.lines[0]

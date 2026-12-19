@@ -543,6 +543,7 @@ class ProxyInitializationHelpers:
             "host": host,
             "port": port,
             "server_header": False,
+            "access_log": False,
             "timeout_graceful_shutdown": GracefulShutdownManager.get_timeout(),
             "h11_max_incomplete_event_size": (
                 max_request_header_size if max_request_header_size is not None else DEFAULT_MAX_REQUEST_HEADER_SIZE
@@ -889,9 +890,8 @@ class ProxyInitializationHelpers:
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
-            "accesslog": "-",  # Log to stdout
+            "accesslog": None,
             "timeout": 600,  # default to very high number, bedrock/anthropic.claude-v2:1 can take 30+ seconds for the 1st chunk to come in
-            "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s',
             **gunicorn_overrides(private_listener),
         }
 

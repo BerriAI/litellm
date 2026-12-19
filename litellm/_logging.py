@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._logging_facilities import ACCESS_LOGGER_NAME, DATABASE_LOGGER_NAME, facility_of
 from litellm.constants import (
     CREDENTIAL_FIELD_NAME_FRAGMENTS,
     CREDENTIAL_FIELD_NAME_WORDS,
@@ -346,7 +347,7 @@ def _parse_disabled_access_log_paths(raw: str) -> frozenset[str]:
     return frozenset(stripped for path in raw.split(",") if (stripped := path.strip()))
 
 
-def _disabled_access_log_paths() -> frozenset[str]:
+def disabled_access_log_paths() -> frozenset[str]:
     """Read the variable per record so a value loaded later via proxy config
     environment_variables or dotenv is honored."""
     return _parse_disabled_access_log_paths(os.getenv("LITELLM_DISABLE_ACCESS_LOG_PATHS", ""))
@@ -364,7 +365,7 @@ class AccessLogPathFilter(logging.Filter):
         full_path: Final = record.args[2]
         if not isinstance(full_path, str):
             return True
-        return full_path.partition("?")[0] not in _disabled_access_log_paths()
+        return full_path.partition("?")[0] not in disabled_access_log_paths()
 
 
 _access_log_path_filter: Final = AccessLogPathFilter()
@@ -855,6 +856,7 @@ _NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_
 # see JsonFormatter.format() for why they're excluded from the generic message-content
 # and extra-attribute promotion paths.
 _RESERVED_CORRELATION_FIELDS: Final = frozenset(("trace_id", "session_id"))
+FACILITY_FIELD: Final = "facility"
 
 
 class JsonFormatter(Formatter):
@@ -886,12 +888,12 @@ class JsonFormatter(Formatter):
             parsed = _try_parse_embedded_python_dict(message_str)
         if parsed is not None:
             for key, value in parsed.items():
-                if key not in json_record and key not in _RESERVED_CORRELATION_FIELDS:
+                if key not in json_record and key not in _RESERVED_CORRELATION_FIELDS and key != FACILITY_FIELD:
                     json_record[key] = value
 
         # Include extra attributes passed via logger.debug("msg", extra={...})
         for key, value in _record_attributes(record).items():
-            if key not in _NON_EXTRA_RECORD_ATTRS and key not in json_record:
+            if key not in _NON_EXTRA_RECORD_ATTRS and key not in json_record and key != FACILITY_FIELD:
                 json_record[key] = value
 
         # trace_id/session_id are reserved: CorrelationContextFilter is the only
@@ -905,6 +907,10 @@ class JsonFormatter(Formatter):
             value = getattr(record, reserved_key, None)
             if value:
                 json_record[reserved_key] = value
+
+        facility: Final = facility_of(record.name)
+        if facility is not None:
+            json_record[FACILITY_FIELD] = facility.value
 
         # Set component/logger only if not already supplied via extra={...}
         if "component" not in json_record:
@@ -1118,6 +1124,8 @@ class WarningLogger(Protocol):
 
 verbose_proxy_logger = logging.getLogger("LiteLLM Proxy")
 verbose_proxy_stdout_logger: Final = verbose_proxy_logger.getChild("stdout")
+verbose_db_logger: Final = logging.getLogger(DATABASE_LOGGER_NAME)
+verbose_access_logger: Final = logging.getLogger(ACCESS_LOGGER_NAME)
 verbose_router_logger = logging.getLogger("LiteLLM Router")
 verbose_logger = logging.getLogger("LiteLLM")
 
@@ -1131,6 +1139,8 @@ verbose_logger.addHandler(handler)
 verbose_router_logger.addFilter(_diagnostic_filter)
 verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
+verbose_db_logger.addFilter(_diagnostic_filter)
+verbose_access_logger.addFilter(_diagnostic_filter)
 verbose_logger.addFilter(_diagnostic_filter)
 
 
@@ -1382,19 +1392,25 @@ def turn_on_debug() -> None:
 _turn_on_debug = turn_on_debug
 
 
+_VERBOSE_LOGGERS: Final = (
+    verbose_logger,
+    verbose_router_logger,
+    verbose_proxy_logger,
+    verbose_proxy_stdout_logger,
+    verbose_db_logger,
+    verbose_access_logger,
+)
+
+
 def _disable_debugging():
     """Disable the package, router, and proxy verbose loggers."""
-    verbose_logger.disabled = True
-    verbose_router_logger.disabled = True
-    verbose_proxy_logger.disabled = True
-    verbose_proxy_stdout_logger.disabled = True
+    for logger in _VERBOSE_LOGGERS:
+        logger.disabled = True
 
 
 def _enable_debugging():
-    verbose_logger.disabled = False
-    verbose_router_logger.disabled = False
-    verbose_proxy_logger.disabled = False
-    verbose_proxy_stdout_logger.disabled = False
+    for logger in _VERBOSE_LOGGERS:
+        logger.disabled = False
 
 
 def print_verbose(print_statement: object, *args: object) -> None:

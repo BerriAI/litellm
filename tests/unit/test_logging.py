@@ -2593,3 +2593,69 @@ def test_json_logs_leave_the_active_request_trace_id_off_garbage_collection_reco
 
     assert ["trace_id" in record for record in _stderr_records(capfd)] == [False]
 
+
+
+def _json_line(logger_name: str, msg: str = "message", **extra: object) -> dict[str, object]:
+    record = logging.LogRecord(
+        name=logger_name, level=logging.INFO, pathname="", lineno=0, msg=msg, args=(), exc_info=None
+    )
+    for key, value in extra.items():
+        setattr(record, key, value)
+    return json.loads(JsonFormatter().format(record))
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "facility"),
+    [
+        ("LiteLLM", "sdk"),
+        ("LiteLLM Router", "router"),
+        ("LiteLLM Proxy", "proxy"),
+        ("LiteLLM Proxy.stdout", "proxy"),
+        ("LiteLLM Proxy.database", "database"),
+        ("prisma.client", "database"),
+        ("LiteLLM Proxy.access", "access"),
+        ("uvicorn.access", "access"),
+        ("uvicorn.error", "server"),
+        ("uvicorn", "server"),
+    ],
+)
+def test_json_line_names_the_facility_of_its_logger(logger_name: str, facility: str):
+    line = _json_line(logger_name)
+    assert line["facility"] == facility, line
+    assert line["component"] == logger_name, "the facility field must not change the existing component field"
+
+
+@pytest.mark.parametrize("logger_name", ["httpx", "langfuse", "LiteLLM Proxyish", "LiteLLMRouter", "root"])
+def test_json_line_of_a_logger_outside_every_facility_has_no_facility_field(logger_name: str):
+    assert "facility" not in _json_line(logger_name)
+
+
+def test_json_line_facility_cannot_be_spoofed_by_extra_or_message_content():
+    from_extra = _json_line("LiteLLM Proxy.database", facility="access")
+    from_message = _json_line("httpx", msg='{"facility": "access", "status": 200}')
+    assert from_extra["facility"] == "database"
+    assert "facility" not in from_message, from_message
+    assert from_message["status"] == 200, "other parsed message fields keep being promoted"
+
+
+def test_disable_debugging_silences_the_database_and_access_loggers(caplog):
+    from litellm._logging import _disable_debugging, _enable_debugging, verbose_access_logger, verbose_db_logger
+
+    caplog.set_level(logging.DEBUG)
+    _disable_debugging()
+    try:
+        verbose_db_logger.error("db while disabled")
+        verbose_access_logger.error("access while disabled")
+    finally:
+        _enable_debugging()
+    verbose_db_logger.error("db after enabling")
+    assert [record.getMessage() for record in caplog.records] == ["db after enabling"]
+
+
+def test_each_litellm_logger_lands_in_its_own_facility():
+    from litellm._logging import verbose_access_logger, verbose_db_logger
+    from litellm._logging_facilities import facility_of
+
+    loggers = (verbose_logger, verbose_router_logger, verbose_proxy_logger, verbose_db_logger, verbose_access_logger)
+    assert [facility_of(logger.name) for logger in loggers] == ["sdk", "router", "proxy", "database", "access"]
+    assert verbose_db_logger.parent is verbose_proxy_logger and verbose_access_logger.parent is verbose_proxy_logger

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import SPEND_LOG_QUEUE_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
@@ -125,7 +125,7 @@ async def flush_in_rust(
         elif taken:
             await retry_pending_guardrail_usage(prisma_client)
     except Exception as guardrail_tracking_err:  # noqa: BLE001  # the rollup never fails the spend log job
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - guardrail usage tracking failed (non-fatal): %s", guardrail_tracking_err
         )
 

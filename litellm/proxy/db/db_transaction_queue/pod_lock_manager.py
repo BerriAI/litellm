@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_cache import RedisCache, log_redis_failure
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
@@ -73,11 +73,11 @@ end
                  may redo it before the TTL expires.
         """
         if self.redis_cache is None:
-            verbose_proxy_logger.debug("redis_cache is None, skipping acquire_lock")
+            verbose_db_logger.debug("redis_cache is None, skipping acquire_lock")
             return None
         try:
             lock_ttl: Final = ttl or DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Pod %s attempting to acquire Redis lock for cronjob_id=%s (ttl=%ds)",
                 self.pod_id,
                 cronjob_id,
@@ -93,7 +93,7 @@ end
                 ttl=lock_ttl,
             )
             if acquired:
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "Pod %s successfully acquired Redis lock for cronjob_id=%s",
                     self.pod_id,
                     cronjob_id,
@@ -107,14 +107,14 @@ end
                     if isinstance(current_value, bytes):
                         current_value = current_value.decode("utf-8")
                     if current_value == self.pod_id and allow_reentrant:
-                        verbose_proxy_logger.info(
+                        verbose_db_logger.info(
                             "Pod %s already holds the Redis lock for cronjob_id=%s",
                             self.pod_id,
                             cronjob_id,
                         )
                         self._emit_acquired_lock_event(cronjob_id, self.pod_id)
                         return True
-                    verbose_proxy_logger.info(
+                    verbose_db_logger.info(
                         "Pod %s could not acquire lock for cronjob_id=%s, held by pod %s.",
                         self.pod_id,
                         cronjob_id,
@@ -122,7 +122,7 @@ end
                     )
             return False
         except Exception as e:
-            log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error acquiring Redis lock for {cronjob_id}", e)
+            log_redis_failure(verbose_db_logger, logging.ERROR, f"Error acquiring Redis lock for {cronjob_id}", e)
             return False
 
     async def release_lock(
@@ -137,10 +137,10 @@ end
         script registration.
         """
         if self.redis_cache is None:
-            verbose_proxy_logger.debug("redis_cache is None, skipping release_lock")
+            verbose_db_logger.debug("redis_cache is None, skipping release_lock")
             return
         try:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Pod %s attempting to release Redis lock for cronjob_id=%s",
                 self.pod_id,
                 cronjob_id,
@@ -148,7 +148,7 @@ end
             lock_key: Final = PodLockManager.get_redis_lock_key(cronjob_id)
             result: Final = await self._compare_and_delete_lock(lock_key=lock_key)
             if result == 1:
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "Pod %s successfully released Redis lock for cronjob_id=%s",
                     self.pod_id,
                     cronjob_id,
@@ -158,13 +158,13 @@ end
                     pod_id=self.pod_id,
                 )
             else:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "Pod %s failed to release Redis lock for cronjob_id=%s (lock missing or held by another pod)",
                     self.pod_id,
                     cronjob_id,
                 )
         except Exception as e:
-            log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error releasing Redis lock for {cronjob_id}", e)
+            log_redis_failure(verbose_db_logger, logging.ERROR, f"Error releasing Redis lock for {cronjob_id}", e)
 
     @with_service_target(POD_LOCK_TARGET)
     async def _compare_and_delete_lock(self, lock_key: str) -> int:
@@ -193,7 +193,7 @@ end
                 # or scripting is disabled). Reset cached script handle and fall
                 # through to the GET + DEL fallback so the lock is still released.
                 self._release_lock_script = None
-                verbose_proxy_logger.warning(
+                verbose_db_logger.warning(
                     "Lua compare-and-delete failed for lock_key=%s, falling back to GET+DEL",
                     lock_key,
                 )

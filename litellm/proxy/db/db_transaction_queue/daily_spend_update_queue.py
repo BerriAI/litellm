@@ -3,7 +3,7 @@ from collections.abc import Coroutine
 from copy import deepcopy
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
 from litellm.proxy._types import BaseDailySpendTransaction
 from litellm.proxy.db.db_transaction_queue.base_update_queue import (
@@ -71,10 +71,10 @@ class DailySpendUpdateQueue(BaseUpdateQueue):
 
     async def add_update(self, update: dict[str, BaseDailySpendTransaction]):
         """Enqueue an update."""
-        verbose_proxy_logger.debug("Adding update to queue: %s", update)
+        verbose_db_logger.debug("Adding update to queue: %s", update)
         await self.update_queue.put(update)
         if self.update_queue.qsize() >= self.MAX_SIZE_IN_MEMORY_QUEUE:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend update queue is full. Aggregating all entries in queue to concatenate entries."
             )
             await self.aggregate_queue_updates()
@@ -95,14 +95,14 @@ class DailySpendUpdateQueue(BaseUpdateQueue):
         await self.settle_interrupted_commits()
         updates: Final[list[dict[str, BaseDailySpendTransaction]]] = await self.flush_all_updates_from_in_memory_queue()
         if len(updates) > 0:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - flushed %d daily spend update items from in-memory queue",
                 len(updates),
             )
         aggregated_daily_spend_update_transactions: Final = (
             DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(updates)
         )
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "Aggregated daily spend update transactions: %s",
             aggregated_daily_spend_update_transactions,
         )

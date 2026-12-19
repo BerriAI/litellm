@@ -1,0 +1,151 @@
+import logging
+from collections.abc import Mapping
+
+import pytest
+from pydantic import ValidationError
+
+from litellm._logging_facilities import (
+    LogFacility,
+    LoggingSettings,
+    apply_facility_levels,
+    configure_logging_facilities,
+    resolve_facility_levels,
+)
+
+
+def _settings(raw: Mapping[str, object]) -> LoggingSettings:
+    return LoggingSettings.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "env_level", "expected"),
+    [
+        pytest.param({}, None, {LogFacility.ACCESS: logging.INFO}, id="nothing configured: only access, at INFO"),
+        pytest.param({}, "error", {LogFacility.ACCESS: logging.ERROR}, id="access follows LITELLM_LOG like uvicorn"),
+        pytest.param({}, "bogus", {LogFacility.ACCESS: logging.INFO}, id="unparsable LITELLM_LOG falls back to INFO"),
+        pytest.param(
+            {"level": "warning"},
+            "DEBUG",
+            dict.fromkeys(LogFacility, logging.WARNING),
+            id="global level covers every facility and beats LITELLM_LOG",
+        ),
+        pytest.param(
+            {"facilities": {"database": "error", "router": "Debug"}},
+            None,
+            {LogFacility.ACCESS: logging.INFO, LogFacility.DATABASE: logging.ERROR, LogFacility.ROUTER: logging.DEBUG},
+            id="explicit facilities only, the rest untouched",
+        ),
+        pytest.param(
+            {"level": "ERROR", "facilities": {"access": "INFO", "proxy": "DEBUG"}},
+            "WARNING",
+            {
+                LogFacility.ACCESS: logging.INFO,
+                LogFacility.DATABASE: logging.ERROR,
+                LogFacility.PROXY: logging.DEBUG,
+                LogFacility.ROUTER: logging.ERROR,
+                LogFacility.SDK: logging.ERROR,
+                LogFacility.SERVER: logging.ERROR,
+            },
+            id="explicit facility beats the global level",
+        ),
+    ],
+)
+def test_resolve_facility_levels_precedence(
+    raw: Mapping[str, object], env_level: str | None, expected: Mapping[LogFacility, int]
+):
+    assert dict(resolve_facility_levels(_settings(raw), env_level)) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"facilities": {"db": "INFO"}},
+        {"facilities": {"access": "VERBOSE"}},
+        {"level": "TRACE"},
+        {"levels": "INFO"},
+    ],
+)
+def test_logging_settings_rejects_unknown_facilities_levels_and_keys(raw: Mapping[str, object]):
+    with pytest.raises(ValidationError):
+        LoggingSettings.model_validate(raw)
+
+
+class _Collect(logging.Handler):
+    def __init__(self, level: int) -> None:
+        super().__init__(level)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(f"{record.name}:{record.levelname}:{record.getMessage()}")
+
+
+def _isolated_loggers() -> tuple[logging.Manager, _Collect]:
+    root = logging.RootLogger(logging.WARNING)
+    manager = logging.Manager(root)
+    handler = _Collect(logging.WARNING)
+    proxy = manager.getLogger("LiteLLM Proxy")
+    proxy.addHandler(handler)
+    proxy.propagate = False
+    return manager, handler
+
+
+def test_child_facilities_get_their_own_level_under_the_proxy_logger_and_handler():
+    manager, handler = _isolated_loggers()
+    apply_facility_levels(
+        {LogFacility.PROXY: logging.WARNING, LogFacility.DATABASE: logging.ERROR, LogFacility.ACCESS: logging.INFO},
+        get_logger=manager.getLogger,
+    )
+
+    manager.getLogger("LiteLLM Proxy").info("proxy info")
+    manager.getLogger("LiteLLM Proxy").warning("proxy warning")
+    manager.getLogger("LiteLLM Proxy.database").warning("db warning")
+    manager.getLogger("LiteLLM Proxy.database").error("db error")
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert handler.messages == [
+        "LiteLLM Proxy:WARNING:proxy warning",
+        "LiteLLM Proxy.database:ERROR:db error",
+        "LiteLLM Proxy.access:INFO:access line",
+    ]
+
+
+def test_an_unset_child_facility_keeps_inheriting_the_proxy_level():
+    manager, handler = _isolated_loggers()
+    apply_facility_levels({LogFacility.PROXY: logging.DEBUG}, get_logger=manager.getLogger)
+
+    manager.getLogger("LiteLLM Proxy.database").debug("db debug")
+
+    assert handler.messages == ["LiteLLM Proxy.database:DEBUG:db debug"]
+
+
+def test_a_facility_left_out_keeps_the_level_its_logger_already_had():
+    manager, _ = _isolated_loggers()
+    manager.getLogger("LiteLLM Router").setLevel(logging.DEBUG)
+    apply_facility_levels({LogFacility.ACCESS: logging.INFO}, get_logger=manager.getLogger)
+
+    assert manager.getLogger("LiteLLM Router").level == logging.DEBUG
+    assert manager.getLogger("LiteLLM Proxy").level == logging.NOTSET
+
+
+def test_configuring_facilities_silences_the_server_access_line_even_with_a_handler_attached():
+    manager, _ = _isolated_loggers()
+    server_access = manager.getLogger("uvicorn.access")
+    lines = _Collect(logging.NOTSET)
+    server_access.addHandler(lines)
+
+    configure_logging_facilities(None, env_level=None, get_logger=manager.getLogger)
+    server_access.info('127.0.0.1:5000 - "GET /key/info HTTP/1.1" 200')
+
+    assert lines.messages == []
+
+
+def test_configuring_facilities_applies_the_config_block():
+    manager, handler = _isolated_loggers()
+
+    configure_logging_facilities(
+        {"level": "ERROR", "facilities": {"access": "INFO"}}, env_level="DEBUG", get_logger=manager.getLogger
+    )
+    manager.getLogger("LiteLLM Proxy").warning("proxy warning")
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert handler.messages == ["LiteLLM Proxy.access:INFO:access line"]

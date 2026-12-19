@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS, SHIPPED_NEWEST_MIGRATION
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
@@ -158,7 +158,7 @@ class DestructiveMigrationRunner:
                 )
             self._finished = not self._pending and not self._wide_team_spend_key
         except Exception as refresh_err:  # noqa: BLE001  # a failed read must never take down the worker
-            verbose_proxy_logger.warning("Could not read pending destructive migrations: %s", refresh_err)
+            verbose_db_logger.warning("Could not read pending destructive migrations: %s", refresh_err)
         return self._pending
 
     async def _not_applied(self, query_raw: _QueryRaw) -> tuple[DestructiveMigration, ...]:
@@ -187,7 +187,7 @@ class DestructiveMigrationRunner:
                 _ = await self.refresh(prisma_client)
         except Exception as apply_err:  # noqa: BLE001  # the file stays pending and is retried after the backoff
             self._retry_not_before = time.monotonic() + self.retry_after_failure_seconds
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Destructive migration failed and will be retried in %ds: %s",
                 self.retry_after_failure_seconds,
                 apply_err,
@@ -223,7 +223,7 @@ async def _settled(query_raw: _QueryRaw, waiting_steps: str) -> bool:
     )[0]
     if census["other_workers"] == 0 and census["unsettled_workers"] == 0 and census["same_workers"] > 0:
         return True
-    verbose_proxy_logger.warning(
+    verbose_db_logger.warning(
         "Destructive migration %s is waiting: %d live workers report another newest migration, %d of the %d workers "
         "on %s saw another one in the last %ds",
         waiting_steps,
@@ -244,7 +244,7 @@ async def _apply_if_settled(transaction: PrismaTransaction, migration: Destructi
         for statement in migration.statements:
             _ = await transaction.execute_raw(statement)
         _ = await transaction.execute_raw(RECORD_SQL, migration.name)
-    verbose_proxy_logger.warning(
+    verbose_db_logger.warning(
         "Applied destructive migration %s in %.1f ms", migration.name, (time.perf_counter() - started) * 1000
     )
     return True
