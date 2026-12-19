@@ -216,8 +216,9 @@ def with_decoded_json(row: Mapping[str, object]) -> Mapping[str, object]:
     """``row`` with the agent's JSON columns as values, since a raw query may return them as text."""
 
     def decoded(name: str, value: object) -> object:
-        is_text: Final = name in _STORED_JSON_COLUMNS and isinstance(value, str)
-        return _STORED_JSON.validate_json(value) if is_text else value
+        if name in _STORED_JSON_COLUMNS and isinstance(value, str):
+            return _STORED_JSON.validate_json(value)
+        return value
 
     return {name: decoded(name, value) for name, value in row.items()}
 

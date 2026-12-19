@@ -242,6 +242,7 @@ def test_an_agent_a_lagging_replica_lacks_is_still_served_while_the_primary_is_d
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints import agent_registry
 
     registry: Final = AgentRegistry()
     registry.register_agent_from_db(_sample_agent_response().model_dump())
@@ -251,6 +252,7 @@ def test_an_agent_a_lagging_replica_lacks_is_still_served_while_the_primary_is_d
     database.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", registry)
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
 
     assert client.get("/v1/agents/agent-123").json()["agent_name"] == "Test Agent"
     assert [agent["agent_id"] for agent in client.get("/v1/agents").json()] == ["agent-123"]

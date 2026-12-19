@@ -375,7 +375,7 @@ describe("agent change requests", () => {
     fireEvent.change(await screen.findByLabelText("Description"), { target: { value: "my draft" } });
     server.agents = [agent];
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("option", { name: /v3/ })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: /Version 3/ })).toBeInTheDocument();
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
   });
 
