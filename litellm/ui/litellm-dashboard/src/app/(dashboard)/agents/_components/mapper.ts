@@ -172,6 +172,22 @@ export const mapAgentEdit = (
     ? { ...buildDynamicAgentData(values, dynamicInfo, agent), agent_name: values.agent_name }
     : buildAgentDataFromForm(values, agent);
 
+  if (dynamicInfo?.agent_type === "bedrock_claude_managed_agents") {
+    built.agent_card_params = {
+      ...agent.agent_card_params,
+      url: "",
+      ...(isDirty("description") ? { description: values.description ?? "" } : {}),
+    };
+    const editedCosts = AGENT_FORM_CONFIG.cost.fields
+      .filter(({ name }) => isDirty(name))
+      .map(({ name }) => [name, values[name] === "" || values[name] == null ? null : Number(values[name])]);
+    built.litellm_params = {
+      ...built.litellm_params,
+      ...Object.fromEntries(editedCosts),
+      ...(isDirty("aws_project_id") && !values.aws_project_id ? { aws_project_id: "default" } : {}),
+    };
+  }
+
   const updateData = appliedDiscoveredSelection
     ? overlayDiscoveredCardParams(built, appliedDiscoveredSelection.selected_card)
     : built;
