@@ -242,20 +242,17 @@ def process_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 @pytest.mark.parametrize("failure", (psutil.AccessDenied, psutil.NoSuchProcess))
 def test_an_unreadable_process_cannot_establish_listener_ownership(
-    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: type[psutil.Error]
+    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch, failure: type[psutil.Error]
 ) -> None:
     member: Final = MagicMock(spec=psutil.Process)
     member.pid = os.getpid()
     member.net_connections.side_effect = failure(member.pid)
     monkeypatch.setattr(psutil, "process_iter", lambda: iter((member,)))
-    parent: Final = MagicMock()
-    parent.pid = os.getpgid(member.pid)
-    launch: Final = process_module._Launch(parent, 8123, tmp_path / "unused.log", 0.0)
-    assert not process_module._owns_listener(launch)
+    assert not process_module.owns_listener(os.getpgid(member.pid), 8123)
 
 
 def test_an_unreadable_member_does_not_hide_another_owned_listener(
-    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     unreadable: Final = MagicMock(spec=psutil.Process)
     unreadable.pid = 1
@@ -268,10 +265,7 @@ def test_an_unreadable_member_does_not_hide_another_owned_listener(
     readable.net_connections.return_value = (listener,)
     monkeypatch.setattr(psutil, "process_iter", lambda: iter((unreadable, readable)))
     monkeypatch.setattr(os, "getpgid", lambda pid: 99)
-    parent: Final = MagicMock()
-    parent.pid = 99
-    launch: Final = process_module._Launch(parent, 8123, tmp_path / "unused.log", 0.0)
-    assert process_module._owns_listener(launch)
+    assert process_module.owns_listener(99, 8123)
 
 
 @pytest.mark.parametrize(

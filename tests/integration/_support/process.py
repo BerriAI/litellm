@@ -554,11 +554,11 @@ def _launch(command: tuple[str, ...], root: Path, environment: Mapping[str, str]
     return _Launch(process, port, log_path, started)
 
 
-def _owns_listener(launch: _Launch) -> bool:
-    for member in group_members(launch.process.pid):
+def owns_listener(pid: int, port: int) -> bool:
+    for member in group_members(pid):
         try:
             if any(
-                connection.status == psutil.CONN_LISTEN and connection.laddr.port == launch.port
+                connection.status == psutil.CONN_LISTEN and connection.laddr.port == port
                 for connection in member.net_connections(kind="inet")
             ):
                 return True
@@ -600,7 +600,7 @@ def _prisma_running(launch: _Launch) -> bool:
 
 
 def _answer(client: httpx.Client, launch: _Launch) -> tuple[bool, int | None]:
-    if not _owns_listener(launch):
+    if not owns_listener(launch.process.pid, launch.port):
         return False, None
     try:
         response: Final = client.get("/health/integration-readiness", timeout=2)
@@ -1013,7 +1013,7 @@ def owned_gateway_image(
         _stop_launch(launch)
 
 
-def _is_ready(client: httpx.Client) -> bool:
+def is_ready(client: httpx.Client) -> bool:
     try:
         return client.get("/health/readiness", timeout=2).status_code == 200
     except httpx.TransportError:
@@ -1051,7 +1051,7 @@ def refused_boot_log(
         with httpx.Client(base_url=f"http://127.0.0.1:{launch.port}", timeout=15, trust_env=False) as client:
             deadline: Final = time.monotonic() + readiness_seconds(1)
             while launch.process.poll() is None:
-                assert not (_owns_listener(launch) and _is_ready(client)), (
+                assert not (owns_listener(launch.process.pid, launch.port) and is_ready(client)), (
                     f"Proxy became ready instead of refusing to boot:\n{launch.log.read_text()}"
                 )
                 assert time.monotonic() < deadline, "Proxy neither exited nor became ready within the deadline"
