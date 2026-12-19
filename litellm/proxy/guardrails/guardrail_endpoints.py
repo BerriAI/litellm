@@ -64,7 +64,9 @@ from litellm.proxy.guardrails.response_handlers import (
 )
 from litellm.proxy.guardrails.role_rules import (
     as_fields,
+    create_needs,
     decide_needs,
+    guardrail_for_role,
     info_for_role,
     params_for_role,
     shown_params,
@@ -239,6 +241,10 @@ async def _require_for_guardrails(
 
 def _needs(permission: Permission) -> NeedsPermissions:
     return NeedsPermissions(frozenset({permission}))
+
+
+def _written_guardrail(guardrail: Mapping[str, object], caller: UserAPIKeyAuth) -> Mapping[str, object]:
+    return guardrail if caller.user_role == LitellmUserRoles.PROXY_ADMIN else guardrail_for_role(guardrail)
 
 
 def _rejection(error: object, caller: UserAPIKeyAuth) -> str:
@@ -595,6 +601,7 @@ class CreateGuardrailRequest(LiteLLMBaseModel):
 async def create_guardrail(
     request: CreateGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Create a new guardrail
@@ -646,11 +653,7 @@ async def create_guardrail(
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access required to manage guardrails",
-        )
+    await _require_for_guardrails(user_api_key_dict, roles, create_needs(request.guardrail))
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
@@ -700,7 +703,7 @@ async def create_guardrail(
             user_api_key_dict=user_api_key_dict,
             after={**result, "status": _NEW_GUARDRAIL_STATUS},
         )
-        return result
+        return _written_guardrail(result, user_api_key_dict)
     except MountedGuardrailError as exc:
         raise HTTPException(status_code=400, detail=f"Guardrail configuration error: {exc}") from exc
     except HTTPException:
@@ -859,6 +862,7 @@ async def update_guardrail(
 async def delete_guardrail(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Delete a guardrail
@@ -881,11 +885,7 @@ async def delete_guardrail(
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access required to manage guardrails",
-        )
+    await _require_for_guardrails(user_api_key_dict, roles, _needs(Permission.GUARDRAIL_DELETE))
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")

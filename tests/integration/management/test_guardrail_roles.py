@@ -10,6 +10,7 @@ from integration._support.database import read_rows, write_rows
 from integration._support.roles import Person, assign, holder, person, unique, waiting_on
 
 STORED: Final = 'SELECT litellm_params, status FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = %s'
+CODE: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()"
 OUTSIDE: Final = "https://1.1.1.1/check"
 
 
@@ -31,6 +32,35 @@ def _existing(scenario: Scenario, **params: object) -> str:
     status, body = _create(scenario, _local(**params))
     assert status == 200, body
     return body["guardrail_id"]
+
+
+def test_creating_inside_the_gateway_is_allowed_and_the_answer_hides_settings(scenario: Scenario) -> None:
+    creator: Final = holder(scenario, "guardrail.create")
+    status, body = _create(scenario, _local(), creator.key)
+    assert status == 200, body
+    assert body["litellm_params"]["blocked_words"] == "[hidden]"
+    assert read_rows(STORED, (body["guardrail_id"],))[0]["litellm_params"]["blocked_words"][0]["keyword"] == "forbidden"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"guardrail": "bedrock", "mode": "pre_call", "guardrailIdentifier": "x", "guardrailVersion": "1"},
+        {"guardrail": "custom_code", "mode": "pre_call", "custom_code": CODE},
+        {"guardrail": "my_module.MyGuardrail", "mode": "pre_call"},
+        _local(api_base=OUTSIDE),
+        _local(blocked_words_file="/etc/passwd"),
+        _local(categories=[{"category": "bias_gender", "action": "BLOCK", "category_file": "/etc/passwd"}]),
+        _local(violation_message_template="os.environ/DATABASE_URL"),
+    ],
+    ids=["cloud", "code", "module", "address", "file", "category_file", "environment"],
+)
+def test_creating_anything_that_leaves_the_gateway_needs_a_proxy_admin(
+    scenario: Scenario, params: dict[str, object]
+) -> None:
+    creator: Final = holder(scenario, "guardrail.create")
+    status, body = _create(scenario, params, creator.key)
+    assert status == 403, body
 
 
 def test_a_reader_sees_every_guardrail_without_its_settings(scenario: Scenario) -> None:
@@ -100,6 +130,22 @@ def test_a_tester_runs_a_guardrail(scenario: Scenario, path: str) -> None:
     )
     ran: Final = scenario.gateway.request("POST", path, body, key=tester.key)
     assert (ran.status_code, ran.json().get("response_text")) == (200, "hello"), ran.text
+
+
+def test_deleting_and_testing_each_need_their_permission(scenario: Scenario) -> None:
+    guardrail_id: Final = _existing(scenario)
+    remover: Final = holder(scenario, "guardrail.delete")
+    tester: Final = holder(scenario, "guardrail.test")
+    code: Final = {"custom_code": CODE, "test_input": {"texts": ["hello"]}, "input_type": "request"}
+    attempts: Final = tuple(
+        scenario.gateway.request("POST", "/guardrails/test_custom_code", code, key=who.key) for who in (remover, tester)
+    )
+    assert attempts[0].status_code in (401, 403)
+    assert attempts[1].status_code == 200, attempts[1].text
+    assert attempts[1].json()["result"] == {"action": "allow"}
+    deleted: Final = scenario.gateway.request("DELETE", f"/guardrails/{guardrail_id}", key=remover.key)
+    assert (deleted.status_code, deleted.json()) == (200, {"message": f"Guardrail {guardrail_id} deleted successfully"})
+    assert read_rows(STORED, (guardrail_id,)) == []
 
 
 def _submit(scenario: Scenario, team_id: str, who: Person, **params: object) -> str:
