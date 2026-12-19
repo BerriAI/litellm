@@ -271,6 +271,7 @@ from litellm.types.mcp_server.mcp_server_manager import (
     MCPServer,
     MCPServerEventsConfig,
     parse_pinned_tools,
+    parse_tool_name_patterns,
     resolve_configured_oauth2_flow,
 )
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
@@ -484,6 +485,8 @@ class MCPServerConfig(TypedDict, total=False):
     disallowed_tools: _StringList
     tool_name_to_display_name: ReadOnly[_StringMap]
     tool_name_to_description: ReadOnly[_StringMap]
+    allowed_tools_regex: ReadOnly[_StringList]
+    disallowed_tools_regex: ReadOnly[_StringList]
     allowed_params: _ToolParamMap
     guardrails: ReadOnly[_StringList]
     access_groups: _StringList
@@ -1999,6 +2002,21 @@ def _warn_unknown_server_guardrails(server: MCPServer) -> None:
         )
 
 
+def _warn_unusable_tool_name_patterns(server: MCPServer) -> None:
+    if server.disallowed_tools_regex is not None and server.disallowed_tools_regex.unusable:
+        verbose_logger.error(
+            "MCP server %s: disallowed_tools_regex must be a list of valid regular expressions. "
+            "Every tool of this server is blocked until it is fixed.",
+            server.name,
+        )
+    if server.allowed_tools_regex is not None and server.allowed_tools_regex.unusable:
+        verbose_logger.error(
+            "MCP server %s: allowed_tools_regex must be a list of valid regular expressions. "
+            "Entries that are not valid allow no tool.",
+            server.name,
+        )
+
+
 def _warn_legacy_delegate_auth_if_applicable(server: MCPServer, *, source: str) -> None:
     """Point legacy delegated OAuth configurations at the client-forwarded replacements."""
     if not is_legacy_upstream_delegate(server):
@@ -3290,6 +3308,8 @@ class MCPServerManager:
                 tool_name_to_description=_config_tool_text_map(
                     server_name, "tool_name_to_description", server_config.get("tool_name_to_description", None)
                 ),
+                allowed_tools_regex=parse_tool_name_patterns(server_config.get("allowed_tools_regex", None)),
+                disallowed_tools_regex=parse_tool_name_patterns(server_config.get("disallowed_tools_regex", None)),
                 allowed_params=server_config.get("allowed_params", None),
                 pinned_tools=server_config.get("pinned_tools", None),
                 guardrails=_GUARDRAIL_NAMES.validate_python(server_config.get("guardrails")),
@@ -3350,6 +3370,7 @@ class MCPServerManager:
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
             _warn_unknown_server_guardrails(new_server)
+            _warn_unusable_tool_name_patterns(new_server)
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             warn_if_claims_unenforced(new_server)
             _warn_config_id_jag_server_outruns_sso(new_server)
