@@ -449,7 +449,6 @@ def test_retry_on_a_rejecting_profile_sends_the_beta_its_block_binding_needs(
         assert retry == named
 
 
-
 def test_denied_lookup_keeps_the_callers_betas_beside_the_thinking_beta_on_the_retry_and_later(
     router: respx.MockRouter,
 ) -> None:
@@ -472,6 +471,7 @@ def test_denied_lookup_keeps_the_callers_betas_beside_the_thinking_beta_on_the_r
     assert _model_fields(retry) == _model_fields(named)
     assert _model_fields(later) == _model_fields(named)
     assert bedrock.statuses() == (400, 200, 200, 200)
+
 
 @pytest.mark.parametrize(
     "tool_params",
