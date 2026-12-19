@@ -1716,6 +1716,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._resolved_provider
         )
 
+    def sends_mcp_toolsets(self) -> bool:
+        return self.runs_hosted_mcp()
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "runs" if self.runs_hosted_mcp() else "drops"
 
@@ -3095,7 +3098,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
-        request_body: Final = dict(with_mcp_toolsets(translated_body, sent_headers))
+        request_body: Final = dict(
+            with_mcp_toolsets(translated_body, sent_headers) if self.sends_mcp_toolsets() else translated_body
+        )
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):

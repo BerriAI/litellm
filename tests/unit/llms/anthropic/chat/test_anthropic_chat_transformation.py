@@ -12097,6 +12097,28 @@ def test_completion_forwards_mcp_servers_it_cannot_read_for_the_provider_to_reje
 
 
 @pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
+def test_claude_routes_without_the_mcp_connector_send_mcp_servers_as_given_under_a_newer_mcp_client_beta(
+    config_class, route
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "wiki",
+        "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+    }
+    body: Final = config_class().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        optional_params={"mcp_servers": [dict(server)], "max_tokens": 10},
+        litellm_params={},
+        headers={"anthropic-beta": "mcp-client-2026-11-21"},
+    )
+
+    assert body["mcp_servers"] == [server], route
+    assert body.get("tools") is None, route
+
+
+@pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
 def test_a_hosted_mcp_tool_answers_400_on_claude_routes_without_the_mcp_connector(monkeypatch, config_class, route):
     monkeypatch.setattr(litellm, "drop_params", False)
     with pytest.raises(litellm.utils.UnsupportedParamsError) as raised:
