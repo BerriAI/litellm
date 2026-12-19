@@ -404,6 +404,11 @@ class FakeTransaction:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []
+        if "LiteLLM_ArtifactCommentTable" in query:
+            roots: Final = await self.litellm_artifactcommenttable.find_many(
+                where={"artifact_id": parameters[0], "comment_id": {"in": parameters[1]}, "parent_id": None}
+            )
+            return [{"comment_id": row.comment_id} for row in roots]
         if "FOR UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])

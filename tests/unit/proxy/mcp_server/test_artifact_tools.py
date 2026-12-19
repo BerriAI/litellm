@@ -1724,12 +1724,15 @@ async def test_comment_tools_follow_access_and_keep_feedback_across_republishing
     assert feedback is not None
     thread: Final = await feedback.add("Reword this", None, "#passage-" + "a" * 64 + "-0-6", "Review")
     assert isinstance(thread, str)
-    await feedback.add("Please", thread, None, None)
+    reply: Final = await feedback.add("Please", thread, None, None)
+    assert isinstance(reply, str)
     read: Final = "litellm_list_artifact_comments"
     resolve: Final = "litellm_resolve_artifact_comments"
     request: Final = {**target, "comment_ids": [thread]}
     assert (await _call_gateway_tool(read, target, OTHER_KEY)).is_error
     assert (await _call_gateway_tool(resolve, request, OTHER_KEY)).is_error
+    mixed: Final = {**target, "comment_ids": [thread, reply]}
+    assert (await _call_gateway_tool(resolve, mixed, OWNER_KEY)).is_error
     listed: Final = json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"]
     assert [(t["quote"], t["body"], t["replies"][0]["body"]) for t in listed] == [("Review", "Reword this", "Please")]
     await _publish(artifact_id=artifact_id, format="markdown", content="Check this")

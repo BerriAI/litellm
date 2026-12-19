@@ -1191,10 +1191,11 @@ async def visible_artifact(
 
 
 _COMMENT_LIMIT: Final = 500
-
-
-class _MissingThread(Exception):
-    """Roll back a batch if even one thread was deleted or belongs to another artifact."""
+_LOCK_THREADS: Final = """
+SELECT comment_id FROM "LiteLLM_ArtifactCommentTable"
+WHERE artifact_id = $1 AND comment_id = ANY($2::text[]) AND parent_id IS NULL
+ORDER BY comment_id FOR UPDATE
+"""
 
 
 class ArtifactComment(BaseModel):
@@ -1274,17 +1275,18 @@ class Discussion:
             return NOT_FOUND
 
     async def resolve(self, ids: tuple[str, ...], resolved: bool) -> bool:
-        try:
-            async with self.client.tx() as tx:
-                changed: Final = await ArtifactCommentRepository(_OpenTransaction(tx)).table.update_many(
-                    where={"artifact_id": self.artifact_id, "comment_id": {"in": ids}, "parent_id": None},
-                    data={"resolved": resolved},
-                )
-                if changed != len(ids):
-                    raise _MissingThread
-        except _MissingThread:
+        if not 1 <= len(ids) <= 50:
             return False
-        return True
+        async with self.client.tx() as tx:
+            locked: Final = await tx.query_raw(_LOCK_THREADS, self.artifact_id, list(ids))
+            if len(locked) != len(ids):
+                return False
+            changed: Final = await ArtifactCommentRepository(_OpenTransaction(tx)).table.update_many(
+                # bounded-ok: the guard above limits each batch to 50 thread IDs
+                where={"artifact_id": self.artifact_id, "comment_id": {"in": ids}, "parent_id": None},
+                data={"resolved": resolved},
+            )
+            return changed == len(ids)
 
     async def remove(self, comment_id: str) -> bool:
         deleted: Final = await self.table.delete_many(
