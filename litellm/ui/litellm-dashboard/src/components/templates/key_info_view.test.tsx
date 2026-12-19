@@ -556,6 +556,38 @@ describe("KeyInfoView", () => {
     expect(await within(await screen.findByTestId("key-other-settings")).findByText("test-tag")).toBeInTheDocument();
   });
 
+  it("lists each model alias the key routes to its target model", async () => {
+    vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, aliases: { "team-fast": "gpt-4o-mini", "team-smart": "gpt-4o" } }}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    const aliases = await screen.findByTestId("key-model-aliases");
+    expect(aliases).toHaveTextContent("team-fast -> gpt-4o-mini");
+    expect(aliases).toHaveTextContent("team-smart -> gpt-4o");
+  });
+
+  it("says no model aliases are configured for a key without aliases", async () => {
+    vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, aliases: {} }}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    expect(await screen.findByTestId("key-model-aliases")).toHaveTextContent("No model aliases configured");
+  });
+
   it("should not render tags in metadata textarea", async () => {
     vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
 

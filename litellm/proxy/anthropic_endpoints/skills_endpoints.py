@@ -25,6 +25,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.common_utils.http_parsing_utils import (
     convert_upload_files_to_file_data,
     get_form_data,
+    read_json_route_body,
 )
 from litellm.types.llms.anthropic_skills import (
     DeleteSkillResponse,
@@ -258,7 +259,7 @@ async def list_skills(
     )
 
     # Read request body
-    body: Final = await request.body()
+    body: Final = await read_json_route_body(request)
     data: Final = meteorjson.loads(body) if body else {}
 
     # Use query params if not in body
@@ -360,7 +361,7 @@ async def get_skill(
     )
 
     # Read request body
-    body: Final = await request.body()
+    body: Final = await read_json_route_body(request)
     data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter
@@ -459,7 +460,7 @@ async def delete_skill(
     )
 
     # Read request body
-    body: Final = await request.body()
+    body: Final = await read_json_route_body(request)
     data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter

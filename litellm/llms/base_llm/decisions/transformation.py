@@ -62,7 +62,7 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
-from litellm.types.utils import is_decisions_model_mode
+from litellm.types.utils import is_decisions_model_mode, normalize_legacy_decisions_mode
 from litellm.utils import get_model_info_helper
 
 _PAYLOAD_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
@@ -634,7 +634,7 @@ def _is_decisions_model(model: str, custom_llm_provider: str) -> bool:
         ).get("mode")
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for an unmapped model, which has no mode
         return False
-    return is_decisions_model_mode(model_mode)
+    return is_decisions_model_mode(normalize_legacy_decisions_mode(model_mode))
 
 
 def usage_reported_cost(response: DecisionsIRResponse) -> float | None:
@@ -711,6 +711,15 @@ class BaseDecisionsConfig(ABC):
     def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
         self.validate_client_connection(api_base, api_key)
         return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
+
+    def resolve_call_api_base(
+        self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return api_base
+
+    def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        """The provider location the call is sent to, when it changes the price (Vertex regional uplift)."""
+        return None
 
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]

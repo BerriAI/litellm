@@ -97,7 +97,7 @@ def _known_top_level_keys() -> frozenset[str]:
     return (
         frozenset(ConfigYAML.model_fields)
         | _source_keys(r'\bconfig(?:\.get\(|\.pop\(|\[)\s*"(\w+)"', "proxy/proxy_server.py")
-        | {"include"}
+        | {"include", "scim_settings"}
     )
 
 

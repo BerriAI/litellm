@@ -407,6 +407,24 @@ def configured_router(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
+def test_a_proxy_started_on_one_model_lists_the_cost_map_prices_its_calls_bill(client, auth_as, monkeypatch, path):
+    monkeypatch.setattr(proxy_server, "user_model", "gpt-4o-mini")
+
+    with auth_as():
+        response = client.get(path)
+
+    assert response.status_code == 200, response.text
+    row = response.json()["data"]
+    pricing = row["runtime_pricing"]
+    assert pricing["billed_from"] == "cost_map"
+    assert pricing["cost_map_key"] == "gpt-4o-mini"
+    assert {price["source"] for price in pricing["prices"]} == {"cost_map"}
+    assert {price["field"]: price["value"] for price in pricing["prices"]}["input_cost_per_token"] == (
+        row["model_info"]["input_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
 def test_v1_model_info_specific_id_happy(client, auth_as, configured_router, path):
     """Pins ``GET /v1/model/info`` and ``GET /model/info`` (happy: specific id).
 
