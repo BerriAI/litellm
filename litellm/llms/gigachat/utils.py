@@ -1,10 +1,9 @@
 from collections.abc import Mapping
 from typing import Final
 
+from litellm.constants import GIGACHAT_BASE_URL as GIGACHAT_BASE_URL
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
-
-GIGACHAT_BASE_URL: Final = "https://gigachat.devices.sberbank.ru/api/v1"
 
 
 def convert_usage(usage_data: Mapping[str, int]) -> Usage:
