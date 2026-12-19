@@ -1,11 +1,14 @@
 import asyncio
 import json
+import os
 import signal
 import sys
-from asyncio.subprocess import Process
-from collections.abc import Awaitable, Callable
+from asyncio.subprocess import DEVNULL, PIPE, Process
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import Final
+from pathlib import Path
+from typing import Final, TypeVar
 
 from pydantic import ValidationError
 
@@ -13,9 +16,9 @@ from .contracts import Agent, DiscoverySource, Page
 from .scans import Failure
 
 if sys.version_info >= (3, 11):
-    from asyncio import timeout_at
+    from asyncio import timeout, timeout_at
 else:
-    from async_timeout import timeout_at
+    from async_timeout import timeout, timeout_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,3 +158,160 @@ class Dispatch:
             tokens = tokens | {cursor}
             payload = json.dumps(cursor).encode() + b"\n"
         return Outcome("limit")
+
+
+async def _launch(environment: Mapping[str, str]) -> Process:
+    return await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(Path(__file__).with_name("child.py")),
+        str(os.getpid()),
+        env=environment,
+        stdin=PIPE,
+        stdout=PIPE,
+        stderr=DEVNULL,
+        limit=2 * 1024 * 1024,
+        close_fds=True,
+    )
+
+
+async def _memory(child: Process) -> Failure:
+    stat: Final = Path(f"/proc/{child.pid}/statm")
+    while child.returncode is None:
+        try:
+            if int(stat.read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") >= 256 * 1024 * 1024:
+                return "limit"
+        except (FileNotFoundError, ProcessLookupError):
+            # The child exited, or this host hides its counters and nothing can enforce the limit.
+            await asyncio.sleep(1)
+            if child.returncode is None:
+                return "internal"
+        except (OSError, IndexError, ValueError):
+            return "internal"
+        await asyncio.sleep(0.25)
+    await asyncio.Future()
+    raise RuntimeError
+
+
+async def _drain(child: Process) -> None:
+    # A paused pipe can keep wait() blocked even after SIGKILL.
+    if child.stdout is not None:
+        while await child.stdout.read(65536):
+            pass
+    await child.wait()
+
+
+async def _terminate(child: Process) -> None:
+    if child.returncode is None:
+        try:
+            child.terminate()
+            async with timeout(1):
+                await _drain(child)
+        except (asyncio.TimeoutError, OSError):
+            if child.returncode is None:
+                with suppress(OSError):
+                    child.kill()
+    # Even if signaling failed, keep the reservation until the child exits.
+    try:
+        await _drain(child)
+    finally:
+        await child.wait()
+
+
+async def _cleanup(
+    child: Process, pages: asyncio.Task[Outcome], memory: asyncio.Task[Failure], request: Dispatch
+) -> None:
+    await asyncio.gather(pages, memory, return_exceptions=True)
+    try:
+        # The child can reply while the dispatch lock is being released.
+        interrupted: Final = pages.cancelled() or pages.exception() is not None
+        if interrupted and request.interrupted is None and child.stdout is not None:
+            with suppress(asyncio.TimeoutError, asyncio.LimitOverrunError, asyncio.IncompleteReadError):
+                async with timeout(1):
+                    request.receive(await child.stdout.readuntil())
+    finally:
+        await _terminate(child)
+
+
+async def _reap_after_launch(launch: asyncio.Task[Process]) -> None:
+    try:
+        child: Final = await launch
+    except OSError:
+        return
+    await _terminate(child)
+
+
+async def controls_available() -> bool:
+    """Verify child startup and memory visibility before accepting any claims."""
+    if sys.platform != "linux" or not sys.executable:
+        return False
+    launch: Final = asyncio.create_task(_launch({}))
+    try:
+        async with timeout(2):
+            child: Final = await asyncio.shield(launch)
+            if not child.stdin or not os.access(f"/proc/{child.pid}/statm", os.R_OK):
+                return False
+            child.stdin.close()
+            return await child.wait() == 0
+    except (OSError, asyncio.TimeoutError):
+        return False
+    finally:
+        await complete_cleanup(asyncio.create_task(_reap_after_launch(launch)))
+
+
+_T = TypeVar("_T")
+
+
+async def complete_cleanup(cleanup: asyncio.Future[_T], *, cancelling: bool = False) -> None:
+    cancelled: Final = asyncio.Event()
+    while not cleanup.done():
+        try:
+            await asyncio.wait((cleanup,))
+        except asyncio.CancelledError:
+            cancelled.set()
+    # Shutdown must win over errors that would otherwise restart the scheduler.
+    if cancelling or cancelled.is_set():
+        raise asyncio.CancelledError from cleanup.exception()
+    cleanup.result()
+
+
+async def run(source: DiscoverySource, environment: Mapping[str, str], dispatch: Dispatch | None = None) -> Outcome:
+    launch: Final = asyncio.create_task(_launch(environment))
+    try:
+        child: Final = await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        await complete_cleanup(asyncio.create_task(_reap_after_launch(launch)))
+        raise
+    except OSError:
+        # The child needs its source over stdin before it can contact a provider.
+        return Outcome("internal")
+    return await supervise(child, source, dispatch)
+
+
+async def supervise(child: Process, source: DiscoverySource, dispatch: Dispatch | None = None) -> Outcome:
+    request: Final = dispatch or Dispatch()
+    deadline: Final = asyncio.get_running_loop().time() + 300
+    pages: Final = asyncio.create_task(request.pages(child, source, deadline))
+    memory: Final = asyncio.create_task(_memory(child))
+    try:
+        async with timeout_at(deadline):
+            done, _ = await asyncio.wait((pages, memory), return_when=asyncio.FIRST_COMPLETED)
+        if memory in done:
+            return request.abort(memory.result())
+        return request.completed(pages.result())
+    except asyncio.TimeoutError:
+        return request.abort("timeout")
+    except (BrokenPipeError, ConnectionResetError):
+        # A child can fail before the first write or between provider calls.
+        with suppress(asyncio.TimeoutError):
+            async with timeout(1):
+                code: Final = await child.wait()
+            if code and request.interrupted == Outcome("internal"):
+                return request.completed(_unexpected_exit(code, receipt=True))
+        return request.interrupted or Outcome("invalid", receipt=False)
+    finally:
+        # Cancel before yielding, or a lease check that just finished could still permit a provider call.
+        pages.cancel()
+        memory.cancel()
+        # Cancellation during pipe shutdown must wait for the child to be reaped.
+        await complete_cleanup(asyncio.create_task(_cleanup(child, pages, memory, request)))
