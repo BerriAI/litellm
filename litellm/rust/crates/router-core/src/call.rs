@@ -94,6 +94,9 @@ struct FallbackChain {
     attempted: Vec<Tried>,
     scopes: u32,
     provider_refused_window: bool,
+    /// A level's error matched its class's `__no_fallback__` opt-out: the walk ends with that
+    /// error, whichever hop raised it, instead of trying the chain's remaining targets.
+    opted_out: bool,
 }
 
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
@@ -529,8 +532,12 @@ impl<H: RouterHost> Call<'_, H> {
             self.level_failed(&level, &raised, true);
             return Err(raised);
         }
-        let (targets, order_path) =
+        let (targets, order_path, opted_out) =
             self.fallback_targets(&level, routed.as_deref(), served_as.as_deref(), &error);
+        if opted_out {
+            level.chain.opted_out = true;
+            return Err(error);
+        }
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
@@ -563,7 +570,9 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+                Err(Some(raised)) if ends_call(&raised) || level.chain.opted_out => {
+                    return Err(raised);
+                }
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
                         && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
@@ -587,7 +596,7 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+            Err(Some(raised)) if ends_call(&raised) || level.chain.opted_out => return Err(raised),
             Err(raised) => raised,
         };
         if !order_path {
@@ -811,7 +820,9 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(raised)
+                        if ends_call(&raised) || may_have_created(&raised) || chain.opted_out =>
+                    {
                         return Err(Some(raised));
                     }
                     Err(raised) => last_hop_error = Some(raised),
@@ -920,15 +931,17 @@ impl<H: RouterHost> Call<'_, H> {
         })
     }
 
-    /// The fallback targets for a failure, or `None` when it must be raised as is
-    /// (`async_function_with_fallbacks_common_utils`).
+    /// The fallback targets for a failure, whether they are the order path, and whether the
+    /// error's own list opts the class out of fallbacks (`{"__no_fallback__": []}` with no
+    /// chain matching the group), in which case the error is raised as is and no order tier
+    /// or regular fallback is tried (`async_function_with_fallbacks_common_utils`).
     fn fallback_targets(
         &self,
         level: &Level<'_>,
         routed: Option<&str>,
         served_as: Option<&str>,
         error: &Error,
-    ) -> (Option<Vec<Next>>, bool) {
+    ) -> (Option<Vec<Next>>, bool, bool) {
         let Level {
             snapshot,
             request,
@@ -978,6 +991,11 @@ impl<H: RouterHost> Call<'_, H> {
             };
         let error_specific_targets =
             error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        if error_specific_targets.is_none()
+            && error_specific_list.is_some_and(|list| list.opts_out())
+        {
+            return (None, false, true);
+        }
         if error_specific_targets.is_none() {
             // A routing group's members, with a priority group's priorities as their order.
             let listing_team = request.listing_team_id.as_deref();
@@ -1013,13 +1031,14 @@ impl<H: RouterHost> Call<'_, H> {
                     ));
                 }
                 if !targets.is_empty() {
-                    return (Some(targets), true);
+                    return (Some(targets), true, false);
                 }
             }
         }
         if let Some(targets) = error_specific_targets {
             return (
                 Some(fallbacks_of(targets, error_specific_router_owned)),
+                false,
                 false,
             );
         }
@@ -1029,6 +1048,7 @@ impl<H: RouterHost> Call<'_, H> {
             return (
                 Some(fallbacks_of(list.as_chain(), regular_router_owned)),
                 false,
+                false,
             );
         }
         (
@@ -1036,6 +1056,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .fallbacks
                 .and_then(|list| list.lookup_groups(&lookup, lists.keys))
                 .map(|targets| fallbacks_of(targets, regular_router_owned)),
+            false,
             false,
         )
     }
