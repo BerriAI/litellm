@@ -3,11 +3,13 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -17,8 +19,9 @@ from urllib.parse import urlencode, urlsplit
 
 import click
 import requests
-from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import ConfigDict, HttpUrl, JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.private_json import ensure_private_dir
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BASE_INSTRUCTIONS_PATH,
     CodexCatalogRow,
@@ -53,7 +56,7 @@ from .claude_settings import (
     load_json_or_empty,
 )
 from .cmd_quoting import quote_for_cmd
-from .config import pkce_default, subscription_default
+from .config import get_config_file_path, pkce_default, subscription_default
 from .pi import (
     LITELLM_PROXY_API_KEY_ENV,
     PI_PROVIDER_NAME,
@@ -810,6 +813,18 @@ class _OpenCodeConfig(LiteLLMBaseModel):
     provider: Mapping[str, _OpenCodeProvider]
 
 
+class _DeclaredOpenCodeProvider(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    models: Mapping[str, JsonValue] | None = None
+
+
+class _DeclaredOpenCodeConfig(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    provider: Mapping[str, _DeclaredOpenCodeProvider] | None = None
+
+
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
 
 
@@ -1115,6 +1130,328 @@ def codex_model_sync_args(
     return ModelSyncArgs(("-c", override))
 
 
+_OPENCODE_STATUS_TIMEOUT_SECONDS: Final = 10.0
+_OPENCODE_RESTART_TIMEOUT_SECONDS: Final = 30.0
+_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS: Final = 30.0
+_OPENCODE_MODELS_RETRY_PAUSE_SECONDS: Final = 0.5
+_OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS: Final = 1.0
+_OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
+    {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
+)
+_OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "serve", "service", "uninstall", "update", "upgrade"})
+_OPENCODE_SUBCOMMANDS: Final = frozenset(
+    {
+        *_OPENCODE_SERVERLESS_COMMANDS,
+        "api",
+        "auth",
+        "debug",
+        "machine",
+        "mcp",
+        "mini",
+        "models",
+        "pair",
+        "plugin",
+        "reload",
+        "run",
+        "session",
+        "stats",
+    }
+)
+_OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
+_OPENCODE_VALUE_FLAGS: Final = frozenset(
+    {*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level", "--port", "--hostname", "--model", "-m", "--agent"}
+)
+_OPENCODE_MODEL_GROUP_INFO_KEYS: Final = frozenset({"reasoning", "reasoning_options", "variants"})
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def opencode_service_fingerprint_path() -> Path:
+    return Path(get_config_file_path()).with_name("opencode_service_fingerprint")
+
+
+def _read_fingerprint(path_of: Callable[[], Path]) -> str | None:
+    try:
+        return path_of().read_text(encoding="utf-8")
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        return None
+
+
+def _write_fingerprint(path_of: Callable[[], Path], fingerprint: str, warn: Callable[[str], None]) -> None:
+    try:
+        path: Final = path_of()
+        ensure_private_dir(path.parent)
+        _replace_file(path, fingerprint)
+    except (OSError, RuntimeError) as error:
+        warn(
+            f"litellm: could not save OpenCode's background server state ({error}), so the next launch checks it again"
+        )
+
+
+def _has_opencode_flag(args: Sequence[str], flags: frozenset[str]) -> bool:
+    return any(arg.split("=", 1)[0] in flags for arg in args)
+
+
+def _opencode_subcommand(args: Sequence[str]) -> str | None:
+    return next(
+        (
+            arg
+            for previous, arg in zip(("", *args), args)
+            if not arg.startswith("-") and previous not in _OPENCODE_VALUE_FLAGS
+        ),
+        None,
+    )
+
+
+def _opencode_project_dir(args: Sequence[str]) -> str | None:
+    target: Final = _opencode_subcommand(args)
+    return target if target is not None and target not in _OPENCODE_SUBCOMMANDS and Path(target).is_dir() else None
+
+
+def _uses_opencode_service(args: Sequence[str]) -> bool:
+    if _has_opencode_flag(args, _OPENCODE_SERVERLESS_FLAGS):
+        return False
+    return _opencode_subcommand(args) not in _OPENCODE_SERVERLESS_COMMANDS
+
+
+def _served_config(env: Mapping[str, str], args: Sequence[str]) -> str | None:
+    return env.get(OPENCODE_CONFIG_CONTENT_ENV) if _uses_opencode_service(args) else None
+
+
+def _json_object(value: JsonValue) -> Mapping[str, JsonValue] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _without_model_group_info(model: JsonValue) -> JsonValue:
+    entries: Final = _json_object(model)
+    if entries is None:
+        return model
+    return {key: value for key, value in entries.items() if key not in _OPENCODE_MODEL_GROUP_INFO_KEYS}
+
+
+def _provider_identity(provider: JsonValue) -> JsonValue:
+    entries: Final = _json_object(provider)
+    models: Final = None if entries is None else _json_object(entries.get("models"))
+    if entries is None or models is None:
+        return provider
+    return {**entries, "models": {name: _without_model_group_info(model) for name, model in models.items()}}
+
+
+def _config_identity(text: str) -> str:
+    try:
+        config: Final = _JSON_OBJECT_ADAPTER.validate_json(text)
+    except ValidationError:
+        return text
+    providers: Final = _json_object(config.get("provider"))
+    if providers is None:
+        return json.dumps(config, sort_keys=True)
+    identity: Final = {**config, "provider": {key: _provider_identity(value) for key, value in providers.items()}}
+    return json.dumps(identity, sort_keys=True)
+
+
+def _opencode_server_fingerprint(env: Mapping[str, str], config: str) -> str:
+    identity: Final = (env.get(OPENAI_API_KEY_ENV), env.get(OPENAI_BASE_URL_ENV), _config_identity(config))
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _no_service_record(fingerprint: str, installed: str) -> str:
+    return f"{fingerprint} no-service {installed}"
+
+
+def _served_record(fingerprint: str, server_id: str | None) -> str:
+    return f"{fingerprint} {server_id or 'unknown'}"
+
+
+def opencode_binary_identity(binary: str) -> str:
+    try:
+        installed: Final = os.stat(binary)
+    except OSError:
+        return "unreadable"
+    return f"{installed.st_dev}:{installed.st_ino}:{installed.st_size}:{installed.st_mtime_ns}:{installed.st_ctime_ns}"
+
+
+class _OpenCodeServiceState(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    url: HttpUrl
+
+
+def _read_opencode_service_state(env: Mapping[str, str]) -> _OpenCodeServiceState | None:
+    try:
+        state_home: Final = env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+        return _OpenCodeServiceState.model_validate_json(Path(state_home, "opencode", "service.json").read_bytes())
+    except (OSError, RuntimeError, ValidationError):
+        return None
+
+
+def _accepts_connections(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=_OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS):
+            return True
+    except OSError:
+        return False
+
+
+def running_opencode_server_id(
+    env: Mapping[str, str], *, accepts_connections: Callable[[str, int], bool] = _accepts_connections
+) -> str | None:
+    """The id OpenCode 2.x gives its background server each time it starts, from the file that server writes.
+
+    A server that crashed leaves the file behind, so the id counts only while its address accepts connections.
+    """
+    state: Final = _read_opencode_service_state(env)
+    if state is None or state.url.host is None or state.url.port is None:
+        return None
+    return state.id if accepts_connections(state.url.host, state.url.port) else None
+
+
+def _run_opencode(
+    binary: str,
+    subcommand: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+    stdout: int,
+    timeout: float,
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str] | str:
+    shown: Final = " ".join(("opencode", *subcommand))
+    try:
+        return run(
+            _windows_command(binary, (binary, *subcommand)),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            cwd=cwd,
+        )
+    except OSError as error:
+        return f"`{shown}` could not run: {error}"
+    except subprocess.TimeoutExpired:
+        return f"`{shown}` did not finish within {timeout:g} s"
+
+
+def _restart_failed(reason: str) -> str:
+    return f"litellm: could not restart OpenCode's background server, so it may still use the previous key: {reason}"
+
+
+def restart_opencode_service(
+    binary: str,
+    env: Mapping[str, str],
+    args: Sequence[str],
+    *,
+    installed: str,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+    fingerprint_path: Callable[[], Path],
+    server_id: Callable[[Mapping[str, str]], str | None],
+    warn: Callable[[str], None],
+) -> bool:
+    config: Final = _served_config(env, args)
+    if config is None:
+        return False
+    fingerprint: Final = _opencode_server_fingerprint(env, config)
+    running_server: Final = server_id(env)
+    recorded: Final = _read_fingerprint(fingerprint_path)
+    if recorded == _served_record(fingerprint, running_server):
+        return False
+    if running_server is None and recorded == _no_service_record(fingerprint, installed):
+        return False
+    status: Final = _run_opencode(
+        binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
+    )
+    if isinstance(status, str):
+        warn(_restart_failed(status))
+        return False
+    if status.returncode != 0:
+        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint, installed), warn)
+        return False
+    stopped: Final = status.stdout.strip() == "stopped"
+    action: Final = "start" if stopped else "restart"
+    replaced: Final = _run_opencode(
+        binary,
+        ("service", action),
+        env,
+        run=run,
+        stdout=subprocess.DEVNULL,
+        timeout=_OPENCODE_RESTART_TIMEOUT_SECONDS,
+    )
+    if isinstance(replaced, str) or replaced.returncode != 0:
+        reason: Final = (
+            replaced if isinstance(replaced, str) else f"`opencode service {action}` exited with {replaced.returncode}"
+        )
+        warn(f"litellm: could not start OpenCode's background server: {reason}" if stopped else _restart_failed(reason))
+        return False
+    _write_fingerprint(fingerprint_path, _served_record(fingerprint, server_id(env)), warn)
+    return True
+
+
+def _declares_litellm_models(config: str) -> bool:
+    try:
+        declared: Final = _DeclaredOpenCodeConfig.model_validate_json(config)
+    except ValidationError:
+        return False
+    litellm: Final = (declared.provider or {}).get(OPENCODE_PROVIDER_ID)
+    return litellm is not None and bool(litellm.models)
+
+
+def _lists_litellm_models(listing: subprocess.CompletedProcess[str]) -> bool:
+    return any(line.startswith(f"{OPENCODE_PROVIDER_ID}/") for line in (listing.stdout or "").splitlines())
+
+
+def _model_listing_budgets(
+    deadline: float, clock: Callable[[], float], pause: Callable[[float], None]
+) -> Iterator[float]:
+    yield deadline - clock()
+    while deadline - clock() > _OPENCODE_MODELS_RETRY_PAUSE_SECONDS:
+        pause(_OPENCODE_MODELS_RETRY_PAUSE_SECONDS)
+        yield deadline - clock()
+
+
+def load_opencode_launch_config(
+    binary: str,
+    env: Mapping[str, str],
+    args: Sequence[str],
+    *,
+    installed: str,
+    server_replaced: bool,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+    fingerprint_path: Callable[[], Path],
+    warn: Callable[[str], None],
+    clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[float], None] = time.sleep,
+) -> None:
+    """Have OpenCode's background server load the config of the directory the launch opens in.
+
+    Until that directory's config is loaded, a server that just started shows
+    OpenCode 2.x's built-in default model in a new window, and any server sends
+    a `--prompt` with it; `opencode models` run there loads it. A busy server can
+    answer it before the LiteLLM models are loaded, and one that just started can
+    fail it, so it runs again until they are listed. An OpenCode without a
+    `service` command (1.x) has no such server and is left alone.
+    """
+    config: Final = _served_config(env, args)
+    if config is None or not (server_replaced or _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS)):
+        return
+    if _read_fingerprint(fingerprint_path) == _no_service_record(_opencode_server_fingerprint(env, config), installed):
+        return
+    waits_for_litellm: Final = _declares_litellm_models(config)
+    project: Final = _opencode_project_dir(args)
+    listings: Final = (
+        _run_opencode(binary, ("models",), env, run=run, stdout=subprocess.PIPE, timeout=remaining, cwd=project)
+        for remaining in _model_listing_budgets(clock() + _OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS, clock, pause)
+    )
+    loaded: Final = (
+        next((listing for listing in listings if isinstance(listing, str) or _lists_litellm_models(listing)), None)
+        if waits_for_litellm
+        else next(listings)
+    )
+    if waits_for_litellm and not isinstance(loaded, subprocess.CompletedProcess):
+        reason: Final = loaded or f"they were not listed within {_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS:g} s"
+        warn(f"litellm: OpenCode may open this window on another model, as the LiteLLM models are not loaded: {reason}")
+
+
 def agent_model_sync_env(
     binary: str,
     base_env: Mapping[str, str],
@@ -1289,6 +1626,10 @@ def run_agent(
     write_overlay: Callable[[str, str, Mapping[str, str]], Path] = write_settings_overlay,
     project_dir: Path | None = None,
     key_from_stored_login: bool = False,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    opencode_fingerprint_path: Callable[[], Path] = opencode_service_fingerprint_path,
+    opencode_service_id: Callable[[Mapping[str, str]], str | None] = running_opencode_server_id,
+    opencode_installed: Callable[[str], str] = opencode_binary_identity,
 ) -> None:
     """Validate, wire the environment, and hand off to the agent.
 
@@ -1369,9 +1710,32 @@ def run_agent(
         if subscription and os.path.basename(command[0]) == "claude"
         else _launch_key_overlay_args(command, base_url, api_key, settings_hide_key, env_before_sync, write_overlay)
     )
+    args: Final = (*extra_args, *settings_args, *forwarded)
+    if os.path.basename(command[0]) == "opencode":
+        installed: Final = opencode_installed(binary)
+        server_replaced: Final = restart_opencode_service(
+            binary,
+            env,
+            args,
+            installed=installed,
+            run=run,
+            fingerprint_path=opencode_fingerprint_path,
+            server_id=opencode_service_id,
+            warn=warn,
+        )
+        load_opencode_launch_config(
+            binary,
+            env,
+            args,
+            installed=installed,
+            server_replaced=server_replaced,
+            run=run,
+            fingerprint_path=opencode_fingerprint_path,
+            warn=warn,
+        )
     if reattach_terminal is not None:
         reattach_terminal()
-    launcher(binary, [command[0], *extra_args, *settings_args, *forwarded], env)
+    launcher(binary, [command[0], *args], env)
 
 
 def _is_interactive() -> bool:
