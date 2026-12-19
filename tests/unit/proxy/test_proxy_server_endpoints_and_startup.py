@@ -2540,6 +2540,22 @@ async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(
             pass
 
 
+@pytest.mark.asyncio
+async def test_proxy_startup_refuses_a_disable_master_key_value_that_is_not_a_boolean(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"disable_master_key": "true", "master_key": "<MASTER_KEY>"})
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
+
+    with pytest.raises(ValueError, match="disable_master_key must be true or false"):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+
 class _ShutdownAwarePrisma(MockPrisma):
     def __init__(self):
         super().__init__()

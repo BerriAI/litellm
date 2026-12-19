@@ -7310,6 +7310,8 @@ class ProxyConfig:
                 database_url = get_secret(database_url)
                 verbose_proxy_logger.debug("Resolved database_url from secret manager")
             ### MASTER KEY ###
+            if not isinstance(general_settings.get(DISABLE_MASTER_KEY_SETTING, False), bool):
+                raise ValueError(f"general_settings.{DISABLE_MASTER_KEY_SETTING} must be true or false")
             master_key_disabled: Final = general_settings.get(DISABLE_MASTER_KEY_SETTING) is True
             master_key = (
                 None
