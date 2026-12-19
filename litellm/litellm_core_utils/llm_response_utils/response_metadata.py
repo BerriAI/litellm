@@ -5,7 +5,7 @@ from typing import Final
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import (
@@ -193,6 +193,10 @@ def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
         result.defer_response_cost_to_stream_end()
 
 
+def _is_fresh_stream_head(result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> bool:
+    return logging_obj.stream is True and cache_hit is not True and not isinstance(result, BaseModel)
+
+
 class ResponseMetadata:
     """
     Handles setting and managing `_hidden_params`, `response_time_ms`, and `litellm_overhead_time_ms` for LiteLLM responses
@@ -225,6 +229,12 @@ class ResponseMetadata:
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
+        response_cost: Final = logging_obj.response_cost_calculator(
+            result=self.result,
+            litellm_model_name=model,
+            router_model_id=model_id,
+            cache_hit=cache_hit,
+        )
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
             "api_base": _reported_api_base(
@@ -232,12 +242,9 @@ class ResponseMetadata:
                 logging_obj,
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.response_cost_calculator(
-                result=self.result,
-                litellm_model_name=model,
-                router_model_id=model_id,
-                cache_hit=cache_hit,
-            ),
+            "response_cost": logging_obj.defer_fixed_margin_to_stream_end(response_cost)
+            if _is_fresh_stream_head(self.result, logging_obj, cache_hit)
+            else response_cost,
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
                 preserve_litellm_internal_headers=True,
