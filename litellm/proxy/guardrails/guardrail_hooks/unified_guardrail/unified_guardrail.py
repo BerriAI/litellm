@@ -10,9 +10,10 @@ import asyncio
 import contextlib
 import copy
 import functools
+import itertools
 import json
+import re
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from os.path import commonprefix
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
@@ -372,18 +373,43 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
     )
 
 
+def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
+    paragraphs: Final = released.split("\n\n")
+    splits: Final = (
+        ("\n\n".join(paragraphs[:end]), "\n\n".join(paragraphs[end:])) for end in range(len(paragraphs) - 1, 0, -1)
+    )
+    return next(
+        (
+            scanned[len(body) + 2 : -len(trailer) - 2]
+            for body, trailer in splits
+            if trailer not in held
+            and scanned.startswith(f"{body}\n\n")
+            and scanned[len(body) + 2 :].endswith(f"\n\n{trailer}")
+        ),
+        None,
+    )
+
+
+def _text_after_sent_words(scanned: str, released: str) -> str:
+    words: Final = tuple(re.finditer(r"\S+", scanned))
+    kept: Final = sum(
+        1 for _ in itertools.takewhile(lambda pair: pair[0].group() == pair[1], zip(words, released.split()))
+    )
+    return scanned[words[kept - 1].end() :].removeprefix("\n\n") if kept else scanned
+
+
 def _unsent_note(scanned: str, released: str, held: str) -> str:
     if not released:
         return scanned
-    released_at: Final = scanned.find(released)
-    if released_at >= 0:
-        return scanned[released_at + len(released) :].removeprefix("\n\n")
+    if scanned.startswith(released):
+        return scanned[len(released) :].removeprefix("\n\n")
+    before_trailer: Final = _note_before_kept_trailer(scanned, released, held)
+    if before_trailer is not None:
+        return before_trailer
     held_at: Final = scanned.rfind(held)
     if held_at >= 0:
         return scanned[held_at:]
-    held_paragraphs: Final = "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
-    unchanged: Final = len(commonprefix((scanned, released)))
-    return scanned[max(unchanged, len(scanned) - len(held_paragraphs)) :]
+    return _text_after_sent_words(scanned, released)
 
 
 def _noted_deltas(items: Sequence[object], index: object) -> Iterator[object]:
@@ -1537,6 +1563,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
         released_notes: Mapping[object, str] = MappingProxyType({})  # rebind-ok: the newest released scan's notes
+        noted_responses: Final[list[object]] = []  # mutable-ok: grows with the stream's noted chunks
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
         scanned_responses: Final[list[object]] = []  # mutable-ok: grows with the scanned stream
@@ -1579,6 +1606,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if whole_frames is None:
                     continue
                 responses_so_far.append(whole_frames)
+                if any(note is not None for note in chunk_notes(whole_frames).values()):
+                    noted_responses.append(whole_frames)
                 item = whole_frames  # the rest of this round reads the item in whole frames
                 chunk_counter += 1
 
@@ -1755,7 +1784,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         )
                         withheld_items[:] = original_items
                         continue
-                    released_notes = _release_scanned_notes(original_items, responses_so_far, released_notes)
+                    released_notes = _release_scanned_notes(original_items, noted_responses, released_notes)
                     for original_item in original_items:
                         chunks_yielded = True
                         responses_yielded.append(original_item)

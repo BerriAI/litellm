@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import logging
+import re
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -2601,6 +2602,32 @@ class _TaggingNoteJoiningGuardrail(_NewestMarkerGuardrail):
         return "[reviewed] " + " ".join(text.split("\n\n"))
 
 
+class _ClosingLineGuardrail(_NewestMarkerGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return "[AI-generated]"
+
+    def rewrite(self, text: str) -> str:
+        masked: Final = text.replace("BLOCKME", "[masked]")
+        body: Final = tuple(paragraph for paragraph in masked.split("\n\n") if not re.fullmatch(r"\[[^]]*\]", paragraph))
+        closing: Final = self.closing_line(masked)
+        return "\n\n".join((*body, closing)) if closing else masked
+
+
+class _RedactionNoticeGuardrail(_ClosingLineGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return "[Some text was redacted.]" if "[masked]" in text else None
+
+
+class _RedactionCountGuardrail(_ClosingLineGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return f"[{text.count('[masked]')} redacted]" if "[masked]" in text else None
+
+
+class _FirstRepeatSofteningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("now.", "soon.", 1) if "Still" in text else text
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3192,7 +3219,7 @@ class TestStreamingScanDedup:
             (
                 _TaggingNoteJoiningGuardrail,
                 ("Fetching.", None, "Still fetching.", "Almost done."),
-                "[reviewed] Fetching.\n\n Still fetching.\n\n Almost done.",
+                "[reviewed] Fetching.\n\nStill fetching.\n\nAlmost done.",
             ),
             (
                 _NewestMarkerGuardrail,
@@ -3224,6 +3251,31 @@ class TestStreamingScanDedup:
                 ("Looking.\n", None, "Looking."),
                 "Looking.\n\n\nLooking.",
             ),
+            (
+                _RedactionNoticeGuardrail,
+                ("Fetching BLOCKME now.", None, "Still BLOCKME.", "Almost done."),
+                "Fetching [masked] now.\n\n[Some text was redacted.]\n\nStill [masked].\n\nAlmost done.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Looking.", None, "Looking."),
+                "Looking.\n\n[AI-generated]\n\nLooking.",
+            ),
+            (
+                _RedactionCountGuardrail,
+                ("Fetching BLOCKME now.", None, "Still BLOCKME."),
+                "Fetching [masked] now.\n\n[1 redacted]\n\nStill [masked].\n\n[2 redacted]",
+            ),
+            (
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nnow."),
+                "Fetching\n\nnow.\n\nStill\n\nnow.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Looking.", "Found it.", "Checking.\n\nFound it."),
+                "Looking.\n\n[AI-generated]\n\nFound it.\n\nChecking.\n\nFound it.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3240,6 +3292,11 @@ class TestStreamingScanDedup:
             "note-ending-in-a-newline-joined-by-later-scans-before-a-two-paragraph-note",
             "sent-note-joined-and-later-note-masked-by-the-same-scan",
             "the-same-note-repeated-after-one-ending-in-a-newline",
+            "redaction-notice-kept-once-at-the-end-of-each-scan",
+            "closing-line-kept-once-at-the-end-of-each-scan-on-a-repeated-note",
+            "redaction-count-updated-at-the-end-of-each-scan",
+            "sent-note-changed-where-it-ends-like-the-later-note",
+            "closing-line-kept-once-after-a-note-ending-like-a-sent-one",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
