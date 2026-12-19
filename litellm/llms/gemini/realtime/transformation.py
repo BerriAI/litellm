@@ -19,6 +19,7 @@ from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.prompt_templates.common_utils import DefsInliningBudgetExceededError
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
@@ -820,6 +821,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
     def setup_session_update_rejection(
         self, model: str, session: Mapping[str, object], *, setup_sent: bool
     ) -> RealtimeSessionUpdateRejection | None:
+        tools_rejection: Final = self._tools_rejection(session)
+        if tools_rejection is not None:
+            return tools_rejection
         if self.drop_params:
             return None
         if setup_sent:
@@ -839,6 +843,19 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
         )
+
+    @staticmethod
+    def _tools_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        tools: Final = session.get("tools")
+        if not tools:
+            return None
+        try:
+            VertexGeminiConfig().map_function(
+                value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(tools)], optional_params={}
+            )
+        except DefsInliningBudgetExceededError as error:
+            return RealtimeSessionUpdateRejection(code="invalid_value", message=str(error), param="session.tools")
+        return None
 
     @staticmethod
     def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
