@@ -673,6 +673,18 @@ class AnthropicChatCompletion(BaseLLM):
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
 
+        def strict_forwarded_names_as_sent() -> frozenset[str]:
+            """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
+            sent_to_original: Final = (
+                object_mapping(
+                    _STR_KEYED_MAPPING.validate_python(litellm_params).get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)
+                )
+                or {}
+            )
+            return strict_forwarded_tool_names | frozenset(
+                sent for sent, original in sent_to_original.items() if original in strict_forwarded_tool_names
+            )
+
         def finish_request(
             request_data: dict,  # mutable-ok: dict-typed callees take it
         ) -> tuple[dict[str, str], dict]:  # mutable-ok: rewritten in place downstream
@@ -715,19 +727,16 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
-            return await _asend_renaming_rejected_tool_use_ids(
-                asend,
-                _STR_KEYED_MAPPING.validate_python(
-                    await config.async_transform_request(
-                        model=model,
-                        messages=messages,
-                        optional_params=transform_params,
-                        litellm_params=litellm_params,
-                        headers=headers,
-                    )
-                ),
-                strict_forwarded_tool_names,
+            request: Final = _STR_KEYED_MAPPING.validate_python(
+                await config.async_transform_request(
+                    model=model,
+                    messages=messages,
+                    optional_params=transform_params,
+                    litellm_params=litellm_params,
+                    headers=headers,
+                )
             )
+            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_forwarded_names_as_sent())
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
             request_headers, data = finish_request(dict(request))
@@ -858,19 +867,16 @@ class AnthropicChatCompletion(BaseLLM):
 
         if acompletion is True:
             return acompletion_dispatch()
-        return _send_renaming_rejected_tool_use_ids(
-            send,
-            _STR_KEYED_MAPPING.validate_python(
-                config.transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
-            ),
-            strict_forwarded_tool_names,
+        request: Final = _STR_KEYED_MAPPING.validate_python(
+            config.transform_request(
+                model=model,
+                messages=messages,
+                optional_params=transform_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
         )
+        return _send_renaming_rejected_tool_use_ids(send, request, strict_forwarded_names_as_sent())
 
     def embedding(self):
         # logic for parsing in - calling - parsing out model embedding calls

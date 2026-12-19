@@ -5285,3 +5285,24 @@ async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_too
     assert [strict for _, strict in requests_sent] == [True, True, None]
     assert ["." in tool_use_id for tool_use_id, _ in requests_sent] == [True, False, False]
     assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejected_strict_tool_whose_name_anthropic_does_not_accept_is_sent_again_without_strict():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+
+    litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[{**tool, "function": {**tool["function"], "name": "files/save"}}],
+        api_key="anthropic-key",
+        client=client,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
