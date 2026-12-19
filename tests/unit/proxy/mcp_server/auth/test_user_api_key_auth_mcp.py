@@ -1222,8 +1222,7 @@ class TestMCPRequestHandler:
 
     async def test_user_toolset_restricts_tools(self):
         """An internal user's toolset must narrow tools like their inline
-        mcp_tool_permissions: intersecting a lower-level list, or becoming the
-        allowlist when no lower level restricts"""
+        mcp_tool_permissions, and place no limit on a server it does not name"""
         user_api_key_auth = UserAPIKeyAuth(api_key="test-key", user_id="user-1")
         user_object_permission = self._toolset_only_object_permission(["toolset-1"])
         mock_manager = self._mock_manager_with_toolsets({"server-a": ["tool_1", "tool_2"]})
@@ -1237,17 +1236,11 @@ class TestMCPRequestHandler:
                 mock_manager,
             ),
         ):
-            becomes_allowlist = await MCPRequestHandler._apply_user_tool_ceiling(None, "server-a", user_api_key_auth)
-            intersected = await MCPRequestHandler._apply_user_tool_ceiling(
-                ["tool_1", "other_tool"], "server-a", user_api_key_auth
-            )
-            untouched_server = await MCPRequestHandler._apply_user_tool_ceiling(
-                ["any_tool"], "server-without-toolset", user_api_key_auth
-            )
+            limit = await MCPRequestHandler._user_tool_limit("server-a", user_api_key_auth)
+            untouched_server = await MCPRequestHandler._user_tool_limit("server-without-toolset", user_api_key_auth)
 
-        assert becomes_allowlist is not None and set(becomes_allowlist) == {"tool_1", "tool_2"}
-        assert intersected == ["tool_1"]
-        assert untouched_server == ["any_tool"]
+        assert limit == {"tool_1", "tool_2"}
+        assert untouched_server is None
 
     async def test_user_toolset_servers_count_as_entitled(self):
         """Servers reached only through the user's toolsets count toward the
