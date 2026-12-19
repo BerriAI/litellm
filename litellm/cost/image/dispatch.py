@@ -37,6 +37,10 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     )
 
 
+def _deployment_prices_image_units_only(pricing: ModelInfo | None) -> bool:
+    return pricing is not None and prices_image_units(pricing) and not prices_tokens(pricing)
+
+
 def _openai_image_cost_from_usage(
     model: str,
     image_response: ImageResponse,
@@ -44,6 +48,8 @@ def _openai_image_cost_from_usage(
     pricing: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
 ) -> float | None:
+    if _deployment_prices_image_units_only(pricing):
+        return None
     from litellm.cost.image.providers.openai import cost_calculator as openai_gpt_image_cost_calculator
 
     bill_usage: Final = partial(
@@ -61,6 +67,13 @@ def _openai_image_cost_from_usage(
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
+_DEFAULT_IMAGE_SIZE: Final = "1024-x-1024"
+
+
+def _first_image_dimensions(*sizes: str | None) -> str:
+    return next(
+        (size for size in sizes if size is not None and _IMAGE_SIZE_PATTERN.fullmatch(size)), _DEFAULT_IMAGE_SIZE
+    )
 
 
 def _requested_image_param(optional_params: Mapping[str, object] | None, key: str) -> str | None:
@@ -190,7 +203,7 @@ class CostCalculatorUtils:
         )
 
         resolved_size: Final = (
-            size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
+            size or completion_response.size or _requested_image_size(optional_params) or _DEFAULT_IMAGE_SIZE
         )
         resolved_quality: Final = (
             quality or completion_response.quality or _requested_image_param(optional_params, "quality") or "standard"
@@ -306,7 +319,7 @@ class CostCalculatorUtils:
                 quality=resolved_quality,
                 custom_llm_provider=custom_llm_provider,
                 n=resolved_n,
-                size=resolved_size,
+                size=_first_image_dimensions(size, completion_response.size, _requested_image_size(optional_params)),
                 optional_params=optional_params,
                 model_info=pricing,
             )
