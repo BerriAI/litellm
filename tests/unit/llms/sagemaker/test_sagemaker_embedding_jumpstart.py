@@ -136,6 +136,21 @@ def test_other_openai_params_raise_without_drop_params_and_are_dropped_with_it(p
     assert sent_body(client) == {"text_inputs": ["hello"], "mode": "embedding"}
 
 
+def test_an_unknown_encoding_format_raises_without_drop_params_and_is_dropped_with_it() -> None:
+    session, rejected_client = fake_sagemaker_session({"embedding": VECTORS[:1]})
+    with patch("boto3.Session", return_value=session), pytest.raises(UnsupportedParamsError) as rejected:
+        litellm.embedding(model=MODEL, input=["hello"], encoding_format="binary", **AWS_PARAMS)
+    rejected_client.invoke_endpoint.assert_not_called()
+
+    result, client = embed(
+        "sync", {"embedding": VECTORS[:1]}, input=["hello"], encoding_format="binary", drop_params=True
+    )
+
+    assert rejected.value.status_code == 400
+    assert sent_body(client) == {"text_inputs": ["hello"], "mode": "embedding"}
+    assert [row["embedding"] for row in result.data] == VECTORS[:1]
+
+
 @pytest.mark.parametrize("endpoint", ["cohere-embed-endpoint", "voyage-embed-endpoint"])
 def test_jumpstart_route_wins_over_provider_names_in_the_endpoint(endpoint: str) -> None:
     session, client = fake_sagemaker_session({"embedding": VECTORS[:1]})

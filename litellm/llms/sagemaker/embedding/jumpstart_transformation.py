@@ -8,6 +8,8 @@ if TYPE_CHECKING:
 from httpx._models import Headers, Response
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig, with_base64_embeddings
 from litellm.types.llms.openai import AllMessageValues
@@ -16,6 +18,7 @@ from litellm.types.utils import Embedding, EmbeddingResponse, Usage
 from ..common_utils import SagemakerError
 
 SUPPORTED_OPENAI_PARAMS: Final = ("encoding_format",)
+SERVED_ENCODING_FORMATS: Final = ("float", "base64")
 EMBEDDING_MODE: Final = "embedding"
 _TEXT_INPUTS: Final = TypeAdapter(tuple[object, ...])
 
@@ -42,8 +45,18 @@ class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: callers keep adding to the mapped params
-        mapped: Final = {k: v for k, v in non_default_params.items() if k in SUPPORTED_OPENAI_PARAMS}
-        return {**optional_params, **mapped}
+        encoding_format: Final = non_default_params.get("encoding_format")
+        if encoding_format is None or encoding_format in SERVED_ENCODING_FORMATS:
+            mapped: Final = {k: v for k, v in non_default_params.items() if k in SUPPORTED_OPENAI_PARAMS}
+            return {**optional_params, **mapped}
+        if drops_unsupported_params(drop_params):
+            return dict(optional_params)
+        raise UnsupportedParamsError(
+            llm_provider="sagemaker",
+            model=model,
+            message=f"encoding_format={encoding_format!r} is not supported, use one of {SERVED_ENCODING_FORMATS}. "
+            "To drop it, set `drop_params=True`.",
+        )
 
     def get_error_class(
         self,
