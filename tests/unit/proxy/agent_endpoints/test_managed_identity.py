@@ -324,6 +324,32 @@ def test_saving_an_unchanged_okta_binding_rewrites_it_only_when_its_org_changed(
     assert ("identity" in result) is writes
 
 
+@pytest.mark.parametrize(
+    ("incoming", "active", "fails"),
+    [
+        pytest.param({"agent_name": "renamed"}, True, False, id="rename_omits_identity"),
+        pytest.param({"agent_name": "renamed", "identity": OKTA_IDENTITY}, True, False, id="rename_echoes_unchanged"),
+        pytest.param(
+            {"identity": {**OKTA_IDENTITY, "client_id": "0oa2other"}}, True, True, id="changed_client_rejected"
+        ),
+        pytest.param({"identity": OKTA_IDENTITY}, False, True, id="rebind_inactive_rejected"),
+    ],
+)
+def test_removed_okta_issuer_allows_unchanged_edit_but_refuses_binding_changes(
+    incoming: dict[str, object], active: bool, fails: bool
+) -> None:
+    existing: Final = _okta_agent("acme")
+    agent: Final = (
+        existing
+        if active
+        else existing.model_copy(update={"identity": existing.identity.model_copy(update={"active": False})})
+    )
+    result: Final = managed_write_fields(incoming, agent, "admin", {})
+    assert isinstance(result, AgentIdentityFailure) is fails
+    if not fails:
+        assert result == {}
+
+
 @pytest.mark.parametrize("mode", ["autonomous", "delegated", "both"])
 def test_okta_bindings_accept_every_execution_mode(mode: AgentExecutionMode) -> None:
     result: Final = managed_write_fields(
