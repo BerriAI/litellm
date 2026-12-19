@@ -259,6 +259,37 @@ async def test_provider_refusal_is_redacted_and_does_not_create_spend(logger: Lo
     assert config.unbilled_response_on_session_close(MODEL) is None
 
 
+@pytest.mark.parametrize(
+    ("frame", "status_code", "client_message"),
+    (
+        (
+            '{"error":"too_many_concurrent_requests","message":"limit details","code":1008}',
+            429,
+            "ElevenLabs dialogue limit exceeded",
+        ),
+        ('{"error":"system_busy","message":"busy details","code":1008}', 429, "ElevenLabs dialogue limit exceeded"),
+        (
+            '{"error":"voice_not_found","message":"voice details","code":1008}',
+            400,
+            "ElevenLabs rejected the dialogue request: voice_not_found",
+        ),
+    ),
+)
+async def test_provider_refusal_tells_the_client_why_without_the_provider_text(
+    logger: Logging, frame: str, status_code: int, client_message: str
+) -> None:
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("Hello"))
+        (error,) = _events(config, logger, frame)
+    assert error["type"] == "error"
+    assert error["error"]["message"] == client_message
+    refusal: Final = config.session_refusal()
+    assert isinstance(refusal, ElevenLabsException)
+    assert refusal.status_code == status_code
+
+
 @pytest.mark.parametrize("refused", (True, False))
 async def test_health_probe_registers_one_voice_and_closes_without_synthesizing(
     local_model_cost_map: None,

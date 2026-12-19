@@ -66,10 +66,18 @@ def _registration(voice: str) -> str:
 def _dialogue_error(message: ElevenLabsDialogueMessage) -> ElevenLabsException:
     if message.error in ("authentication_required", "invalid_api_key", "unauthorized"):
         return ElevenLabsException(status_code=401, message="ElevenLabs dialogue authentication failed")
-    if message.error in ("quota_exceeded", "rate_limited", "concurrent_limit_exceeded"):
+    if message.error in (
+        "quota_exceeded",
+        "rate_limited",
+        "rate_limit_exceeded",
+        "concurrent_limit_exceeded",
+        "too_many_concurrent_requests",
+        "system_busy",
+    ):
         return ElevenLabsException(status_code=429, message="ElevenLabs dialogue limit exceeded")
     return ElevenLabsException(
-        status_code=502 if message.code == 1011 else 400, message="ElevenLabs rejected the dialogue request"
+        status_code=502 if message.code == 1011 else 400,
+        message=f"ElevenLabs rejected the dialogue request: {message.error}",
     )
 
 
