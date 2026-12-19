@@ -394,7 +394,8 @@ def _request_without_rejected_strict_tools(
     Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
     a request it rejects for its strict tools goes out once more without ``strict`` instead of failing.
     """
-    error_text: Final = str(error)
+    message: Final[object] = error.message
+    error_text: Final = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
     without_strict: Final = (
         tools_without_strict(request.get("tools"))
         if is_claude_strict_tools_rejection(error.status_code, error_text)
