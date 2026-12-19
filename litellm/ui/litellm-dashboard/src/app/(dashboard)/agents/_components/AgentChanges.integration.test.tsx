@@ -6,8 +6,7 @@ import { registerAuthTokenGetter, registerBaseUrlGetter } from "@/lib/http/runti
 import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
 import { renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
 import AgentChanges from "./AgentChanges";
-import type { ChangeDetail } from "./changeRequests";
-import type { ManagedAgent } from "./proposalDraft";
+import type { ChangeDetail, ManagedAgent } from "./changeRequests";
 
 const session = vi.hoisted(() => ({ userId: "admin", userRole: "Admin", isViewOnly: false, accessToken: "token" }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => session }));

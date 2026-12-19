@@ -149,11 +149,11 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await description.fill("ready for review");
     await form.getByLabel("Cost per query").fill("0");
     const items = "[1,0,false,null]";
-    const editOptions = async () => {
-      await form.getByText("Skills, options and headers", { exact: true }).click();
-      await form.getByLabel(/Additional LiteLLM options/).fill(`{"extra_body":{"items":${items}}}`);
-    };
-    await editOptions();
+    const advanced = form.getByText("Skills, options and headers", { exact: true });
+    const enterOptions = async () =>
+      form.getByLabel(/Additional LiteLLM options/).fill(`{"extra_body":{"items":${items}}}`);
+    await advanced.click();
+    await enterOptions();
     await assertFits(member);
     await member.screenshot({ path: testInfo.outputPath("member.png") });
     const submit = async (version = 1) => {
@@ -182,7 +182,9 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await expect(dialog).toContainText("before review");
     await expect(dialog).toContainText("ready for review");
     await expect(dialog).toContainText("litellm_params.cost_per_query");
-    await expect(dialog).toContainText(items);
+    // extra_body can hold a credential, so a reviewer learns that it changed and not what it says.
+    await expect(dialog).toContainText("litellm_params.extra_body.items");
+    await expect(dialog).not.toContainText(items);
     await expect(button(page, "Reject")).toBeDisabled();
     await dialog.getByLabel(/Reviewer note/).fill("Check one more time");
     await assertFits(page);
@@ -193,11 +195,13 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await expect(form).toContainText("Check one more time");
     await button(member, "Revise and propose again").click();
     await expect(description).toHaveValue("ready for review");
+    await enterOptions();
     await submit();
     await button(member, "Withdraw proposal").click();
     await expect(form.getByRole("heading", { name: /Withdrawn/ })).toBeVisible();
     await member.goto(`${screen}?changes=queue&changeId=${first}`);
     await button(member, "Revise and propose again").click();
+    await enterOptions();
     const finalId = await submit();
     await page.goto(`${screen}?changes=queue&changeId=${finalId}`);
     await button(page, "Deploy").click();
@@ -227,7 +231,8 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await form.getByRole("combobox", { name: "Agent" }).selectOption(id);
     await description.fill("ready for review");
     await form.getByLabel("Cost per query").fill("0");
-    await editOptions();
+    await advanced.click();
+    await enterOptions();
     const losingId = await submit(3);
     const pending = `${screen}?changes=queue&changeId=${losingId}`;
     await page.goto(pending);
@@ -252,6 +257,7 @@ async function reviewAnAgent(page: Page, request: APIRequestContext, browser: Br
     await expect(description).toHaveValue("ready for review");
     await expect(button(member, "Submit for review")).toBeDisabled();
     await form.getByRole("checkbox", { name: /I reviewed v4/ }).check();
+    await enterOptions();
     const revised = await submit(4);
     expect(revised).not.toEqual(losingId);
     await page.goto(`${screen}?changes=queue&changeId=${revised}`);

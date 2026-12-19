@@ -2,17 +2,22 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import type { Agent } from "@/components/agents/types";
 import { getAgentsList } from "@/components/networking";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import type { components, operations } from "@/lib/http/schema";
-import { managed } from "./proposalDraft";
 
 export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
 export type Proposal =
   operations["propose_agent_change_v1_change_requests_post"]["requestBody"]["content"]["application/json"];
+
+export type ManagedAgent = Agent & { version: number };
+export function managed(agent: Agent): agent is ManagedAgent {
+  return agent.version != null && Number.isInteger(agent.version) && agent.version >= 0;
+}
 
 const readOptions = { retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const pageOptions = {

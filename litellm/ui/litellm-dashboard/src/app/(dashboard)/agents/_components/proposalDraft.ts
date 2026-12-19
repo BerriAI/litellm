@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { Agent } from "@/components/agents/types";
-import type { ChangeDetail, Proposal } from "./changeRequests";
+import type { ChangeDetail, ManagedAgent, Proposal } from "./changeRequests";
 
 const object = z.custom<Record<string, unknown>>(
   (value) => value !== null && typeof value === "object" && !Array.isArray(value),
@@ -16,11 +15,6 @@ function exact(_key: string, value: unknown) {
     throw new Error("Number out of range");
   }
   return value;
-}
-
-export type ManagedAgent = Agent & { version: number };
-export function managed(agent: Agent): agent is ManagedAgent {
-  return agent.version != null && Number.isInteger(agent.version) && agent.version >= 0;
 }
 
 export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {

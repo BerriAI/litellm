@@ -862,7 +862,7 @@ class AgentRegistry:
     async def patch_agent_in_transaction(
         self,
         agent_id: str,
-        patch: PatchAgentRequest,
+        agent: PatchAgentRequest,
         tx: "PrismaTransaction",
         updated_by: str,
         *,
@@ -880,31 +880,32 @@ class AgentRegistry:
         try:
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
+            augment_agent: Final = {**existing_agent, **agent}
             update_data: Final[dict[str, object]] = {
-                **_patched_access_group_ids(patch),
-                **_patched_kill_switch(patch, existing_agent.get("kill_switch")),
-                **{name: patch.get(name) for name in _RATE_LIMITS if name in patch},
+                **_patched_access_group_ids(agent),
+                **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
+                **{name: agent.get(name) for name in _RATE_LIMITS if name in agent},
             }
-            if patch.get("agent_name"):
-                update_data["agent_name"] = patch.get("agent_name")
-            if "litellm_params" in patch:
+            if augment_agent.get("agent_name"):
+                update_data["agent_name"] = augment_agent.get("agent_name")
+            if "litellm_params" in agent:
                 existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
                 update_data["litellm_params"] = safe_dumps(
                     _restore_redacted_litellm_params(
-                        _dump_agent_params(patch.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
+                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
                         existing_litellm_params,
                     )
                 )
-            if patch.get("agent_card_params"):
-                update_data["agent_card_params"] = safe_dumps(patch.get("agent_card_params"))
+            if augment_agent.get("agent_card_params"):
+                update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
 
-            if "static_headers" in patch:
-                headers_value: Final = patch.get("static_headers")
+            if "static_headers" in agent:
+                headers_value: Final = agent.get("static_headers")
                 update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
-            if "extra_headers" in patch:
-                extra_headers_value: Final = patch.get("extra_headers")
+            if "extra_headers" in agent:
+                extra_headers_value: Final = agent.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
-            permission_write: Final = await _permission_write(patch, existing_record.object_permission_id, database)
+            permission_write: Final = await _permission_write(agent, existing_record.object_permission_id, database)
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
@@ -912,7 +913,7 @@ class AgentRegistry:
                 where={"agent_id": agent_id},
                 data={
                     **update_data,
-                    **await _managed_fields(patch, previous, updated_by, database),
+                    **await _managed_fields(agent, previous, updated_by, database),
                     "updated_by": updated_by,
                     "updated_at": datetime.now(timezone.utc),
                 },
@@ -924,7 +925,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise _registration_conflict(patch, getattr(existing_record, "identity", None)) from e
+                raise _registration_conflict(agent, getattr(existing_record, "identity", None)) from e
             raise
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
@@ -952,7 +953,7 @@ class AgentRegistry:
         if "agent_card_params" not in agent:
             return await self.patch_agent_in_transaction(
                 agent_id=agent_id,
-                patch=PatchAgentRequest(**agent),
+                agent=PatchAgentRequest(**agent),
                 tx=tx,
                 updated_by=updated_by,
                 validate=validate,
@@ -1074,7 +1075,7 @@ class AgentRegistry:
                         agent_dict["object_permission"] = agent.object_permission.model_dump()
                     except Exception:
                         agent_dict["object_permission"] = agent.object_permission.dict()
-                agents.append(dict(agent_dict))
+                agents.append(agent_dict)
 
             return agents
         except Exception as e:

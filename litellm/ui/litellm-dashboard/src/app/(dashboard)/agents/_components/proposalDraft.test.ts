@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildProposal, managed, type ManagedAgent, proposalDraft } from "./proposalDraft";
-import type { ChangeDetail } from "./changeRequests";
+import { type ChangeDetail, managed, type ManagedAgent } from "./changeRequests";
+import { buildProposal, proposalDraft } from "./proposalDraft";
 
 const agent: ManagedAgent = {
   agent_name: "catalog",
