@@ -30,6 +30,7 @@ from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.files import TwoStepFileUploadConfig, TwoStepFileUploadRequest
@@ -298,8 +299,8 @@ class ManusFilesConfig(BaseFilesConfig):
                 }
             )
         except Exception as e:
-            verbose_logger.exception("Error parsing Manus file response: %s", e)
-            raise ValueError(f"Error parsing Manus file response: {e}")
+            verbose_logger.error("Error parsing Manus file response: %s", parse_failure_reason(e))
+            raise UnparseableReplyError(f"Error parsing Manus file response: {parse_failure_reason(e)}") from None
 
     def transform_retrieve_file_request(
         self,

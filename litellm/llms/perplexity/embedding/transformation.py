@@ -20,7 +20,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, with_config
+from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import provider_reported_usage_cost
@@ -28,12 +28,13 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message, without_reply_content
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
-_INT: Final = TypeAdapter(int)
+_INT: Final = TypeAdapter(int, config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -171,12 +172,17 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
     ) -> EmbeddingResponse:
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise PerplexityEmbeddingError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise PerplexityEmbeddingError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
-        response_data: Final[_PerplexityEmbeddingResponse] = _EMBEDDING_RESPONSE_ADAPTER.validate_python(
-            raw_response_json
-        )
+        try:
+            response_data: Final[_PerplexityEmbeddingResponse] = _EMBEDDING_RESPONSE_ADAPTER.validate_python(
+                raw_response_json
+            )
+        except ValidationError as e:
+            raise without_reply_content(e) from None
 
         model_response.model = response_data.get("model", model)
         model_response.object = response_data.get("object", "list")

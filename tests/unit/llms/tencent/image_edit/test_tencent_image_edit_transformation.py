@@ -1,13 +1,18 @@
 import base64
 import io
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.tencent.image_edit.transformation import TencentImageEditConfig
 
 PNG_BYTES: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 TOKENHUB_RESPONSE: Final[dict[str, object]] = {
@@ -230,3 +235,33 @@ def test_edit_forwards_tokenhub_only_params_and_extra_body() -> None:
         "seed": 7,
         "sequential_image_generation": "disabled",
     }
+
+
+def test_edit_reply_that_is_not_a_tokenhub_image_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    raw_response: Final = httpx.Response(
+        200,
+        content=f'{{"created": 1792551838, "data": [{{"revised_prompt": "{reply_text}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="seedream-image-v5.0-lite",
+        messages=[],
+        stream=False,
+        call_type="image_edit",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="tencent-edit-transform",
+        function_id="tencent-edit-transform",
+    )
+
+    with pytest.raises(BaseLLMException) as raised:
+        TencentImageEditConfig().transform_image_edit_response(
+            model="seedream-image-v5.0-lite", raw_response=raw_response, logging_obj=logging_obj
+        )
+
+    assert raised.value.status_code == 200
+    assert "could not be parsed" in str(raised.value)
+    assert "ValidationError (json_invalid)" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

@@ -34,9 +34,17 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
+from litellm.litellm_core_utils.error_wording import (
+    mentions_context_window_exceeded,
+    mentions_invalid_api_key,
+    mentions_overloaded,
+    mentions_rate_limit,
+    mentions_timeout,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
@@ -92,60 +100,14 @@ class ExceptionCheckers:
         if re.search(r"\b429\b", error_str) and (not isinstance(status_code, int) or status_code == 429):
             return True
 
-        _error_str_lower: Final = error_str.lower()
-
-        # Match "rate limit" (including variations like rate-limit / rate_limit)
-        if re.search(r"rate[\s_\-]*limit", _error_str_lower):
-            return True
-
-        #######################################
-        # Mistral API returns this error string
-        #########################################
-        if "service tier capacity exceeded" in _error_str_lower:
-            return True
-
-        return False
+        return mentions_rate_limit(error_str)
 
     @staticmethod
     def is_error_str_context_window_exceeded(error_str: str) -> bool:
         """
         Check if an error string indicates a context window exceeded error.
         """
-        _error_str_lowercase: Final = error_str.lower()
-        # Exclude param validation errors (e.g. OpenAI "user" param max 64 chars)
-        if "string_above_max_length" in _error_str_lowercase:
-            return False
-        if "invalid 'user'" in _error_str_lowercase and "string too long" in _error_str_lowercase:
-            return False
-        known_exception_substrings: Final = [
-            "exceed context limit",
-            "this model's maximum context length is",
-            "requested token count exceeds the model's maximum context length",
-            "string too long. expected a string with maximum length",
-            "model's maximum context limit",
-            "is longer than the model's context length",
-            "input tokens exceed the configured limit",
-            "`inputs` tokens + `max_new_tokens` must be",
-            "exceeds the available context size",  # llama.cpp/Lemonade
-            "exceeds the maximum number of tokens allowed",  # Gemini
-            '"code": "context_length_exceeded"',
-            "prompt is too long",
-        ]
-        for substring in known_exception_substrings:
-            if substring in _error_str_lowercase:
-                return True
-
-        # Cerebras pattern: "Current length is X while limit is Y"
-        if "current length is" in _error_str_lowercase and "while limit is" in _error_str_lowercase:
-            return True
-
-        if "maximum input length is" in _error_str_lowercase and "tokens" in _error_str_lowercase:
-            return True
-
-        if "input too long:" in _error_str_lowercase and "input tokens, limit is" in _error_str_lowercase:
-            return True
-
-        return False
+        return mentions_context_window_exceeded(error_str)
 
     @staticmethod
     def is_azure_content_policy_violation_error(error_str: str) -> bool:
@@ -538,9 +500,12 @@ def _map_openai_exception(
             litellm_debug_info=extra_information,
             body=body,
         )
-    if ExceptionCheckers.is_error_str_rate_limit(
-        error_str, status_code=getattr(original_exception, "status_code", None)
-    ):
+    provider_status_code: Final = (
+        original_exception.provider_status_code
+        if isinstance(original_exception, UnparseableReplyError)
+        else getattr(original_exception, "status_code", None)
+    )
+    if ExceptionCheckers.is_error_str_rate_limit(error_str, status_code=provider_status_code):
         raise RateLimitError(
             message=f"RateLimitError: {exception_provider} - {message}",
             model=model,
@@ -847,14 +812,14 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
-    elif "overloaded_error" in error_str or "Overloaded" in error_str:
+    elif mentions_overloaded(error_str):
         raise InternalServerError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
             provider_status_code=_anthropic_overload_status(original_exception),
         )
-    if "Invalid API Key" in error_str:
+    if mentions_invalid_api_key(error_str):
         raise AuthenticationError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -3055,11 +3020,7 @@ def exception_type(
             echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
 
             if not echoes_the_request and (
-                isinstance(original_exception, httpx.TimeoutException)
-                or "Request Timeout Error" in error_str
-                or "Request timed out" in error_str
-                or "Timed out generating response" in error_str
-                or "The read operation timed out" in error_str
+                isinstance(original_exception, httpx.TimeoutException) or mentions_timeout(error_str)
             ):
                 exception_mapping_worked = True
 

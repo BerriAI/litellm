@@ -10,6 +10,7 @@ import socket
 import ssl
 import struct
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -726,6 +727,28 @@ def test_an_upstream_status_maps_through_the_provider_error_class() -> None:
     assert isinstance(mapped, litellm.RateLimitError)
     assert "slow down" in str(mapped)
     assert mapped.__context__ is upstream
+
+
+@pytest.mark.parametrize(
+    ("unread_reply", "reason"),
+    (
+        pytest.param('{"model":"claude-haiku-5-5","content":[{"type":"text","text":"CANARY-4471', "JSONDecodeError", id="cut"),
+        pytest.param('{"content":"CANARY-4471"}', "not a Messages API response", id="wrong-shape"),
+    ),
+)
+def test_a_2xx_reply_the_native_host_could_not_read_stays_out_of_the_mapped_error(
+    unread_reply: str, reason: str
+) -> None:
+    upstream: Final = ValueError(200, unread_reply)
+    upstream.headers = [("content-type", "application/json")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS}, "anthropic")
+
+    assert (
+        f"The provider's 200 response could not be parsed (application/json, {len(unread_reply)} bytes): {reason}"
+        in str(mapped)
+    )
+    assert "CANARY-4471" not in "".join(traceback.format_exception(mapped))
 
 
 @pytest.mark.parametrize(

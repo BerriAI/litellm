@@ -1,4 +1,6 @@
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, Mock
 
@@ -7,6 +9,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.predibase.chat.handler import PredibaseChatCompletion
 from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.predibase.common_utils import PredibaseError
@@ -196,24 +199,40 @@ def test_predibase_transform_response_success_best_of(monkeypatch):
     )
 
 
-def test_predibase_transform_response_invalid_json():
-    config = PredibaseConfig()
+def test_predibase_transform_response_invalid_json_keeps_the_reply_out_of_the_error():
+    reply_text: Final = "CANARY-REPLY-TEXT"
 
     with pytest.raises(PredibaseError) as exc:
-        config.transform_response(
+        PredibaseConfig().transform_response(
             model="predibase-model",
-            raw_response=httpx.Response(status_code=200, content=b"not-json"),
+            raw_response=httpx.Response(
+                200,
+                content=f'{{"generated_text": "{reply_text}'.encode(),
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
             model_response=_build_model_response(),
-            logging_obj=Mock(),
+            logging_obj=Logging(
+                model="predibase-model",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+                call_type="completion",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="predibase-transform",
+                function_id="predibase-transform",
+            ),
             request_data={},
             messages=[{"role": "user", "content": "hello"}],
             optional_params={},
             litellm_params={},
-            encoding=Mock(),
+            encoding=None,
             api_key="test-key",
         )
 
     assert exc.value.status_code == 422
+    assert "200 response could not be parsed" in str(exc.value)
+    assert reply_text not in str(exc.value)
+    assert reply_text not in "".join(traceback.format_exception(exc.value))
 
 
 def test_predibase_transform_response_error_field():
@@ -727,3 +746,43 @@ def test_predibase_estimated_usage_leaves_out_the_audio_it_never_sends():
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (["CANARY-REPLY-TEXT"], r"^'completion_response' is not a dictionary, got list$"),
+        ({"details": {"note": "CANARY-REPLY-TEXT"}}, r"^'generated_text' is not a key in the response dictionary$"),
+    ],
+    ids=["not_a_dict", "no_generated_text"],
+)
+def test_predibase_reply_with_the_wrong_shape_stays_out_of_the_error(body: object, message: str) -> None:
+    with pytest.raises(PredibaseError, match=message) as exc:
+        PredibaseConfig().transform_response(
+            model="predibase-model",
+            raw_response=httpx.Response(
+                200,
+                json=body,
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=_build_model_response(),
+            logging_obj=Logging(
+                model="predibase-model",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+                call_type="completion",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="predibase-transform",
+                function_id="predibase-transform",
+            ),
+            request_data={},
+            messages=[{"role": "user", "content": "hello"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="test-key",
+        )
+
+    assert exc.value.status_code == 422
+    assert "CANARY-REPLY-TEXT" not in str(exc.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc.value))

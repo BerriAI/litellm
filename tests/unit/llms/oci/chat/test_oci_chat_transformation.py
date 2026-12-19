@@ -1,6 +1,8 @@
 import datetime
 import copy
 import logging
+import traceback
+from collections.abc import Callable
 from typing import Final
 import httpx
 import pytest
@@ -12,6 +14,7 @@ import litellm
 
 from litellm import ModelResponse
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.oci.chat.transformation import (
     OCIChatConfig,
     OCIRequestWrapper,
@@ -2281,3 +2284,96 @@ def test_other_oci_models_preserve_system_message_positions(model: str) -> None:
         {"role": "USER", "content": [{"type": "TEXT", "text": "Hello."}]},
         {"role": "SYSTEM", "content": [{"type": "TEXT", "text": "Conversation summary."}]},
     ]
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+def _oci_logging(model: str) -> Logging:
+    return Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="oci-chat-transform",
+        function_id="oci-chat-transform",
+    )
+
+
+def _transform_oci_reply(model: str, body: dict[str, object]) -> object:
+    return OCIChatConfig().transform_response(
+        model=model,
+        raw_response=httpx.Response(200, json=body, request=httpx.Request("POST", "https://example.invalid")),
+        model_response=ModelResponse(),
+        logging_obj=_oci_logging(model),
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+def _parse_oci_chunk(model: str, chunk: dict[str, object]) -> object:
+    return OCIStreamWrapper(
+        completion_stream=iter(()), model=model, logging_obj=_oci_logging(model), custom_llm_provider="oci"
+    ).chunk_creator(f"data: {json.dumps(chunk)}")
+
+
+_GENERIC_REPLY_MESSAGE: Final = {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": [_REPLY_TEXT]}]}
+
+
+@pytest.mark.parametrize(
+    ("parse", "status_code"),
+    [
+        pytest.param(
+            lambda: _transform_oci_reply(
+                "cohere.command-latest",
+                {
+                    "modelId": "cohere.command-latest",
+                    "modelVersion": "1",
+                    "chatResponse": {"apiFormat": "COHERE", "text": [_REPLY_TEXT]},
+                },
+            ),
+            200,
+            id="cohere-response",
+        ),
+        pytest.param(
+            lambda: _transform_oci_reply(
+                TEST_MODEL_NAME,
+                {
+                    "modelId": TEST_MODEL_NAME,
+                    "modelVersion": "1",
+                    "chatResponse": {
+                        "apiFormat": "GENERIC",
+                        "timeCreated": "2026-01-01T00:00:00Z",
+                        "choices": [{"index": 0, "finishReason": "COMPLETE", "message": _GENERIC_REPLY_MESSAGE}],
+                        "usage": {"promptTokens": 5, "completionTokens": 5, "totalTokens": 10},
+                    },
+                },
+            ),
+            200,
+            id="generic-response",
+        ),
+        pytest.param(
+            lambda: _parse_oci_chunk("cohere.command-latest", {"apiFormat": "COHERE", "text": [_REPLY_TEXT]}),
+            500,
+            id="cohere-chunk",
+        ),
+        pytest.param(
+            lambda: _parse_oci_chunk(
+                TEST_MODEL_NAME, {"apiFormat": "GENERIC", "index": 0, "message": _GENERIC_REPLY_MESSAGE}
+            ),
+            500,
+            id="generic-chunk",
+        ),
+    ],
+)
+def test_oci_reply_that_fails_validation_stays_out_of_the_error(parse: Callable[[], object], status_code: int) -> None:
+    with pytest.raises(OCIError, match=r"cannot be (casted to|parsed as) [A-Za-z]+: ValidationError") as raised:
+        parse()
+
+    assert raised.value.status_code == status_code
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))

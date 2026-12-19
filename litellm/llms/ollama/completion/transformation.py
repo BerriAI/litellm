@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.ollama.common_utils import with_bearer_authorization
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -686,5 +687,5 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
                 )
                 # raise Exception(f"Unable to parse ollama chunk - {chunk}")
         except Exception as e:
-            verbose_proxy_logger.error("Unable to parse ollama chunk - %s", chunk)
+            verbose_proxy_logger.error("Unable to parse ollama chunk - %s", parse_failure_reason(e))
             raise e

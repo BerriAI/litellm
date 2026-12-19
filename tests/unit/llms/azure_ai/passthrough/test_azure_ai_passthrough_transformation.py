@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
@@ -8,6 +9,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure_ai.passthrough.transformation import AzureAIPassthroughConfig
@@ -479,6 +481,29 @@ def test_binding_result_that_is_not_an_ocr_response_falls_back_to_the_passthroug
 
     assert result == {"response": MISTRAL_OCR_BODY}
     assert logging_obj.call_type == "allm_passthrough_route"
+
+
+def test_ocr_result_that_fails_validation_keeps_the_page_text_out_of_the_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    page_text: Final = "CANARY-REPLY-TEXT"
+    passthrough_ocr, _ = _passthrough_ocr({"pages": [{"index": 0, "markdown": [page_text]}], "model": "m"})
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            result, logging_obj = _relay_logging_result(
+                AzureAIPassthroughConfig(passthrough_ocr=passthrough_ocr),
+                "mistral-document-ai-2512",
+                "providers/mistral/azure/ocr",
+                MISTRAL_OCR_BODY,
+            )
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert logging_obj.call_type == "allm_passthrough_route"
+    assert result == {"response": MISTRAL_OCR_BODY}
+    assert "is not costable: ValidationError (string_type at pages.0.markdown)" in caplog.text
+    assert page_text not in caplog.text
 
 
 EMBEDDINGS_BODY = {

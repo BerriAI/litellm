@@ -14,7 +14,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
-from litellm.llms.together_ai.rerank.transformation import TogetherAIRerankConfig
+from litellm.llms.together_ai.rerank.transformation import TogetherAIRerankConfig, require_results
 from litellm.types.rerank import RerankRequest, RerankResponse
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -71,6 +71,7 @@ class TogetherAIRerank(BaseLLM):
             raise Exception(response.text)
 
         _json_response: Final = _JSON_DICT.validate_python(response.json())
+        require_results(_json_response)
 
         return TogetherAIRerankConfig().transform_response(_json_response)
 
@@ -96,5 +97,6 @@ class TogetherAIRerank(BaseLLM):
             raise Exception(response.text)
 
         _json_response: Final = _JSON_DICT.validate_python(response.json())
+        require_results(_json_response)
 
         return TogetherAIRerankConfig().transform_response(_json_response)

@@ -14,6 +14,7 @@ from typing import Final
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.oci.chat.generic import (
     normalize_oci_finish_reason,
     synthesize_oci_tool_call_id,
@@ -229,9 +230,9 @@ def handle_cohere_response(
         cohere_response: Final = CohereChatResult.model_validate(json_response)
     except (TypeError, ValidationError) as e:
         raise OCIError(
-            message=f"Response cannot be casted to CohereChatResult: {e}",
+            message=f"Response cannot be casted to CohereChatResult: {parse_failure_reason(e)}",
             status_code=raw_response.status_code,
-        )
+        ) from None
 
     model_response.model = model
     model_response.created = int(datetime.datetime.now().timestamp())
@@ -306,8 +307,8 @@ def handle_cohere_stream_chunk(
     except (TypeError, ValidationError) as e:
         raise OCIError(
             status_code=500,
-            message=f"Chunk cannot be parsed as CohereStreamChunk: {e}",
-        )
+            message=f"Chunk cannot be parsed as CohereStreamChunk: {parse_failure_reason(e)}{reply_wording_note(dict_chunk)}",
+        ) from None
 
     if typed_chunk.index is None:
         typed_chunk.index = 0

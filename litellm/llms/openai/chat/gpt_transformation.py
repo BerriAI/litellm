@@ -67,6 +67,7 @@ from litellm.llms.base_llm.base_utils import (
     map_developer_role_to_system_role,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -1047,10 +1048,10 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
-                message=f"Unable to get json response - {e}, Original Response: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=response_headers,
-            )
+            ) from None
         raw_response_headers: Final = dict(raw_response.headers)
         final_response_obj: Final = convert_to_model_response_object(
             response_object=completion_response,

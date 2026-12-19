@@ -6,6 +6,7 @@ Tests the request transformation and streaming chunk parsing without making real
 
 
 import json
+import traceback
 from datetime import datetime
 from typing import Final
 
@@ -17,9 +18,9 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.agent_engine.sse_iterator import (
     VertexAgentEngineResponseIterator,
 )
-from litellm.llms.vertex_ai.agent_engine.transformation import VertexAgentEngineConfig
+from litellm.llms.vertex_ai.agent_engine.transformation import VertexAgentEngineConfig, VertexAgentEngineError
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import LlmProviders, ModelResponse
 from litellm.utils import CustomStreamWrapper
 
 
@@ -255,3 +256,41 @@ def test_estimated_usage_leaves_out_the_audio_agent_engine_never_sends():
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_response_keeps_a_reply_that_fails_validation_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=json.dumps({"content": {"parts": [{"text": [_CANARY]}], "role": "model"}}).encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="agent_engine/123",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(VertexAgentEngineError) as exc_info:
+        VertexAgentEngineConfig().transform_response(
+            model="agent_engine/123",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert str(exc_info.value) == "Error processing response: ValidationError (string_type at content)"
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

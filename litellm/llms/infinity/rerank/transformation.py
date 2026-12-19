@@ -14,6 +14,7 @@ import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.cohere.rerank.transformation import CohereRerankConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
@@ -106,8 +107,10 @@ class InfinityRerankConfig(CohereRerankConfig):
         """
         try:
             raw_response_json: Final = _parse_rerank_response(raw_response)
-        except Exception:
-            raise InfinityError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise InfinityError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         _billed_units: Final = RerankBilledUnits(**raw_response_json.get("usage", {}))
         _tokens: Final = RerankTokens(

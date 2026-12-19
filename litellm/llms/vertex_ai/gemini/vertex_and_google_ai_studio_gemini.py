@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tool_params_without_hosted_mcp,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -3150,7 +3151,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         cache_creation_tokens: int = 0,
     ) -> Usage:
         if completion_response is not None and "usageMetadata" not in completion_response:
-            raise ValueError(f"usageMetadata not found in completion_response. Got={completion_response}")
+            raise ValueError(
+                f"usageMetadata not found in completion_response{reply_wording_note(completion_response)}"
+            ) from None
         cached_tokens: int | None = None
         # Separate variables for prompt tokens by modality
         prompt_audio_tokens: int | None = None
@@ -5701,7 +5704,10 @@ class ModelResponseIterator:
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     # Async iterator
     def __aiter__(self):
@@ -5747,7 +5753,10 @@ class ModelResponseIterator:
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     async def aclose(self) -> None:
         iterator: Final = getattr(  # pyright: ignore[reportUnknownVariableType]  # sync or async line iterator

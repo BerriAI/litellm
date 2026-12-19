@@ -10,6 +10,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 import litellm
 from litellm.exceptions import ContentPolicyViolationError, ContextWindowExceededError
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 
 BIGMODEL_API_BASE: Final = "https://open.bigmodel.cn"
@@ -57,8 +58,12 @@ def get_bigmodel_url(api_base: str | None, endpoint: Literal["chat", "responses"
 def bigmodel_json_body(response: httpx.Response) -> Mapping[str, JsonValue]:
     try:
         return _JSON_OBJECT.validate_json(response.content)
-    except ValidationError:
-        raise BaseLLMException(message=response.text, status_code=response.status_code, headers=response.headers)
+    except ValidationError as e:
+        raise BaseLLMException(
+            message=unparseable_response_message(response, e),
+            status_code=response.status_code,
+            headers=response.headers,
+        ) from None
 
 
 def is_unsupported_disabled_thinking(model: str, thinking: object) -> bool:

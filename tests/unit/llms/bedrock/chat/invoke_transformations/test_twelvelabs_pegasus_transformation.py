@@ -1,4 +1,6 @@
+import traceback
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Final
 from unittest.mock import Mock
 
@@ -6,9 +8,11 @@ import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.chat.invoke_transformations.amazon_twelvelabs_pegasus_transformation import (
     AmazonTwelveLabsPegasusConfig,
 )
+from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -195,3 +199,74 @@ def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+def test_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"message": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="bedrock/twelvelabs.pegasus-1-2-v1:0",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(BedrockError) as exc_info:
+        AmazonTwelveLabsPegasusConfig().transform_response(
+            model="twelvelabs.pegasus-1-2-v1:0",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_reply_without_message_text_keeps_the_reply_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        json={"message": "", "finishReason": "CANARY-REPLY-TEXT"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="bedrock/twelvelabs.pegasus-1-2-v1:0",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="reply-without-message",
+        function_id="reply-without-message",
+    )
+
+    with pytest.raises(
+        BedrockError, match=r"^Error setting response content: Unable to set message content$"
+    ) as exc_info:
+        AmazonTwelveLabsPegasusConfig().transform_response(
+            model="twelvelabs.pegasus-1-2-v1:0",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

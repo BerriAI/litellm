@@ -4,7 +4,9 @@ Tests for Vertex AI (Veo) video generation transformation.
 
 import base64
 import json
-from collections.abc import Mapping
+import traceback
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from types import MappingProxyType
 from pathlib import Path
 from typing import Final, cast
@@ -16,6 +18,7 @@ from litellm.exceptions import UnsupportedParamsError
 
 import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.vertex_ai.videos.transformation import (
     VertexAIVideoConfig,
     _convert_image_to_vertex_format,
@@ -1048,3 +1051,47 @@ def test_veo_request_drops_a_caller_labels_header_only_while_the_setting_is_on(m
 
     assert setting_off == {"X-Vertex-AI-Labels": _FORGED_LABELS_HEADER, "x-trace-id": "t-1"}
     assert setting_on == {"x-trace-id": "t-1"}
+
+
+@pytest.mark.parametrize(
+    ("transform", "names"),
+    [
+        pytest.param(
+            lambda config, raw, logging_obj: config.transform_video_create_response(
+                model="vertex_ai/veo-3.1-generate-001", raw_response=raw, logging_obj=logging_obj
+            ),
+            "No operation name in Veo response",
+            id="create",
+        ),
+        pytest.param(
+            lambda config, raw, logging_obj: config.transform_video_edit_response(
+                raw_response=raw, logging_obj=logging_obj
+            ),
+            "No operation name in Veo edit response",
+            id="edit",
+        ),
+    ],
+)
+def test_veo_reply_without_operation_name_names_the_field_without_echoing_the_reply(
+    transform: Callable[[VertexAIVideoConfig, httpx.Response, Logging], VideoObject], names: str
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        json={"done": False, "metadata": {"note": "CANARY-REPLY-TEXT"}},
+        request=httpx.Request("POST", "https://us-central1-aiplatform.googleapis.com/v1/models/veo:predictLongRunning"),
+    )
+    logging_obj: Final = Logging(
+        model="veo-3.1-generate-001",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="vertex-veo-transform",
+        function_id="vertex-veo-transform",
+    )
+
+    with pytest.raises(ValueError, match=names) as exc_info:
+        transform(VertexAIVideoConfig(), raw_response, logging_obj)
+
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

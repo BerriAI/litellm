@@ -1,4 +1,5 @@
 import json
+import traceback
 from collections.abc import Mapping
 from typing import Final
 
@@ -188,3 +189,28 @@ async def test_region_and_endpoint_lookups_leave_the_event_loop_free(monkeypatch
     assert not vault.read_on_loop.is_set()
     assert result == {"input_tokens": 2177}
     assert str(mantle.only_request().url) == MANTLE_COUNT_URL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"input_tokens": 5, "note": "CANARY-REPLY-TEXT', id="not-json"),
+        pytest.param(b'["CANARY-REPLY-TEXT"]', id="not-an-object"),
+    ],
+)
+async def test_count_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error(body: bytes) -> None:
+    def mantle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"}, request=request)
+
+    with pytest.raises(BedrockError) as exc_info:
+        await BedrockMantleCountTokensHandler().handle_count_tokens_request(
+            request_data=dict(REQUEST),
+            litellm_params=dict(LITELLM_PARAMS),
+            resolved_model="anthropic.claude-opus-4-8",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(mantle)),
+        )
+
+    assert exc_info.value.status_code == 500
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

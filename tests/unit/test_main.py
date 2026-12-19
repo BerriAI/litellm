@@ -16022,15 +16022,22 @@ def test_aleph_alpha_error_in_a_successful_body_fails_the_call_with_the_upstream
 
 
 @pytest.mark.parametrize("completion", [42, None])
-def test_aleph_alpha_completion_that_is_not_text_fails_the_call(
+def test_aleph_alpha_completion_that_is_not_text_fails_the_call_without_echoing_the_reply(
     respx_mock: respx.MockRouter, completion: object
 ) -> None:
     respx_mock.post(_ALEPH_ALPHA_COMPLETE_URL).respond(
-        200, json={"completions": [{"completion": completion, "finish_reason": "end_of_text"}]}
+        200,
+        json={
+            "completions": [{"completion": completion, "finish_reason": "end_of_text"}],
+            "detail": "CANARY-REPLY-TEXT",
+        },
     )
 
-    with pytest.raises(APIError):
+    with pytest.raises(APIError) as raised:
         _aleph_alpha_completion()
+
+    assert "200 response could not be parsed" in raised.value.message
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
 
 
 _SPLIT_TIMEOUT: Final = httpx.Timeout(connect=1.0, read=10.0, write=None, pool=4.0)

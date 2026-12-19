@@ -6,6 +6,8 @@ forward_client_headers_to_llm_api were not being passed to Bedrock rerank provid
 """
 
 import json
+import traceback
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -549,3 +551,36 @@ async def test_bedrock_arerank_rejects_non_object_bodies(payload: object):
         await _rerank_through_transport(payload, is_async=True)
 
     assert "sensitive-document" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"nextToken": "CANARY-REPLY-TEXT"}, id="no-results"),
+        pytest.param({"results": [], "nextToken": "CANARY-REPLY-TEXT"}, id="empty-results"),
+    ],
+)
+def test_bedrock_rerank_reply_without_results_names_the_field_without_echoing_the_reply(payload: dict[str, object]):
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        _rerank_through_transport(payload, is_async=False)
+
+    assert "'results'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+PROVIDER_ERROR: Final = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
+
+
+def test_bedrock_rerank_reply_holding_a_provider_error_keeps_that_error():
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        _rerank_through_transport({"error": PROVIDER_ERROR}, is_async=False)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)
+
+
+async def test_bedrock_arerank_reply_holding_a_provider_error_keeps_that_error():
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        await _rerank_through_transport({"error": PROVIDER_ERROR}, is_async=True)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)

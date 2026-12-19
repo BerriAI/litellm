@@ -6,6 +6,7 @@ import itertools
 import json
 import re
 import struct
+import traceback
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -3112,3 +3113,13 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     assert logged["response_cost"] == pytest.approx(
         1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
     )
+
+
+def test_converse_chunk_that_fails_to_parse_keeps_the_chunk_text_out_of_the_error() -> None:
+    chunk: Final = {"contentBlockIndex": "CANARY-REPLY-TEXT"}
+
+    with pytest.raises(Exception, match="Received streaming error") as exc_info:
+        AWSEventStreamDecoder(model=CONVERSE_MODEL).converse_chunk_parser(chunk)
+
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.responses.transformation import STANDARD_MODE_REASONING_FIELD_VALUES, ReasoningFieldValues
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -202,7 +203,7 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         completed_response, error_message = self._extract_completed_response_from_sse(body_text=body_text)
         if completed_response is None:
             raise OpenAIError(
-                message=error_message or raw_response.text,
+                message=error_message or unparseable_response_message(raw_response, "no completed event in the stream"),
                 status_code=raw_response.status_code,
             )
 

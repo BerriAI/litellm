@@ -1,6 +1,9 @@
 import asyncio
+import logging
 import os
 import threading
+import traceback
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -11,12 +14,14 @@ import litellm
 import pytest
 import respx
 
+from litellm._logging import verbose_logger
 from litellm.llms.github_copilot.authenticator import Authenticator, github_api_headers
 from litellm.llms.github_copilot.common_utils import GetAccessTokenError, GetDeviceCodeError
 from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base
 
 COPILOT_USER_URL: Final = "https://api.github.com/copilot_internal/user"
 DEVICE_CODE_URL: Final = "https://github.com/login/device/code"
+ACCESS_TOKEN_URL: Final = "https://github.com/login/oauth/access_token"
 TENANT_API: Final = "https://api.tenant.githubcopilot.com"
 GHE_ACCESS_TOKEN_URL: Final = "https://octo.ghe.com/login/oauth/access_token"
 GHE_COPILOT_USER_URL: Final = "https://api.octo.ghe.com/copilot_internal/user"
@@ -650,3 +655,90 @@ async def test_concurrent_async_calls_share_one_shared_login_lookup(
 
     assert resolved == [TENANT_API] * 5
     assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("url", "reply", "login_step", "error"),
+    [
+        pytest.param(
+            DEVICE_CODE_URL,
+            ["CANARY-REPLY-TEXT"],
+            Authenticator._get_device_code,
+            GetDeviceCodeError,
+            id="device-code-not-an-object",
+        ),
+        pytest.param(
+            DEVICE_CODE_URL,
+            {"device_code": ["CANARY-REPLY-TEXT"], "user_code": "UC", "verification_uri": "https://github.com/login"},
+            Authenticator._get_device_code,
+            GetDeviceCodeError,
+            id="device-code-not-a-string",
+        ),
+        pytest.param(
+            ACCESS_TOKEN_URL,
+            ["CANARY-REPLY-TEXT"],
+            lambda auth: auth._poll_for_access_token("device-code"),
+            GetAccessTokenError,
+            id="token-poll-not-an-object",
+        ),
+        pytest.param(
+            ACCESS_TOKEN_URL,
+            {"access_token": ["CANARY-REPLY-TEXT"]},
+            lambda auth: auth._poll_for_access_token("device-code"),
+            GetAccessTokenError,
+            id="access-token-not-a-string",
+        ),
+    ],
+)
+def test_a_malformed_device_login_reply_raises_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    reply: object,
+    login_step: Callable[[Authenticator], object],
+    error: type[GetDeviceCodeError] | type[GetAccessTokenError],
+) -> None:
+    monkeypatch.delenv("GITHUB_COPILOT_DEVICE_CODE_URL", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", raising=False)
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url).respond(json=reply)
+        with pytest.raises(error) as raised:
+            login_step(Authenticator())
+
+    assert raised.value.status_code == 400
+    assert "ValidationError" in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_device_code_reply_missing_fields_names_them_without_logging_the_reply(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("GITHUB_COPILOT_DEVICE_CODE_URL", raising=False)
+    with respx.mock(assert_all_called=True) as router, caplog.at_level("ERROR"):
+        router.post(DEVICE_CODE_URL).respond(json={"device_code": "CANARY-REPLY-TEXT"})
+        with pytest.raises(GetDeviceCodeError, match="Response missing required fields"):
+            Authenticator()._get_device_code()
+
+    assert "Response missing required fields: ['user_code', 'verification_uri']" in caplog.messages
+    assert "CANARY-REPLY-TEXT" not in caplog.text
+
+
+def test_an_unexpected_access_token_reply_is_logged_by_its_fields_without_its_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", raising=False)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with (
+            respx.mock(assert_all_called=True) as router,
+            caplog.at_level(logging.WARNING, logger=verbose_logger.name),
+            patch("time.sleep"),
+        ):
+            router.post(ACCESS_TOKEN_URL).respond(json={"scope": "CANARY-REPLY-TEXT"})
+            with pytest.raises(GetAccessTokenError, match="Timed out waiting"):
+                Authenticator()._poll_for_access_token("device-code")
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert "Unexpected access token response, error=None, fields=['scope']" in caplog.messages
+    assert "CANARY-REPLY-TEXT" not in caplog.text

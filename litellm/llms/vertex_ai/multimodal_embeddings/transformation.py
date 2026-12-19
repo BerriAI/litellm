@@ -6,6 +6,7 @@ from httpx import Headers, Response
 from litellm.exceptions import InternalServerError
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import LiteLLMLoggingObj
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.llms.vertex_ai import (
     Instance,
@@ -233,10 +234,10 @@ class VertexAIMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         _json_response: Final[MultimodalPredictions] = raw_response.json()
         if "predictions" not in _json_response:
             raise InternalServerError(
-                message=f"embedding response does not contain 'predictions', got {_json_response}",
+                message=f"embedding response does not contain 'predictions'{reply_wording_note(_json_response)}",
                 llm_provider="vertex_ai",
                 model=model,
-            )
+            ) from None
         _predictions: Final = _json_response["predictions"]
         vertex_predictions: Final = MultimodalPredictions(predictions=_predictions)
         model_response.data = self.transform_embedding_response_to_openai(predictions=vertex_predictions)

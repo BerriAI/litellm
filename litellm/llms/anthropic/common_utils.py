@@ -64,6 +64,7 @@ from litellm.llms.anthropic.wif import (
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
@@ -837,7 +838,7 @@ def _fetch_anthropic_models_page(
         return _AnthropicModelsPage.model_validate(response.json())
     except ValueError as e:
         raise Exception(
-            f"Failed to fetch models from Anthropic. {_sanitized_anthropic_error(response, detail=str(e))}"
+            f"Failed to fetch models from Anthropic. {_sanitized_anthropic_error(response, detail=parse_failure_reason(e))}"
         ) from None
 
 

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
 
@@ -109,9 +110,9 @@ class SagemakerOpenAIEmbeddingConfig(BaseEmbeddingConfig):
                 status_code=500,
                 message=(
                     "Unexpected response format. Expected an OpenAI embeddings object with a 'data' list of "
-                    f"{{'embedding': [...]}} rows: {e}"
+                    f"{{'embedding': [...]}} rows: {parse_failure_reason(e)}"
                 ),
-            )
+            ) from None
 
         prompt_tokens: Final = payload.usage.prompt_tokens if payload.usage else 0
         total_tokens: Final = (

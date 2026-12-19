@@ -2,9 +2,10 @@ import json
 import re
 import sys
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -5085,3 +5086,35 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+async def _lines_async(*lines: str) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
+
+
+async def _first_stream_item(iterator: ModelResponseIterator, sync_stream: bool) -> object:
+    if sync_stream:
+        return next(iterator)
+    return await anext(aiter(iterator))
+
+
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_stream_event_that_fails_validation_keeps_the_event_out_of_the_error(sync_stream: bool) -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    event: Final = "data: " + json.dumps(
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": [reply_text], "input": {}},
+        }
+    )
+    iterator: Final = ModelResponseIterator(
+        streaming_response=iter([event]) if sync_stream else _lines_async(event), sync_stream=sync_stream
+    )
+
+    with pytest.raises(RuntimeError, match=r"^Error parsing chunk: ValidationError") as raised:
+        await _first_stream_item(iterator, sync_stream)
+
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

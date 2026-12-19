@@ -1,5 +1,7 @@
 import json
+import traceback
 from collections.abc import Iterator
+from typing import Final
 
 import httpx
 import pytest
@@ -94,3 +96,48 @@ def test_rerank_without_results_is_a_value_error(rerank_route: respx.Route):
 
     with pytest.raises(ValueError, match="No results found"):
         _rerank(is_async=False)
+
+
+@pytest.mark.parametrize(
+    ("payload", "names"),
+    [
+        pytest.param({"id": "CANARY-REPLY-TEXT"}, "'results'", id="no-results"),
+        pytest.param(
+            {"results": [{"index": 0, "document": {"text": "CANARY-REPLY-TEXT"}}]},
+            "'relevance_score'",
+            id="result-missing-score",
+        ),
+    ],
+)
+def test_rerank_reply_missing_a_field_names_it_without_echoing_the_reply(
+    rerank_route: respx.Route, payload: dict[str, object], names: str
+):
+    rerank_route.mock(return_value=httpx.Response(200, json=payload))
+
+    with pytest.raises(ValueError, match=r"No results found|Missing required fields") as exc_info:
+        _rerank(is_async=False)
+
+    assert names in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+PROVIDER_ERROR: Final = {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}
+
+
+def test_rerank_reply_holding_a_provider_error_keeps_that_error(rerank_route: respx.Route):
+    rerank_route.mock(return_value=httpx.Response(200, json={"error": PROVIDER_ERROR}))
+
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        _rerank(is_async=False)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)
+
+
+async def test_async_rerank_reply_holding_a_provider_error_keeps_that_error(rerank_route: respx.Route):
+    rerank_route.mock(return_value=httpx.Response(200, json={"error": PROVIDER_ERROR}))
+
+    with pytest.raises(ValueError, match="No results found") as exc_info:
+        await _rerank(is_async=True)
+
+    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)

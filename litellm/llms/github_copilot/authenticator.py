@@ -14,13 +14,14 @@ from typing import (
 )
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, with_config
+from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import GITHUB_COPILOT_DEFAULT_HOST, GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
 from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -315,9 +316,10 @@ class Authenticator:
             resp.raise_for_status()
             resp_json: Final = _JSON_OBJECT.validate_python(resp.json())
 
-            required_fields: Final = ["device_code", "user_code", "verification_uri"]
-            if not all(field in resp_json for field in required_fields):
-                verbose_logger.error("Response missing required fields: %s", resp_json)
+            required_fields: Final = ("device_code", "user_code", "verification_uri")
+            missing_fields: Final = [field for field in required_fields if field not in resp_json]
+            if missing_fields:
+                verbose_logger.error("Response missing required fields: %s", missing_fields)
                 raise GetDeviceCodeError(
                     message="Response missing required fields",
                     status_code=400,
@@ -336,6 +338,11 @@ class Authenticator:
                 message=f"Failed to decode device code response: {e}",
                 status_code=400,
             )
+        except ValidationError as e:
+            raise GetDeviceCodeError(
+                message=f"Failed to get device code: {parse_failure_reason(e)}",
+                status_code=400,
+            ) from None
         except Exception as e:
             verbose_logger.error("Unexpected error getting device code: %s", e)
             raise GetDeviceCodeError(
@@ -383,7 +390,11 @@ class Authenticator:
                 elif "error" in poll_result and poll_result.get("error") == "authorization_pending":
                     verbose_logger.debug("Authorization pending (attempt %s/%s)", attempt + 1, max_attempts)
                 else:
-                    verbose_logger.warning("Unexpected response: %s", resp_json)
+                    verbose_logger.warning(
+                        "Unexpected access token response, error=%s, fields=%s",
+                        poll_result.get("error"),
+                        sorted(resp_json),
+                    )
             except httpx.HTTPStatusError as e:
                 verbose_logger.error("HTTP error polling for access token: %s", e)
                 raise GetAccessTokenError(
@@ -396,6 +407,11 @@ class Authenticator:
                     message=f"Failed to decode access token response: {e}",
                     status_code=400,
                 )
+            except ValidationError as e:
+                raise GetAccessTokenError(
+                    message=f"Failed to get access token: {parse_failure_reason(e)}",
+                    status_code=400,
+                ) from None
             except Exception as e:
                 verbose_logger.error("Unexpected error polling for access token: %s", e)
                 raise GetAccessTokenError(

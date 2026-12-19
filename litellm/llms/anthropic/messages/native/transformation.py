@@ -36,6 +36,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -979,8 +980,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> AnthropicMessagesResponse:
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise AnthropicError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise AnthropicError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         response: Final = AnthropicMessagesResponse(
             **_AnthropicMessagesResponseFields(**keyword_arguments(raw_response_json, AnthropicMessagesResponse))
         )

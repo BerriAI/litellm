@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, cast
@@ -26,6 +27,7 @@ from litellm.llms.databricks.responses.transformation import DatabricksResponses
 from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -5573,3 +5575,82 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     )
 
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda config, reply: config.transform_response_api_response(
+            model="gpt-5.4", raw_response=reply, logging_obj=MagicMock()
+        ),
+        lambda config, reply: config.transform_delete_response_api_response(
+            raw_response=reply, logging_obj=MagicMock()
+        ),
+        lambda config, reply: config.transform_get_response_api_response(
+            raw_response=reply, logging_obj=MagicMock()
+        ),
+        lambda config, reply: config.transform_list_input_items_response(
+            raw_response=reply, logging_obj=MagicMock()
+        ),
+        lambda config, reply: config.transform_cancel_response_api_response(
+            raw_response=reply, logging_obj=MagicMock()
+        ),
+        lambda config, reply: config.transform_compact_response_api_response(
+            raw_response=reply, logging_obj=MagicMock()
+        ),
+    ],
+    ids=["create", "delete", "get", "list_input_items", "cancel", "compact"],
+)
+def test_truncated_responses_api_reply_stays_out_of_the_error(
+    transform: Callable[[OpenAIResponsesAPIConfig, httpx.Response], object],
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"id": "resp_1", "output": [{"content": [{"text": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    with pytest.raises(OpenAIError) as exc_info:
+        transform(OpenAIResponsesAPIConfig(), reply)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize(
+    ("content", "error_class"),
+    [
+        pytest.param(
+            b'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", '
+            b'"delta": "CANARY-REPLY-TEXT"}\n\nevent: error\ndata: {"type": "error", "code": "rate_limit_exceeded", '
+            b'"message": "Rate limit reached for requests", "param": null, "sequence_number": 2}\n\n',
+            litellm.RateLimitError,
+            id="rate-limit-event-stream",
+        ),
+        pytest.param(
+            b'event: error\ndata: {"type": "error", "code": "context_length_exceeded", '
+            b'"message": "Your input exceeds the context window of this model.", "param": null}\n\n',
+            litellm.ContextWindowExceededError,
+            id="context-window-event-stream",
+        ),
+        pytest.param(
+            b'{"type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached for requests"}',
+            litellm.RateLimitError,
+            id="rate-limit-json",
+        ),
+    ],
+)
+def test_a_200_responses_reply_holding_an_error_event_keeps_its_error_class(
+    content: bytes, error_class: type[Exception]
+) -> None:
+    with respx.mock() as router:
+        router.post("https://example.test/v1/responses").mock(
+            return_value=httpx.Response(200, content=content, headers={"content-type": "text/event-stream"})
+        )
+        with pytest.raises(error_class) as exc_info:
+            litellm.responses(
+                model="openai/gpt-5.6", input="hi", api_key="sk-test", api_base="https://example.test/v1", num_retries=0
+            )
+
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)

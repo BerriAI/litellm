@@ -39,6 +39,7 @@ from litellm.llms.base_llm.base_utils import (
     response_format_envelope_contents,
     split_response_format_answer,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -1679,7 +1680,10 @@ class ModelResponseIterator:
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     # Async iterator
     def __aiter__(self):
@@ -1728,7 +1732,10 @@ class ModelResponseIterator:
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream | None:
         """

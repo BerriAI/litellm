@@ -1,5 +1,6 @@
 import base64
 import json
+import traceback
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -307,3 +308,23 @@ def test_transform_response_rejects_a_request_body_that_is_not_a_json_object(
             raw_response=raw_response,
             logging_obj=MagicMock(),
         )
+
+
+def test_transform_response_unparseable_success_body_is_left_out_of_the_error():
+    raw_response: Final = httpx.Response(
+        200,
+        content=b'{"audio_data": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", SPEECH_URL),
+    )
+
+    with pytest.raises(MistralTextToSpeechException) as exc_info:
+        MistralTextToSpeechConfig().transform_text_to_speech_response(
+            model="voxtral-mini-tts-2603",
+            raw_response=raw_response,
+            logging_obj=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

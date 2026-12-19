@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, subscript
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.utils import Choices, Message, ModelResponse, Usage
 
 if TYPE_CHECKING:
@@ -286,11 +287,11 @@ def completion(
                     )
                     choices_list.append(choice_obj)
                 model_response.choices = choices_list
-            except Exception:
+            except Exception as e:
                 raise AlephAlphaError(
-                    message=json.dumps(completion_response),
+                    message=unparseable_response_message(response, e),
                     status_code=response.status_code,
-                )
+                ) from None
 
         ## CALCULATING USAGE - baseten charges on time, not tokens - have some mapping of cost here.
         prompt_tokens: Final = len(encoding.encode(prompt))

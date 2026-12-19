@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -53,8 +54,8 @@ DEFAULT_RERANK_URL: Final = "https://dashscope.aliyuncs.com/compatible-api/v1/re
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
-_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
-_STR: Final = TypeAdapter(str)
+_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None, config=ConfigDict(hide_input_in_errors=True))
+_STR: Final = TypeAdapter(str, config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -186,11 +187,11 @@ class DashScopeRerankConfig(BaseRerankConfig):
         litellm_params = litellm_params or {}
         try:
             response_json: Final = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise DashScopeError(
                 status_code=raw_response.status_code,
-                message=raw_response.text,
-            )
+                message=unparseable_response_message(raw_response, e),
+            ) from None
         decoded_response: Final = _DECODED_JSON.validate_python(response_json)
 
         logging_obj.post_call(
@@ -212,8 +213,8 @@ class DashScopeRerankConfig(BaseRerankConfig):
         if results is None:
             raise DashScopeError(
                 status_code=raw_response.status_code,
-                message=f"No results in DashScope rerank response: {response_json}",
-            )
+                message=f"No results in DashScope rerank response, it has no 'results' field{reply_wording_note(payload)}",
+            ) from None
 
         # qwen3-rerank returns:
         #   {"index": int, "relevance_score": float}

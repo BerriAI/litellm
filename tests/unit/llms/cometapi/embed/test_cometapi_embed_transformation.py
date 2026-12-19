@@ -1,10 +1,13 @@
 import datetime
+import traceback
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.cometapi.common_utils import CometAPIException
 from litellm.llms.cometapi.embed.transformation import CometAPIEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -87,3 +90,26 @@ def test_cometapi_embedding_usage_that_is_not_an_object_is_rejected(usage):
 def test_cometapi_embedding_token_count_that_is_not_an_integer_is_rejected(usage):
     with pytest.raises(ValidationError):
         _transform({"data": [EMBEDDING_ROW], "usage": usage})
+
+
+def test_cometapi_embedding_truncated_reply_stays_out_of_the_error():
+    with pytest.raises(CometAPIException) as exc_info:
+        CometAPIEmbeddingConfig().transform_embedding_response(
+            model="text-embedding-3-small",
+            raw_response=httpx.Response(
+                200,
+                content=b'{"data": [{"object": "embedding", "note": "CANARY-REPLY-TEXT',
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=EmbeddingResponse(),
+            logging_obj=Mock(),
+            api_key="<API_KEY>",
+            request_data={},
+            optional_params={},
+            litellm_params={},
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

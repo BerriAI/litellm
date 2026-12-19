@@ -11,7 +11,7 @@ import pytest
 import respx
 
 import litellm
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.ollama.completion.transformation import (
@@ -1171,3 +1171,23 @@ def test_ollama_drop_params_sends_the_text_without_the_audio(
 
     assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
     assert response.choices[0].message.content == "Sunny"
+
+
+def test_ollama_stream_chunk_that_fails_to_parse_keeps_the_reply_out_of_the_error_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    iterator: Final = OllamaTextCompletionResponseIterator(
+        streaming_response=iter([json.dumps({"model": "llama3.2", "response": reply_text})]),
+        sync_stream=True,
+        json_mode=False,
+    )
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with pytest.raises(KeyError, match="done"):
+            next(iterator)
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    assert "Unable to parse ollama chunk - KeyError" in caplog.text
+    assert reply_text not in caplog.text

@@ -1,4 +1,6 @@
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
@@ -6,7 +8,11 @@ import openai
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.tencent.image_generation.transformation import TencentImageGenerationConfig
+from litellm.types.utils import ImageResponse
 
 TOKENHUB_RESPONSE: Final[dict[str, object]] = {
     "created": 1792551825,
@@ -213,3 +219,40 @@ def test_generation_keeps_other_tencent_image_models_on_the_openai_compatible_ro
     assert captured["url"] == "https://tokenhub-intl.tencentcloudmaas.com/v1/images/generations"
     assert captured["body"] == {"model": "hy-image-v3.5-preview", "prompt": "a red paper lantern", "quality": "high"}
     assert response.data[0].url == "https://cos.example/hy.png"
+
+
+def test_generation_reply_that_is_not_a_tokenhub_image_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    raw_response: Final = httpx.Response(
+        200,
+        content=f'{{"created": 1792551838, "data": [{{"revised_prompt": "{reply_text}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="seedream-image-v5.0-pro",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="tencent-generation-transform",
+        function_id="tencent-generation-transform",
+    )
+
+    with pytest.raises(BaseLLMException) as raised:
+        TencentImageGenerationConfig().transform_image_generation_response(
+            model="seedream-image-v5.0-pro",
+            raw_response=raw_response,
+            model_response=ImageResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert raised.value.status_code == 200
+    assert "could not be parsed" in str(raised.value)
+    assert "ValidationError (json_invalid)" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

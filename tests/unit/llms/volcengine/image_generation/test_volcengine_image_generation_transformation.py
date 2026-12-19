@@ -1,4 +1,5 @@
 import json
+import traceback
 from typing import Final
 
 import httpx
@@ -8,6 +9,8 @@ import respx
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.volcengine.common_utils import VolcEngineError
+from litellm.llms.volcengine.image_generation.transformation import ark_image_response
 
 API_BASE: Final = "https://ark.cn-beijing.volces.com"
 IMAGES_URL: Final = f"{API_BASE}/api/v3/images/generations"
@@ -653,3 +656,19 @@ def test_generation_drops_stream_from_extra_body_when_drop_params_is_set() -> No
 
     assert bodies == [{"model": SEEDREAM_5_5, "prompt": "a cat", "watermark": False}] * 2
     assert len(response.data) == 2
+
+
+def test_unparseable_ark_reply_is_left_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"data": [{"url": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(VolcEngineError) as exc_info:
+        ark_image_response(reply)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

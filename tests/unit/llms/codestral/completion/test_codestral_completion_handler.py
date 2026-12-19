@@ -1,4 +1,6 @@
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
@@ -6,6 +8,9 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.codestral.completion.handler import CodestralTextCompletion, TextCompletionCodestralError
+from litellm.utils import TextCompletionResponse
 
 _LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
 
@@ -48,3 +53,46 @@ async def test_fim_stream_keeps_unicode_line_separators_inside_a_delta(
 
     assert texts == [_LINE_SEPARATED_TEXT, None]
     assert json.loads(route.calls.last.request.content)["stream"] is True
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_process_text_completion_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"choices": [{{"index": 0, "message": {{"content": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="codestral-latest",
+        messages=[],
+        stream=False,
+        call_type="text_completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(TextCompletionCodestralError) as exc_info:
+        CodestralTextCompletion().process_text_completion_response(
+            model="codestral-latest",
+            response=truncated,
+            model_response=TextCompletionResponse(),
+            stream=False,
+            logging_obj=logging_obj,
+            optional_params={},
+            api_key="codestral-key",
+            data={},
+            messages=[],
+            print_verbose=lambda _message: None,
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert f"200 response could not be parsed (application/json, {len(truncated.content)} bytes)" in str(
+        exc_info.value
+    )
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

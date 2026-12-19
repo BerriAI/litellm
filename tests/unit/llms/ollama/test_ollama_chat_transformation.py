@@ -21,6 +21,7 @@ from litellm.llms.ollama.chat.transformation import (
     OllamaChatConfig,
     OllamaChatCompletionResponseIterator,
 )
+from litellm.llms.ollama.common_utils import OllamaError
 
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import get_llm_provider, get_optional_params
@@ -1786,3 +1787,19 @@ def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: 
     assert raised.value.status_code == 500
     assert ollama_error in str(raised.value)
     assert "KeyError" not in str(raised.value)
+
+
+def test_ollama_chat_stream_chunk_missing_a_field_keeps_the_chunk_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    iterator: Final = OllamaChatCompletionResponseIterator(
+        streaming_response=iter([json.dumps({"message": {"role": "assistant", "content": reply_text}, "done": False})]),
+        sync_stream=True,
+    )
+
+    with pytest.raises(OllamaError) as raised:
+        next(iterator)
+
+    assert raised.value.status_code == 400
+    assert "KeyError: 'model'" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

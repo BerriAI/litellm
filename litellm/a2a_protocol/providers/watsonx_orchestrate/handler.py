@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.a2a_protocol.providers.watsonx_orchestrate.transformation import (
     WatsonxOrchestrateTransformation,
 )
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -214,7 +215,7 @@ class WatsonxOrchestrateHandler:
         if status not in WatsonxOrchestrateTransformation.TERMINAL_STATES:
             run_id: Final = run_data.get("run_id") or run_data.get("id") or ""
             if not run_id:
-                raise ValueError(f"WXO: No run_id in response: {run_data}")
+                raise ValueError(f"WXO: No run_id in response{reply_wording_note(run_data)}")
             run_data = await WatsonxOrchestrateHandler._poll_run(
                 base_url=base_url,
                 run_id=run_id,
@@ -224,7 +225,7 @@ class WatsonxOrchestrateHandler:
             status = run_data.get("status", "")
 
         if status not in WatsonxOrchestrateTransformation.SUCCESS_STATES:
-            raise RuntimeError(f"WXO run ended with non-success status '{status}': {run_data}")
+            raise RuntimeError(f"WXO run ended with non-success status '{status}'{reply_wording_note(run_data)}")
 
         return run_data
 

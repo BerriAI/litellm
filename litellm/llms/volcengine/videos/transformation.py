@@ -12,6 +12,7 @@ import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.base_llm.videos.async_task_utils import (
     input_reference_url,
     polled_video_models,
@@ -191,7 +192,9 @@ def _parse(adapter: TypeAdapter[_ParsedT], raw_response: httpx.Response) -> _Par
     try:
         return adapter.validate_python(raw_response.json())
     except (json.JSONDecodeError, ValidationError) as e:
-        raise _video_error(raw_response, 502, f"Unexpected Volcengine video response: {e}") from e
+        raise _video_error(
+            raw_response, 502, f"Unexpected Volcengine video response: {parse_failure_reason(e)}"
+        ) from None
 
 
 def _unsupported(model: str, message: str) -> UnsupportedParamsError:

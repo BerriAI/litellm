@@ -9,11 +9,13 @@ import re
 import struct
 import tempfile
 import threading
+import traceback
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import chain, pairwise
 from pathlib import Path
 from types import MappingProxyType
@@ -37,6 +39,7 @@ from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
@@ -53,6 +56,7 @@ from litellm.llms.vertex_ai.gemini.transformation import (
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
+    ModelResponseIterator,
     VertexGeminiConfig,
     _log_gemini_sampling_params_deprecated,
     normalize_gemini_speech_config,
@@ -14988,3 +14992,91 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+_UNREADABLE_FUNCTION_CALL_CHUNK: Final = "data: " + json.dumps(
+    {"candidates": [{"content": {"parts": [{"functionCall": {"name": [_REPLY_TEXT], "args": {}}}], "role": "model"}}]}
+)
+
+
+def _gemini_logging() -> Logging:
+    logging_obj: Final = Logging(
+        model="gemini-2.5-flash",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="gemini-reply-out-of-errors",
+        function_id="gemini-reply-out-of-errors",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={}, model="gemini-2.5-flash")
+    return logging_obj
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "raised_type"),
+    [("STOP", VertexAIError), ("SAFETY", ValueError)],
+    ids=["answer", "flagged-answer"],
+)
+def test_reply_without_usage_metadata_keeps_the_reply_out_of_the_error(
+    finish_reason: str, raised_type: type[Exception]
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        json={"candidates": [{"content": {"parts": [{"text": _REPLY_TEXT}], "role": "model"}, "finishReason": finish_reason}]},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash"),
+    )
+
+    with pytest.raises(raised_type) as raised:
+        VertexGeminiConfig().transform_response(
+            model="gemini-2.5-flash",
+            raw_response=raw_response,
+            model_response=ModelResponse(),
+            logging_obj=_gemini_logging(),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert "usageMetadata" in str(raised.value)
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+
+
+async def _lines_async(*lines: str) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
+
+
+async def _first_gemini_stream_item(sync_stream: bool) -> object:
+    if sync_stream:
+        return next(
+            iter(
+                ModelResponseIterator(
+                    streaming_response=iter([_UNREADABLE_FUNCTION_CALL_CHUNK]),
+                    sync_stream=True,
+                    logging_obj=_gemini_logging(),
+                )
+            )
+        )
+    return await anext(
+        aiter(
+            ModelResponseIterator(
+                streaming_response=_lines_async(_UNREADABLE_FUNCTION_CALL_CHUNK),
+                sync_stream=False,
+                logging_obj=_gemini_logging(),
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_stream_chunk_that_fails_validation_keeps_the_chunk_out_of_the_error(sync_stream: bool) -> None:
+    with pytest.raises(RuntimeError, match=r"^Error parsing chunk: ValidationError") as raised:
+        await _first_gemini_stream_item(sync_stream)
+
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))

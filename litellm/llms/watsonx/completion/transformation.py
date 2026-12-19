@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import decoded_json_object, subscri
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUsageBlock, OpenAIChatCompletionFinishReason
 from litellm.types.llms.watsonx import WatsonXAIEndpoint
@@ -318,8 +319,11 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
         if "results" not in json_resp:
             raise WatsonXAIError(
                 status_code=500,
-                message=f"Error: Invalid response from Watsonx.ai API: {json_resp}",
-            )
+                message=(
+                    "Error: Invalid response from Watsonx.ai API, it has no 'results' field"
+                    f"{reply_wording_note(decoded_resp)}"
+                ),
+            ) from None
         if model_response is None:
             model_response = ModelResponse(model=json_resp.get("model_id", None))
         generated_text: Final = json_resp["results"][0]["generated_text"]

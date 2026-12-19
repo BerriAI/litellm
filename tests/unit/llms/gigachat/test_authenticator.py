@@ -6,15 +6,19 @@ from litellm_params/env, credential validation, caching, and error handling.
 """
 
 import time
+import traceback
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from litellm.llms.gigachat import authenticator
 from litellm.llms.gigachat.authenticator import (
     GigaChatAuthError,
     TOKEN_EXPIRY_BUFFER_MS,
+    _parse_token_response,
     get_access_token,
     get_access_token_async,
 )
@@ -492,3 +496,33 @@ class TestGetHttpClient:
         """Regression: the sync OAuth path must use the shared cached httpx client,
         not construct a fresh HTTPHandler per token request."""
         assert authenticator._get_http_client() is authenticator._get_http_client()
+
+
+def _token_reply(body: dict[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
+    )
+
+
+def test_token_reply_without_a_token_keeps_the_reply_out_of_the_error() -> None:
+    reply: Final = _token_reply({"expires_at": 1700000000000, "scope": "CANARY-REPLY-TEXT"})
+
+    with pytest.raises(GigaChatAuthError) as exc_info:
+        _parse_token_response(reply)
+
+    assert exc_info.value.status_code == 500
+    assert "'tok' or 'access_token'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_token_that_is_not_a_string_names_the_field_without_the_reply() -> None:
+    reply: Final = _token_reply({"tok": ["CANARY-REPLY-TEXT"], "exp": 1700000000000})
+
+    with pytest.raises(ValidationError) as exc_info:
+        _parse_token_response(reply)
+
+    assert [(detail["type"], detail["loc"]) for detail in exc_info.value.errors()] == [("string_type", ("tok",))]
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

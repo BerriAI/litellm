@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
@@ -26,6 +26,7 @@ from litellm.llms.anthropic.count_tokens.transformation import (
 )
 from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litellm_params
 from litellm.llms.base_llm.chat.transformation import BaseConfig
+from litellm.llms.base_llm.unparseable_response import without_reply_content
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
@@ -267,6 +268,10 @@ class BedrockTokenCounter(BaseTokenCounter):
                 "%s CountTokens API error: status=%s, message=%s", tokenizer_type, e.status_code, e.message
             )
             return CountTokensFailure(status_code=e.status_code, message=e.message, tokenizer_type=tokenizer_type)
+        except ValidationError as e:
+            return CountTokensFailure(
+                status_code=500, message=str(without_reply_content(e)), tokenizer_type=tokenizer_type
+            )
         except Exception as e:
             verbose_logger.debug("Error calling %s CountTokens API: %s", tokenizer_type, e)
             return CountTokensFailure(status_code=500, message=str(e), tokenizer_type=tokenizer_type)

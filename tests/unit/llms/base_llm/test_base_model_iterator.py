@@ -4,6 +4,7 @@ and non-string objects (e.g. Pydantic BaseModel events from the Responses API) p
 """
 
 import json
+import traceback
 from collections.abc import AsyncIterator, Mapping
 from itertools import chain
 from typing import Final
@@ -14,6 +15,7 @@ import respx
 from pydantic import BaseModel
 
 import litellm
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, convert_model_response_to_streaming
@@ -529,3 +531,92 @@ async def test_stream_usage_survives_sse_lines_that_carry_no_data(
 
     usages: Final = [usage for chunk in chunks if (usage := getattr(chunk, "usage", None))]
     assert [(usage.prompt_tokens, usage.completion_tokens) for usage in usages] == [(74, 52)]
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+_CHUNK_THAT_FAILS_VALIDATION: Final = "data: " + json.dumps(
+    {
+        "id": "chatcmpl-unreadable",
+        "object": "chat.completion.chunk",
+        "created": 1797000000,
+        "model": "gpt-5.5",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "id": "call_1", "type": "function", "function": {"name": [_REPLY_TEXT]}}
+                    ]
+                },
+            }
+        ],
+    }
+)
+
+
+async def _first_chunk(sync_mode: bool) -> object:
+    if sync_mode:
+        return next(
+            OpenAIChatCompletionStreamingHandler(
+                streaming_response=iter((_CHUNK_THAT_FAILS_VALIDATION,)), sync_stream=True
+            )
+        )
+    return await anext(
+        aiter(
+            OpenAIChatCompletionStreamingHandler(
+                streaming_response=_aiter_frames((_CHUNK_THAT_FAILS_VALIDATION.encode(),)), sync_stream=False
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_stream_chunk_that_fails_validation_keeps_the_chunk_out_of_the_error(sync_mode: bool) -> None:
+    with pytest.raises(RuntimeError, match=r"^Error parsing chunk: ValidationError") as raised:
+        await _first_chunk(sync_mode)
+
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+
+
+def test_response_that_cannot_become_a_stream_chunk_keeps_the_reply_out_of_the_error() -> None:
+    message: Final = Message(content=_REPLY_TEXT)
+    setattr(message, "thinking_blocks", [{"thinking": _REPLY_TEXT}])
+
+    with pytest.raises(ValueError, match=r"^Failed to convert ModelResponse to ModelResponseStream: KeyError") as raised:
+        convert_model_response_to_streaming(ModelResponse(choices=[Choices(message=message, finish_reason="stop")]))
+
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+
+
+class _ChoicesChunk(BaseModel):
+    choices: list[object]
+
+
+class _ChoicesValidatingIterator(BaseModelResponseIterator):
+    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk:
+        _ = _ChoicesChunk.model_validate(chunk)
+        return GenericStreamingChunk(text="", is_finished=False, finish_reason="", usage=None, index=0, tool_use=None)
+
+
+_RATE_LIMIT_ERROR_FRAME: Final = json.dumps(
+    {"error": {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}, "trace": _REPLY_TEXT}
+).join(("data: ", "\n\n")).encode()
+
+
+async def _first_validated_chunk(sync_mode: bool) -> object:
+    if sync_mode:
+        return next(_ChoicesValidatingIterator(streaming_response=iter((_RATE_LIMIT_ERROR_FRAME,)), sync_stream=True))
+    return await anext(
+        aiter(_ChoicesValidatingIterator(streaming_response=_aiter_frames((_RATE_LIMIT_ERROR_FRAME,)), sync_stream=False))
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_stream_error_frame_that_fails_validation_keeps_the_providers_error(sync_mode: bool) -> None:
+    with pytest.raises(RuntimeError) as raised:
+        await _first_validated_chunk(sync_mode)
+
+    assert ExceptionCheckers.is_error_str_rate_limit(str(raised.value), status_code=200)
+    assert _REPLY_TEXT not in str(raised.value)

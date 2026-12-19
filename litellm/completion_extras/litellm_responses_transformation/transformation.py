@@ -547,6 +547,11 @@ def _json_field(value: object, key: str) -> object:
     return cast(Mapping[str, object], value).get(key) if isinstance(value, dict) else None  # cast-ok: untyped JSON
 
 
+def _output_item_type(item: object) -> str:
+    item_type: Final = _json_field(item, "type") or getattr(item, "type", None)
+    return item_type if isinstance(item_type, str) else type(item).__name__
+
+
 def _tool_search_replay_item(item: object) -> Mapping[str, object] | None:
     raw: Final[object] = item.model_dump(exclude_unset=True) if isinstance(item, BaseModel) else item
     if not isinstance(raw, dict):
@@ -2133,7 +2138,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     _served_provider(litellm_params),
                     started=True,
                 )
-            raise ValueError(f"Unknown items in responses API response: {output_items}")
+            unknown_items: Final = cast("Sequence[object]", output_items)  # cast-ok: only each item's type is read
+            raise ValueError(
+                f"Unknown items in responses API response: {[_output_item_type(item) for item in unknown_items]}"
+            )
 
         if response_is_incomplete:
             incomplete_finish_reason: Final = _map_incomplete_reason_to_finish_reason(incomplete_reason)

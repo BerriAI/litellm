@@ -1,4 +1,5 @@
 import json
+import traceback
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -81,35 +82,89 @@ def test_transform_response_reads_a_succeeded_prediction_that_carries_unmodelled
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"status": "failed", "error": "boom", "output": None}, id="failed"),
+        pytest.param({"status": "processing", "output": ["partial"]}, id="still-processing"),
+        pytest.param({"detail": {"b": [1, 2.5, True], "a": "z"}}, id="no-status"),
+        pytest.param({}, id="empty-object"),
+    ],
+)
+def test_transform_response_reports_an_unsuccessful_error_status_prediction_body_as_received(
+    body: dict[str, object],
+) -> None:
+    error_body: Final = json.dumps(body)
+
+    with pytest.raises(ReplicateError) as exc_info:
+        _transform(httpx.Response(500, content=error_body.encode(), headers={"retry-after": "3"}))
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.message == f"LiteLLM Error - prediction not succeeded - {error_body}"
+    assert exc_info.value.headers["retry-after"] == "3"
+
+
+@pytest.mark.parametrize(
     ("body", "reported"),
     [
         pytest.param(
-            {"status": "failed", "error": "boom", "output": None},
-            "{'status': 'failed', 'error': 'boom', 'output': None}",
+            {"status": "failed", "error": "boom", "output": ["CANARY-REPLY-TEXT"], "logs": "CANARY-REPLY-TEXT"},
+            "status='failed', error='boom'",
             id="failed",
         ),
         pytest.param(
-            {"status": "processing", "output": ["partial"]},
-            "{'status': 'processing', 'output': ['partial']}",
-            id="still-processing",
+            {"status": "canceled", "error": None, "output": ["CANARY-REPLY-TEXT"]},
+            "status='canceled', error=None",
+            id="canceled",
         ),
-        pytest.param(
-            {"detail": {"b": [1, 2.5, True], "a": "z"}},
-            "{'detail': {'b': [1, 2.5, True], 'a': 'z'}}",
-            id="no-status",
-        ),
-        pytest.param({}, "{}", id="empty-object"),
+        pytest.param({"detail": "CANARY-REPLY-TEXT"}, "status=None, error=None", id="no-status"),
     ],
 )
-def test_transform_response_reports_an_unsuccessful_prediction_body_as_received(
+def test_transform_response_reports_an_unsuccessful_prediction_by_status_without_echoing_the_reply(
     body: dict[str, object], reported: str
 ) -> None:
     with pytest.raises(ReplicateError) as exc_info:
-        _transform(httpx.Response(500, json=body, headers={"retry-after": "3"}))
+        _transform(httpx.Response(200, json=body, headers={"retry-after": "3"}))
 
     assert exc_info.value.status_code == 422
     assert exc_info.value.message == f"LiteLLM Error - prediction not succeeded - {reported}"
     assert exc_info.value.headers["retry-after"] == "3"
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_get_prediction_url_without_a_polling_url_says_so_without_echoing_the_reply() -> None:
+    reply: Final = httpx.Response(
+        201,
+        json={"id": "p1", "status": "succeeded", "output": ["CANARY-REPLY-TEXT"], "urls": {}},
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://api.replicate.com/v1/predictions"),
+    )
+
+    with pytest.raises(ReplicateError) as exc_info:
+        ReplicateConfig().get_prediction_url(reply)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == (
+        f"The provider's 201 response could not be parsed (application/json, {len(reply.content)} bytes): "
+        "it has no polling URL under 'urls'"
+    )
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_get_prediction_url_on_an_error_status_reports_the_provider_error_body() -> None:
+    error_body: Final = json.dumps({"detail": "Unauthenticated"})
+    reply: Final = httpx.Response(
+        401,
+        content=error_body.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://api.replicate.com/v1/predictions"),
+    )
+
+    with pytest.raises(ReplicateError) as exc_info:
+        ReplicateConfig().get_prediction_url(reply)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == f"LiteLLM Error - prediction url is None - {error_body}"
 
 
 @pytest.mark.parametrize(

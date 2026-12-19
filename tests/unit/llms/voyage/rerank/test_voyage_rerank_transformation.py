@@ -3,13 +3,16 @@ Tests for Voyage AI rerank transformation functionality.
 """
 
 import json
+import traceback
 import uuid
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+from litellm.llms.voyage.embedding.transformation import VoyageError
 from litellm.llms.voyage.rerank.transformation import VoyageRerankConfig
 from litellm.types.rerank import RerankResponse
 
@@ -239,26 +242,27 @@ class TestVoyageRerankTransform:
 
         assert "Unauthorized" in str(exc_info.value)
 
-    def test_transform_rerank_response_invalid_json(self):
-        """Test error handling for invalid JSON response."""
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.json.side_effect = json.JSONDecodeError("Invalid JSON", "doc", 0)
-        mock_response.text = "Invalid JSON response"
-        mock_response.status_code = 200
-        mock_response.headers = {}
+    def test_transform_rerank_response_keeps_an_unparseable_reply_out_of_the_error(self):
+        canary: Final = "CANARY-REPLY-TEXT"
+        truncated: Final = httpx.Response(
+            200,
+            content=f'{{"object": "list", "data": [{{"index": 0, "document": "{canary}'.encode(),
+            headers={"content-type": "application/json"},
+            request=httpx.Request("POST", "https://example.invalid"),
+        )
 
-        mock_logging = MagicMock()
-        model_response = RerankResponse()
-
-        with pytest.raises(Exception, match='Failed to parse response: Invalid JSON response') as exc_info:
+        with pytest.raises(VoyageError) as exc_info:
             self.config.transform_rerank_response(
                 model=self.model,
-                raw_response=mock_response,
-                model_response=model_response,
-                logging_obj=mock_logging,
+                raw_response=truncated,
+                model_response=RerankResponse(),
+                logging_obj=MagicMock(),
             )
 
-        assert "Failed to parse response" in str(exc_info.value)
+        assert exc_info.value.status_code == 200
+        assert "200 response could not be parsed" in str(exc_info.value)
+        assert canary not in str(exc_info.value)
+        assert canary not in "".join(traceback.format_exception(exc_info.value))
 
     def test_transform_rerank_response_without_id_stamps_a_fresh_id_per_call(self):
         response_data = {
@@ -421,3 +425,27 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
         _transform({"data": [["leaked document text"]]})
 
     assert "leaked document text" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "names"),
+    [
+        pytest.param({"object": "list", "model": "CANARY-REPLY-TEXT"}, ValueError, "'data'", id="no-data"),
+        pytest.param(
+            {"data": [], "usage": {"total_tokens": "CANARY-REPLY-TEXT"}},
+            ValidationError,
+            "int_parsing",
+            id="usage-not-a-number",
+        ),
+        pytest.param({"id": ["CANARY-REPLY-TEXT"], "data": []}, ValidationError, "string_type", id="id-not-a-string"),
+    ],
+)
+def test_transform_rerank_response_keeps_the_reply_out_of_the_error(
+    payload: dict[str, object], error: type[Exception], names: str
+):
+    with pytest.raises(error) as exc_info:
+        _transform(payload)
+
+    assert names in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.langgraph.chat.sse_iterator import LangGraphSSEStreamIterator
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.types.llms.openai import AllMessageValues
@@ -476,11 +477,11 @@ class LangGraphConfig(BaseConfig):
             return model_response
 
         except Exception as e:
-            verbose_logger.error("Error processing LangGraph response: %s", e)
+            verbose_logger.error("Error processing LangGraph response: %s", parse_failure_reason(e))
             raise LangGraphError(
-                message=f"Error processing response: {e}",
+                message=f"Error processing response: {parse_failure_reason(e)}",
                 status_code=raw_response.status_code,
-            )
+            ) from None
 
     def validate_environment(
         self,

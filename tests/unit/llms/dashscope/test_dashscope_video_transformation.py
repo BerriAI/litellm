@@ -5,6 +5,7 @@ Tests for DashScope (Wan 3.0 / Wan 2.7 / HappyHorse) video generation transforma
 import base64
 import io
 import json
+import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
@@ -926,6 +927,25 @@ class TestDashScopeVideoStatus:
             _parse_task_response(_mock_response(payload))
 
         assert raised.value.status_code == 502
+
+    def test_a_task_reply_that_fails_validation_raises_without_echoing_it(self):
+        reply: Final = httpx.Response(
+            200,
+            content=b'{"output": {"task_id": ["CANARY-REPLY-TEXT"], "task_status": "SUCCEEDED"}}',
+            headers={"content-type": "application/json"},
+            request=httpx.Request("GET", "https://example.invalid"),
+        )
+
+        with pytest.raises(DashScopeVideoError, match="Unexpected DashScope video response") as raised:
+            DashScopeVideoConfig().transform_video_status_retrieve_response(
+                raw_response=reply,
+                logging_obj=None,
+                custom_llm_provider="dashscope",
+            )
+
+        assert raised.value.status_code == 502
+        assert "CANARY-REPLY-TEXT" not in str(raised.value)
+        assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
 
     def test_unparseable_body_raises_the_provider_error_not_a_parse_error(self):
         """A gateway returning html used to escape as a JSONDecodeError, which the

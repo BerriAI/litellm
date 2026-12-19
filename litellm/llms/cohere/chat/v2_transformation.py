@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.cohere import CohereV2ChatResponse
@@ -765,13 +766,15 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
     ) -> ModelResponse:
         try:
             raw_response_json: Final[CohereV2ChatResponse] = raw_response.json()
-        except Exception:
-            raise CohereError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise CohereError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         try:
             cohere_v2_chat_response: Final = CohereV2ChatResponse(**raw_response_json)
-        except Exception:
-            raise CohereError(message=raw_response.text, status_code=422)
+        except Exception as e:
+            raise CohereError(message=unparseable_response_message(raw_response, e), status_code=422) from None
 
         cohere_content: Final = cohere_v2_chat_response["message"].get("content", None)
         if cohere_content is not None:

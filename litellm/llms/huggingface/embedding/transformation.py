@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -427,7 +428,10 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
             ):
                 raise HuggingFaceError(
                     status_code=422,
-                    message=f"response is not in expected format - {completion_response}",
+                    message=(
+                        "response is not in expected format, expected a list of objects with 'generated_text'"
+                        f"{reply_wording_note(completion_response)}"
+                    ),
                     headers=None,
                 )
 
@@ -554,11 +558,11 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
                 completion_response = raw_response.json()
                 if isinstance(completion_response, dict):
                     completion_response = [completion_response]
-            except Exception:
+            except Exception as e:
                 raise HuggingFaceError(
-                    message=f"Original Response received: {raw_response.text}",
+                    message=unparseable_response_message(raw_response, e),
                     status_code=raw_response.status_code,
-                )
+                ) from None
 
         if isinstance(completion_response, dict) and "error" in completion_response:
             raise HuggingFaceError(

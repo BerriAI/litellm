@@ -21,6 +21,7 @@ from litellm.llms.base_llm.chat.transformation import (
     ChatCallTarget,
     LiteLLMLoggingObj,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     ChatCompletionToolCallChunk,
@@ -233,8 +234,10 @@ class TritonGenerateConfig(TritonConfig):
     ) -> ModelResponse:
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise TritonError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise TritonError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         model_response.choices = [Choices(index=0, message={"content": subscript(raw_response_json, "text_output")})]
 
         return model_response
@@ -298,8 +301,10 @@ class TritonInferConfig(TritonConfig):
     ) -> ModelResponse:
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise TritonError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise TritonError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         _triton_response_data: Final = subscript(subscript(subscript(raw_response_json, "outputs"), 0), "data")
         triton_response_parts: Final = as_object_list(_triton_response_data)

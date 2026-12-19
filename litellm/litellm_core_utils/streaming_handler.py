@@ -78,6 +78,11 @@ from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tie
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    parse_failure_reason,
+    reply_wording_note,
+)
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -1065,10 +1070,10 @@ class CustomStreamWrapper:
         if self._repeated_messages_count >= litellm.REPEATED_STREAMING_CHUNK_LIMIT:
             # All last n chunks are identical
             raise litellm.InternalServerError(
-                message=f"The model is repeating the same chunk = {last_content}.",
+                message=f"The model is repeating the same chunk {self._repeated_messages_count} times in a row.",
                 model="",
                 llm_provider="",
-            )
+            ) from None
 
     def check_special_tokens(self, chunk: object, finish_reason: str | None):
         """
@@ -1167,8 +1172,9 @@ class CustomStreamWrapper:
                 "is_finished": is_finished,
                 "finish_reason": finish_reason,
             }
-        except Exception:
-            raise ValueError(f"Unable to parse response. Original response: {chunk}")
+        except Exception as e:
+            reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(chunk))
+            raise UnparseableReplyError(f"Unable to parse response. {parse_failure_reason(e)}{reply_note}") from None
 
     def handle_aleph_alpha_chunk(self, chunk):
         chunk = chunk.decode("utf-8")
@@ -1182,8 +1188,10 @@ class CustomStreamWrapper:
                 "is_finished": is_finished,
                 "finish_reason": finish_reason,
             }
-        except Exception:
-            raise ValueError(f"Unable to parse response. Original response: {chunk}")
+        except Exception as e:
+            raise UnparseableReplyError(
+                f"Unable to parse response. {parse_failure_reason(e)}{reply_wording_note(data_json)}"
+            ) from None
 
     def handle_replicate_chunk(self, chunk):
         try:
@@ -1203,8 +1211,9 @@ class CustomStreamWrapper:
                 "is_finished": is_finished,
                 "finish_reason": finish_reason,
             }
-        except Exception:
-            raise ValueError(f"Unable to parse response. Original response: {chunk}")
+        except Exception as e:
+            reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(chunk))
+            raise UnparseableReplyError(f"Unable to parse response. {parse_failure_reason(e)}{reply_note}") from None
 
     def handle_openai_chat_completion_chunk(self, chunk):
         try:
@@ -1339,7 +1348,7 @@ class CustomStreamWrapper:
                     }
             else:
                 print_verbose(f"chunk: {chunk} (Type: {type(chunk)})")
-                raise ValueError(f"Unable to parse response. Original response: {chunk}")
+                raise ValueError(f"Unable to parse response. Unexpected chunk type: {type(chunk).__name__}") from None
             text: Final = parsed_response.get("text_output", "")
             finish_reason: Final = parsed_response.get("stop_reason")
             is_finished: Final = parsed_response.get("is_finished", False)
@@ -2079,7 +2088,7 @@ class CustomStreamWrapper:
                         self.received_finish_reason = map_finish_reason(vertex_chunk.candidates[0].finish_reason.name)
                 except Exception:
                     if vertex_chunk.candidates[0].finish_reason.name == "SAFETY":
-                        raise Exception(f"The response was blocked by VertexAI. {vertex_chunk}")
+                        raise Exception("The response was blocked by VertexAI (finish_reason SAFETY).") from None
             else:
                 completion_obj["content"] = str(vertex_chunk)
         elif self.custom_llm_provider == "petals":
@@ -2125,7 +2134,7 @@ class CustomStreamWrapper:
                 )
         elif self.custom_llm_provider == "text-completion-codestral":
             if not isinstance(chunk, str):
-                raise ValueError(f"chunk is not a string: {chunk}")
+                raise ValueError(f"chunk is not a string: {type(chunk).__name__}") from None
             response_obj = cast(
                 dict[str, object],
                 litellm.CodestralTextCompletionConfig().chunk_parser(chunk),
@@ -2215,8 +2224,8 @@ class CustomStreamWrapper:
             if response_obj["is_finished"]:
                 if response_obj["finish_reason"] == "error":
                     raise Exception(
-                        f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
-                    )
+                        f"{self.custom_llm_provider} raised a streaming error - finish_reason: error"
+                    ) from None
                 if _upstream_choice_index(chunk) == _CLOSING_CHOICE_INDEX:
                     self.received_finish_reason = response_obj["finish_reason"]
                 else:

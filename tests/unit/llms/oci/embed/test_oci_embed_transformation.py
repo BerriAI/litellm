@@ -5,13 +5,16 @@ These tests exercise the transformation layer only — no real OCI calls are mad
 """
 
 import json
-from typing import Any
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.oci.common_utils import OCIError
 from litellm.llms.oci.embed.transformation import OCI_EMBED_BATCH_LIMIT, OCIEmbedConfig
 from litellm.types.utils import EmbeddingResponse, Usage
@@ -386,7 +389,15 @@ def _transform(raw_response: httpx.Response) -> EmbeddingResponse:
         model="cohere.embed-v3.0",
         raw_response=raw_response,
         model_response=EmbeddingResponse(),
-        logging_obj=MagicMock(),
+        logging_obj=Logging(
+            model="cohere.embed-v3.0",
+            messages=[],
+            stream=False,
+            call_type="embedding",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="oci-embed-transform",
+            function_id="oci-embed-transform",
+        ),
         api_key=None,
         request_data={},
         optional_params={},
@@ -446,11 +457,26 @@ def test_transform_embedding_response_body_that_is_not_an_object_is_a_schema_err
     assert "leaked payload text" not in exc_info.value.message
 
 
-def test_transform_embedding_response_object_missing_required_fields_names_them():
+def test_transform_embedding_response_object_missing_required_fields_is_a_schema_error():
     with pytest.raises(OCIError) as exc_info:
         _transform(httpx.Response(200, json={"embeddings": [[0.1]]}))
 
     assert exc_info.value.status_code == 500
-    assert exc_info.value.message.startswith("OCI embed response does not match expected schema: ")
-    assert "modelId" in exc_info.value.message
-    assert "modelVersion" in exc_info.value.message
+    assert exc_info.value.message.startswith("OCI embed response does not match expected schema: ValidationError")
+
+
+def test_transform_embedding_response_that_fails_validation_keeps_the_reply_out_of_the_error():
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    with pytest.raises(OCIError) as exc_info:
+        _transform(
+            httpx.Response(
+                200,
+                json={"embeddings": [[reply_text]], "modelId": "cohere.embed-v3.0", "modelVersion": "3.0"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            )
+        )
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.message.startswith("OCI embed response does not match expected schema: ValidationError")
+    assert reply_text not in str(exc_info.value)
+    assert reply_text not in "".join(traceback.format_exception(exc_info.value))

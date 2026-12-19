@@ -21,7 +21,7 @@ from litellm.types.utils import RerankResponse
 
 from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import BedrockError
-from .transformation import BedrockRerankConfig
+from .transformation import BedrockRerankConfig, require_results
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 
@@ -56,7 +56,9 @@ class BedrockRerankHandler(BaseAWSLLM):
         except httpx.TimeoutException:
             raise BedrockError(status_code=408, message="Timeout error occurred.")
 
-        return BedrockRerankConfig().transform_response(_JSON_DICT.validate_python(response.json()))
+        reply: Final = _JSON_DICT.validate_python(response.json())
+        require_results(reply)
+        return BedrockRerankConfig().transform_response(reply)
 
     def rerank(
         self,
@@ -139,6 +141,7 @@ class BedrockRerankHandler(BaseAWSLLM):
         )
 
         response_json: Final = _JSON_DICT.validate_python(response.json())
+        require_results(response_json)
 
         return BedrockRerankConfig().transform_response(response_json)
 

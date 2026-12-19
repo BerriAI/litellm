@@ -719,9 +719,9 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             )
         except KeyError as e:
             raise OllamaError(
-                message=f"KeyError: {e}, Got unexpected response from Ollama: {chunk}",
+                message=f"KeyError: {e}, Got unexpected response from Ollama",
                 status_code=400,
                 headers={"Content-Type": "application/json"},
-            )
+            ) from None
         except Exception as e:
             raise e

@@ -3,6 +3,8 @@ Unit tests for DashScope rerank transformation.
 """
 
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -12,6 +14,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.dashscope.common_utils import DashScopeError
 from litellm.llms.dashscope.rerank.transformation import (
     DEFAULT_RERANK_URL,
@@ -327,6 +330,36 @@ class TestDashScopeRerankResponse:
                 logging_obj=self.logging,
             )
 
+    def test_truncated_success_body_raises_without_echoing_the_reply(self):
+        truncated: Final = httpx.Response(
+            status_code=200,
+            content=b'{"output": {"results": [{"document": {"text": "CANARY-REPLY-TEXT',
+            headers={"content-type": "application/json"},
+            request=httpx.Request("POST", "https://example.invalid"),
+        )
+        logging_obj: Final = Logging(
+            model="qwen3-rerank",
+            messages=[],
+            stream=False,
+            call_type="rerank",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            litellm_call_id="rerank-unparseable",
+            function_id="rerank-unparseable",
+        )
+
+        with pytest.raises(DashScopeError) as raised:
+            self.config.transform_rerank_response(
+                model="qwen3-rerank",
+                raw_response=truncated,
+                model_response=RerankResponse(),
+                logging_obj=logging_obj,
+            )
+
+        assert raised.value.status_code == 200
+        assert "200 response could not be parsed" in str(raised.value)
+        assert "CANARY-REPLY-TEXT" not in str(raised.value)
+        assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
+
     def test_get_error_class(self):
         err = self.config.get_error_class(error_message="boom", status_code=500, headers={})
         assert isinstance(err, DashScopeError)
@@ -457,12 +490,12 @@ def test_transform_rerank_response_error_envelope_raises_with_the_provider_statu
     assert exc_info.value.message == "slow down"
 
 
-def test_transform_rerank_response_without_results_raises_dashscope_error_naming_the_body():
+def test_transform_rerank_response_without_results_raises_dashscope_error_naming_the_missing_field():
     with pytest.raises(DashScopeError) as exc_info:
         _transform({"id": "rerank-1"}, status_code=502)
 
     assert exc_info.value.status_code == 502
-    assert exc_info.value.message == "No results in DashScope rerank response: {'id': 'rerank-1'}"
+    assert exc_info.value.message == "No results in DashScope rerank response, it has no 'results' field"
 
 
 def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
@@ -504,3 +537,27 @@ def test_rerank_sends_an_explicit_base_over_the_rerank_env(
         )
 
     assert response.results == [{"index": 0, "relevance_score": 0.9}]
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "names"),
+    [
+        pytest.param({"request_id": "CANARY-REPLY-TEXT"}, DashScopeError, "'results'", id="no-results"),
+        pytest.param(
+            {"results": [], "usage": {"total_tokens": "CANARY-REPLY-TEXT"}},
+            ValidationError,
+            "int_parsing",
+            id="usage-not-a-number",
+        ),
+        pytest.param({"id": ["CANARY-REPLY-TEXT"], "results": []}, ValidationError, "string_type", id="id-not-a-string"),
+    ],
+)
+def test_transform_rerank_response_keeps_the_reply_out_of_the_error(
+    payload: dict[str, object], error: type[Exception], names: str
+):
+    with pytest.raises(error) as exc_info:
+        _transform(payload)
+
+    assert names in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

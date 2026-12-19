@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_a
 from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     is_gpt_reasoning_series_name,
     is_openai_chat_latest_model,
@@ -1174,8 +1175,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             )
             raw_response_json: Final = _RAW_RESPONSE_JSON.validate_python(raw_response.json())
             raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
         try:
@@ -1398,8 +1401,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         """
         try:
             raw_response_json: Final = _delete_response_body(raw_response)
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         return DeleteResponseResult(**raw_response_json)
 
     #########################################################
@@ -1433,8 +1438,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         """
         try:
             raw_response_json: Final = _json_object_body(raw_response)
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
         response: Final = ResponsesAPIResponse.model_validate(raw_response_json)
@@ -1469,8 +1476,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     ) -> dict[str, object]:
         try:
             return _json_object_body(raw_response)
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
     #########################################################
     ########## CANCEL RESPONSE API TRANSFORMATION ##########
@@ -1503,8 +1512,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         """
         try:
             raw_response_json: Final = _json_object_body(raw_response)
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
 
@@ -1599,8 +1610,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             )
             raw_response_json: Final = _RAW_RESPONSE_JSON.validate_python(raw_response.json())
             raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
 

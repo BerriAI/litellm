@@ -9,16 +9,18 @@ combination for every provider that carries a server-managed secret, while
 leaving keyless providers and legitimate operator overrides untouched.
 """
 
-from typing import Dict, Tuple, Type
+from typing import Dict, Final, Tuple, Type
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 import litellm
 from litellm.llms.apiserpent.search.transformation import APISerpentSearchConfig
 from litellm.llms.azure.search.transformation import BingGroundingSearchConfig
 from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
+    SearchResponse,
     _is_trusted_search_api_base,
 )
 from litellm.llms.brave.search.transformation import BraveSearchConfig
@@ -333,3 +335,13 @@ async def test_query_param_key_not_leaked_with_dummy_caller_key(
     assert captured["url"], "expected an outbound request to be attempted"
     assert server_key not in captured["url"]
     assert "sk-CALLER-DUMMY" in captured["url"]
+
+
+def test_a_search_reply_that_fails_validation_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    reply: Final = {"results": [{"title": [reply_text], "url": "https://example.invalid", "snippet": ""}]}
+    with pytest.raises(ValidationError) as raised:
+        SearchResponse.model_validate(reply)
+
+    assert raised.value.error_count() >= 1
+    assert reply_text not in str(raised.value)

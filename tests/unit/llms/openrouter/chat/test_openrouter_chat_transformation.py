@@ -2,6 +2,7 @@
 import asyncio
 import copy
 import json
+import traceback
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future
 from datetime import datetime
@@ -1345,3 +1346,17 @@ def test_mid_stream_error_chunk_keeps_the_provider_fields() -> None:
     relayed: Final = relayed_provider_specific_fields(mapped.value)
     assert relayed is not None
     assert relayed["metadata"] == {"provider_name": "kept"}
+
+
+def test_openrouter_stream_chunk_missing_a_field_keeps_the_chunk_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    chunk: Final = {"created": 1797000000, "model": "m", "choices": [{"index": 0, "delta": {"content": reply_text}}]}
+    iterator: Final = OpenRouterChatCompletionStreamingHandler(streaming_response=iter([f"data: {json.dumps(chunk)}"]), sync_stream=True)
+
+    with pytest.raises(OpenRouterException) as raised:
+        next(iterator)
+
+    assert raised.value.status_code == 400
+    assert "KeyError: 'id'" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

@@ -10,6 +10,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
     OptionalRerankParams,
@@ -175,11 +176,11 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
     ) -> RerankResponse:
         try:
             raw_response_json: Final[HuggingFaceRerankResponseList] = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise HuggingFaceError(
-                message=getattr(raw_response, "text", str(raw_response)),
-                status_code=getattr(raw_response, "status_code", 500),
-            )
+                message=unparseable_response_message(raw_response, e),
+                status_code=raw_response.status_code,
+            ) from None
 
         # Use standard litellm token counter for proper token estimation
         input_text = request_data.get("query", "")

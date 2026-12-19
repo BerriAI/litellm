@@ -5,14 +5,19 @@ Tests for Gemini (Veo) video generation transformation.
 import io
 import json
 import os
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 
 from litellm.cost.video.pricing import video_generation_cost
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoObject
@@ -858,3 +863,91 @@ def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
     with pytest.raises(UnsupportedParamsError, match=field):
         config.map_openai_params({field: 1}, "video-model", False)
     assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params({}, "video-model", True)
+
+
+def test_operation_reply_that_fails_validation_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    raw_response: Final = httpx.Response(
+        200,
+        json={"name": [reply_text], "done": False},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/veo:predictLongRunning"),
+    )
+    logging_obj: Final = Logging(
+        model="veo-3.1-generate-preview",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="gemini-video-transform",
+        function_id="gemini-video-transform",
+    )
+
+    with pytest.raises(ValueError, match=r"^Failed to parse operation response: ValidationError") as raised:
+        GeminiVideoConfig().transform_video_create_response(
+            model="veo-3.1-generate-preview", raw_response=raw_response, logging_obj=logging_obj
+        )
+
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))
+
+
+def _veo_reply(body: object) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=body,
+        request=httpx.Request("GET", "https://generativelanguage.googleapis.com/v1beta/operations/generate_1"),
+    )
+
+
+def _veo_logging() -> Logging:
+    return Logging(
+        model="veo-3.1-generate-preview",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="gemini-video-transform",
+        function_id="gemini-video-transform",
+    )
+
+
+def _create(body: object) -> object:
+    return GeminiVideoConfig().transform_video_create_response(
+        model="veo-3.1-generate-preview", raw_response=_veo_reply(body), logging_obj=_veo_logging()
+    )
+
+
+def _status(body: object) -> object:
+    return GeminiVideoConfig().transform_video_status_retrieve_response(
+        raw_response=_veo_reply(body), logging_obj=_veo_logging(), custom_llm_provider="gemini"
+    )
+
+
+def _content(body: object) -> object:
+    with respx.mock(assert_all_called=True) as router:
+        router.get("https://generativelanguage.googleapis.com/v1beta/operations/generate_1").respond(200, json=body)
+        return GeminiVideoConfig().transform_video_content_request(
+            video_id="operations/generate_1",
+            api_base="https://generativelanguage.googleapis.com",
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+
+@pytest.mark.parametrize(
+    ("transform", "body", "message"),
+    [
+        (_create, {"name": "", "metadata": {"note": "CANARY-REPLY-TEXT"}}, r"^No operation name in Veo response$"),
+        (_status, {"name": ["CANARY-REPLY-TEXT"], "done": False}, r"^Failed to parse operation response: Validation"),
+        (_content, {"name": ["CANARY-REPLY-TEXT"], "done": True}, r"^Failed to parse operation response: Validation"),
+    ],
+    ids=["create_without_name", "status", "content"],
+)
+def test_operation_reply_with_the_wrong_shape_stays_out_of_the_error(
+    transform: Callable[[object], object], body: object, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message) as raised:
+        transform(body)
+
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

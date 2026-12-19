@@ -659,3 +659,33 @@ async def test_router_responses_alias_stream_uses_underlying_model(sync_mode: bo
     assert len(requests) == 1
     request_body: Final = _JSON_OBJECT.validate_json(requests[0].request.content)
     assert request_body["model"] == "gpt-4o"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_class"),
+    [
+        pytest.param(
+            {"message": "Rate limit reached for gpt-4o", "type": "requests", "code": "rate_limit_exceeded"},
+            litellm.RateLimitError,
+            id="rate-limit",
+        ),
+        pytest.param(
+            {
+                "message": "This model's maximum context length is 128000 tokens. You requested 130000 tokens.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            },
+            litellm.ContextWindowExceededError,
+            id="context-window",
+        ),
+    ],
+)
+def test_responses_error_object_in_a_200_reply_keeps_its_error_class(
+    error: dict[str, str], expected_class: type[Exception]
+) -> None:
+    with respx.mock() as mock_router:
+        mock_router.post(_OPENAI_URL).mock(return_value=httpx.Response(status_code=200, json={"error": error}))
+        with pytest.raises(expected_class) as raised:
+            litellm.responses(model="openai/gpt-4o", api_key="sk-test", input="hi")
+
+    assert error["message"] in str(raised.value)
