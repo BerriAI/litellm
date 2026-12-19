@@ -1,4 +1,12 @@
 {
+  "omnirouter": {
+    "base_url": "https://omnirouter.omniailabg.com/v1",
+    "api_key_env": "OMNI_API_KEY",
+    "api_base_env": "OMNIROUTER_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
+  },
   "publicai": {
     "base_url": "https://api.publicai.co/v1",
     "api_key_env": "PUBLICAI_API_KEY",
