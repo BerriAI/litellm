@@ -11330,7 +11330,9 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": "A plain response."}]}
+    )
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
