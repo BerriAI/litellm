@@ -2,14 +2,14 @@
 #    On success, logs events to Promptlayer
 import os
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -38,15 +38,10 @@ class PromptLayerLogger:
             for optional_param in kwargs["optional_params"]:
                 new_kwargs[optional_param] = kwargs["optional_params"][optional_param]
 
-            # Extract PromptLayer tags from metadata, if such exists
-            tags: list[object] = []  # mutable-ok: built here, sent as is
-            metadata: dict[str, object] = {}  # mutable-ok: built here, sent as is
-            if "metadata" in kwargs["litellm_params"]:
-                if "pl_tags" in kwargs["litellm_params"]["metadata"]:
-                    tags = kwargs["litellm_params"]["metadata"]["pl_tags"]
-
-                # Remove "pl_tags" from metadata
-                metadata = {k: v for k, v in kwargs["litellm_params"]["metadata"].items() if k != "pl_tags"}
+            litellm_params: Final[Mapping[str, object]] = kwargs["litellm_params"]
+            request_metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+            tags: Final = request_metadata.get("pl_tags", [])
+            metadata: Final = {k: v for k, v in request_metadata.items() if k != "pl_tags"}
 
             print_verbose(
                 f"Prompt Layer Logging - Enters logging function for model kwargs: {new_kwargs}\n, response: {response_obj}"

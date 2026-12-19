@@ -203,6 +203,7 @@ class LoggingSurface(Protocol):
         cache_hit: bool | None = None,
         *,
         for_async_request: bool = False,
+        ends_stream: bool = False,
         **kwargs: object,
     ) -> None: ...
 

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Final
 
@@ -19,7 +20,7 @@ REQUEST_KWARGS: Final = {
 
 
 def _log_to_promptlayer(
-    monkeypatch: pytest.MonkeyPatch, track_request_body: object
+    monkeypatch: pytest.MonkeyPatch, track_request_body: object, request_kwargs: Mapping[str, object] = REQUEST_KWARGS
 ) -> tuple[list[tuple[str, object]], list[str]]:
     posted: Final[list[tuple[str, object]]] = []
     logged: Final[list[str]] = []
@@ -35,7 +36,7 @@ def _log_to_promptlayer(
         litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(promptlayer)))
     )
     PromptLayerLogger().log_event(
-        kwargs=REQUEST_KWARGS,
+        kwargs=request_kwargs,
         response_obj={"id": "chatcmpl-1"},
         start_time=CALL_TIME,
         end_time=CALL_TIME,
@@ -57,6 +58,19 @@ def test_prompt_layer_tracks_metadata_under_the_request_id_it_got_back(monkeypat
         "temperature": 0.2,
     }
     assert posted[1][1] == {"request_id": 42, "api_key": "pl-key", "metadata": {"team": "search"}}
+
+
+def test_prompt_layer_tracks_a_request_whose_metadata_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    posted, _ = _log_to_promptlayer(
+        monkeypatch,
+        {"success": True, "request_id": 42},
+        {**REQUEST_KWARGS, "litellm_params": {"metadata": None}},
+    )
+
+    assert [path for path, _ in posted] == ["/rest/track-request"]
+    track_request: Final = posted[0][1]
+    assert isinstance(track_request, dict)
+    assert track_request["tags"] == []
 
 
 @pytest.mark.parametrize(
