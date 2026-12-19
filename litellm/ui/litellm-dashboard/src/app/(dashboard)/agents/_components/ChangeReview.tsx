@@ -164,6 +164,10 @@ function ReviewBody({
       onBusy(false);
     }
   };
+  const refresh = () => {
+    onRefresh();
+    action.clearError();
+  };
   const controls = { row, blocked: action.blocked, send };
   return (
     <div className="grid min-w-0 gap-4 break-words">
@@ -179,7 +183,7 @@ function ReviewBody({
           <ChangeValue value={row.config} />
         </details>
       )}
-      {action.error && <ChangeError error={action.error} next={{ label: "reload", run: onRefresh }} />}
+      {action.error && <ChangeError error={action.error} next={{ label: "reload", run: refresh }} />}
       {canDecide && <Decision {...controls} {...{ note, setNote }} canDeploy={canDeploy && diff.success} />}
       {canWithdraw && (
         <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>

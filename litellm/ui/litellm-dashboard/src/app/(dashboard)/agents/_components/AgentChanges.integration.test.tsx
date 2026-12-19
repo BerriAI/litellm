@@ -205,8 +205,8 @@ describe("agent change requests", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
     expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByLabelText(/Reviewer note/)).toHaveValue("Please revise");
-    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled());
+    expect(screen.getByLabelText(/Reviewer note/)).toHaveValue("Please revise");
   });
 
   it("prevents self review even for a full admin and withdraws without a body", async () => {
@@ -406,10 +406,20 @@ describe("agent change requests", () => {
 
   it("shows an agent's saved versions and opens one of them", async () => {
     const user = userEvent.setup();
-    const first = { ...row, id: "first", status: "deployed", kind: "admin_create", version: 1, actions: [], diff: null };
+    const first = {
+      ...row,
+      id: "first",
+      status: "deployed",
+      kind: "admin_create",
+      version: 1,
+      actions: [],
+      diff: null,
+    };
     const items = [{ ...first, id: "second", kind: "admin_edit", version: 2 }, first];
     requested.mockImplementation((_, path) =>
-      Response.json(path.includes("?") ? { items, next_cursor: null } : { ...first, config: { agent_name: "Original" } }),
+      Response.json(
+        path.includes("?") ? { items, next_cursor: null } : { ...first, config: { agent_name: "Original" } },
+      ),
     );
     renderWithProviders(ui);
     await user.click(await screen.findByRole("button", { name: "Version history" }));
