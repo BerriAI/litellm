@@ -1169,6 +1169,31 @@ async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_re
 
 
 @pytest.mark.asyncio
+async def test_a_frame_checked_while_another_turn_settles_never_sees_room_that_turn_has_not_freed(
+    backend: int | None,
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    models: Final = tuple(f"gpt-4o-{attempt}" for attempt in range(20))
+    auth: Final = _auth(metadata={"model_itpm_limit": dict.fromkeys(models, 100)})
+
+    async def frame_admitted(model: str) -> bool:
+        try:
+            await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, 30, 0)
+        except HTTPException:
+            return False
+        return True
+
+    async def admitted_while_a_turn_settles(model: str) -> bool:
+        settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, 30, 0)
+        assert settle is not None
+        assert (await frame_admitted(model), await frame_admitted(model)) == (True, True)
+        _, admitted = await asyncio.gather(settle(30, 0), frame_admitted(model))
+        return admitted
+
+    assert [await admitted_while_a_turn_settles(model) for model in models] == [False] * len(models)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("limited", "built"), [("metadata", 0), ("team_metadata", 2)], ids=["key", "team"])
 async def test_a_realtime_turn_charges_its_usage_to_key_and_team_io_counters(
     backend: int | None, limited: str, built: int

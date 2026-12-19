@@ -1295,8 +1295,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         per connection, but a connection accepts many ``response.create``
         frames over its lifetime. Without this, a project caller could send
         unlimited high-token generations after a single minimal reservation.
-        The returned settlement gives the estimate back, while its window is
-        still open, and charges the tokens the turn actually used, so a turn
+        The returned settlement charges the tokens the turn actually used and
+        then gives the estimate back, while its window is still open, so a
+        concurrent frame never sees room the turn has not freed, and a turn
         refused before it reached the provider settles at zero.
         """
         if user_api_key_dict is None:
@@ -1326,7 +1327,6 @@ class ParallelRequestLimiterHook(CustomLogger):
         )
 
         async def settle(input_tokens: int, output_tokens: int) -> None:
-            await increment_reservation_aware_tokens(self, refund_operations, user_api_key_dict.parent_otel_span)
             if input_tokens or output_tokens:
                 _ = await run_scoped(
                     self,
@@ -1336,6 +1336,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                     {"kind": "settle_io", "input_tokens": input_tokens, "output_tokens": output_tokens},
                     batched=False,
                 )
+            await increment_reservation_aware_tokens(self, refund_operations, user_api_key_dict.parent_otel_span)
 
         return settle
 
