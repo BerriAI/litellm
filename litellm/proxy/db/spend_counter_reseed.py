@@ -43,6 +43,7 @@ from litellm.repositories.table_repositories import (
     CustomerOrganizationRepository,
     CustomerTeamRepository,
 )
+from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -98,6 +99,7 @@ def recorded_window_spend(
     return float(row.spend or 0.0)
 
 
+_TAG_COUNTER_PREFIX: Final = "spend:tag:"
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
 _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
@@ -136,6 +138,8 @@ class SpendCounterReseed:
     a counter sits below that cached spend: a worker that did not run the budget
     reset still caches the pre-reset end-user object, and LiteLLM_EndUserTable
     is the row the reset zeroed.
+    tag_from_db is the one tag read, used only when the counter of a tag that has a
+    budget is cold: a worker's cached tag misses spend other workers recorded.
     """
 
     _locks: ClassVar["OrderedDict[str, asyncio.Lock]"] = OrderedDict()
@@ -309,6 +313,27 @@ class SpendCounterReseed:
         return float(row.spend or 0.0)
 
     @staticmethod
+    async def _tag_row(prisma_client: "PrismaClient", tag_name: str) -> object | None:
+        async with db_lookup_gate.current():
+            return await TagRepository(prisma_client).table.find_unique(where={"tag_name": tag_name})
+
+    @staticmethod
+    async def tag_from_db(prisma_client: Optional["PrismaClient"], counter_key: str) -> float | None:
+        if prisma_client is None or not counter_key.startswith(_TAG_COUNTER_PREFIX):
+            return None
+        try:
+            row: Final = await bounded_db_lookup(
+                SpendCounterReseed._tag_row(prisma_client, counter_key[len(_TAG_COUNTER_PREFIX) :]),
+                name="tag_spend",
+            )
+        except Exception:  # noqa: BLE001  # a failed read falls back to the cached spend, like from_db
+            verbose_proxy_logger.exception("SpendCounterReseed.tag_from_db: failed for %s", counter_key)
+            return None
+        if row is None:
+            return None
+        return float(getattr(row, "spend", 0.0) or 0.0)
+
+    @staticmethod
     def _is_key_or_team_window_counter(counter_key: str) -> bool:
         for prefix in ("spend:key:", "spend:team:"):
             if not counter_key.startswith(prefix):
@@ -335,6 +360,7 @@ class SpendCounterReseed:
         spend_counter_store: SpendCounterStore,
         counter_key: str,
         require_cache_warm: bool = False,
+        budgeted_tag: bool = False,
     ) -> float | None:
         """
         Reseed a cold spend counter from the DB and warm the cache,
@@ -350,7 +376,11 @@ class SpendCounterReseed:
             if cached is not None:
                 return cached
 
-            db_spend: Final = await SpendCounterReseed.from_db(prisma_client, counter_key)
+            db_spend: Final = await (
+                SpendCounterReseed.tag_from_db(prisma_client, counter_key)
+                if budgeted_tag
+                else SpendCounterReseed.from_db(prisma_client, counter_key)
+            )
             if db_spend is None:
                 return None
             # Warm even when 0 so subsequent reads hit cache, not DB.

@@ -3491,8 +3491,8 @@ async def get_current_spend(
     counters read the DB row; per-window counters (``window_start`` supplied)
     read the maintained window-spend row and only aggregate spend logs when
     that row is missing or stale; end-user counters read ``LiteLLM_EndUserTable``, the
-    row the budget reset zeroes; tag counters have no DB row, so the caller's
-    ``fallback_spend`` (loaded fresh in auth) is authoritative. The DB read is
+    row the budget reset zeroes; a cold tag counter is seeded from the tag row, and a warm
+    one is floored by the caller's ``fallback_spend`` (loaded in auth). The DB read is
     skipped for healthy primary counters (counter at or above recorded spend)
     and cached in-process for a few seconds, so a persistently stale counter
     drives at most one read per counter per window rather than one per request.
@@ -3712,6 +3712,7 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
         prisma_client=prisma_client,
         spend_counter_store=spend_counter_store,
         counter_key=counter_key,
+        budgeted_tag=counter_key.startswith("spend:tag:"),
     )
     if db_spend is not None:
         return db_spend, True
@@ -3976,6 +3977,8 @@ async def ensure_spend_counter_initialized(
             spend_counter_store=spend_counter_store,
             counter_key=counter_key,
             require_cache_warm=True,
+            budgeted_tag=counter_key.startswith("spend:tag:")
+            and await _cached_tag_has_budget(source_cache_key=source_cache_key),
         )
         if db_spend is None:
             # DB unavailable - fall back to in-process cache (may be stale).
@@ -3985,6 +3988,15 @@ async def ensure_spend_counter_initialized(
 
 
 _ensure_spend_counter_initialized: Final = ensure_spend_counter_initialized
+
+
+async def _cached_tag_has_budget(source_cache_key: AuthObject | Sequence[AuthObject]) -> bool:
+    source_cache_keys: Final = (source_cache_key,) if isinstance(source_cache_key, AuthObject) else source_cache_key
+    for cache_key in source_cache_keys:
+        tag = await user_api_key_cache.async_get_cache(key=cache_key, model_type=LiteLLM_TagTable)
+        if tag is not None and (budget := tag.litellm_budget_table) is not None:
+            return budget.max_budget is not None or budget.soft_budget is not None
+    return False
 
 
 async def _get_source_cache_base_spend(
