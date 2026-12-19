@@ -2584,21 +2584,16 @@ class TestNomaMCPToolListScan:
         assert captured_ctxs == ([expected_ctx, expected_ctx] if expected_ctx is not None else [])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("hook", ["pre_call", "moderation"])
+    @pytest.mark.parametrize(("hook", "logged_mode"), [("pre_call", "pre_call"), ("moderation", "during_call")])
     @pytest.mark.parametrize(
-        ("call_type", "expected_calls", "expected_modes"),
-        [
-            ("list_mcp_tools", 1, ["pre_mcp_call"]),
-            ("call_mcp_tool", 1, ["pre_mcp_call"]),
-            ("acompletion", 0, []),
-        ],
+        ("call_type", "expected_calls"), [("list_mcp_tools", 1), ("call_mcp_tool", 1), ("acompletion", 0)]
     )
     async def test_pre_mcp_call_hook_dispatches_only_mcp_call_types(
         self,
         hook: str,
+        logged_mode: str,
         call_type: str,
         expected_calls: int,
-        expected_modes: list[str],
     ) -> None:
         from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
         from litellm.types.guardrails import GuardrailEventHooks
@@ -2636,7 +2631,7 @@ class TestNomaMCPToolListScan:
         assert mock_post.await_count == expected_calls
         metadata = data.get("metadata")
         info = metadata.get("standard_logging_guardrail_information", []) if isinstance(metadata, dict) else []
-        assert [entry["guardrail_mode"] for entry in info] == expected_modes
+        assert [entry["guardrail_mode"] for entry in info] == [logged_mode] * expected_calls
 
     @staticmethod
     async def _pii_only_verdict(url: str, **kwargs: object) -> MagicMock:

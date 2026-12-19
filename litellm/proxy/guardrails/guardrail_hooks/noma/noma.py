@@ -595,7 +595,7 @@ class NomaGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, event_type, call_type)
+            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.pre_call, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -612,7 +612,7 @@ class NomaGuardrail(CustomGuardrail):
                 start_time=start_time.timestamp(),
                 end_time=start_time.timestamp(),
                 duration=0.0,
-                event_type=event_type,
+                event_type=GuardrailEventHooks.pre_call,
             )
 
             verbose_proxy_logger.error("Noma pre-call hook failed: %s", e)
@@ -643,7 +643,7 @@ class NomaGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, event_type, call_type)
+            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.during_call, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -660,7 +660,7 @@ class NomaGuardrail(CustomGuardrail):
                 start_time=start_time.timestamp(),
                 end_time=start_time.timestamp(),
                 duration=0.0,
-                event_type=event_type,
+                event_type=GuardrailEventHooks.during_call,
             )
 
             verbose_proxy_logger.error("Noma moderation hook failed: %s", e)
