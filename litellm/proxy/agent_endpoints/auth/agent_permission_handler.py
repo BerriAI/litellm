@@ -183,7 +183,11 @@ class AgentRequestHandler:
                 AgentRequestHandler._get_allowed_agents_for_team if lookup_team_access is None else lookup_team_access
             )
             key_access: Final = await key_lookup(user_api_key_auth, strict=strict)
-            team_access: Final = await team_lookup(user_api_key_auth, strict=strict)
+            team_access: Final = (
+                UnrestrictedAgentAccess()
+                if user_api_key_auth is not None and user_api_key_auth.team_id == UI_TEAM_ID
+                else await team_lookup(user_api_key_auth, strict=strict)
+            )
         except Exception as e:
             if strict:
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
