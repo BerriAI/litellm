@@ -14,7 +14,10 @@ use crate::{
     base_llm::{
         auth::Headers,
         messages::{
-            context::{MessagesModelCapabilities, MessagesTransformContext, ThinkingBudgets},
+            context::{
+                DeploymentEffort, MessagesModelCapabilities, MessagesTransformContext,
+                SupportedEffortTiers, ThinkingBudgets,
+            },
             normalization::normalize_system_role_messages,
         },
     },
@@ -336,18 +339,27 @@ fn declared_effort_from_thinking_budget(
     capabilities: &MessagesModelCapabilities,
 ) -> &'static str {
     let tiers = capabilities.effort_tiers;
-    match (
-        capabilities.bedrock.deployment_effort,
-        effort_from_thinking_budget(budget, budgets),
-    ) {
+    let takes_xhigh = tiers.xhigh || !tiers.any();
+    let usable = capabilities
+        .bedrock
+        .deployment_effort
+        .map(|deployment| DeploymentEffort {
+            levels: SupportedEffortTiers {
+                xhigh: deployment.levels.xhigh && takes_xhigh,
+                ..deployment.levels
+            },
+            ..deployment
+        })
+        .filter(|deployment| deployment.levels.any());
+    match (usable, effort_from_thinking_budget(budget, budgets)) {
         (Some(deployment), effort) => {
             match deployment.levels.nearest(effort, deployment.rounding) {
                 "minimal" => "low",
                 level => level,
             }
         }
-        (None, "xhigh") if tiers.any() && !tiers.xhigh && tiers.max => "max",
-        (None, "xhigh") if tiers.any() && !tiers.xhigh => "high",
+        (None, "xhigh") if !takes_xhigh && tiers.max => "max",
+        (None, "xhigh") if !takes_xhigh => "high",
         (None, effort) => effort,
     }
 }
@@ -761,10 +773,25 @@ mod tests {
         levels: SupportedEffortTiers,
         rounding: EffortRounding,
     ) -> MessagesModelCapabilities {
+        with_deployment_levels(adaptive(), levels, rounding)
+    }
+
+    fn without_xhigh_with_deployment_levels(
+        levels: SupportedEffortTiers,
+        rounding: EffortRounding,
+    ) -> MessagesModelCapabilities {
         let capabilities = adaptive_with_tiers(SupportedEffortTiers {
             max: true,
             ..SupportedEffortTiers::default()
         });
+        with_deployment_levels(capabilities, levels, rounding)
+    }
+
+    fn with_deployment_levels(
+        capabilities: MessagesModelCapabilities,
+        levels: SupportedEffortTiers,
+        rounding: EffortRounding,
+    ) -> MessagesModelCapabilities {
         MessagesModelCapabilities {
             bedrock: BedrockCapabilities {
                 deployment_effort: Some(DeploymentEffort { levels, rounding }),
@@ -1038,11 +1065,13 @@ mod tests {
     #[case::xhigh_kept_when_no_tier_is_declared(adaptive_with_tiers(SupportedEffortTiers::default()), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
     #[case::declared_lower_tier_kept(adaptive_with_tiers(SupportedEffortTiers { max: true, ..SupportedEffortTiers::default() }), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 4096}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
     #[case::caller_effort_kept(adaptive_with_tiers(SupportedEffortTiers { max: true, ..SupportedEffortTiers::default() }), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}, "output_config": {"effort": "xhigh"}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
-    #[case::deployment_levels_cap_the_effort(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, medium: true, high: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
+    #[case::deployment_levels_cap_the_effort(without_xhigh_with_deployment_levels(SupportedEffortTiers { low: true, medium: true, high: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("high"))]
     #[case::deployment_declared_level_kept(adaptive_with_deployment_levels(SupportedEffortTiers { xhigh: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("xhigh"))]
     #[case::deployment_rounds_down(adaptive_with_deployment_levels(SupportedEffortTiers { medium: true, max: true, ..SupportedEffortTiers::default() }, EffortRounding::Down), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("medium"))]
     #[case::deployment_rounds_a_lower_budget_up(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, max: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 4096}}), true, Some(json!({"type": "adaptive"})), Some("max"))]
     #[case::deployment_minimal_sends_low(adaptive_with_deployment_levels(SupportedEffortTiers { minimal: true, max: true, ..SupportedEffortTiers::default() }, EffortRounding::Down), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("low"))]
+    #[case::deployment_skips_a_level_the_model_rejects(without_xhigh_with_deployment_levels(SupportedEffortTiers { low: true, xhigh: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 4096}}), true, Some(json!({"type": "adaptive"})), Some("low"))]
+    #[case::deployment_without_a_level_the_model_takes(without_xhigh_with_deployment_levels(SupportedEffortTiers { xhigh: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}}), true, Some(json!({"type": "adaptive"})), Some("max"))]
     #[case::deployment_keeps_the_caller_effort(adaptive_with_deployment_levels(SupportedEffortTiers { low: true, ..SupportedEffortTiers::default() }, EffortRounding::Up), json!({"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 31999}, "output_config": {"effort": "max"}}), true, Some(json!({"type": "adaptive"})), Some("max"))]
     fn clear_thinking_injects_the_thinking_bedrock_requires(
         #[case] capabilities: MessagesModelCapabilities,

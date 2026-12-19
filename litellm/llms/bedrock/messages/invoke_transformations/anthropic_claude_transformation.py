@@ -381,30 +381,33 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _declared_effort_from_thinking_budget(
         cls, budget_tokens: int, model: str, deployment_model_info: Mapping[str, object] | None
     ) -> str:
-        """A deployment's own levels round the effort the way they round a caller's. Otherwise an
-        xhigh the model does not declare becomes max when it has it, else high, matching the
-        bridge's Bedrock effort ceiling."""
+        """A deployment's own levels round the effort the way they round a caller's, less an xhigh
+        the model does not declare. Without a usable level, that xhigh becomes max when the model
+        has it, else high, matching the bridge's Bedrock effort ceiling."""
         from litellm.litellm_core_utils.reasoning_effort_capability import (
             deployment_reasoning_effort_levels,
             deployment_reasoning_effort_rounding,
-            deployment_rounds_reasoning_effort,
         )
 
         effort: Final = cls._effort_from_thinking_budget(budget_tokens)
-        if deployment_rounds_reasoning_effort(deployment_model_info):
-            return REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT[
-                nearest_declared_reasoning_effort(
-                    effort,
-                    deployment_reasoning_effort_levels(deployment_model_info) or (),
-                    deployment_reasoning_effort_rounding(deployment_model_info),
-                )
-            ]
         tiers: Final = frozenset(
             level
             for level in REASONING_EFFORT_STRENGTH_ORDER
             if AnthropicConfig._supports_effort_level(model, level, "bedrock")  # pyright: ignore[reportPrivateUsage]  # the tiers the bridge reads for this model
         )
-        if effort != "xhigh" or not tiers or "xhigh" in tiers:
+        takes_xhigh: Final = not tiers or "xhigh" in tiers
+        usable: Final = tuple(
+            level
+            for level in deployment_reasoning_effort_levels(deployment_model_info) or ()
+            if level in REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT and (takes_xhigh or level != "xhigh")
+        )
+        if usable:
+            return REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT[
+                nearest_declared_reasoning_effort(
+                    effort, usable, deployment_reasoning_effort_rounding(deployment_model_info)
+                )
+            ]
+        if effort != "xhigh" or takes_xhigh:
             return effort
         return "max" if "max" in tiers else "high"
 
