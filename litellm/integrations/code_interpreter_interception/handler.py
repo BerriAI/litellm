@@ -345,8 +345,9 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         else:
             kwargs[_SANDBOX_KEY] = uuid.uuid4().hex
         if kwargs.get("stream"):
-            kwargs.update(as_converted_stream(kwargs, CODE_INTERPRETER_INTERCEPTION_PREFIX))
-            kwargs.pop("stream_options", None)
+            converted_stream: Final = as_converted_stream(kwargs, CODE_INTERPRETER_INTERCEPTION_PREFIX)
+            kwargs.clear()
+            kwargs.update(converted_stream)
         self._write_interception_metadata(kwargs)
 
         function_tool: Final = self._get_function_tool(call_type=call_type)
