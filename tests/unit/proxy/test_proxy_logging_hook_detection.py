@@ -2,6 +2,8 @@ import asyncio
 import copy
 import logging
 from collections import Counter
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from typing import Final
 
 import pytest
 from fastapi import HTTPException
@@ -1170,11 +1172,18 @@ async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_toke
 
 
 @pytest.mark.asyncio
-async def test_post_call_stream_guardrail_serves_no_choice_left_empty_by_the_token_id_drop(monkeypatch):
+async def test_post_call_stream_guardrail_serves_no_choice_left_empty_by_the_token_id_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
     class PassesEachChunkThrough(CustomGuardrail):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            response: AsyncIterable[object],
+            request_data: dict[str, object],
+        ) -> AsyncGenerator[object, None]:
             async for chunk in response:
                 yield chunk
 
@@ -1184,26 +1193,28 @@ async def test_post_call_stream_guardrail_serves_no_choice_left_empty_by_the_tok
         [PassesEachChunkThrough(guardrail_name="pass-through", event_hook="post_call", default_on=True)],
     )
 
-    def choice(index: int, content: str | None, token_ids: list[int], finish_reason: str | None = None):
-        streamed = StreamingChoices(index=index, delta=Delta(content=content), finish_reason=finish_reason)
+    def choice(
+        index: int, content: str | None, token_ids: list[int], finish_reason: str | None = None
+    ) -> StreamingChoices:
+        streamed: Final = StreamingChoices(index=index, delta=Delta(content=content), finish_reason=finish_reason)
         setattr(streamed, "token_ids", token_ids)
         return streamed
 
-    async def packed_stream():
+    async def packed_stream() -> AsyncIterator[ModelResponseStream]:
         yield ModelResponseStream(choices=[choice(0, "the zebra", [1, 2]), choice(1, "a", [8])])
         yield ModelResponseStream(choices=[choice(0, None, [3]), choice(1, None, [9], finish_reason="length")])
         yield ModelResponseStream(choices=[choice(0, " runs", [4], finish_reason="stop")])
 
-    served = [
+    served: Final = [
         served_chunk
         async for served_chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
             response=packed_stream(),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/chat/completions"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/chat/completions"),
             request_data={"model": "gpt-4o-mini", "metadata": {}},
         )
     ]
 
-    served_choices = [served_choice for served_chunk in served for served_choice in served_chunk.choices]
+    served_choices: Final = [served_choice for served_chunk in served for served_choice in served_chunk.choices]
     assert [
         served_choice.index
         for served_choice in served_choices
