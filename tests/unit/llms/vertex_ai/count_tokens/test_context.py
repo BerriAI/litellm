@@ -6,6 +6,7 @@ import pytest
 from pydantic import JsonValue
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.anthropic.messages.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
     truncate_tool_name,
@@ -231,6 +232,25 @@ def test_invalid_tools_return_an_error_value(tools: JsonValue) -> None:
 
     assert isinstance(context, VertexGeminiCountContextError)
     assert "tools" in context.error_message
+
+
+def test_tools_whose_defs_inline_past_the_budget_return_an_error_naming_the_tool() -> None:
+    note_bytes: Final = 1_000_000
+    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
+    tool: Final = {
+        "name": "annotate",
+        "input_schema": {
+            "type": "object",
+            "properties": notes,
+            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        },
+    }
+
+    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", system=None, tools=[tool])
+
+    assert isinstance(context, VertexGeminiCountContextError)
+    assert context.status_code == 400
+    assert "tool 'annotate'" in context.error_message
 
 
 _ANTHROPIC_CONVERSATION: Final = (
