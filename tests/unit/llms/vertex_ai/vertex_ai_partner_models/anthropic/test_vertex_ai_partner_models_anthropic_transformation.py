@@ -12,18 +12,37 @@ import respx
 from google.oauth2.credentials import Credentials
 
 import litellm
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.anthropic_beta_headers_manager import (
     update_headers_with_filtered_beta,
     update_request_with_filtered_beta,
 )
 from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (
     VertexAIAnthropicConfig,
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
+
+
+def test_vertex_anthropic_chat_request_places_messages_after_system_and_tools() -> None:
+    body = VertexAIAnthropicConfig().transform_request(
+        model="claude-sonnet-4-20250514",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "Be concise."}],
+            "tools": [{"name": "weather", "input_schema": {"type": "object"}}],
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    keys = list(body)
+    assert keys[-1] == "messages"
+    assert keys.index("messages") > keys.index("system")
+    assert keys.index("messages") > keys.index("tools")
 
 
 @pytest.mark.parametrize(
