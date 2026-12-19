@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from functools import partial
 from itertools import accumulate, chain, groupby, islice, pairwise, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -63,8 +64,9 @@ _INNERMOST_BRACKETED: Final = re.compile(
 )
 _GLUED_MASK: Final = re.compile(rf"{_INNERMOST_BRACKETED.pattern}|\*+")
 _MASK_RUN: Final = re.compile(rf"(?:{_INNERMOST_BRACKETED.pattern}|\*)+")
-_TRAILING_MARKS: Final = re.compile(f"[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+$")
-_EDGE_MARKS: Final = re.compile(f"^[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+|{_TRAILING_MARKS.pattern}")
+_MARK: Final = f"[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]"
+_TRAILING_MARKS: Final = re.compile(f"(?<!{_MARK}){_MARK}+$")
+_EDGE_MARKS: Final = re.compile(f"^{_MARK}+|{_TRAILING_MARKS.pattern}")
 _JOINED_LETTERS: Final = re.compile(r"[^\W_]+(?:[^\w\s][^\W_]+)*")
 _ONE_SIDED_OPENING_SPACE: Final = re.compile(
     "|".join(
@@ -945,15 +947,18 @@ def _symbol_run(originals: tuple[str, ...], changes: tuple[str, ...], indexes: r
     )
 
 
-def _glue_changes(runs: Iterator[tuple[tuple[str, str], ...]]) -> Mapping[str, str]:
-    return MappingProxyType(
-        {"".join(original for original, _ in run): "".join(change for _, change in run) for run in runs}
-    )
+def _glue_change(originals: tuple[str, ...], changes: tuple[str, ...], indexes: range, glue: str) -> str | None:
+    run: Final = _symbol_run(originals, changes, indexes[: len(glue)])
+    widths: Final = tuple(accumulate(len(original) for original, _ in run))
+    if len(glue) not in widths:
+        return None
+    taken: Final = run[: widths.index(len(glue)) + 1][:: indexes.step]
+    return "".join(change for _, change in taken) if "".join(original for original, _ in taken) == glue else None
 
 
-def _symbol_glue(glue: str, glue_changes: Mapping[str, str], symbol_characters: frozenset[str], rewritten: bool) -> str:
-    if glue in glue_changes:
-        return glue_changes[glue]
+def _symbol_glue(glue: str, glue_change: str | None, symbol_characters: frozenset[str], rewritten: bool) -> str:
+    if glue_change is not None:
+        return glue_change
     if rewritten:
         return ""
     return "".join(character for character in glue if character not in symbol_characters)
@@ -961,12 +966,10 @@ def _symbol_glue(glue: str, glue_changes: Mapping[str, str], symbol_characters: 
 
 def _glue_around(
     originals: tuple[str, ...], changes: tuple[str, ...], index: int
-) -> tuple[Mapping[str, str], Mapping[str, str]]:
-    before: Final = _symbol_run(originals, changes, range(index - 1, -1, -1))
-    after: Final = _symbol_run(originals, changes, range(index + 1, len(originals)))
+) -> tuple[Callable[[str], str | None], Callable[[str], str | None]]:
     return (
-        _glue_changes(before[:width][::-1] for width in range(1, len(before) + 1)),
-        _glue_changes(after[:width] for width in range(1, len(after) + 1)),
+        partial(_glue_change, originals, changes, range(index - 1, -1, -1)),
+        partial(_glue_change, originals, changes, range(index + 1, len(originals))),
     )
 
 
@@ -980,7 +983,7 @@ def _reglued(
     copy: str,
     original: str,
     change: str,
-    glue: tuple[Mapping[str, str], Mapping[str, str]],
+    glue: tuple[Callable[[str], str | None], Callable[[str], str | None]],
     previous: tuple[str, str],
     symbols: frozenset[str],
 ) -> str | None:
@@ -1002,9 +1005,9 @@ def _reglued(
         previous_change.endswith(trail_glue) and not previous_original.endswith(trail_glue)
     )
     return (
-        _symbol_glue(lead_glue, before, symbol_characters, lead_written)
+        _symbol_glue(lead_glue, before(lead_glue), symbol_characters, lead_written)
         + carried
-        + _symbol_glue(trail_glue, after, symbol_characters, trail_written)
+        + _symbol_glue(trail_glue, after(trail_glue), symbol_characters, trail_written)
     )
 
 

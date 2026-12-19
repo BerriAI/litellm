@@ -5114,19 +5114,35 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "text, spoken, reply, names",
+        "text, spoken, reply, symbol, names",
         [
-            ("I read xyz today.", ("I", "read", "xyz", "today."), f"I read {'*' * 40}x today.", ("xyz",)),
+            ("I read xyz today.", ("I", "read", "xyz", "today."), f"I read {'*' * 40}x today.", "*", ("xyz",)),
             (
                 "约翰、玛丽亚、王小明都来了。他们都同意，他们都同意。谢谢大家。",
                 tuple("约 翰、 玛 丽 亚、 王 小 明 都 来 了。 他 们 都 同 意， 他 们 都 同 意。 谢 谢 大 家。".split()),
                 "**** ******** **** ******** **** ****都来了他们都同意他们都同意谢谢大家",
+                "*",
                 tuple("约翰玛丽亚王小明"),
             ),
+            (
+                "We met Dana Whitfield today.",
+                ("We", "met", "Dana", "Whitfield", "today."),
+                f"We met {'#' * 64000}x today.",
+                "#",
+                ("Dana", "Whitfield"),
+            ),
+            (
+                f"王小明说{'！' * 960}好。他们都同意。",
+                tuple(f"王小明说{'！' * 960}好。他们都同意。"),
+                f"[PERSON]说{'！' * 960}好。他们都同意。",
+                "！",
+                ("王小明",),
+            ),
         ],
+        ids=("star run glued to a letter", "spaced star groups", "mark run in a reply word", "symbol run in the transcript"),
     )
-    async def test_long_star_masks_keep_every_star_in_the_words_without_stalling(
-        self, text: str, spoken: tuple[str, ...], reply: str, names: tuple[str, ...]
+    async def test_long_mask_and_symbol_runs_stay_in_the_words_without_stalling(
+        self, text: str, spoken: tuple[str, ...], reply: str, symbol: str, names: tuple[str, ...]
     ):
         response: Final = TranscriptionResponse(
             text=text,
@@ -5143,7 +5159,7 @@ class TestPIIMaskingScenario:
             faulthandler.cancel_dump_traceback_later()
 
         words: Final = "".join(word["word"] for word in result.words)
-        assert words.count("*") == reply.count("*")
+        assert words.count(symbol) == reply.count(symbol)
         assert not any(map(words.__contains__, names))
 
     @pytest.mark.asyncio
