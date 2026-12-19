@@ -484,8 +484,13 @@ async def test_card_resolver_accepts_an_origin_card_that_names_the_agent_url_in_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rejected_endpoint",
-    ["http://rsagent:3000/other", "http://rsagent:3000/json", "http://elsewhere:9/jsonrpc"],
-    ids=["sibling path", "string prefix but not a path prefix", "other host"],
+    [
+        "http://rsagent:3000/other",
+        "http://rsagent:3000/json",
+        "http://elsewhere:9/jsonrpc",
+        "http://localhost:3000/other",
+    ],
+    ids=["sibling path", "string prefix but not a path prefix", "other host", "loopback sibling path"],
 )
 async def test_card_resolver_rejects_an_origin_card_that_advertises_another_endpoint(rejected_endpoint):
     """On a host serving several agents the origin card can belong to another agent, and its
@@ -508,6 +513,35 @@ async def test_card_resolver_rejects_an_origin_card_that_advertises_another_endp
     assert raised.value.status_code == 404
     message = str(raised.value)
     assert "http://rsagent:3000/.well-known/agent-card.json (" in message and repr(rejected_endpoint) in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_url",
+    ["http://rsagent:3000/jsonrpc", "http://127.0.0.1:3000/jsonrpc", "http://agent-host:8080/jsonrpc"],
+    ids=["other container", "same machine", "published on another port"],
+)
+async def test_card_resolver_reads_a_loopback_origin_card_endpoint_as_the_agents_host(agent_url):
+    """The a2a-rs helloworld server advertises ``http://localhost:3000/jsonrpc`` whatever host the proxy
+    reaches it on (examples/src/helloworld/server.rs at a2a-rs 3f3dea6, checked 2026-12-19)."""
+    card_json = {
+        **_subpath_card_json("http://localhost:3000/jsonrpc"),
+        "supportedInterfaces": [
+            {"url": "http://localhost:3000/jsonrpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+            {"url": "http://localhost:3000/rest", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"},
+        ],
+    }
+    httpx_client = _FakeHttpxClient(
+        base_url=agent_url,
+        responses=dict(_NO_CARD_UNDER_THE_AGENT_PATH),
+        origin_responses={"/.well-known/agent-card.json": (200, card_json)},
+    )
+
+    resolver = LiteLLMA2ACardResolver(httpx_client=httpx_client, base_url=agent_url)
+    result = await resolver.get_agent_card()
+
+    origin = agent_url.removesuffix("/jsonrpc")
+    assert [interface.url for interface in result.supported_interfaces] == [agent_url, f"{origin}/rest"]
 
 
 @pytest.mark.asyncio

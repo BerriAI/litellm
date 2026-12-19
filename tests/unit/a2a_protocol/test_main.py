@@ -655,8 +655,8 @@ _SUBPATH_AGENT_CARD = {**_AGENT_CARD, "url": _SUBPATH_AGENT_URL}
 class _CardAtOriginRecorder(_RequestRecorder):
     """An agent whose JSON-RPC endpoint is a sub-path and whose card sits at the origin, as A2A 1.0 places it."""
 
-    def __init__(self) -> None:
-        super().__init__(card=_SUBPATH_AGENT_CARD)
+    def __init__(self, card: Mapping[str, object] = _SUBPATH_AGENT_CARD) -> None:
+        super().__init__(card=card)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path != "/.well-known/agent-card.json":
@@ -675,6 +675,19 @@ async def test_asend_message_resolves_the_card_at_the_origin_of_a_sub_path_agent
     assert response.error is None
     assert recorder.rpc_bodies[-1]["method"] == "message/send"
     assert recorder.rpc_urls[-1] == _SUBPATH_AGENT_URL
+
+
+@pytest.mark.asyncio
+async def test_asend_message_sends_to_the_agent_url_when_the_origin_card_advertises_localhost(isolated_client_cache):
+    """An agent in a container advertises the localhost it listens on, which on the proxy's host is the proxy."""
+    recorder = await _seed_shared_a2a_client(
+        recorder=_CardAtOriginRecorder(card={**_AGENT_CARD, "url": "http://localhost:3000/jsonrpc"})
+    )
+
+    response = await asend_message(request=_send_request("req-localhost-card"), api_base=_SUBPATH_AGENT_URL)
+
+    assert response.error is None
+    assert recorder.rpc_urls == [_SUBPATH_AGENT_URL]
 
 
 @pytest.mark.asyncio

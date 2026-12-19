@@ -257,6 +257,14 @@ def _covers(endpoint: str, agent_url: str) -> bool:
     return agent == endpoint or agent.startswith(f"{endpoint}/")
 
 
+def _as_reached_from_the_proxy(endpoint: str, agent_url: str) -> str:
+    """Read a loopback or internal endpoint, as agents often advertise, as the agent's own host."""
+    if not is_localhost_or_internal_url(endpoint):
+        return endpoint
+    agent: Final = urlsplit(agent_url)
+    return urlsplit(endpoint)._replace(scheme=agent.scheme, netloc=agent.netloc).geturl()
+
+
 _RELATIVE_CARD_PATHS: Final = (AGENT_CARD_WELL_KNOWN_PATH, PREV_AGENT_CARD_WELL_KNOWN_PATH, FOUNDRY_AGENT_CARD_PATH)
 _ORIGIN_CARD_PATHS: Final = (AGENT_CARD_WELL_KNOWN_PATH, PREV_AGENT_CARD_WELL_KNOWN_PATH)
 
@@ -276,6 +284,8 @@ class LiteLLMA2ACardResolver(_SdkCardResolver):
     URI is unauthenticated by spec and the origin may host other applications. A card found there
     is accepted only when one of its interface URLs is the agent URL or a path prefix of it, so a
     host that serves several agents cannot hand this agent's messages and headers to another one.
+    A loopback or internal interface host, such as the ``localhost`` an agent in a container
+    advertises, is first rewritten to the agent URL's host, so no request goes to the proxy's own.
     """
 
     async def get_agent_card(
@@ -331,7 +341,9 @@ class LiteLLMA2ACardResolver(_SdkCardResolver):
         origin_resolver: Final = _SdkCardResolver(httpx_client=self.httpx_client, base_url=base_url)
         card: Final = await origin_resolver.get_agent_card(relative_card_path=path)
         endpoints: Final = _advertised_endpoints(card)
-        if not any(_covers(endpoint, self.base_url) for endpoint in endpoints):
+        if not any(
+            _covers(_as_reached_from_the_proxy(endpoint, self.base_url), self.base_url) for endpoint in endpoints
+        ):
             raise A2AAgentCardError(
                 message=(
                     f"the card at the origin advertises {endpoints!r}, none of which is the agent URL "
@@ -339,4 +351,6 @@ class LiteLLMA2ACardResolver(_SdkCardResolver):
                 ),
                 url=f"{base_url}{path}",
             )
+        for interface in _supported_interfaces(card) or ():
+            interface.url = _as_reached_from_the_proxy(interface.url, self.base_url)
         return card
