@@ -257,6 +257,8 @@ def test_oauth_profile_accepts_absolute_http_and_https_token_urls(token_url: str
         "https://issuer.example\\evil/token",
         "https://[invalid",
         "https://issuer.example:99999/token",
+        "https://issuer.example:0/token",
+        "https://issuer.example/token\\path",
     ],
     ids=[
         "relative-path",
@@ -275,6 +277,8 @@ def test_oauth_profile_accepts_absolute_http_and_https_token_urls(token_url: str
         "backslash-in-host",
         "invalid-ipv6",
         "invalid-port",
+        "port-zero",
+        "backslash-in-path",
     ],
 )
 def test_oauth_profile_rejects_invalid_token_url_without_echoing_value(token_url: str) -> None:

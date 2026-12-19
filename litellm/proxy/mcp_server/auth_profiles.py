@@ -70,18 +70,18 @@ def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
 
 
 def _is_valid_token_url(value: str) -> bool:
-    if any(ch.isspace() for ch in value) or "#" in value:
+    if any(ch.isspace() or ch in "#\\" for ch in value):
         return False
     try:
         parts: Final = urlsplit(value)
-        _ = parts.port
+        port: Final = parts.port
         parsed: Final = httpx.URL(value)
     except (httpx.InvalidURL, ValueError):
         return False
     return (
         parts.scheme in ("http", "https")
         and bool(parts.hostname)
-        and "\\" not in parts.netloc
+        and port != 0
         and parts.username is None
         and parts.password is None
         and not parts.fragment
