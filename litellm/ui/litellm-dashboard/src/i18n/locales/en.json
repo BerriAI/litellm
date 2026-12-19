@@ -22369,6 +22369,7 @@
       "trusted": "Trusted",
       "trustedHint": "Permissions marked trusted give real power over the gateway, so grant them with care.",
       "loading": "Loading roles",
+      "create": "Create role",
       "builtIn": "Built in",
       "delete": "Delete {{name}}",
       "columns": {
@@ -22376,11 +22377,22 @@
         "permissions": "Permissions",
         "actions": "Actions"
       },
+      "editor": {
+        "createTitle": "Create role",
+        "name": "Name",
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Enter a name",
+        "permissionsRequired": "Choose at least one permission",
+        "cancel": "Cancel",
+        "save": "Save"
+      },
       "deleteModal": {
         "title": "Delete role",
         "message": "Delete {{name}}? A role that users still hold cannot be deleted."
       },
       "toasts": {
+        "saved": "Saved {{name}}",
         "deleted": "Deleted {{name}}"
       }
     }

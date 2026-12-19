@@ -7,8 +7,14 @@ import { toast } from "@/lib/toast";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
 export type Role = components["schemas"]["RoleResponse"];
+export type PermissionOption = components["schemas"]["PermissionResponse"];
 export type AssignedRole = components["schemas"]["AssignedRoleResponse"];
 type RoleList = components["schemas"]["RolesResponse"];
+type RoleFields = components["schemas"]["CreateRoleRequest"];
+
+export interface SaveRoleVariables {
+  readonly fields: RoleFields;
+}
 
 interface UserRoleVariables {
   readonly userId: string;
@@ -24,6 +30,18 @@ const fetchRoles = async (): Promise<RoleList> => {
 };
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });
+
+const saveRole = async ({ fields }: SaveRoleVariables): Promise<void> => {
+  await backgroundFetchClient.POST("/management/v1/roles", { body: fields });
+};
+
+export const useSaveRole = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: saveRole,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: roleKeys.all }),
+  });
+};
 
 const deleteRole = async (roleId: string): Promise<void> => {
   await fetchClient.DELETE("/management/v1/roles/{role_id}", { params: { path: { role_id: roleId } } });

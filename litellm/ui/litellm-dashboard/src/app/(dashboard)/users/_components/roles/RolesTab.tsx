@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 
 import { useDeleteRole, useRoles, type Role } from "@/app/(dashboard)/hooks/roles/useRoles";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "@/lib/toast";
+
+import { RoleEditor } from "./RoleEditor";
 
 interface RoleRowProps {
   readonly role: Role;
@@ -60,6 +62,7 @@ export const RolesTab = () => {
   const { t } = useTranslation();
   const { data, error, refetch } = useRoles();
   const remove = useDeleteRole();
+  const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<Role | null>(null);
 
   if (error && data === undefined) return <ErrorState message={error.message} onRetry={() => void refetch()} />;
@@ -81,6 +84,10 @@ export const RolesTab = () => {
         <p className="max-w-prose text-sm text-muted-foreground">
           {t("users.roles.intro")} {t("users.roles.trustedHint")}
         </p>
+        <Button onClick={() => setCreating(true)}>
+          <Plus />
+          {t("users.roles.create")}
+        </Button>
       </div>
       <Table>
         <TableHeader>
@@ -96,6 +103,7 @@ export const RolesTab = () => {
           ))}
         </TableBody>
       </Table>
+      {creating && <RoleEditor options={data.permissions} onClose={() => setCreating(false)} />}
       <DeleteResourceModal
         isOpen={deleting !== null}
         title={t("users.roles.deleteModal.title")}

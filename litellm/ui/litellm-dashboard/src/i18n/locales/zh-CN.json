@@ -21958,6 +21958,7 @@
       "trusted": "高信任",
       "trustedHint": "标记为高信任的权限可实际控制网关，请谨慎授予。",
       "loading": "正在加载角色",
+      "create": "创建角色",
       "builtIn": "内置",
       "delete": "删除 {{name}}",
       "columns": {
@@ -21965,11 +21966,22 @@
         "permissions": "权限",
         "actions": "操作"
       },
+      "editor": {
+        "createTitle": "创建角色",
+        "name": "名称",
+        "description": "描述",
+        "permissions": "权限",
+        "nameRequired": "请输入名称",
+        "permissionsRequired": "请至少选择一项权限",
+        "cancel": "取消",
+        "save": "保存"
+      },
       "deleteModal": {
         "title": "删除角色",
         "message": "删除 {{name}}？仍有用户持有的角色无法删除。"
       },
       "toasts": {
+        "saved": "已保存 {{name}}",
         "deleted": "已删除 {{name}}"
       }
     }
