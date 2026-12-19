@@ -1,4 +1,5 @@
 import dataclasses
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Final, cast
@@ -18,7 +19,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth import core
+from litellm.proxy.auth import core, master_key_boot_check
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
@@ -213,6 +214,25 @@ async def test_a_master_key_loaded_while_serving_admits_the_next_request(monkeyp
     monkeypatch.setattr(proxy_server, "master_key", "sk-after-reload")
 
     assert (await _authenticate("Bearer sk-after-reload")).user_role == LitellmUserRoles.PROXY_ADMIN
+
+
+@pytest.mark.parametrize("token", ["sk-anything", ""])
+@pytest.mark.parametrize("reloaded", [False, True], ids=["as-loaded", "after-a-reload-dropped-the-flag"])
+@pytest.mark.asyncio
+async def test_with_the_master_key_disabled_an_unknown_key_is_refused(
+    monkeypatch: pytest.MonkeyPatch, token: str, reloaded: bool
+) -> None:
+    monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
+    master_key_boot_check.disable_master_key_until_restart()
+    monkeypatch.setattr(proxy_server, "general_settings", {} if reloaded else {"disable_master_key": True})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+
+    with pytest.raises(ProxyException) as denied:
+        _ = await _authenticate(f"Bearer {token}")
+    assert (denied.value.code, denied.value.type) == ("401", ProxyErrorTypes.auth_error), denied.value.message
 
 
 @pytest.mark.parametrize(

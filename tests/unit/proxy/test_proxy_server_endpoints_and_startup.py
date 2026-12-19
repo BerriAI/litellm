@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import types
 import weakref
@@ -2404,7 +2405,9 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [
+        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
+    ]
     assert len(notices) == 1
     assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
     assert prisma.disconnect_calls == 1
@@ -2427,7 +2430,9 @@ async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [
+        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
+    ]
     assert len(notices) == 1
     assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
@@ -2490,6 +2495,47 @@ async def test_proxy_startup_boots_an_unsafe_master_key_under_the_override(monke
         assert master_key == PUBLICLY_KNOWN_KEY
 
     assert announced == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [None, "sk-a-safe-master-key"], ids=["no-key", "key-configured"])
+async def test_proxy_startup_boots_with_the_master_key_disabled_and_drops_a_configured_one(
+    monkeypatch, tmp_path, configured
+):
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _, announced = _boot_with_general_settings(
+        monkeypatch, tmp_path, {"disable_master_key": True, **({"master_key": configured} if configured else {})}
+    )
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-a-salt-key")
+    monkeypatch.setattr("litellm.proxy.auth.master_key_boot_check._master_key_disabled_at_load", threading.Event())
+
+    async with proxy_startup_event(FastAPI()):
+        from litellm.proxy.auth.master_key_boot_check import master_key_is_disabled
+        from litellm.proxy.proxy_server import master_key
+
+        assert master_key is None
+        assert master_key_is_disabled({})
+
+    assert announced == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("salt_key", [None, ""], ids=["unset", "empty"])
+async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(monkeypatch, tmp_path, salt_key):
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"disable_master_key": True})
+    if salt_key is not None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+
+    with pytest.raises(ValueError, match="LITELLM_SALT_KEY"):
+        async with proxy_startup_event(FastAPI()):
+            pass
 
 
 class _ShutdownAwarePrisma(MockPrisma):
