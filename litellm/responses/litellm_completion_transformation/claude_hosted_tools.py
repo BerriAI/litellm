@@ -1,7 +1,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from openai.types.responses import ResponseComputerToolCall
 from openai.types.responses.response_computer_tool_call import (
@@ -38,6 +38,7 @@ CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
 CLAUDE_CODE_EXECUTION_TOOL_TYPE: Final = "code_execution_20260521"
 CLAUDE_CODE_EXECUTION_TOOL_NAMES: Final = frozenset({"bash_code_execution", "text_editor_code_execution"})
 COMPUTER_TOOLSET_NAME: Final = "computer"
+ClaudeHostedToolCall: TypeAlias = Literal["computer_call", "code_interpreter_call"]
 COMPUTER_MEMBERS_WITHOUT_AN_OPENAI_ACTION: Final = (
     "zoom",
     "triple_click",
@@ -176,6 +177,21 @@ def _claude_matches_container_setting(key: str, value: object) -> bool:
 
 def requests_openai_computer_use(tools: object) -> bool:
     return any(message_field(tool, "type") == "computer_use_preview" for tool in parts_of(tools))
+
+
+def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -> frozenset[ClaudeHostedToolCall]:
+    if not builds_anthropic_request:
+        return frozenset()
+    if not _declares_claude_computer_tool(tools):
+        return frozenset({"code_interpreter_call"})
+    return frozenset({"computer_call", "code_interpreter_call"})
+
+
+def _declares_claude_computer_tool(tools: object) -> bool:
+    return any(
+        message_field(tool, "type") == CLAUDE_COMPUTER_TOOLSET_TYPE or _is_native_computer_tool(tool)
+        for tool in parts_of(tools)
+    )
 
 
 def is_computer_member_call(tool_call: object) -> bool:

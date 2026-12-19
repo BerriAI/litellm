@@ -194,8 +194,10 @@ from litellm.types.utils import (
 )
 
 from .claude_hosted_tools import (
+    ClaudeHostedToolCall,
     claude_code_execution_step_code,
     claude_computer_member_call_message,
+    claude_tool_calls_to_replay,
     claude_tools_for_openai_hosted_tools,
     first_unrunnable_computer_call,
     is_claude_code_execution_use,
@@ -655,7 +657,9 @@ TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
     {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
 )
 _TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call", "computer_call"})
-_CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES: Final = frozenset({"computer_call", "code_interpreter_call"})
+_CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES: Final[frozenset[ClaudeHostedToolCall]] = frozenset(
+    {"computer_call", "code_interpreter_call"}
+)
 
 
 def _read_positions(
@@ -1238,10 +1242,13 @@ def _dropped_item_keys(item_cache_control: bool, tool_call_provider_fields: bool
     )
 
 
-def _without_claude_hosted_tool_calls(input: str | ResponseInputParam) -> str | ResponseInputParam:
+def _without_claude_hosted_tool_calls(
+    input: str | ResponseInputParam, replayed: frozenset[ClaudeHostedToolCall]
+) -> str | ResponseInputParam:
     if not isinstance(input, list):
         return input
-    return [item for item in input if message_field(item, "type") not in _CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES]
+    dropped: Final = _CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES - replayed
+    return [item for item in input if message_field(item, "type") not in dropped]
 
 
 def _as_input_param(item: object) -> object:
@@ -1985,6 +1992,7 @@ class LiteLLMCompletionResponsesConfig:
         builds_anthropic_request: Final = chat_config_builds_anthropic_request(
             _resolved_chat_config(model, custom_llm_provider)
         )
+        replayed_claude_tool_calls: Final = claude_tool_calls_to_replay(builds_anthropic_request, request_tools)
         native_compaction: Final = _replays_compaction_block(
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
@@ -2004,7 +2012,7 @@ class LiteLLMCompletionResponsesConfig:
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
             keep_tool_references=builds_anthropic_request,
-            replay_claude_hosted_tools=builds_anthropic_request,
+            replayed_claude_tool_calls=replayed_claude_tool_calls,
         )
         converted_messages: Final = (
             input_messages
@@ -2036,7 +2044,7 @@ class LiteLLMCompletionResponsesConfig:
         )
         if (
             unrunnable_computer_call is not None
-            and builds_anthropic_request
+            and "computer_call" in replayed_claude_tool_calls
             and not drops_unsupported_params(request_kwargs.get("drop_params"))
         ):
             raise unrunnable_computer_call
@@ -2123,7 +2131,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
-        replay_claude_hosted_tools: bool = False,
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2166,9 +2174,10 @@ class LiteLLMCompletionResponsesConfig:
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
 
-        ``replay_claude_hosted_tools`` belongs to the same callers: a
-        ``computer_call`` then goes back as Claude's computer tool call and a
-        ``code_interpreter_call`` as text Claude reads. Everyone else drops both.
+        ``replayed_claude_tool_calls`` belongs to the same callers and names the
+        hosted tool items Claude gets back: a ``computer_call`` as Claude's
+        computer tool call, only when the request declares that tool, and a
+        ``code_interpreter_call`` as text Claude reads. Other such items are dropped.
         """
         messages: list[
             AllMessageValues
@@ -2191,9 +2200,7 @@ class LiteLLMCompletionResponsesConfig:
         )
         dumped_input: Final = with_compaction_items_as_params(input_items)
         since_compaction: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
-        read_input: Final = (
-            since_compaction if replay_claude_hosted_tools else _without_claude_hosted_tool_calls(since_compaction)
-        )
+        read_input: Final = _without_claude_hosted_tool_calls(since_compaction, replayed_claude_tool_calls)
         sent_input: Final = _without_item_keys(
             read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
@@ -2308,7 +2315,9 @@ class LiteLLMCompletionResponsesConfig:
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
             keep_tool_references=builds_anthropic_request,
-            replay_claude_hosted_tools=builds_anthropic_request,
+            replayed_claude_tool_calls=claude_tool_calls_to_replay(
+                builds_anthropic_request, request_fields.get("tools")
+            ),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)

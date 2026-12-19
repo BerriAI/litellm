@@ -1730,13 +1730,19 @@ _REPLAYED_HOSTED_TOOL_STEPS: Final = (
     },
 )
 _HOSTED_TOOL_ROUTES: Final = pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "replays_steps"),
+    ("model", "custom_llm_provider", "computer_use", "replays_click", "replays_code"),
     [
-        ("gemini-3.8-flash", "gemini", False),
-        ("mistral/mistral-large-latest", "mistral", False),
-        (_MODEL, "anthropic", True),
+        ("gemini-3.8-flash", "gemini", False, False, False),
+        ("mistral/mistral-large-latest", "mistral", False, False, False),
+        (_MODEL, "anthropic", False, False, True),
+        (_MODEL, "anthropic", True, True, True),
     ],
+    ids=["gemini", "mistral", "claude_without_computer_use", "claude_with_computer_use"],
 )
+
+
+def _claude_computer_tools(computer_use: bool) -> tuple[Mapping[str, object], ...]:
+    return ({"type": CLAUDE_COMPUTER_TOOLSET_TYPE},) if computer_use else ()
 
 
 def _claude_answers_a_computer_call(respx_mock: respx.MockRouter) -> None:
@@ -1746,34 +1752,44 @@ def _claude_answers_a_computer_call(respx_mock: respx.MockRouter) -> None:
     )
 
 
-def _assert_replays_hosted_tool_steps(messages: Sequence[object], replays_steps: bool) -> None:
+def _assert_replays_hosted_tool_steps(messages: Sequence[object], replays_click: bool, replays_code: bool) -> None:
     called, _ = _history_tool_ids(messages)
     sent: Final = json.dumps(messages, default=str)
-    assert called == (["toolu_click"] if replays_steps else [])
-    assert ("ls | wc -l" in sent) is replays_steps
+    assert called == (["toolu_click"] if replays_click else [])
+    assert ("ls | wc -l" in sent) is replays_code
     assert "c2NyZWVuc2hvdA==" in sent
     assert "container_abc" not in sent
 
 
 @_HOSTED_TOOL_ROUTES
 def test_replayed_computer_and_code_interpreter_steps_reach_only_claude(
-    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    replays_click: bool,
+    replays_code: bool,
 ) -> None:
     _claude_answers_a_computer_call(respx_mock)
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model=model,
         input=[*_REPLAYED_HOSTED_TOOL_STEPS, {"role": "user", "content": "What did you find?"}],
-        responses_api_request={},
+        responses_api_request={"tools": [_COMPUTER_USE_PREVIEW]} if computer_use else {},
         custom_llm_provider=custom_llm_provider,
     )
 
-    _assert_replays_hosted_tool_steps(request["messages"], replays_steps)
+    _assert_replays_hosted_tool_steps(request["messages"], replays_click, replays_code)
 
 
 @pytest.mark.asyncio
 @_HOSTED_TOOL_ROUTES
 async def test_previous_response_id_replays_computer_and_code_interpreter_steps_only_to_claude(
-    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    replays_click: bool,
+    replays_code: bool,
 ) -> None:
     _claude_answers_a_computer_call(respx_mock)
     hosted_tool_turn: Final = {
@@ -1781,9 +1797,11 @@ async def test_previous_response_id_replays_computer_and_code_interpreter_steps_
         "proxy_server_request": {"model": _MODEL, "input": list(_REPLAYED_HOSTED_TOOL_STEPS)},
     }
 
-    messages: Final = await _follow_up_messages_after(hosted_tool_turn, model, custom_llm_provider, tools=())
+    messages: Final = await _follow_up_messages_after(
+        hosted_tool_turn, model, custom_llm_provider, tools=_claude_computer_tools(computer_use)
+    )
 
-    _assert_replays_hosted_tool_steps(messages, replays_steps)
+    _assert_replays_hosted_tool_steps(messages, replays_click, replays_code)
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
@@ -2108,17 +2126,26 @@ def _as_sent(messages: object) -> str:
 
 @pytest.mark.asyncio
 @_HOSTED_TOOL_ROUTES
-async def test_previous_response_id_sends_claude_computer_calls_only_to_claude(
-    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+async def test_previous_response_id_sends_claude_computer_calls_only_to_claude_with_its_computer_tool(
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    replays_click: bool,
+    replays_code: bool,
 ) -> None:
     claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
 
     request: Final = await _follow_up_request_after(
-        claude_turn, model, custom_llm_provider, tools=(), messages=_ANSWERS_AFTER_CLAUDE_TURN
+        claude_turn,
+        model,
+        custom_llm_provider,
+        tools=_claude_computer_tools(computer_use),
+        messages=_ANSWERS_AFTER_CLAUDE_TURN,
     )
 
     called, _ = _history_tool_ids(cast(Sequence[object], request["messages"]))
-    assert called == (["toolu_click", "toolu_lookup"] if replays_steps else ["toolu_lookup"])
+    assert called == (["toolu_click", "toolu_lookup"] if replays_click else ["toolu_lookup"])
 
 
 @pytest.mark.asyncio

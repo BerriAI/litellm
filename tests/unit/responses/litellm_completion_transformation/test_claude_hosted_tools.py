@@ -11,6 +11,9 @@ from litellm.responses.litellm_completion_transformation.claude_hosted_tools imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
+_COMPUTER_USE_PREVIEW_REQUEST: Final = {
+    "tools": [{"type": "computer_use_preview", "display_width": 1024, "display_height": 768, "environment": "linux"}]
+}
 
 def _openai_action(member: str, member_input: Mapping[str, object]) -> dict[str, object]:
     computer_call: Final = openai_computer_call("toolu_1", member, json.dumps(member_input), "completed")
@@ -107,7 +110,7 @@ def test_malformed_member_arguments_give_no_computer_call() -> None:
     ],
     ids=["back_button", "single_point_drag", "unknown_type", "missing"],
 )
-def test_computer_call_claude_cannot_run_answers_400_only_when_the_bridge_sends_it_to_claude(action: object) -> None:
+def test_computer_call_claude_cannot_run_answers_400_only_when_claude_gets_computer_use(action: object) -> None:
     history: Final = [
         {"type": "message", "role": "user", "content": "Go back a page"},
         {"type": "computer_call", "call_id": "call_1", "action": action, "pending_safety_checks": [], "status": "completed"},
@@ -115,8 +118,16 @@ def test_computer_call_claude_cannot_run_answers_400_only_when_the_bridge_sends_
 
     with pytest.raises(UnsupportedParamsError) as rejected:
         LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="claude-sonnet-5-5",
+            input=history,
+            responses_api_request=_COMPUTER_USE_PREVIEW_REQUEST,
+            custom_llm_provider="anthropic",
+        )
+    without_computer_use: Final = (
+        LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
             model="claude-sonnet-5-5", input=history, responses_api_request={}, custom_llm_provider="anthropic"
         )
+    )
     read: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
         input=history, responses_api_request={}
     )
@@ -125,6 +136,7 @@ def test_computer_call_claude_cannot_run_answers_400_only_when_the_bridge_sends_
     )
 
     assert rejected.value.status_code == 400
+    assert [message.get("role") for message in without_computer_use["messages"]] == ["user"]
     assert [message.get("role") for message in read] == ["user"]
     assert [message.get("role") for message in gemini_request["messages"]] == ["user"]
 
@@ -144,7 +156,7 @@ def test_computer_call_claude_cannot_run_is_dropped_under_drop_params() -> None:
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model="claude-sonnet-5-5",
         input=history,
-        responses_api_request={},
+        responses_api_request=_COMPUTER_USE_PREVIEW_REQUEST,
         custom_llm_provider="anthropic",
         drop_params=True,
     )
