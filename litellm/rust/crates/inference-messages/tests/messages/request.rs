@@ -874,6 +874,32 @@ async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_
 
 #[rstest]
 #[tokio::test]
+async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
+    call: MessagesCall,
+    #[values("anthropic", "azure_ai", "bedrock_mantle")] provider: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("Anthropic-Beta", "dangerous-tool-use-2099-01-01")]),
+            ..call
+        },
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+    ))
+    .await;
+
+    assert_eq!(
+        sent_betas(&only_request(&upstream).await),
+        BetaSet::from_iter([AnthropicBeta::Other("dangerous-tool-use-2099-01-01".to_string())])
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
     call: MessagesCall,
     #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek", "minimax")] provider: &str,

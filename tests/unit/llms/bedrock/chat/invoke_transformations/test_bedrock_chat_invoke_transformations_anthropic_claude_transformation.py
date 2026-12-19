@@ -1465,7 +1465,12 @@ def test_bedrock_chat_invoke_eager_input_streaming_beta_not_duplicated_with_clie
 DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2026-09-03"
 
 
-def _chat_invoke_betas(extra_optional_params: dict[str, object]) -> object:
+NEWER_DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2099-01-01"
+
+
+def _chat_invoke_betas(
+    extra_optional_params: dict[str, object], client_beta: str = f"claude-code-20250219,{DANGEROUS_TOOL_USE_BETA}"
+) -> object:
     config: Final = AmazonAnthropicClaudeConfig()
     model: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
     optional_params: Final = config.map_openai_params(
@@ -1476,7 +1481,7 @@ def _chat_invoke_betas(extra_optional_params: dict[str, object]) -> object:
         messages=[{"role": "user", "content": "hi"}],
         optional_params={**optional_params, **extra_optional_params},
         litellm_params={},
-        headers={"anthropic-beta": f"claude-code-20250219,{DANGEROUS_TOOL_USE_BETA}"},
+        headers={"anthropic-beta": client_beta},
     ).get("anthropic_beta")
 
 
@@ -1489,6 +1494,29 @@ def test_bedrock_chat_invoke_keeps_client_dangerous_tool_use_beta_with_safeguard
         "claude-code-20250219",
         DANGEROUS_TOOL_USE_BETA,
     ]
+
+
+@pytest.mark.parametrize(
+    ("extra_optional_params", "client_beta", "expected"),
+    (
+        pytest.param(
+            {},
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},claude-code-20250219,{DANGEROUS_TOOL_USE_BETA}",
+            ["claude-code-20250219"],
+            id="every_one_dropped_without_safeguards",
+        ),
+        pytest.param(
+            {"safeguards": [{"type": "dangerous_tool_use"}]},
+            f"claude-code-20250219,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            ["claude-code-20250219", NEWER_DANGEROUS_TOOL_USE_BETA],
+            id="a_newer_one_kept_alone_with_safeguards",
+        ),
+    ),
+)
+def test_bedrock_chat_invoke_treats_every_client_dangerous_tool_use_beta_like_the_default(
+    extra_optional_params: dict[str, object], client_beta: str, expected: list[str]
+) -> None:
+    assert _chat_invoke_betas(extra_optional_params, client_beta) == expected
 
 
 def _mid_conversation_system_conversation() -> list[dict]:

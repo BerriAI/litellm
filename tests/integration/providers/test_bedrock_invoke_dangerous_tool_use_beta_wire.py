@@ -12,6 +12,7 @@ CLAUDE_ID: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 MANTLE_CLAUDE_ID: Final = "anthropic.claude-haiku-4-5"
 TOKEN: Final = "synthetic-bedrock-bearer"
 DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2026-09-03"
+NEWER_DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2099-01-01"
 KEPT_BETA: Final = "context-1m-2025-08-07"
 SAFEGUARDS: Final[JsonValue] = [{"type": "dangerous_tool_use"}]
 NO_CACHE: Final[JsonValue] = {"no-cache": True}
@@ -31,6 +32,15 @@ REPLY: Final = json.dumps(
 ).encode()
 _OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _BETAS: Final = TypeAdapter(tuple[str, ...])
+_CLIENT_DANGEROUS_TOOL_USE_BETAS: Final = pytest.mark.parametrize(
+    "dangerous_betas",
+    [
+        DANGEROUS_TOOL_USE_BETA,
+        NEWER_DANGEROUS_TOOL_USE_BETA,
+        f"{NEWER_DANGEROUS_TOOL_USE_BETA},{DANGEROUS_TOOL_USE_BETA}",
+    ],
+    ids=["default", "newer", "both"],
+)
 
 
 def _peer(request: Request) -> Reply:
@@ -73,15 +83,16 @@ def _responses_body(model: str, **extra: JsonValue) -> dict[str, JsonValue]:
     return {"model": model, "input": "hi", "cache": NO_CACHE, **extra}
 
 
+@_CLIENT_DANGEROUS_TOOL_USE_BETAS
 def test_invoke_messages_without_safeguards_sends_the_betas_of_a_request_that_never_had_the_beta(
-    gateway: Gateway,
+    gateway: Gateway, dangerous_betas: str
 ) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
             model=f"bedrock/{CLAUDE_ID}", api_key=TOKEN, aws_region_name="us-east-1", api_base=wire.url
         )
         with_beta: Final = _invoke_body_betas(
-            _delivered(gateway, wire, "/v1/messages", _messages_body(model), f"{KEPT_BETA},{DANGEROUS_TOOL_USE_BETA}")
+            _delivered(gateway, wire, "/v1/messages", _messages_body(model), f"{KEPT_BETA},{dangerous_betas}")
         )
         without_beta: Final = _invoke_body_betas(
             _delivered(gateway, wire, "/v1/messages", _messages_body(model), KEPT_BETA)
@@ -107,32 +118,51 @@ def test_invoke_messages_with_safeguards_keeps_the_dangerous_beta(gateway: Gatew
     assert {KEPT_BETA, DANGEROUS_TOOL_USE_BETA} <= sent, sent
 
 
+def test_invoke_messages_with_safeguards_forwards_a_newer_dangerous_beta_alone(gateway: Gateway) -> None:
+    with wire_server(_peer) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"bedrock/{CLAUDE_ID}", api_key=TOKEN, aws_region_name="us-east-1", api_base=wire.url
+        )
+        sent: Final = _invoke_body_betas(
+            _delivered(
+                gateway,
+                wire,
+                "/v1/messages",
+                _messages_body(model, safeguards=SAFEGUARDS),
+                f"{KEPT_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            )
+        )
+    assert sent == {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA}, sent
+
+
+@_CLIENT_DANGEROUS_TOOL_USE_BETAS
 @pytest.mark.parametrize(
     ("path", "build"),
     [("/v1/chat/completions", _chat_body), ("/v1/responses", _responses_body)],
     ids=["chat_completions", "responses"],
 )
 def test_invoke_chat_shaped_routes_without_safeguards_drop_only_the_dangerous_beta(
-    gateway: Gateway, path: str, build: Callable[[str], dict[str, JsonValue]]
+    gateway: Gateway, path: str, build: Callable[[str], dict[str, JsonValue]], dangerous_betas: str
 ) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
             model=f"bedrock/invoke/{CLAUDE_ID}", api_key=TOKEN, aws_region_name="us-east-1", api_base=wire.url
         )
         with_beta: Final = _invoke_body_betas(
-            _delivered(gateway, wire, path, build(model), f"{KEPT_BETA},{DANGEROUS_TOOL_USE_BETA}")
+            _delivered(gateway, wire, path, build(model), f"{KEPT_BETA},{dangerous_betas}")
         )
         without_beta: Final = _invoke_body_betas(_delivered(gateway, wire, path, build(model), KEPT_BETA))
     assert KEPT_BETA in without_beta, without_beta
     assert with_beta == without_beta, (with_beta, without_beta)
 
 
-def test_mantle_messages_without_safeguards_keeps_the_dangerous_beta(gateway: Gateway) -> None:
+@_CLIENT_DANGEROUS_TOOL_USE_BETAS
+def test_mantle_messages_without_safeguards_keeps_the_dangerous_beta(gateway: Gateway, dangerous_betas: str) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
             model=f"bedrock_mantle/{MANTLE_CLAUDE_ID}", api_key=TOKEN, aws_region_name="us-east-1", api_base=wire.url
         )
         sent: Final = _mantle_header_betas(
-            _delivered(gateway, wire, "/v1/messages", _messages_body(model), f"{KEPT_BETA},{DANGEROUS_TOOL_USE_BETA}")
+            _delivered(gateway, wire, "/v1/messages", _messages_body(model), f"{KEPT_BETA},{dangerous_betas}")
         )
-    assert DANGEROUS_TOOL_USE_BETA in sent, sent
+    assert set(dangerous_betas.split(",")) <= sent, sent

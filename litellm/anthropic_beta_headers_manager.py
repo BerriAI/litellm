@@ -38,6 +38,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 
 # Cache for the loaded configuration
 _BETA_HEADERS_CONFIG: dict[str, object] | None = None
@@ -51,6 +52,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 BetaPlacement: TypeAlias = Literal["header", "body"]
 _HEADER_ONLY_COLUMN_SUFFIX: Final = "_header_only"
+_DANGEROUS_TOOL_USE_BETA_PREFIX: Final = "dangerous-tool-use-"
 _HeadersT = TypeVar("_HeadersT", bound=MutableMapping[str, str])
 
 
@@ -294,6 +296,15 @@ def has_beta_headers_config(provider: str) -> bool:
     return canonical_provider in config
 
 
+def is_dangerous_tool_use_beta(beta: str) -> bool:
+    return beta.startswith(_DANGEROUS_TOOL_USE_BETA_PREFIX)
+
+
+def _forwards_unlisted_dangerous_tool_use_beta(beta: str, provider_mapping: Mapping[str, str | None]) -> bool:
+    default: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+    return is_dangerous_tool_use_beta(beta) and provider_mapping.get(default) is not None
+
+
 def filter_and_transform_beta_headers(
     beta_headers: list[str],
     provider: str,
@@ -326,14 +337,14 @@ def filter_and_transform_beta_headers(
         header = header.strip()
 
         # Check if header is in the mapping
-        if header not in provider_mapping:
+        if header not in provider_mapping and not _forwards_unlisted_dangerous_tool_use_beta(header, provider_mapping):
             verbose_logger.debug(
                 "Dropping unknown beta header '%s' for provider '%s' (not in mapping)", header, provider
             )
             continue
 
         # Get the mapped header value
-        mapped_header = provider_mapping[header]
+        mapped_header = provider_mapping.get(header, header)
 
         # Skip if header is unsupported (null value)
         if mapped_header is None:

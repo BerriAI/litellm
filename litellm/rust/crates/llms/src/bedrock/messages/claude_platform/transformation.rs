@@ -693,4 +693,28 @@ mod tests {
             temperature
         );
     }
+
+    #[rstest]
+    #[case::none_sent("", Some("dangerous-tool-use-2026-09-03"))]
+    #[case::newer_sent("dangerous-tool-use-2099-01-01", Some("dangerous-tool-use-2099-01-01"))]
+    #[case::both_sent(
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03",
+        Some("dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01")
+    )]
+    fn safeguards_add_the_default_dangerous_tool_use_beta_only_when_none_was_sent(
+        #[case] sent: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let headers = BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG.request_headers(
+            vec![("anthropic-beta".to_string(), sent.to_string())],
+            &serde_json::from_value(json!({
+                "model": "claude-test",
+                "max_tokens": 16,
+                "safeguards": [{"type": "dangerous_tool_use"}],
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(header_value(&headers, "anthropic-beta"), expected);
+    }
 }

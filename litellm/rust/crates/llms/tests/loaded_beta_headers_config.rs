@@ -12,10 +12,12 @@ fn remote_config() {
             "azure_ai": {
                 "web-search-2025-03-05": null,
                 "example-beta-2099-01-01": "example-beta-2099-01-01",
+                "dangerous-tool-use-2026-09-03": "dangerous-tool-use-2026-09-03",
             },
             "bedrock": {
                 "skills-2025-10-02": "skills-2025-10-02",
                 "effort-2025-11-24": null,
+                "dangerous-tool-use-2026-09-03": null,
             },
         }))
         .unwrap(),
@@ -38,6 +40,16 @@ fn beta_header(value: &str) -> Vec<(String, String)> {
     Some("skills-2025-10-02")
 )]
 #[case::nothing_survives(BetaProvider::AzureAi, "web-search-2025-03-05", None)]
+#[case::newer_dangerous_tool_use_follows_a_supported_default(
+    BetaProvider::AzureAi,
+    "dangerous-tool-use-2099-01-01",
+    Some("dangerous-tool-use-2099-01-01")
+)]
+#[case::newer_dangerous_tool_use_follows_an_unsupported_default(
+    BetaProvider::Bedrock,
+    "dangerous-tool-use-2099-01-01,skills-2025-10-02",
+    Some("skills-2025-10-02")
+)]
 fn filter_reads_the_loaded_config_over_the_compiled_columns(
     _remote_config: (),
     #[case] provider: BetaProvider,

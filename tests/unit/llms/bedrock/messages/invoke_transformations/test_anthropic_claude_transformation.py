@@ -33,6 +33,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -1500,6 +1501,90 @@ def test_bedrock_messages_keeps_client_dangerous_tool_use_beta_with_safeguards_a
     assert result["safeguards"] == safeguards
     assert result["tools"] == [strict_tool]
     assert result["anthropic_beta"].count("dangerous-tool-use-2026-09-03") == 1
+
+
+NEWER_DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2099-01-01"
+_SAFEGUARDS: Final = [{"type": "dangerous_tool_use"}]
+
+
+@pytest.mark.parametrize(
+    ("client_beta", "forwarded_betas"),
+    [
+        (NEWER_DANGEROUS_TOOL_USE_BETA, [NEWER_DANGEROUS_TOOL_USE_BETA]),
+        (
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},context-1m-2025-08-07",
+            ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA],
+        ),
+        (
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03",
+            ["dangerous-tool-use-2026-09-03", NEWER_DANGEROUS_TOOL_USE_BETA],
+        ),
+    ],
+    ids=["newer_alone", "newer_beside_another_beta", "both"],
+)
+def test_bedrock_messages_forwards_the_callers_dangerous_tool_use_betas_with_safeguards(
+    local_beta_headers_config: None, client_beta: str, forwarded_betas: list[str]
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "safeguards": _SAFEGUARDS},
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": client_beta},
+    )
+
+    assert result["anthropic_beta"] == forwarded_betas
+
+
+@pytest.mark.parametrize("request_params", [{}, {"safeguards": None}], ids=["absent", "null"])
+def test_bedrock_messages_drops_every_dangerous_tool_use_beta_without_safeguards(
+    local_beta_headers_config: None, request_params: dict[str, object]
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **request_params},
+        litellm_params=GenericLiteLLMParams(),
+        headers={
+            "anthropic-beta": f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+        },
+    )
+
+    assert result["anthropic_beta"] == ["context-1m-2025-08-07"]
+
+
+@pytest.mark.parametrize(
+    ("request_params", "client_beta", "sent_beta"),
+    [
+        ({"safeguards": _SAFEGUARDS}, NEWER_DANGEROUS_TOOL_USE_BETA, NEWER_DANGEROUS_TOOL_USE_BETA),
+        ({"safeguards": _SAFEGUARDS}, "context-1m-2025-08-07", "context-1m-2025-08-07,dangerous-tool-use-2026-09-03"),
+        (
+            {},
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03",
+            f"dangerous-tool-use-2026-09-03,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+        ),
+    ],
+    ids=["newer_with_safeguards", "none_sent_with_safeguards", "both_without_safeguards"],
+)
+def test_bedrock_mantle_messages_keeps_the_callers_dangerous_tool_use_betas(
+    local_beta_headers_config: None, request_params: dict[str, object], client_beta: str, sent_beta: str
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    headers: Final = {"anthropic-beta": client_beta}
+    AmazonMantleMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **request_params},
+        litellm_params=GenericLiteLLMParams(),
+        headers=headers,
+    )
+
+    assert headers["anthropic-beta"] == sent_beta
 
 
 def test_bedrock_messages_filters_user_provided_unsupported_beta_header():
