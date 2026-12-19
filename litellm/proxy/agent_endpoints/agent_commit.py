@@ -368,25 +368,20 @@ def _versioned(saved: Saved) -> Saved:
     return replace(saved, row=saved.row.model_copy(update={"version": saved.version}))
 
 
-async def _record_saved(tx: PrismaTransaction, kind: SaveKind, saved: Saved, actor: str) -> None:
-    """An administrator may save what history cannot hold, as they always could. History then omits that version."""
-    try:
-        snapshot: Final = _snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None
-    except UnreadableRevision:
-        verbose_proxy_logger.warning("History omits version %s of agent %s", saved.version, saved.agent_id)
-        return
-    await agent_history.record(
-        tx, agent_id=saved.agent_id, kind=kind, version=saved.version, actor=actor, snapshot=snapshot
-    )
-
-
 async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
     """Make an administrator's change, record the version it produced, and publish it to every cache."""
 
     async def save(tx: PrismaTransaction) -> Saved | Refused:
         kind, saved = await _save(tx, registry, change, actor)
         if isinstance(saved, Saved) and not _skips_history():
-            await _record_saved(tx, kind, saved, actor)
+            await agent_history.record(
+                tx,
+                agent_id=saved.agent_id,
+                kind=kind,
+                version=saved.version,
+                actor=actor,
+                snapshot=_snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None,
+            )
         return saved
 
     first: Final = await transaction(client, save)
