@@ -483,6 +483,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
         onSelectServer={openSetup}
         onCustomServer={() => openSetup(null)}
         onInstalled={() => void refetch()}
+        availableAccessGroups={uniqueMcpAccessGroups}
         accessToken={accessToken}
         canInstall={!isViewOnly}
       />

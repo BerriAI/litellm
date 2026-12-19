@@ -14784,7 +14784,11 @@
       "noServers": "No servers found.",
       "addCustomServer": "Add a custom server",
       "configure": "Configure",
-      "configureServer": "Configure {{server}}"
+      "configureServer": "Configure {{server}}",
+      "selectAll": "Select all",
+      "selectCategory": "Select all in {{category}}",
+      "clear": "Clear",
+      "clearCategory": "Clear {{category}}"
     },
     "gatewaySessionsTab": {
       "unknown": "(unknown)",
@@ -15530,12 +15534,20 @@
       "copySnippet": "Copy snippet"
     },
     "catalogInstall": {
+      "access": {
+        "label": "Who can use these servers",
+        "admins": "Admins only",
+        "everyone": "Everyone",
+        "groups": "Access groups",
+        "groupsPlaceholder": "Choose or type access groups"
+      },
       "add_one": "Add {{count}} server",
       "add_other": "Add {{count}} servers",
       "adding": "Adding...",
       "added_one": "Added {{count}} MCP server",
       "added_other": "Added {{count}} MCP servers",
-      "requestFailed": "The request failed, so some servers may not have been added. Try again, servers already added are skipped."
+      "requestFailed": "The request failed, so some servers may not have been added. Try again, servers already added are skipped.",
+      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open."
     }
   },
   "mcpTools": {

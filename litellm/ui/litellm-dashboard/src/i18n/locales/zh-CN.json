@@ -14478,7 +14478,11 @@
       "noServers": "未找到服务器。",
       "addCustomServer": "添加自定义服务器",
       "configure": "配置",
-      "configureServer": "配置 {{server}}"
+      "configureServer": "配置 {{server}}",
+      "selectAll": "全选",
+      "selectCategory": "全选 {{category}}",
+      "clear": "清除",
+      "clearCategory": "清除 {{category}}"
     },
     "gatewaySessionsTab": {
       "unknown": "（未知）",
@@ -15224,12 +15228,20 @@
       "copySnippet": "复制代码片段"
     },
     "catalogInstall": {
+      "access": {
+        "label": "谁可以使用这些服务器",
+        "admins": "仅管理员",
+        "everyone": "所有人",
+        "groups": "访问组",
+        "groupsPlaceholder": "选择或输入访问组"
+      },
       "add_one": "添加 {{count}} 个服务器",
       "add_other": "添加 {{count}} 个服务器",
       "adding": "正在添加...",
       "added_one": "已添加 {{count}} 个 MCP 服务器",
       "added_other": "已添加 {{count}} 个 MCP 服务器",
-      "requestFailed": "请求失败，部分服务器可能未添加。请重试，已添加的服务器会被跳过。"
+      "requestFailed": "请求失败，部分服务器可能未添加。请重试，已添加的服务器会被跳过。",
+      "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。"
     }
   },
   "mcpTools": {

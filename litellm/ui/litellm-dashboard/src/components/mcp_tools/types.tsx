@@ -594,6 +594,7 @@ export interface DiscoverableMCPServer {
 
 export interface DiscoverMCPServersResponse {
   oauth_callback_url?: string;
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }
