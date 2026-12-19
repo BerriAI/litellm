@@ -128,7 +128,7 @@ def _cache_key(subject_token: str, tenant_id: str, config: TokenExchangeConfig) 
     """Bind the cache entry to the caller token, the tenant, AND the exchange config that minted it.
 
     A rotated caller token, a different tenant, profile, endpoint, audience, scope, client_id, secret,
-    auth method, or subject_token_type all change the key, so two tenants behind the same opaque token
+    auth method, subject_token_type, or requested_token_type all change the key, so two tenants behind the same opaque token
     never share an entry and a config change (including a profile flip that alters the wire form)
     forces a fresh exchange instead of serving a token minted for the old config until TTL. Everything
     is hashed, so no secret is held in the key.
@@ -142,6 +142,7 @@ def _cache_key(subject_token: str, tenant_id: str, config: TokenExchangeConfig) 
             config.token_exchange_endpoint or "",
             config.audience or "",
             config.subject_token_type,
+            config.requested_token_type or "",
             config.client_id or "",
             secret,
             config.token_endpoint_auth_method or "",
@@ -168,6 +169,7 @@ def _rfc8693_form(
     *,
     subject_token: str,
     subject_token_type: str,
+    requested_token_type: str | None,
     audience: str | None,
     scopes: tuple[str, ...],
 ) -> dict[str, str]:
@@ -175,6 +177,7 @@ def _rfc8693_form(
         "grant_type": _GRANT_TYPE,
         "subject_token": subject_token,
         "subject_token_type": subject_token_type,
+        **({"requested_token_type": requested_token_type} if requested_token_type else {}),
         **({"audience": audience} if audience else {}),
         **({"scope": " ".join(scopes)} if scopes else {}),
     }
@@ -206,6 +209,7 @@ def _build_exchange_form(
     profile: Literal["rfc8693", "entra_obo"],
     subject_token: str,
     subject_token_type: str,
+    requested_token_type: str | None,
     audience: str | None,
     scopes: tuple[str, ...],
 ) -> dict[str, str]:
@@ -214,6 +218,7 @@ def _build_exchange_form(
             return _rfc8693_form(
                 subject_token=subject_token,
                 subject_token_type=subject_token_type,
+                requested_token_type=requested_token_type,
                 audience=audience,
                 scopes=scopes,
             )
@@ -297,6 +302,7 @@ class OboTokenExchanger:
                 profile=config.profile,
                 subject_token=subject_token,
                 subject_token_type=config.subject_token_type,
+                requested_token_type=config.requested_token_type,
                 audience=config.audience,
                 scopes=config.scopes,
             ),
