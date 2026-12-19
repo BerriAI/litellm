@@ -24,6 +24,7 @@ from litellm.types.llms.bedrock import (
     BedrockS3InputDataConfig,
     BedrockS3OutputDataConfig,
     BedrockTag,
+    BedrockVpcConfig,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -54,6 +55,7 @@ _S3_BATCH_FILE_UUID_SUFFIX_PATTERN: Final = re.compile(
 )
 
 _BEDROCK_TAGS_ADAPTER: Final[TypeAdapter[list[BedrockTag]]] = TypeAdapter(list[BedrockTag])
+_BEDROCK_VPC_CONFIG_ADAPTER: Final[TypeAdapter[BedrockVpcConfig]] = TypeAdapter(BedrockVpcConfig)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -85,6 +87,21 @@ def _validate_bedrock_tags(raw_tags: object) -> list[BedrockTag]:
             "Invalid 'bedrock_tags' value. Expected a list of {'key': <str>, 'value': <str>} dicts, "
             f"e.g. [{{'key': 'team', 'value': 'genai'}}]. Got: {raw_tags!r}"
         ) from e
+
+
+def _validate_bedrock_vpc_config(raw_vpc_config: object) -> BedrockVpcConfig:
+    try:
+        return _BEDROCK_VPC_CONFIG_ADAPTER.validate_python(raw_vpc_config, strict=True)
+    except ValidationError as e:
+        raise ValueError(
+            "Invalid 'bedrock_vpc_config' value. Expected {'subnetIds': [<str>, ...], 'securityGroupIds': [<str>, ...]}. "
+            f"Got: {raw_vpc_config!r}"
+        ) from e
+
+
+def _deployment_setting_or_request_setting(deployment: SupportsGet, request: SupportsGet, key: str) -> object:
+    configured: Final = deployment.get(key)
+    return configured if configured is not None else request.get(key)
 
 
 def openai_endpoint_for_bedrock_job_model(
@@ -283,10 +300,19 @@ class BedrockBatchesConfig(BaseAWSLLM, BaseBatchesConfig):
             "roleArn": role_arn,
         }
 
-        config_bedrock_tags: Final = litellm_params.get("bedrock_tags")
-        bedrock_tags = config_bedrock_tags if config_bedrock_tags is not None else optional_params.get("bedrock_tags")
+        deployment_settings: Final = require_get(litellm_params)
+        request_settings: Final = require_get(optional_params)
+        bedrock_tags: Final = _deployment_setting_or_request_setting(
+            deployment_settings, request_settings, "bedrock_tags"
+        )
         if bedrock_tags is not None:
             bedrock_request["tags"] = _validate_bedrock_tags(bedrock_tags)
+
+        vpc_config: Final = _deployment_setting_or_request_setting(
+            deployment_settings, request_settings, "bedrock_vpc_config"
+        )
+        if vpc_config is not None:
+            bedrock_request["vpcConfig"] = _validate_bedrock_vpc_config(vpc_config)
 
         # Add optional parameters if provided
         completion_window: Final = create_batch_data.get("completion_window")
