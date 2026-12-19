@@ -1331,6 +1331,22 @@ class TestCiscoAIDefenseMaskInputMapping:
         assert data["messages"] == [{"role": "user", "content": sent.replace(_CARD, _CARD_TOKEN)}]
 
     @pytest.mark.asyncio
+    async def test_mask_after_a_value_the_request_already_masked_maps_each_card(self):
+        g = _make_guardrail(on_flagged_action="block")
+        second_card: Final = "5500 0000 0000 0004"
+        sent: Final = f"card {_CARD}, old card {_CARD_TOKEN}, new card {second_card}"
+        masked: Final = f"card {_CARD_TOKEN}, old card {_CARD_TOKEN}, new card {_CARD_TOKEN}"
+        data: Final = {"messages": [{"role": "user", "content": sent}]}
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response([{"role": "user", "content": masked}], [_span(0, sent, _CARD), _span(0, sent, second_card)]),
+        )
+
+        assert data["messages"] == [{"role": "user", "content": masked}]
+
+    @pytest.mark.asyncio
     async def test_mask_with_hundreds_of_values_across_text_parts_stays_small(self):
         g = _make_guardrail(on_flagged_action="block")
         cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(600))
@@ -1356,7 +1372,7 @@ class TestCiscoAIDefenseMaskInputMapping:
         ]
         assert peak < 10_000_000
 
-    @pytest.mark.timeout(10)
+    @pytest.mark.timeout(10, func_only=True)
     @pytest.mark.asyncio
     async def test_mask_with_hundreds_of_values_that_does_not_line_up_blocks_promptly(self):
         g = _make_guardrail(on_flagged_action="block")
@@ -1366,6 +1382,47 @@ class TestCiscoAIDefenseMaskInputMapping:
         cisco_response: Final = _mask_response(
             [{"role": "user", "content": "\n".join(_CARD_TOKEN for _ in cards)}],
             [_span(0, sent, card) for card in cards],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == [{"role": "user", "content": sent}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_next_to_hundreds_of_values_the_request_already_masked_maps_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(600))
+        tool_result: Final = "".join(f"card {card}\n" for card in cards) + f"card {_CARD_TOKEN}\n" * 600
+        masked_result: Final = f"card {_CARD_TOKEN}\n" * 1200
+        messages: Final = [*_tool_turn_messages()[:2], {"role": "tool", "tool_call_id": "call_billing", "content": tool_result}]
+        data: Final = {"messages": copy.deepcopy(messages)}
+        cisco_response: Final = _mask_response(
+            [
+                {"role": "user", "content": _QUESTION},
+                {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                {"role": "tool", "content": masked_result},
+            ],
+            [_span(2, tool_result, card) for card in cards],
+        )
+
+        await _run_pre_call(g, data, cisco_response)
+
+        assert data["messages"] == [*messages[:2], {**messages[2], "content": masked_result}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_crafted_to_slow_the_offset_search_blocks_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(1000))
+        brackets: Final = "[x]" * 12000
+        sent: Final = "".join(f"card {card}\n" for card in cards) + f"card {_CARD_TOKEN}\n" * 12000 + f"mail {brackets}\n"
+        data: Final[dict[str, object]] = {"messages": [{"role": "user", "content": sent}]}
+        cisco_response: Final = _mask_response(
+            [{"role": "user", "content": f"card {_CARD_TOKEN}\n" * 13000 + f"mail {_CARD_TOKEN}"}],
+            [_span(0, sent, value) for value in (*cards, brackets)],
         )
 
         with pytest.raises(HTTPException) as exc_info:

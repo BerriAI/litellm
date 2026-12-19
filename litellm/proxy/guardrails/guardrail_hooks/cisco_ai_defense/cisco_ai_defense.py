@@ -20,12 +20,13 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 import json
 import os
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
-from itertools import accumulate, chain, islice, repeat, takewhile
+from itertools import accumulate, chain, count, repeat, takewhile
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -103,6 +104,7 @@ _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
 
 _MASK_TOKEN: Final = re.compile(r"\[[^\[\]\r\n]+\]")
+_MASK_ALIGNMENT_STEPS: Final = 100_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +185,108 @@ class _MaskRegion:
 class _SlotEdit:
     location: _RequestPath
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MaskSearch:
+    """One run of the offset search behind ``CiscoAIDefenseGuardrail._align_masks``."""
+
+    sent: str
+    masked: str
+    starts: frozenset[int]
+    ends: frozenset[int]
+    tokens: tuple[re.Match[str], ...]
+    bracketed: Mapping[int, str]
+    places: tuple[int, ...]
+    last_start: int
+    shared_tail: int
+    openings: dict[int, tuple[int, int, int]]
+    followed: dict[tuple[int, bool], tuple[int, ...]]
+    steps: Iterator[int]
+
+    def ends_followed(self, length: int, by_bracket: bool) -> tuple[int, ...]:
+        key: Final = (length, by_bracket)
+        if key not in self.followed:
+            targets: Final = self.bracketed if by_bracket else self.starts
+            self.followed[key] = tuple(sorted(end for end in self.ends if end + length in targets))
+        return self.followed[key]
+
+    def room(self, token: int, position: int) -> bool:
+        left: Final = len(self.places) - bisect_left(self.places, position)
+        return left >= len(self.tokens) - token and next(self.steps) < _MASK_ALIGNMENT_STEPS
+
+    def resume_points(self, index: int, length: int, by_bracket: bool) -> Iterator[int]:
+        if index < 0:
+            return iter((0,))
+        points: Final = self.ends_followed(length, by_bracket)
+        return map(points.__getitem__, range(bisect_right(points, self.openings[index][0]), len(points)))
+
+    def record(self, token: int, opening: int, previous: int, resumed: int) -> None:
+        if token not in self.openings or opening < self.openings[token][0]:
+            self.openings[token] = (opening, previous, resumed)
+
+    def walk(self, index: int, resumed: int, shift: int) -> None:
+        for later in range(index + 2, len(self.tokens)):
+            position = self.tokens[later].start() + shift
+            literal = self.masked[self.tokens[later - 1].start() : self.tokens[later].start()]
+            if position > self.last_start or not self.room(later, position):
+                return
+            if not self.sent.startswith(literal, position - len(literal)):
+                return
+            if position in self.starts:
+                self.record(later, position, index, resumed)
+
+    def advance(self, index: int, after: int) -> None:
+        following: Final = self.tokens[index + 1]
+        gap: Final = self.masked[after : following.start()]
+
+        def reachable(point: int) -> bool:
+            return self.room(index + 1, point + len(gap))
+
+        adjacent: Final = next(
+            (
+                point
+                for point in takewhile(reachable, self.resume_points(index, len(gap), False))
+                if self.sent.startswith(gap, point) and point + len(gap) in self.starts
+            ),
+            None,
+        )
+        if adjacent is not None:
+            self.record(index + 1, adjacent + len(gap), index, adjacent)
+        bracket: Final = next(
+            (
+                point
+                for point in takewhile(reachable, self.resume_points(index, len(gap), True))
+                if self.bracketed.get(point + len(gap)) == following.group() and self.sent.startswith(gap, point)
+            ),
+            None,
+        )
+        if bracket is not None:
+            self.walk(index, bracket, bracket + len(gap) - following.start())
+
+    def trace(self, last: int, closing: int) -> tuple[_MaskRegion, ...]:
+        links: Final = takewhile(
+            lambda link: link[0] >= 0,
+            accumulate(repeat(None), lambda link, _: self.openings[link[0]][1:], initial=(last, closing)),
+        )
+        return tuple(
+            _MaskRegion(start=self.openings[index][0], end=end, token=self.tokens[index].group())
+            for index, end in reversed(tuple(links))
+        )
+
+    def run(self) -> tuple[_MaskRegion, ...] | None:
+        for index in range(-1, len(self.tokens)):
+            if index >= 0 and index not in self.openings:
+                continue
+            after = 0 if index < 0 else self.tokens[index].end()
+            floor = 0 if index < 0 else self.openings[index][0] + 1
+            closing = len(self.sent) - len(self.masked) + after
+            closes_here = closing >= floor and closing in self.ends and len(self.masked) - after <= self.shared_tail
+            if index >= 0 and closes_here:
+                return self.trace(index, closing)
+            if index + 1 < len(self.tokens):
+                self.advance(index, after)
+        return None
 
 
 class CiscoAIDefenseGuardrailMissingSecrets(Exception):
@@ -1691,59 +1795,32 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
         A mask starts at a reported span start, ends at a reported span end and
         becomes one ``[TOKEN]``. Spans that were detected but left unmasked are
-        skipped. The tokens are walked in order, keeping for each one only the
-        earliest span start it can open at, since every span end after that
-        start can close it, so the work grows with the number of masks instead
-        of with every pair of spans.
+        skipped, and bracket text the request already held stays as it was.
+        The tokens are walked in order, keeping for each one only the earliest
+        span start it can open at, since every span end after that start can
+        close it, and only the first bracket text it can match. A path stops once too few span starts and bracket texts remain
+        for the tokens it still has to place, and the whole search stops after
+        a fixed number of steps, so no reply holds the worker for long.
         """
         starts: Final = frozenset(span.start for span in spans)
-        end_set: Final = frozenset(span.end for span in spans)
-        ends: Final = sorted(end_set)
-        if not ends or ends[-1] > len(sent):
+        ends: Final = frozenset(span.end for span in spans)
+        if not ends or max(ends) > len(sent):
             return None
-        tokens: Final = tuple(_MASK_TOKEN.finditer(masked))
-        openings: Final = dict[int, tuple[int, int, int]]()
-
-        def resume_points(index: int) -> Iterator[int]:
-            return iter((0,)) if index < 0 else islice(ends, bisect_right(ends, openings[index][0]), None)
-
-        def trace(last: int, closing: int) -> tuple[_MaskRegion, ...]:
-            links: Final = takewhile(
-                lambda link: link[0] >= 0,
-                accumulate(repeat(None), lambda link, _: openings[link[0]][1:], initial=(last, closing)),
-            )
-            return tuple(
-                _MaskRegion(start=openings[index][0], end=end, token=tokens[index].group())
-                for index, end in reversed(tuple(links))
-            )
-
-        for index in range(-1, len(tokens)):
-            if index >= 0 and index not in openings:
-                continue
-            after = 0 if index < 0 else tokens[index].end()
-            floor = 0 if index < 0 else openings[index][0] + 1
-            closing = len(sent) - len(masked) + after
-            closes_here = closing >= floor and closing in end_set and sent[closing:] == masked[after:]
-            if index >= 0 and closes_here:
-                return trace(index, closing)
-            for later in range(index + 1, len(tokens)):
-                literal = masked[after : tokens[later].start()]
-                if sent.find(literal, floor) < 0:
-                    break
-                resumed = next(
-                    (
-                        point
-                        for point in resume_points(index)
-                        if sent.startswith(literal, point) and point + len(literal) in starts
-                    ),
-                    None,
-                )
-                if resumed is None:
-                    continue
-                opening = resumed + len(literal)
-                if later not in openings or opening < openings[later][0]:
-                    openings[later] = (opening, index, resumed)
-        return None
+        bracketed: Final = MappingProxyType({found.start(): found.group() for found in _MASK_TOKEN.finditer(sent)})
+        return _MaskSearch(
+            sent=sent,
+            masked=masked,
+            starts=starts,
+            ends=ends,
+            tokens=tuple(_MASK_TOKEN.finditer(masked)),
+            bracketed=bracketed,
+            places=tuple(sorted(starts.union(bracketed))),
+            last_start=max(starts),
+            shared_tail=len(os.path.commonprefix((sent[::-1], masked[::-1]))),
+            openings=dict[int, tuple[int, int, int]](),
+            followed=dict[tuple[int, bool], tuple[int, ...]](),
+            steps=count(),
+        ).run()
 
     @staticmethod
     def _slot_mask_edits(slots: Sequence[_TextSlot], regions: Sequence[_MaskRegion]) -> tuple[_SlotEdit, ...] | None:
