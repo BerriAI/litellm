@@ -475,6 +475,57 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
 
 
 @pytest.mark.asyncio
+async def test_router_order_fallback_empty_tier_keeps_filter_refusal():
+    """An order tier with no matching deployment must not replace a routing
+    filter's explicit 429 (and its Retry-After) with a generic
+    RouterRateLimitError."""
+    from fastapi import HTTPException
+
+    class _RefuseFirstOrder(CustomLogger):
+        async def async_filter_deployments(
+            self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+        ):
+            if (request_kwargs or {}).get("_target_order") != 2:
+                raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+            return healthy_deployments
+
+    refuse: Final = _RefuseFirstOrder()
+    router = Router(
+        model_list=[
+            {
+                "model_name": "sample",
+                "litellm_params": {
+                    "model": "openai/" + name,
+                    "api_key": "synthetic",
+                    "api_base": "https://example.com/v1",
+                    "order": order,
+                    "tags": ["default", "provider:" + name],
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), 1)
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+        max_fallbacks=2,
+        disable_cooldowns=True,
+    )
+    litellm.callbacks.append(refuse)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await router.acompletion(
+                model="sample",
+                messages=[{"role": "user", "content": "test"}],
+                metadata={"tags": ["&provider:first"]},
+            )
+    finally:
+        litellm.callbacks.remove(refuse)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.detail == "capacity_limit"
+    assert exc_info.value.headers == {"Retry-After": "7"}
+
+
+@pytest.mark.asyncio
 async def test_router_order_fallback_ignores_prompt_cache_pin_on_target_order():
     messages = [{"role": "user", "content": "word " * 5000}]
     router = Router(

@@ -608,11 +608,17 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(last_hop_error.filter(may_have_created).unwrap_or(error));
         }
-        // The order path's `raise`, outside the `try` that re-raises the original error: only a
-        // context window or content policy error stays the one the caller sees.
+        // The order path's `raise`, outside the `try` that re-raises the original error: a
+        // context window or content policy error stays the one the caller sees, and so does an
+        // explicit HTTP refusal (a routing filter's `HTTPException`/`ProxyException`, headers
+        // included) when the last order tier had no matching deployment to serve the request.
+        let empty_last_tier =
+            matches!(&last_hop_error, Some(Error::NoHealthyDeployments { .. }));
         let keeps_original = retried_failure(&error).is_some_and(|failure| {
             failure.is_a("ContextWindowExceededError")
                 || failure.is_a("ContentPolicyViolationError")
+                || (empty_last_tier
+                    && (failure.is_a("HTTPException") || failure.is_a("ProxyException")))
         });
         let raised = last_hop_error.filter(|_| !keeps_original);
         self.host.observe(&RouterEvent::OrderChainFailed {
