@@ -10,6 +10,8 @@ import DcrBridgeToggle from "./DcrBridgeToggle";
 import { MountedFormField } from "@/components/common_components/MountedFormField";
 import { tagsControl, textControl } from "./mcpFieldRules";
 import { credentialAuthClass, isClientForwardedTokenMode } from "@/components/mcp_tools/types";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 interface PassthroughOAuthFlow {
   startOAuthFlow: () => void | Promise<void>;
@@ -58,6 +60,7 @@ export default function PassthroughAuthorizeSection({
   appMayNotMatchUpstream?: boolean;
 }) {
   const { t } = useTranslation();
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
   if (!isClientForwardedTokenMode(authType)) return null;
   const authorizeButtonLabels: Record<string, string> = {
     authorizing: t("mcpServers.passthroughAuthorizeSection.authorize.authorizing"),
@@ -177,13 +180,15 @@ export default function PassthroughAuthorizeSection({
           {t("mcpServers.passthroughAuthorizeSection.removeStoredApp")}
         </Label>
       )}
-      <Button
-        variant="outline"
-        onClick={oauthFlow.startOAuthFlow}
-        disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-      >
-        {authorizeButtonLabel}
-      </Button>
+      <ControlPlaneActionTooltip reason={unavailableReason}>
+        <Button
+          variant="outline"
+          onClick={oauthFlow.startOAuthFlow}
+          disabled={!!unavailableReason || oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
+        >
+          {authorizeButtonLabel}
+        </Button>
+      </ControlPlaneActionTooltip>
       {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
       {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
         <p className="text-sm text-success">{t("mcpServers.passthroughAuthorizeSection.authorize.success")}</p>

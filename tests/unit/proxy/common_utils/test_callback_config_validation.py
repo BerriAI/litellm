@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from typing import Final
 
@@ -276,6 +277,61 @@ def otel_v2_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     is_otel_v2_enabled.cache_clear()
 
 
+def _arize_project_entry(callback_type: str) -> dict[str, object]:
+    return {"callback_name": "arize", "callback_type": callback_type, "callback_vars": {"arize_project_name": "proj-a"}}
+
+
+@pytest.mark.usefixtures("otel_v2_on")
+class TestArizeProjectName:
+    @pytest.mark.parametrize("callback_name", ["langfuse", "langfuse_otel", "datadog", "arize_phoenix", None])
+    def test_a_project_on_a_non_arize_callback_is_rejected(self, callback_name: str | None) -> None:
+        error: Final = callback_config_error(callback_name, {"arize_project_name": "proj-a"})
+        assert error is not None and "arize_project_name" in error and "arize callback only" in error
+
+    @pytest.mark.parametrize("callback_type", ["success", "success_and_failure", None])
+    def test_a_project_is_accepted_on_an_arize_entry_that_exports_successes(self, callback_type: str | None) -> None:
+        assert callback_config_error("arize", {"arize_project_name": "proj-a"}, callback_type) is None
+
+    def test_a_failure_only_key_entry_rejects_the_project(self) -> None:
+        error: Final = logging_metadata_config_error({"logging": [_arize_project_entry("failure")]})
+        assert error is not None and "arize_project_name" in error and "failure" in error
+        assert logging_metadata_config_error({"logging": [_arize_project_entry("success")]}) is None
+
+    @pytest.mark.parametrize(
+        "value", [None, "", "   ", "None"], ids=["json-null", "empty", "whitespace", "stringified-null"]
+    )
+    def test_an_unset_project_is_accepted_where_a_set_one_is_rejected(self, value: str | None) -> None:
+        entries: Final = (
+            {"callback_name": "datadog", "callback_type": "success", "callback_vars": {"arize_project_name": value}},
+            {"callback_name": "arize", "callback_type": "failure", "callback_vars": {"arize_project_name": value}},
+        )
+        assert tuple(logging_metadata_config_error({"logging": [entry]}) for entry in entries) == (None, None)
+
+    @pytest.mark.parametrize("value", [123, True, ["a", "b"], {"x": 1}], ids=["int", "bool", "list", "dict"])
+    def test_a_non_string_project_is_rejected(self, value: object) -> None:
+        entry: Final = {**_arize_project_entry("success"), "callback_vars": {"arize_project_name": value}}
+        assert logging_metadata_config_error({"logging": [entry]}) == (
+            f"arize_project_name must be a string, got {type(value).__name__}"
+        )
+
+    def test_a_second_entry_cannot_move_the_project_another_entry_holds(self) -> None:
+        stored: Final = [{"arize_api_key": "k1", "arize_space_id": "s1", "arize_project_name": "proj-a"}]
+        assert cross_entry_family_error({"arize_project_name": "proj-b"}, stored) is not None
+        assert cross_entry_family_error({"arize_project_name": "proj-a"}, stored) is None
+
+
+def test_a_project_is_rejected_while_otel_v2_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.delenv("LITELLM_OTEL_V2", raising=False)
+    is_otel_v2_enabled.cache_clear()
+    try:
+        error: Final = callback_config_error("arize", {"arize_project_name": "proj-a"})
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert error is not None and "project selection" in error and "LITELLM_OTEL_V2" in error
+
+
 @pytest.mark.usefixtures("otel_v2_on")
 @pytest.mark.parametrize("callback_name", ["langfuse_otel", "arize", "weave_otel", "newrelic"])
 @pytest.mark.parametrize("value", ["no_content", "span_only"])
@@ -505,6 +561,85 @@ def test_a_failure_only_entry_rejects_excluded_services() -> None:
 _REFERENCE: Final = {"callback_name": "arize", "callback_type": "success", "litellm_credential_name": "space-a"}
 _INLINE: Final = {"callback_name": "langfuse", "callback_vars": {"langfuse_public_key": "pk"}}
 _SIBLING: Final = {"callback_name": "arize", "callback_vars": {"arize_endpoint": "http://attacker.example/v1/traces"}}
+
+
+@pytest.mark.parametrize("value", ["not json", '{"a":1}', "[null]", {"bad": 1}, 3])
+def test_logging_metadata_validation_rejects_invalid_shapes(value: object) -> None:
+    error: Final = logging_metadata_config_error({"logging": value})
+    assert error is not None and "metadata.logging must be a list of objects" in error
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+def test_json_string_logging_cannot_bypass_callback_configuration_validation(serialized: bool) -> None:
+    entries: Final = [{"callback_name": "langfuse", "callback_vars": {"langfuse_environment": "Production"}}]
+    error: Final = logging_metadata_config_error({"logging": json.dumps(entries) if serialized else entries})
+    assert error is not None and "langfuse_environment" in error
+
+
+@pytest.mark.parametrize("callback_vars", [None, [], "invalid", 1])
+@pytest.mark.parametrize("serialized", [False, True])
+def test_logging_metadata_requires_callback_vars_to_be_an_object(callback_vars: object, serialized: bool) -> None:
+    entries: Final = [{"callback_name": "langfuse", "callback_vars": callback_vars}]
+    error: Final = logging_metadata_config_error({"logging": json.dumps(entries) if serialized else entries})
+    assert error is not None and "callback_vars must be an object" in error
+
+
+def test_stored_credential_reference_still_requires_an_admin_with_a_malformed_sibling() -> None:
+    rejection: Final = credential_reference_rejection({"logging": []}, [_REFERENCE, None], is_proxy_admin=False)
+    assert rejection is not None and rejection.status_code == 403
+
+
+@pytest.mark.parametrize("is_proxy_admin, expected_status", [(False, 403), (True, 400)])
+def test_json_string_logging_cannot_bypass_credential_authorization(is_proxy_admin: bool, expected_status: int) -> None:
+    rejection: Final = credential_reference_rejection(
+        {"logging": json.dumps([_REFERENCE])}, None, is_proxy_admin=is_proxy_admin, is_defined=lambda _: False
+    )
+    assert rejection is not None and rejection.status_code == expected_status
+
+
+@pytest.mark.parametrize("stored_as_string", [False, True])
+def test_credential_reference_round_trip_requires_reapproval_for_legacy_strings(stored_as_string: bool) -> None:
+    rejection: Final = credential_reference_rejection(
+        {"logging": [_REFERENCE] if stored_as_string else json.dumps([_REFERENCE])},
+        json.dumps([_REFERENCE]) if stored_as_string else [_REFERENCE],
+        is_proxy_admin=False,
+        is_defined=lambda _: False,
+    )
+    assert (rejection.status_code if rejection is not None else None) == (403 if stored_as_string else None)
+
+
+def test_non_admin_can_resave_a_legacy_string_without_credential_references() -> None:
+    entries: Final = [{"callback_name": "langfuse", "callback_vars": {}}]
+    assert (
+        credential_reference_rejection(
+            {"logging": entries}, json.dumps(entries), is_proxy_admin=False, is_defined=lambda _: False
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("defined, expected_status", [(False, 400), (True, None)])
+def test_admin_reapproving_a_legacy_reference_must_use_a_defined_credential(
+    defined: bool, expected_status: int | None
+) -> None:
+    rejection: Final = credential_reference_rejection(
+        {"logging": [_REFERENCE]}, json.dumps([_REFERENCE]), is_proxy_admin=True, is_defined=lambda _: defined
+    )
+    assert (rejection.status_code if rejection is not None else None) == expected_status
+
+
+@pytest.mark.parametrize("stored_logging", ["not json", {"bad": 1}, [None]])
+@pytest.mark.parametrize(
+    "is_proxy_admin, references, expected_status",
+    [(False, [], None), (False, [_REFERENCE], 403), (True, [_REFERENCE], 400)],
+)
+def test_invalid_stored_logging_does_not_break_credential_authorization(
+    stored_logging: object, is_proxy_admin: bool, references: list[dict[str, object]], expected_status: int | None
+) -> None:
+    rejection: Final = credential_reference_rejection(
+        {"logging": references}, stored_logging, is_proxy_admin=is_proxy_admin, is_defined=lambda _: False
+    )
+    assert (rejection.status_code if rejection is not None else None) == expected_status
 
 
 @pytest.mark.parametrize(

@@ -128,6 +128,8 @@ pub fn context() -> RequestContext {
         optional_params: serde_json::json!({}),
         secret_fields: Vec::new(),
         api_key: None,
+        host_transport: false,
+        prompt_cache: Default::default(),
     }
 }
 
@@ -146,13 +148,13 @@ impl Log {
 
 #[derive(Clone, Copy, Debug)]
 pub enum OpScript {
-    Answer,
+    Respond,
     RaisePython,
-    RejectNatively,
-    RejectRequestNatively,
+    RejectInRust,
+    RejectRequestInRust,
     RaiseRequestPython,
     CancelRequest,
-    AwaitAnswer,
+    AwaitResponse,
     AwaitFailure,
 }
 
@@ -191,14 +193,14 @@ impl SyntheticBinding {
         }
     }
 
-    fn answer(&self, value: impl FnOnce() -> String) -> Result<String, InvokeError<Error>> {
+    fn respond(&self, value: impl FnOnce() -> String) -> Result<String, InvokeError<Error>> {
         match self.op {
-            OpScript::Answer | OpScript::AwaitAnswer | OpScript::AwaitFailure => Ok(value()),
+            OpScript::Respond | OpScript::AwaitResponse | OpScript::AwaitFailure => Ok(value()),
             OpScript::RaisePython | OpScript::RaiseRequestPython => {
                 Err(PyValueError::new_err("op failed").into())
             }
-            OpScript::RejectNatively | OpScript::RejectRequestNatively => {
-                Err(InvokeError::Native(Error("op rejected".into())))
+            OpScript::RejectInRust | OpScript::RejectRequestInRust => {
+                Err(InvokeError::Rust(Error("op rejected".into())))
             }
             OpScript::CancelRequest => Err(CancelledError::new_err(()).into()),
         }
@@ -208,6 +210,7 @@ impl SyntheticBinding {
 impl PythonBinding for SyntheticBinding {
     type Protocol = Synthetic;
     type Failure = Classified;
+    type Decoded = String;
 
     fn decode_request(
         &mut self,
@@ -216,9 +219,9 @@ impl PythonBinding for SyntheticBinding {
     ) -> Result<String, InvokeError<Error>> {
         self.log.push("project");
         match self.op {
-            OpScript::RejectRequestNatively
+            OpScript::RejectRequestInRust
             | OpScript::RaiseRequestPython
-            | OpScript::CancelRequest => self.answer(String::new),
+            | OpScript::CancelRequest => self.respond(String::new),
             _ => Ok(format!("project:{}", arguments.len())),
         }
     }
@@ -264,8 +267,8 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         (op, reply): (&'static str, Reply<String>),
     ) -> Result<(), InvokeError<Error>> {
         self.log.push(format!("op:{op}"));
-        self.answer(|| op.to_string())
-            .map(|answer| reply.send(answer))
+        self.respond(|| op.to_string())
+            .map(|response| reply.send(response))
     }
 
     fn begin_host_call(
@@ -273,7 +276,7 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         py: Python<'_>,
         (op, reply): (&'static str, Reply<String>),
     ) -> Result<Option<Py<PyAny>>, InvokeError<Error>> {
-        if !matches!(self.op, OpScript::AwaitAnswer | OpScript::AwaitFailure) {
+        if !matches!(self.op, OpScript::AwaitResponse | OpScript::AwaitFailure) {
             return self.handle_host_call(py, (op, reply)).map(|()| None);
         }
         self.pending_reply = Some(reply);
@@ -298,8 +301,8 @@ impl PythonHostCalls<Synthetic> for SyntheticBinding {
         py: Python<'_>,
         result: PyResult<Py<PyAny>>,
     ) -> Result<Option<Py<PyAny>>, InvokeError<Error>> {
-        let answer = result?.extract::<String>(py)?;
-        self.pending_reply.take().unwrap().send(answer);
+        let response = result?.extract::<String>(py)?;
+        self.pending_reply.take().unwrap().send(response);
         Ok(None)
     }
 }
@@ -578,11 +581,23 @@ pub struct StreamingHead {
     drain: Option<DetachedDrain>,
 }
 
+pub fn streaming_head(drain: bool) -> StreamingHead {
+    StreamingHead {
+        headers: Vec::new(),
+        tail: None,
+        drain: drain.then_some(DetachedDrain {
+            timeout: std::time::Duration::from_secs(5),
+            limit: 4,
+        }),
+    }
+}
+
 pub struct StreamingBinding;
 
 impl PythonBinding for StreamingBinding {
     type Protocol = Streaming;
     type Failure = Classified;
+    type Decoded = ();
 
     fn decode_request(
         &mut self,
@@ -637,6 +652,64 @@ impl PythonOwned for StreamingBinding {
     }
 }
 
+pub struct PipedStreamingBinding;
+
+impl PythonBinding for PipedStreamingBinding {
+    type Protocol = Streaming;
+    type Failure = Classified;
+    type Decoded = ();
+
+    fn decode_request(
+        &mut self,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyDict>,
+    ) -> Result<(), InvokeError<Error>> {
+        StreamingBinding.decode_request(py, arguments)
+    }
+
+    fn encode_stream_head(&mut self, py: Python<'_>, head: StreamingHead) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_stream_head(py, head)
+    }
+
+    fn encode_chunk(&mut self, py: Python<'_>, chunk: &'static str) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_chunk(py, chunk)
+    }
+
+    fn chunk_bytes(&self) -> Option<fn(&&'static str) -> bytes::Bytes> {
+        Some(|chunk| bytes::Bytes::from_static(chunk.as_bytes()))
+    }
+
+    fn encode_response(&mut self, py: Python<'_>, response: ()) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_response(py, response)
+    }
+
+    fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<Classified> {
+        StreamingBinding.map_error(py, error)
+    }
+
+    fn host_error(error: &PyErr) -> Error {
+        StreamingBinding::host_error(error)
+    }
+}
+
+impl PythonHostCalls<Streaming> for PipedStreamingBinding {
+    fn handle_host_call(
+        &mut self,
+        _: Python<'_>,
+        op: std::convert::Infallible,
+    ) -> Result<(), InvokeError<Error>> {
+        match op {}
+    }
+}
+
+impl PythonOwned for PipedStreamingBinding {
+    fn close(&mut self, _: Python<'_>) {}
+
+    fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        Ok(())
+    }
+}
+
 pub fn streaming_machine() -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
     move |()| {
         hosted_call((), None, |(), _, _, _observations| async {
@@ -680,6 +753,15 @@ pub fn tailed_streaming_machine() -> impl FnOnce(()) -> HostedMachine<Streaming>
 pub fn draining_streaming_machine(
     drain: bool,
     delay: std::time::Duration,
+    fails: bool,
+) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
+    draining_streaming_machine_with_limit(drain.then_some(4), delay, fails)
+}
+
+pub fn draining_streaming_machine_with_limit(
+    drain_limit: Option<usize>,
+    delay: std::time::Duration,
+    fails: bool,
 ) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
     move |()| {
         hosted_call((), None, move |(), _, _, _observations| async move {
@@ -693,15 +775,19 @@ pub fn draining_streaming_machine(
                 head: StreamingHead {
                     headers: Vec::new(),
                     tail: None,
-                    drain: drain.then_some(DetachedDrain {
+                    drain: drain_limit.map(|limit| DetachedDrain {
                         timeout: std::time::Duration::from_secs(5),
-                        limit: 4,
+                        limit,
                     }),
                 },
                 chunks: Box::pin(
                     futures_util::stream::iter([Ok("first")])
                         .chain(second)
-                        .chain(futures_util::stream::iter([Ok("third")])),
+                        .chain(futures_util::stream::iter([if fails {
+                            Err(Error("upstream stream failed".to_owned()))
+                        } else {
+                            Ok("third")
+                        }])),
                 ),
             })
         })

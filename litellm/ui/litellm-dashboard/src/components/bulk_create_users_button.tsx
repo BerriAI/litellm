@@ -1,3 +1,7 @@
+import { displayDate } from "@/i18n/displayDate";
+import { availableRoleDisplayLabel } from "@/utils/roles";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import React, { useState, useEffect } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -53,13 +57,9 @@ interface UISettings {
   SSO_ENABLED: boolean;
 }
 
-const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
-  accessToken,
-  teams,
-  possibleUIRoles,
-  onUsersCreated,
-}) => {
-  const { t } = useTranslation();
+const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCreated }: BulkCreateUsersProps) => {
+  const { t, i18n: locale } = useTranslation();
+  const controlPlane = useControlPlane();
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [parsedData, setParsedData] = useState<UserData[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -84,12 +84,12 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
       }
     };
 
-    fetchUISettings();
+    if (!controlPlane) fetchUISettings();
 
     // Set base URL
     const base = new URL("/", window.location.href);
     setBaseUrl(base.toString());
-  }, [accessToken]);
+  }, [accessToken, controlPlane]);
 
   const downloadTemplate = () => {
     const template = [
@@ -318,6 +318,7 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
   };
 
   const handleBulkCreate = async () => {
+    const isSameSession = captureProxySession();
     setIsProcessing(true);
     const updatedData = parsedData.map((user) => ({ ...user, status: "pending" }));
     setParsedData(updatedData);
@@ -325,6 +326,7 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
     let anySuccessful = false;
 
     for (let index = 0; index < updatedData.length; index++) {
+      if (!isSameSession()) break;
       const user = updatedData[index];
       try {
         // Create a clean user object with only non-empty values
@@ -382,44 +384,21 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
           anySuccessful = true;
           const user_id = response.data?.user_id || response.user_id;
 
-          // Create invitation link for the user
           try {
-            if (!uiSettings?.SSO_ENABLED) {
-              // Regular invitation flow
+            let invitationUrl: string | undefined;
+            if (!controlPlane && !uiSettings?.SSO_ENABLED) {
               const invitationData = await invitationCreateCall(accessToken, user_id);
-              const invitationUrl = getUiPageUrl(
+              invitationUrl = getUiPageUrl(
                 new URL(`/ui/onboarding?invitation_id=${invitationData.id}`, baseUrl).toString(),
               );
-
-              setParsedData((current) =>
-                current.map((u, i) =>
-                  i === index
-                    ? {
-                        ...u,
-                        status: "success",
-                        key: response.key || response.user_id,
-                        invitation_link: invitationUrl,
-                      }
-                    : u,
-                ),
-              );
-            } else {
-              // SSO flow - just use the base URL
-              const invitationUrl = new URL("/ui", baseUrl).toString();
-
-              setParsedData((current) =>
-                current.map((u, i) =>
-                  i === index
-                    ? {
-                        ...u,
-                        status: "success",
-                        key: response.key || response.user_id,
-                        invitation_link: invitationUrl,
-                      }
-                    : u,
-                ),
-              );
-            }
+            } else if (!controlPlane) invitationUrl = new URL("/ui", baseUrl).toString();
+            setParsedData((current) =>
+              current.map((u, i) =>
+                i === index
+                  ? { ...u, status: "success", key: response.key || response.user_id, invitation_link: invitationUrl }
+                  : u,
+              ),
+            );
           } catch (inviteError) {
             console.error("Error creating invitation:", inviteError);
             setParsedData((current) =>
@@ -453,8 +432,8 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
     setIsProcessing(false);
 
     // Call the callback if any users were successfully created
-    if (anySuccessful && onUsersCreated) {
-      onUsersCreated();
+    if (anySuccessful && isSameSession()) {
+      onUsersCreated?.();
     }
   };
 
@@ -482,6 +461,7 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
 
   const onLinkCopied = () => toast.success(t("users.bulkCreate.toasts.linkCopied"));
 
+  const label = (role: string) => availableRoleDisplayLabel(role, possibleUIRoles?.[role]?.ui_label);
   const renderStatusCell = (record: UserData) => {
     if (!record.isValid) {
       return (
@@ -657,7 +637,7 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
                             <span className={`block text-xs ${fileError ? "text-destructive" : "text-info"}`}>
                               {t("users.bulkCreate.upload.fileMeta", {
                                 size: (selectedFile.size / 1024).toFixed(1),
-                                date: new Date().toLocaleDateString(),
+                                date: displayDate(new Date(), locale.language),
                               })}
                             </span>
                           </div>
@@ -836,7 +816,7 @@ const BulkCreateUsersButton: React.FC<BulkCreateUsersProps> = ({
                           <TableRow key={record.rowNumber} className={!record.isValid ? "bg-destructive/10" : ""}>
                             <TableCell>{record.rowNumber}</TableCell>
                             <TableCell className="whitespace-normal break-words">{record.user_email}</TableCell>
-                            <TableCell className="whitespace-normal break-words">{record.user_role}</TableCell>
+                            <TableCell className="whitespace-normal break-words">{label(record.user_role)}</TableCell>
                             <TableCell className="whitespace-normal break-words">{record.teams}</TableCell>
                             <TableCell className={NUMERIC_CELL_CLASS}>{record.max_budget}</TableCell>
                             <TableCell className="whitespace-normal break-words">{renderStatusCell(record)}</TableCell>

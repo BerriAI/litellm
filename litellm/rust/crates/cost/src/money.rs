@@ -19,6 +19,9 @@ impl UnitPrice {
     pub fn get(self) -> f64 {
         self.0
     }
+    pub fn halved(self) -> Self {
+        Self(self.0 * 0.5)
+    }
 }
 
 impl Usd {
@@ -87,6 +90,7 @@ mod serde_impls {
     use std::fmt;
 
     use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use serde::ser::{Serialize, Serializer};
 
     use super::{Multiplier, UnitPrice};
 
@@ -120,7 +124,7 @@ mod serde_impls {
         }
     }
 
-    fn checked<'de, D: Deserializer<'de>, T>(
+    fn deserialize_checked<'de, D: Deserializer<'de>, T>(
         deserializer: D,
         expected: Number,
         new: fn(f64) -> Option<T>,
@@ -130,15 +134,27 @@ mod serde_impls {
             .ok_or_else(|| de::Error::invalid_value(de::Unexpected::Float(number), &expected))
     }
 
+    impl Serialize for UnitPrice {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
+    impl Serialize for Multiplier {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
     impl<'de> Deserialize<'de> for UnitPrice {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(deserializer, Number("a non-negative USD amount"), Self::new)
+            deserialize_checked(deserializer, Number("a non-negative USD amount"), Self::new)
         }
     }
 
     impl<'de> Deserialize<'de> for Multiplier {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(
+            deserialize_checked(
                 deserializer,
                 Number("a multiplier of at least 1"),
                 Self::new,
