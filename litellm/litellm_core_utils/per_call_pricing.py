@@ -24,32 +24,16 @@ def model_info_with_request_prices(
 
 def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
-    deployment's price."""
-    deployment: Final = _router_deployment_model_info(kwargs)
-    return deployment is not None and deployment.get(_REQUEST_SET_PRICES) is True
+    deployment's price. The Router marks only the call's own ``model_info`` kwarg, never the request metadata the proxy
+    also stores as the request body."""
+    model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    return model_info is not None and model_info.get(_REQUEST_SET_PRICES) is True
 
 
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """The call's params as its loggers receive them. Only the call's own kwargs keep the mark, where the routes that
     apply request prices read it."""
-    return {key: _logged_value(key, value) for key, value in litellm_params.items()}
-
-
-def _logged_value(key: str, value: object) -> object:
-    if key == "model_info":
-        return _unmarked(value)
-    if key in ("metadata", "litellm_metadata"):
-        return _with_unmarked_model_info(value)
-    return value
-
-
-def _with_unmarked_model_info(metadata: object) -> object:
-    fields: Final = as_str_mapping(metadata)
-    if fields is None:
-        return metadata
-    model_info: Final = fields.get("model_info")
-    unmarked: Final = _unmarked(model_info)
-    return metadata if unmarked is model_info else {**fields, "model_info": unmarked}
+    return {key: _unmarked(value) if key == "model_info" else value for key, value in litellm_params.items()}
 
 
 def _unmarked(model_info: object) -> object:

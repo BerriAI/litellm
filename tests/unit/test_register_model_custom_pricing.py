@@ -1927,11 +1927,18 @@ def _logged_model_infos(logged: Mapping[str, object]) -> tuple[object, ...]:
     assert isinstance(litellm_params, Mapping)
     metadata: Final = litellm_params["metadata"]
     assert isinstance(metadata, Mapping)
-    return (litellm_params["model_info"], metadata["model_info"])
+    proxy_server_request: Final = litellm_params["proxy_server_request"]
+    assert isinstance(proxy_server_request, Mapping)
+    stored_body: Final = proxy_server_request["body"]
+    assert isinstance(stored_body, Mapping)
+    stored_metadata: Final = stored_body["metadata"]
+    assert isinstance(stored_metadata, Mapping)
+    return (litellm_params["model_info"], metadata["model_info"], stored_metadata["model_info"])
 
 
 async def test_router_loggers_never_receive_the_request_price_mark_while_the_call_bills_the_sent_rates() -> None:
     recorder: Final = _LoggedCallRecorder()
+    request_metadata: Final = {}
     router: Final = litellm.Router(
         model_list=[
             {
@@ -1954,6 +1961,8 @@ async def test_router_loggers_never_receive_the_request_price_mark_while_the_cal
         ),
         input_cost_per_token=0.001,
         output_cost_per_token=0.002,
+        metadata=request_metadata,
+        proxy_server_request={"body": {"metadata": request_metadata}},
         callbacks=[recorder],
     )
     logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=5)
