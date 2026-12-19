@@ -71,6 +71,13 @@ def source_repository(tmp_path: Path) -> Path:
     return source
 
 
+def _write_rust_configuration(source: Path) -> None:
+    for name in ("rust-toolchain.toml", ".cargo/config.toml"):
+        path: Final = source / "litellm/rust" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"shared {name}")
+
+
 @pytest.mark.parametrize("package", ["litellm-core", "litellm-proxy"])
 def test_staging_stamps_release_version_without_modifying_sources(
     tmp_path: Path, source_repository: Path, package: str
@@ -126,6 +133,12 @@ def test_staging_stamps_release_version_without_modifying_sources(
     if package == "litellm-core":
         assert (stage / "litellm" / "__init__.py").read_text() == "shared litellm"
     assert (stage / "litellm/rust/Cargo.toml").read_text() == "shared rust"
+    included: Final = {
+        entry["path"] for entry in staged_project["tool"]["maturin"]["include"] if isinstance(entry, dict)
+    }
+    for configuration in ("rust-toolchain.toml", ".cargo/config.toml"):
+        assert (stage / configuration).read_bytes() == (ROOT / "litellm/rust" / configuration).read_bytes()
+        assert configuration in included, f"The source archive leaves {configuration} out of its root"
 
 
 def test_gateway_staging_refuses_manifest_without_in_tree_rust_path(tmp_path: Path, source_repository: Path) -> None:
@@ -213,10 +226,16 @@ def test_core_artifacts_exclude_local_configuration(distributions: tuple[Path, P
 
 
 @pytest.mark.parametrize(
-    "relative_path",
-    ["litellm/rust/rust-toolchain.toml", "litellm/rust/.cargo/config.toml", "model_prices_and_context_window.json"],
+    ("relative_path", "source_path"),
+    [
+        ("rust-toolchain.toml", "litellm/rust/rust-toolchain.toml"),
+        (".cargo/config.toml", "litellm/rust/.cargo/config.toml"),
+        ("model_prices_and_context_window.json", "model_prices_and_context_window.json"),
+    ],
 )
-def test_core_sdist_preserves_native_build_configuration(distribution_directory: Path, relative_path: str) -> None:
+def test_core_sdist_preserves_native_build_configuration(
+    distribution_directory: Path, relative_path: str, source_path: str
+) -> None:
     sdists: Final = tuple(distribution_directory.glob("litellm_core-*.tar.gz"))
     assert len(sdists) == 1
     with tarfile.open(sdists[0]) as archive:
@@ -224,7 +243,7 @@ def test_core_sdist_preserves_native_build_configuration(distribution_directory:
         assert name in archive.getnames(), f"Core source distribution is missing {relative_path}"
         content: Final = archive.extractfile(name)
         assert content is not None
-        assert content.read() == (ROOT / relative_path).read_bytes()
+        assert content.read() == (ROOT / source_path).read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -271,6 +290,7 @@ def test_staging_copies_sources_without_build_artifacts(tmp_path: Path, source_r
         (source / name / "stale.so").write_text("old native extension")
         (source / name / "__pycache__").mkdir()
         (source / name / "__pycache__/old.pyc").write_bytes(b"stale bytecode")
+    _write_rust_configuration(source)
     (source / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "1.2.3"\n')
     manifest: Final = source / "litellm/packaging/litellm-core/pyproject.toml"
     manifest.parent.mkdir(parents=True)
@@ -288,6 +308,7 @@ def test_staging_preserves_gitignore_rules(tmp_path: Path, source_repository: Pa
     for name in SOURCES:
         (source / name).mkdir()
         (source / name / "shared.txt").write_text("shared payload")
+    _write_rust_configuration(source)
     (source / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "1.2.3"\n')
     manifest: Final = source / "litellm/packaging/litellm-core/pyproject.toml"
     manifest.parent.mkdir(parents=True)
