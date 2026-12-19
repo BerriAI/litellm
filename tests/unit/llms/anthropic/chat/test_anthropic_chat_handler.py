@@ -4653,15 +4653,15 @@ def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_wi
         route: Final = respx.post("https://api.anthropic.com/v1/messages").mock(
             return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
         )
+        stream: Final = litellm.completion(
+            model="anthropic/claude-haiku-4-5-20251001",
+            messages=[{"role": "user", "content": "Say hello"}],
+            stream=True,
+            api_key="test-anthropic-key",
+            num_retries=2,
+        )
         with pytest.raises(MidStreamFallbackError) as exc_info:
-            for chunk in litellm.completion(
-                model="anthropic/claude-haiku-4-5-20251001",
-                messages=[{"role": "user", "content": "Say hello"}],
-                stream=True,
-                api_key="test-anthropic-key",
-                num_retries=2,
-            ):
-                received.append(chunk.choices[0].delta.content or "")
+            received.extend(chunk.choices[0].delta.content or "" for chunk in stream)
 
     assert "".join(received) == "Partial"
     assert type(exc_info.value.original_exception) is litellm.RateLimitError
