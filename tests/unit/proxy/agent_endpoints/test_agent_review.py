@@ -235,7 +235,10 @@ def test_a_restore_that_would_misplace_a_credential_is_refused(
             "https://a.example.com/x,https://user:pw@b.example.com/y",
             f"https://a.example.com/x,https://b.example.com/y?{MARKER}",
         ),
-        ("https://a.example.com,https://user:pw@b.example.com", f"https://a.example.com,https://b.example.com?{MARKER}"),
+        (
+            "https://a.example.com,https://user:pw@b.example.com",
+            f"https://a.example.com,https://b.example.com?{MARKER}",
+        ),
         ("https://a.example.com/?to=https://b.example.com/&token=t", f"https://a.example.com/?{MARKER}"),
         ("https://a.example.com/run;token=t/next", f"https://a.example.com/run?{MARKER}"),
         ("/card.json?token=t", f"/card.json?{MARKER}"),

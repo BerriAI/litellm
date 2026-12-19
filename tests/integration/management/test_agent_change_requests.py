@@ -428,7 +428,8 @@ def test_a_proposal_that_can_no_longer_be_read_can_still_be_closed(review: Revie
     path: Final = review.propose(review.owner, "rewrite")
     if damage == "proposal":
         write_rows(
-            "UPDATE \"LiteLLM_AgentRevision\" SET config='v1:acr-gcm:unreadable' WHERE id=%s", (path.rpartition("/")[2],)
+            "UPDATE \"LiteLLM_AgentRevision\" SET config='v1:acr-gcm:unreadable' WHERE id=%s",
+            (path.rpartition("/")[2],),
         )
     else:
         write_rows("UPDATE \"LiteLLM_AgentsTable\" SET litellm_params='[1]' WHERE agent_id=%s", (review.agent,))
