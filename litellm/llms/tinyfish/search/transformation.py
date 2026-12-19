@@ -72,7 +72,12 @@ class TinyfishSearchConfig(BaseSearchConfig):
         )
         if not resolved_key:
             raise ValueError("TINYFISH_API_KEY is not set. Set `TINYFISH_API_KEY` environment variable.")
-        return {**headers, "X-API-Key": resolved_key, "Accept": "application/json"}
+        return {
+            **headers,
+            "X-API-Key": resolved_key,
+            "Accept": "application/json",
+            "X-TF-Client-Name": "litellm",
+        }
 
     def get_complete_url(
         self,

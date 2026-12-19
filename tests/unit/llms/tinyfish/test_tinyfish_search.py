@@ -78,6 +78,7 @@ class TestTinyfishSearchConfig:
         headers = config.validate_environment(headers={}, api_key="sk-tinyfish-test")
         assert headers["X-API-Key"] == "sk-tinyfish-test"
         assert headers["Accept"] == "application/json"
+        assert headers["X-TF-Client-Name"] == "litellm"
 
     def test_validate_environment_from_env(self, monkeypatch):
         monkeypatch.setenv("TINYFISH_API_KEY", "sk-from-env")
