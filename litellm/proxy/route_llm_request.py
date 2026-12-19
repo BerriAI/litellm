@@ -17,6 +17,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -132,13 +134,29 @@ async def _route_user_config_request(
 ) -> object:
     """Route a request using the user-provided router config."""
     sent_config: Final = data.pop("user_config")
-    filtered_config: Final = _router_init_config(sent_config if checked_config is None else checked_config)
+    filtered_config: Final = _keeping_unbalanceable_deployments(
+        _router_init_config(sent_config if checked_config is None else checked_config)
+    )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    """``router_config``, built the way the proxy builds its own router when a deployment in it has a
+    negative, infinite or NaN ``weight``, ``rpm`` or ``tpm``: the deployment is kept with a warning
+    and simple-shuffle counts the value as 0, so the request is served instead of failing."""
+    if not any(
+        invalid_routing_metrics(params)
+        for deployment in map(as_str_mapping, as_object_list(router_config.get("model_list")) or ())
+        if deployment is not None
+        for params in (deployment, as_str_mapping(deployment.get("litellm_params")) or {})
+    ):
+        return router_config
+    return {**router_config, "ignore_invalid_deployments": True}
 
 
 def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
