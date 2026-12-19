@@ -143,6 +143,8 @@ from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
 )
+from litellm.proxy.management.roles.authorize import roles_of
+from litellm.proxy.management.roles.permissions import permissions_opening
 from litellm.proxy.route_llm_request import route_request
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 from litellm.proxy.spend_tracking.carried_budget_state import carry_organization_budget_state
@@ -1868,12 +1870,17 @@ async def common_checks(
         route_template=get_request_route_template(request),
     )
 
-    _is_route_allowed: Final = _is_api_route_allowed(
+    await check_rule_or_role(
         route=route,
         request=request,
-        request_data=request_body_for_route_check,
         valid_token=valid_token,
-        user_obj=user_object,
+        rule=lambda: _is_api_route_allowed(
+            route=route,
+            request=request,
+            request_data=request_body_for_route_check,
+            valid_token=valid_token,
+            user_obj=user_object,
+        ),
     )
 
     # 11. [OPTIONAL] Vector store checks - is the object allowed to access the vector store
@@ -1926,6 +1933,22 @@ def get_user_role(
 
 
 _get_user_role: Final = get_user_role
+
+
+async def check_rule_or_role(
+    *, route: str, request: Request, valid_token: UserAPIKeyAuth | None, rule: Callable[[], object]
+) -> None:
+    """Today's rule decides first. A role can only open a route that rule refuses."""
+    try:
+        rule()
+    except (HTTPException, ProxyException):
+        opening: Final = permissions_opening(request.method, get_request_route_template(request))
+        if valid_token is None or not opening:
+            raise
+        RouteChecks.custom_admin_only_route_check(route=route)
+        if opening.isdisjoint(await roles_of(request, valid_token).held()):
+            raise
+        request.state.opened_by_role = True  # rebind-ok: the handler reads it to show only what roles show
 
 
 def _is_api_route_allowed(

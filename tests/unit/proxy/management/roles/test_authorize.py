@@ -183,6 +183,14 @@ def test_a_caller_without_a_user_holds_nothing_and_reads_nothing() -> None:
     assert database.reads == []
 
 
+@pytest.mark.parametrize(
+    "state, opened", [({}, False), ({"opened_by_role": True}, True), ({"opened_by_role": False}, False)]
+)
+def test_a_handler_knows_whether_a_role_opened_its_route(state: dict[str, object], opened: bool) -> None:
+    request: Final = Request({"type": "http", "state": state})
+    assert roles_of(request, _caller()).opened_route is opened
+
+
 def test_a_holder_hears_that_no_role_covers_an_admin_only_change() -> None:
     viewer: Final = _holding([{"role_id": "mcp-viewer", "permissions": None}])
     with pytest.raises(HTTPException) as refused:

@@ -12,6 +12,7 @@ class Permission(str, Enum):
 
     MCP_SERVER_READ = "mcp.server.read"
     MCP_SERVER_CONFIG_READ = "mcp.server.config.read"
+    MCP_AUDIT_READ = "mcp.audit.read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,20 +33,44 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
     {
         Permission.MCP_SERVER_READ: PermissionInfo("See every MCP server and its tools, without connection settings"),
         Permission.MCP_SERVER_CONFIG_READ: PermissionInfo("See a server's host, header names and sign-in settings"),
+        Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }
 )
 
 _VIEWER: Final = frozenset({Permission.MCP_SERVER_READ})
+_INSPECTOR: Final = _VIEWER | {
+    Permission.MCP_SERVER_CONFIG_READ,
+}
 
 BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
     {
         role.role_id: role
-        for role in (BuiltInRole("mcp-viewer", "MCP Viewer", "Sees every MCP server and its tools", _VIEWER),)
+        for role in (
+            BuiltInRole("mcp-viewer", "MCP Viewer", "Sees every MCP server and its tools", _VIEWER),
+            BuiltInRole(
+                "mcp-auditor",
+                "MCP Auditor",
+                "Reads the history of changes",
+                _INSPECTOR | {Permission.MCP_AUDIT_READ},
+            ),
+        )
+    }
+)
+
+# Holding any one of these opens the route. The handler then checks what the request actually does.
+_ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyType(
+    {
+        ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
+        ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),
     }
 )
 
 
 _BY_NAME: Final = MappingProxyType({permission.value: permission for permission in Permission})
+
+
+def permissions_opening(method: str, route_template: str | None) -> frozenset[Permission]:
+    return _ROUTES.get((method.upper(), route_template or ""), frozenset())
 
 
 def known_permissions(names: Iterable[str]) -> frozenset[Permission]:

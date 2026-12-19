@@ -81,6 +81,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     can_team_access_model,
     can_user_call_model,
     check_end_user_budget,
+    check_rule_or_role,
     common_checks,
     delete_cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     get_end_user_object,
@@ -2761,13 +2762,19 @@ async def _impersonate_or_raise(
     match result:
         case UserAPIKeyAuth():
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
-                RouteChecks.non_proxy_admin_allowed_routes_check(
-                    user_obj=await lookup(impersonation.user_id),
-                    _user_role=result.user_role,
+                subject: Final = await lookup(impersonation.user_id)
+                await check_rule_or_role(
                     route=route,
                     request=request,
                     valid_token=result,
-                    request_data=dict(request_data),
+                    rule=lambda: RouteChecks.non_proxy_admin_allowed_routes_check(
+                        user_obj=subject,
+                        _user_role=result.user_role,
+                        route=route,
+                        request=request,
+                        valid_token=result,
+                        request_data=dict(request_data),
+                    ),
                 )
             model: Final = get_model_from_request_context(
                 request_data=request_data,

@@ -59,6 +59,20 @@ def _token(user_id: str, **claims: str) -> str:
 
 
 @pytest.mark.timeout(300)
+def test_a_proxy_told_to_serve_without_its_database_still_refuses_unread_roles(
+    configured: tuple[Gateway, str],
+) -> None:
+    with configured[0].scenario() as scenario:
+        auditor: Final = person(scenario, "mcp-auditor")
+        assert scenario.gateway.request("GET", "/audit", key=auditor.key).status_code == 200
+        with psycopg.connect(configured[1]) as holding:
+            holding.execute('LOCK TABLE "LiteLLM_RoleAssignment" IN ACCESS EXCLUSIVE MODE')
+            stalled: Final = scenario.gateway.request("GET", "/audit", key=auditor.key)
+            holding.rollback()
+        assert stalled.status_code == 503, stalled.text
+
+
+@pytest.mark.timeout(300)
 def test_a_signed_in_admin_hands_out_roles_by_current_claim_or_current_user_row(
     configured: tuple[Gateway, str],
 ) -> None:

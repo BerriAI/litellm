@@ -72,6 +72,8 @@ class CallerRoles:
     user_id: str | None = None
     prisma_client: "PrismaClient | None" = None
     _reads: _Reads = field(default_factory=_Reads)
+    opened_route: bool = False
+    """True when today's rules refused this route and a role opened it, so the caller sees only what roles show."""
 
     async def held(self) -> frozenset[Permission]:
         if self.user_id is None or self.prisma_client is None:
@@ -116,6 +118,7 @@ def roles_of(request: Request, caller: UserAPIKeyAuth) -> CallerRoles:
         user_id=caller.user_id,
         prisma_client=prisma_client,
         _reads=shared,
+        opened_route=getattr(request.state, "opened_by_role", False) is True,
     )
 
 

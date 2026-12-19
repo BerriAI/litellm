@@ -7,7 +7,8 @@ GET - /audit/{id} - Get audit log by id
 GET - /audit - Get all audit logs
 """
 
-from typing import TYPE_CHECKING, Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, TypeAlias
 
 #### AUDIT LOGGING ####
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -16,8 +17,19 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import (
     PaginatedAuditLogResponse,
 )
 
-from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth, masked_audit_log_value
+from litellm.proxy._types import (
+    CommonProxyErrors,
+    LitellmTableNames,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+    masked_audit_log_value,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management.roles.authorize import CallerRoles, NeedsPermissions, require
+from litellm.proxy.management.roles.dependency import NO_ROLES, RolesOfCaller
+from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.untyped import is_mapping
+from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import AuditLogRepository
 
@@ -32,12 +44,54 @@ _AUDIT_READ_ROLES: Final = (
 )
 
 
-def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
-    if user_api_key_dict.user_role not in _AUDIT_READ_ROLES:
-        raise HTTPException(
+@dataclass(frozen=True, slots=True)
+class _AllRows:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _RowsOfTables:
+    """A role reads changes to these tables, without the key that made them or the fields it may not see."""
+
+    tables: tuple[str, ...]
+    hidden_fields: frozenset[str]
+
+
+_AuditScope: TypeAlias = _AllRows | _RowsOfTables
+_MCP_TABLES: Final = (LitellmTableNames.MCP_SERVER_TABLE_NAME.value, LitellmTableNames.MCP_TOOLSET_TABLE_NAME.value)
+
+
+async def _audit_scope(user_api_key_dict: UserAPIKeyAuth, roles: CallerRoles) -> _AuditScope:
+    if user_api_key_dict.user_role in _AUDIT_READ_ROLES:
+        return _AllRows()
+    await require(
+        user_api_key_dict,
+        roles,
+        NeedsPermissions(frozenset({Permission.MCP_AUDIT_READ})),
+        HTTPException(
             status_code=403,
             detail={"error": "Only proxy admins can access audit logs."},
-        )
+        ),
+    )
+    sees_config: Final = await roles.holds(Permission.MCP_SERVER_CONFIG_READ)
+    return _RowsOfTables(_MCP_TABLES, frozenset() if sees_config else CONFIG)
+
+
+def _without(value: object, hidden_fields: frozenset[str], api_key: str) -> object:
+    """An impersonating key that has no name is recorded by its hash, which a role may not see."""
+    if not is_mapping(value):
+        return HIDDEN if api_key and value == api_key else value
+    return {name: _without(item, hidden_fields, api_key) for name, item in value.items() if name not in hidden_fields}
+
+
+def _shown_to(scope: _AuditScope, response: AuditLogResponse) -> AuditLogResponse:
+    if isinstance(scope, _AllRows):
+        return response
+    before, after = (
+        _without(value, scope.hidden_fields, response.changed_by_api_key)
+        for value in (response.before_value, response.updated_values)
+    )
+    return response.model_copy(update={"changed_by_api_key": "", "before_value": before, "updated_values": after})
 
 
 def _stored_value(value: object) -> object:
@@ -78,14 +132,14 @@ def _build_json_field_or_condition(json_key: str, value: str) -> dict[str, objec
     }
 
 
-def _build_search_condition(search: str) -> dict[str, object]:
-    """Match a row whose id, changed_by, object_id, or changed_by_api_key equals the search value."""
+def _build_search_condition(search: str, scope: _AuditScope) -> dict[str, object]:
+    """Match a row whose id, changed_by, object_id, or changed_by_api_key, when it is shown, equals the search value."""
     return {
         "OR": (
             {"id": search},
             {"changed_by": search},
             {"object_id": search},
-            {"changed_by_api_key": search},
+            *(({"changed_by_api_key": search},) if isinstance(scope, _AllRows) else ()),
         )
     }
 
@@ -136,6 +190,7 @@ async def get_audit_logs(
     ),
     sort_order: str = Query("desc", description="Sort order ('asc' or 'desc')"),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Get all audit logs with filtering and pagination.
@@ -145,7 +200,12 @@ async def get_audit_logs(
     Note: object_team_id and object_key_hash use Prisma JSON path filtering,
     which requires PostgreSQL.
     """
-    _require_audit_log_admin(user_api_key_dict)
+    scope: Final = await _audit_scope(user_api_key_dict, roles)
+    if isinstance(scope, _RowsOfTables) and (changed_by_api_key or sort_by == "changed_by_api_key"):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Your roles do not show which key made a change, so you cannot filter or sort by it."},
+        )
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -168,7 +228,9 @@ async def get_audit_logs(
 
     and_conditions: Final[tuple[dict[str, object], ...]] = (
         *json_field_conditions,
-        *((_build_search_condition(search),) if search else ()),
+        *((_build_search_condition(search, scope),) if search else ()),
+        # bounded-ok: _MCP_TABLES, two names
+        *(({"table_name": {"in": scope.tables}},) if isinstance(scope, _RowsOfTables) else ()),
     )
 
     # Build filter conditions
@@ -202,7 +264,7 @@ async def get_audit_logs(
 
     # Return paginated response
     return PaginatedAuditLogResponse(
-        audit_logs=[_audit_log_response(audit_log) for audit_log in audit_logs],
+        audit_logs=[_shown_to(scope, _audit_log_response(audit_log)) for audit_log in audit_logs],
         total=total_count,
         page=page,
         page_size=page_size,
@@ -221,7 +283,9 @@ async def get_audit_logs(
     },
 )
 async def get_audit_log_by_id(
-    id: str, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
+    id: str,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Get detailed information about a specific audit log entry by its ID.
@@ -235,7 +299,7 @@ async def get_audit_log_by_id(
     Raises:
         HTTPException: If the audit log is not found or if there's a database connection error
     """
-    _require_audit_log_admin(user_api_key_dict)
+    scope: Final = await _audit_scope(user_api_key_dict, roles)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -249,10 +313,10 @@ async def get_audit_log_by_id(
     # Get the audit log by ID
     audit_log: Final = await audit_log_table.find_unique(where={"id": id})
 
-    if audit_log is None:
+    if audit_log is None or (isinstance(scope, _RowsOfTables) and audit_log.table_name not in scope.tables):
         raise HTTPException(
             status_code=404, detail={"message": f"Audit log with ID {id} not found"}
         )
 
     # Convert to response model
-    return _audit_log_response(audit_log)
+    return _shown_to(scope, _audit_log_response(audit_log))
