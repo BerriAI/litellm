@@ -33,7 +33,7 @@ from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
 from litellm.router_api import RouterRegistry, fallback_chain
 from litellm.router_rust.surface.registry import cost_map_backend_model
-from litellm.types.router import CredentialLiteLLMParams, Deployment, LiteLLM_Params
+from litellm.types.router import CredentialLiteLLMParams, Deployment, LiteLLM_Params, RouterModelGroupAliasItem
 from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
@@ -306,6 +306,22 @@ def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[s
     )
 
 
+def _is_listed_alias(item: str | RouterModelGroupAliasItem) -> bool:
+    return isinstance(item, str) or item.get("hidden") is not True
+
+
+def _public_name_alias_targets(registry: RouterRegistry, public_names: AbstractSet[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias, item in registry.aliases().items()
+            if _is_listed_alias(item)
+            and (target := registry.resolve(alias, kind="alias")) is not None
+            and target in public_names
+        }
+    )
+
+
 def team_visible_model_access_groups(
     llm_router: Router, team_id: str | None
 ) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
@@ -325,6 +341,7 @@ def team_visible_model_access_groups(
     own_configured_names: Final = frozenset((own.name, own.group) for own in own_name_groups if not own.has_public_name)
     own_alias_target_groups: Final = frozenset((own.name, own.group) for own in own_name_groups)
     own_alias_targets: Final = _alias_targets(registry, team_only_names)
+    own_public_name_aliases: Final = _public_name_alias_targets(registry, own_team_groups.keys())
     return {
         group: list(
             dict.fromkeys(
@@ -337,6 +354,7 @@ def team_visible_model_access_groups(
                         or (own_alias_targets.get(member), group) in own_alias_target_groups
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
+                    *(alias for alias, target in own_public_name_aliases.items() if group in own_team_groups[target]),
                 )
             )
         )

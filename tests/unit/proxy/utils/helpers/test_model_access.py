@@ -14,6 +14,7 @@ import litellm
 from litellm import ModelResponse, Router
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver
+from litellm.types.router import RouterModelGroupAliasItem
 from litellm.proxy.utils import (
     create_model_info_response,
     get_available_models_for_user,
@@ -1085,10 +1086,23 @@ async def test_team_tag_lists_a_wildcard_model_only_to_its_own_team(team_id: str
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("public_name", [None, "team1-public"])
-@pytest.mark.parametrize(("team_id", "lists_alias"), [("team-1", True), ("team-2", False)])
+@pytest.mark.parametrize(
+    ("public_name", "alias", "team1_tag", "listed_for_owner"),
+    [
+        (None, "model_name_team-1_legacy", "my-tag", True),
+        ("team1-public", "model_name_team-1_legacy", "my-tag", True),
+        ("team1-public", "team1-public", "my-tag", True),
+        ("team1-public", "team1-public", "other-tag", False),
+        ("team1-public", RouterModelGroupAliasItem(model="team1-public", hidden=True), "my-tag", False),
+    ],
+)
+@pytest.mark.parametrize("team_id", ["team-1", "team-2"])
 async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_team(
-    team_id: str, lists_alias: bool, public_name: str | None
+    team_id: str,
+    public_name: str | None,
+    alias: str | RouterModelGroupAliasItem,
+    team1_tag: str,
+    listed_for_owner: bool,
 ) -> None:
     router: Final = Router(
         model_list=[
@@ -1096,14 +1110,14 @@ async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_tea
                 "model_name": f"model_name_{owner}_legacy",
                 "litellm_params": {"model": "openai/team", "mock_response": "pong"},
                 "model_info": {
-                    "access_groups": ["my-tag"],
+                    "access_groups": [team1_tag if owner == "team-1" else "my-tag"],
                     "team_id": owner,
                     **({"team_public_model_name": public_name} if owner == "team-1" and public_name else {}),
                 },
             }
             for owner in ("team-1", "team-2")
         ],
-        model_group_alias={"team1-alias": "model_name_team-1_legacy"},
+        model_group_alias={"team1-alias": alias},
     )
 
     result: Final = await _models_listed_for_a_team_key_granted_my_tag(
@@ -1113,7 +1127,7 @@ async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_tea
         ),
     )
 
-    assert ("team1-alias" in result) is lists_alias
+    assert ("team1-alias" in result) is (listed_for_owner and team_id == "team-1")
 
 
 @pytest.mark.asyncio
