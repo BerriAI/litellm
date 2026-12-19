@@ -30,6 +30,7 @@ class ImageGenerationCostRequest:
     model_info: ModelInfo | None = None
     vertex_location: str | None = None
     service_tier: str | None = None
+    data_residency: str | None = None
     include_breakdown: bool = False
 
 
@@ -52,6 +53,7 @@ class ProviderImageGenerationCostCalculator:
             model_info=request.model_info,
             vertex_location=request.vertex_location,
             service_tier=request.service_tier,
+            data_residency=request.data_residency,
             report_token_cost=itemization.record_token_cost if request.include_breakdown else None,
         )
         return itemization.result(total, request.completion_response.svg_usage is not None)

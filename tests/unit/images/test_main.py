@@ -443,6 +443,137 @@ def test_image_edit_prices_a_vertex_deployment_at_its_configured_location(
     assert cost_at("us-central1") == pytest.approx(0.044)
 
 
+@pytest.mark.parametrize("entry_point", ["image_generation", "image_generation_with_openai_client", "image_edit"])
+def test_openai_image_calls_bill_the_regional_uplift_of_the_data_residency_host(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: Literal["image_generation", "image_generation_with_openai_client", "image_edit"],
+) -> None:
+    respx_mock.post(url__regex=r"https://(eu\.)?api\.openai\.com/v1/images/(generations|edits)").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "created": 1792551838,
+                "data": [{"b64_json": "aW1n"}],
+                "usage": {
+                    "input_tokens": 100,
+                    "input_tokens_details": {"text_tokens": 100, "image_tokens": 0},
+                    "output_tokens": 200,
+                    "total_tokens": 300,
+                },
+            },
+        )
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-fake-regional-model",
+        {
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_image_token": 2e-06,
+            "regional_processing_uplift_multiplier_eu": 1.1,
+        },
+    )
+
+    def cost_at(api_base: str) -> float:
+        call_type: Final = CallTypes.image_edit if entry_point == "image_edit" else CallTypes.image_generation
+        logging_obj: Final = Logging(
+            model="gpt-image-fake-regional-model",
+            messages=[],
+            stream=False,
+            call_type=call_type.value,
+            start_time=datetime.now(),
+            litellm_call_id=f"openai-{entry_point}-{api_base}",
+            function_id="f",
+        )
+        response: Final = (
+            litellm.image_generation(
+                model="openai/gpt-image-fake-regional-model",
+                prompt="a red circle",
+                api_base=api_base,
+                api_key="<API_KEY>",
+                litellm_logging_obj=logging_obj,
+            )
+            if entry_point == "image_generation"
+            else litellm.image_generation(
+                model="openai/gpt-image-fake-regional-model",
+                prompt="a red circle",
+                client=OpenAI(base_url=api_base, api_key="<API_KEY>"),
+                litellm_logging_obj=logging_obj,
+            )
+            if entry_point == "image_generation_with_openai_client"
+            else litellm.image_edit(
+                model="openai/gpt-image-fake-regional-model",
+                image=b"\x89PNG\r\n\x1a\nfakepng",
+                prompt="make the circle blue",
+                api_base=api_base,
+                api_key="<API_KEY>",
+                litellm_logging_obj=logging_obj,
+            )
+        )
+        return logging_obj.response_cost_calculator(result=response)
+
+    list_cost: Final = 100 * 1e-06 + 200 * 2e-06
+    assert cost_at("https://api.openai.com/v1") == pytest.approx(list_cost)
+    assert cost_at("https://eu.api.openai.com/v1") == pytest.approx(list_cost * 1.1)
+
+
+def test_openai_image_generation_bills_the_uplift_of_the_host_the_request_is_sent_to(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response_json: Final = {
+        "created": 1792551838,
+        "data": [{"b64_json": "aW1n"}],
+        "usage": {
+            "input_tokens": 100,
+            "input_tokens_details": {"text_tokens": 100, "image_tokens": 0},
+            "output_tokens": 200,
+            "total_tokens": 300,
+        },
+    }
+    eu_route: Final = respx_mock.post("https://eu.api.openai.com/v1/images/generations").mock(
+        return_value=httpx.Response(status_code=200, json=response_json)
+    )
+    respx_mock.post("https://api.openai.com/v1/images/generations").mock(
+        return_value=httpx.Response(status_code=200, json=response_json)
+    )
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", "https://eu.api.openai.com/v1")
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-fake-regional-model",
+        {
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_image_token": 2e-06,
+            "regional_processing_uplift_multiplier_eu": 1.1,
+        },
+    )
+    logging_obj: Final = Logging(
+        model="gpt-image-fake-regional-model",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.image_generation.value,
+        start_time=datetime.now(),
+        litellm_call_id="openai-image-generation-module-api-base",
+        function_id="f",
+    )
+
+    response: Final = litellm.image_generation(
+        model="openai/gpt-image-fake-regional-model",
+        prompt="a red circle",
+        api_key="<API_KEY>",
+        litellm_logging_obj=logging_obj,
+    )
+
+    list_cost: Final = 100 * 1e-06 + 200 * 2e-06
+    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+        list_cost * (1.1 if eu_route.called else 1.0)
+    )
+
+
 def test_image_edit_accepts_a_string_additional_drop_params(respx_mock: respx.MockRouter) -> None:
     edits_route: Final = respx_mock.post("https://api.openai.com/v1/images/edits").mock(
         return_value=httpx.Response(status_code=200, json={"created": 1792551838, "data": [{"b64_json": "aW1n"}]})
@@ -509,9 +640,7 @@ class TestAimlImageGeneration:
                 custom_logger = TestCustomLogger()
                 litellm.logging_callback_manager._reset_all_callbacks()
                 litellm.callbacks = [custom_logger]
-                base_image_generation_call_args = (
-                    self.get_base_image_generation_call_args()
-                )
+                base_image_generation_call_args = self.get_base_image_generation_call_args()
                 litellm.set_verbose = True
                 # Pass dummy api_key so validate_environment passes; HTTP is mocked
                 response = await litellm.aimage_generation(
@@ -528,9 +657,7 @@ class TestAimlImageGeneration:
                 # print("response_cost", response._hidden_params["response_cost"])
 
                 logged_standard_logging_payload = custom_logger.standard_logging_payload
-                print(
-                    "logged_standard_logging_payload", logged_standard_logging_payload
-                )
+                print("logged_standard_logging_payload", logged_standard_logging_payload)
                 assert logged_standard_logging_payload is not None
                 assert logged_standard_logging_payload["response_cost"] is not None
                 assert logged_standard_logging_payload["response_cost"] > 0
@@ -545,9 +672,7 @@ class TestAimlImageGeneration:
                     response_dict["usage"] = dict(response_dict["usage"])
                 print("response usage=", response_dict.get("usage"))
 
-                assert (
-                    response.data is not None
-                )  # type guard for iteration (base fails here if None)
+                assert response.data is not None  # type guard for iteration (base fails here if None)
                 for d in response.data:
                     assert isinstance(d, Image)
                     print("data in response.data", d)

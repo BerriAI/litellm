@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import importlib
 import math
+import os
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast, get_type_hints, overload
@@ -49,6 +50,7 @@ from openai.types.audio.transcription_create_params import FileTypes
 # BFL handlers
 from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
+from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.main import (
@@ -122,6 +124,7 @@ def _image_http_handler(
 
 
 _STRING_DICT_ADAPTER: Final = TypeAdapter[dict[str, str]](dict[str, str])
+_OPENAI_SDK_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _PROVIDERS_RESOLVING_THEIR_OWN_IMAGE_BASE: Final = (
     LlmProviders.DASHSCOPE,
     LlmProviders.QWENCLOUD,
@@ -442,6 +445,12 @@ def image_generation(
                 "model_info": model_info,
                 "preset_cache_key": None,
                 "stream_response": {},
+                "data_residency": infer_openai_data_residency(
+                    custom_llm_provider,
+                    api_base or os.getenv("OPENAI_BASE_URL") or _OPENAI_SDK_DEFAULT_API_BASE
+                    if (openai_client := _supplied_openai_client(client)) is None
+                    else str(openai_client.base_url),
+                ),
                 **{
                     field: kwargs[field]
                     for field in CustomPricingLiteLLMParams.model_fields
@@ -1209,6 +1218,7 @@ def image_edit(
                 "litellm_call_id": litellm_call_id,
                 "model_info": model_info,
                 "vertex_location": litellm_params.vertex_location,
+                "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
             },
             custom_llm_provider=custom_llm_provider,
         )

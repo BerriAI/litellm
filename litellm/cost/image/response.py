@@ -31,6 +31,7 @@ def image_response_cost(
     model_info: ModelInfo | None,
     vertex_location: str | None,
     service_tier: str | None,
+    data_residency: str | None,
     logging_obj: LitellmLoggingObject | None,
     discount_model: str | None,
     region_name: str | None,
@@ -48,6 +49,7 @@ def image_response_cost(
             model_info=model_info,
             vertex_location=vertex_location,
             service_tier=service_tier,
+            data_residency=data_residency,
             include_breakdown=logging_obj is not None,
         )
     )
@@ -71,6 +73,7 @@ def image_response_cost(
         cache_creation_cost=None if token_breakdown is None else token_breakdown.cache_creation_cost,
         reasoning_cost=None if token_breakdown is None else token_breakdown.reasoning_cost,
         service_tier=service_tier,
+        data_residency=data_residency,
         vertex_location=vertex_location,
         billed_token_rates=None if token_breakdown is None else token_breakdown.rates,
     )
