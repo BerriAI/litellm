@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Final
+import math
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import Request
@@ -15,6 +17,8 @@ from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 if TYPE_CHECKING:
     from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 
+_T = TypeVar("_T")
+_HEADER_TIMEOUT: Final = 30.0
 SCOPE_RESPONSE_KEY: Final = "litellm.mcp.scope_response"
 _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 
@@ -36,6 +40,47 @@ def is_tool_call_request(body: bytes) -> bool:
 def is_listing_request(body: bytes) -> bool:
     method: Final = _request_method(body)
     return isinstance(method, str) and method in LISTING_METHODS
+
+
+HEADER_DEADLINE_KEY: Final = "litellm.mcp.header_deadline"
+
+
+class MCPHeaderDeadline:
+    """Keep the 30s header guard until a tool call or listing needs more time."""
+
+    def __init__(self) -> None:
+        self._initial = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
+        self._upstream = 0.0
+
+    @property
+    def end(self) -> float:
+        return max(self._initial, self._upstream)
+
+    @property
+    def extended(self) -> bool:
+        return self._upstream > self._initial
+
+    def extend(self, timeout: float, *, listing: bool = False) -> None:
+        now: Final = asyncio.get_running_loop().time()
+        if now >= self.end or timeout <= 0 or not math.isfinite(now + timeout):
+            return
+        if self._upstream and not listing:
+            return
+        self._upstream = max(self._upstream, now + timeout)
+
+    async def wait(self, ready: asyncio.Future[_T]) -> _T:
+        loop: Final = asyncio.get_running_loop()
+        while not ready.done():
+            remaining = self.end - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait({ready}, timeout=remaining)
+        return ready.result()
+
+
+def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
+    value: Final = scope.get(HEADER_DEADLINE_KEY)
+    return value if isinstance(value, MCPHeaderDeadline) else None
 
 
 class OAuthScopeResponse:

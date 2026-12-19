@@ -136,6 +136,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.interactions import bind_target
 from litellm.proxy.mcp_server.legacy_callbacks import (
+    extend_header_deadline,
     get_client_meta_for_upstream,
     get_scope_response,
     has_active_mcp_request_context,
@@ -5308,11 +5309,16 @@ class MCPServerManager:
     ) -> ListToolsResult:
         fetch_page: Final = self._tools_fetch(client, server, params)
 
+        def wait_for_page() -> None:
+            if params is not None and server.timeout is not None:
+                extend_header_deadline("tools/list", self._page_timeout(server))
+
         async def fetch() -> _UpstreamToolListing:
+            wait_for_page()
             return _UpstreamToolListing.fetched_by(client, await fetch_page())
 
         listing: Final = await self._cached_or_upstream_tools(
-            server, client, params, key_for_credential, fetch, use_cache
+            server, client, params, key_for_credential, fetch, use_cache, wait_for_page
         )
         self._remember_instructions_if_missing(server, listing.upstream_instructions)
         return listing.page_to_serve()
@@ -5333,6 +5339,7 @@ class MCPServerManager:
         key_for_credential: Callable[[str], _DiscoveryKey],
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
         use_cache: bool,
+        on_join: Callable[[], None],
     ) -> _UpstreamToolListing:
         if isinstance(server, (BuiltinLensServer, BuiltinArtifactsServer)):
             return await fetch()
@@ -5344,7 +5351,7 @@ class MCPServerManager:
 
         admin_ttl: Final = self._admin_tools_list_ttl(server)
         if admin_ttl is None:
-            return await self._list_tools_for_upstream_ttl(server, cache_key, fetch)
+            return await self._list_tools_for_upstream_ttl(server, cache_key, fetch, on_join)
 
         async def fetch_with_admin_ttl() -> _UpstreamToolListing:
             listing: Final = await fetch()
@@ -5352,16 +5359,19 @@ class MCPServerManager:
 
         if admin_ttl <= 0:
             return await fetch_with_admin_ttl()
-        return await self._tool_discovery_cache.get(await cache_key(), fetch_with_admin_ttl, capped=False)
+        return await self._tool_discovery_cache.get(
+            await cache_key(), fetch_with_admin_ttl, capped=False, on_join=on_join
+        )
 
     async def _list_tools_for_upstream_ttl(
         self,
         server: MCPServer,
         cache_key: Callable[[], Awaitable[_DiscoveryKey]],
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
+        on_join: Callable[[], None],
     ) -> _UpstreamToolListing:
         if self._tool_discovery_cache.holds(server.server_id):
-            return await self._tool_discovery_cache.get(await cache_key(), fetch)
+            return await self._tool_discovery_cache.get(await cache_key(), fetch, on_join=on_join)
         invalidations_before: Final = self._tool_discovery_cache.invalidations
         listing: Final = await fetch()
         if not self._list_caching_enabled or listing.ttl_ms <= 0 or not listing.is_whole():
@@ -6475,14 +6485,15 @@ class MCPServerManager:
             )
             raise_classified_list_failure(e, server_name)
 
+    @staticmethod
+    def _page_timeout(server: MCPServer) -> float:
+        return MCP_TOOL_LISTING_TIMEOUT if server.timeout is None else max(server.timeout, MCP_TOOL_LISTING_TIMEOUT)
+
     async def _fetch_tools_page_with_timeout(
         self, client: MCPClient, server: MCPServer, params: PaginatedRequestParams
     ) -> ListToolsResult:
-        deadline: Final = (
-            MCP_TOOL_LISTING_TIMEOUT if server.timeout is None else max(server.timeout, MCP_TOOL_LISTING_TIMEOUT)
-        )
         try:
-            with anyio.fail_after(deadline):
+            with anyio.fail_after(self._page_timeout(server)):
                 return await client.list_tools_page(params)
         except TimeoutError as e:
             verbose_logger.warning("Timeout while listing tools from %s", server.name)
@@ -7671,6 +7682,7 @@ class MCPServerManager:
         tasks.append(asyncio.create_task(tool_call_coro))
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
+        extend_header_deadline("tools/call", _timeout)
         try:
             mcp_responses: Final = await asyncio.wait_for(
                 _gather_before_relaying_url_elicitation(tasks), timeout=_timeout

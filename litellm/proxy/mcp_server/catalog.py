@@ -1537,6 +1537,7 @@ class _DiscoveryCache(Generic[_DiscoveryPage]):
         capped: bool = True,
         default_on_omission: bool = False,
         isolate_uncached: bool = False,
+        on_join: Callable[[], None] | None = None,
     ) -> _DiscoveryPage:
         if self._ttl <= 0:
             return await (self._fetch_uncached(fetch) if isolate_uncached else fetch())
@@ -1549,6 +1550,8 @@ class _DiscoveryCache(Generic[_DiscoveryPage]):
             self._entries.delete_cache(json.dumps(key))
         pending: Final = self._pending.get(key)
         if pending is not None:
+            if on_join is not None:
+                on_join()
             return await self._await_fetch(key, pending)
         if len(self._pending) >= _DISCOVERY_CACHE_LIMIT:
             return await (self._fetch_uncached(fetch) if isolate_uncached else fetch())
