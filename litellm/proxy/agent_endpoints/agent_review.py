@@ -1,0 +1,155 @@
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+
+from litellm.proxy.agent_endpoints.agent_destinations import destinations
+from litellm.proxy.agent_endpoints.agent_fields import (
+    ADMIN_PARAMS,
+    PROXY_CARD_FIELDS,
+    Leaf,
+    Path,
+    is_public,
+    leaves,
+    name_of,
+    public_url,
+)
+from litellm.proxy.agent_endpoints.agent_snapshot import (
+    AgentSnapshot,
+    FrozenJsonObject,
+    FrozenJsonValue,
+    canonical_json_bytes,
+)
+
+_ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
+_UPSTREAM_ADDRESSES: Final = frozenset(
+    ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
+)
+_PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "extra_headers"))
+
+
+def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
+    """Rebuild an object from its settings. A setting inside a section wins over a value for the whole section."""
+
+    def section(head: str) -> FrozenJsonValue:
+        inside: Final = {path[1:]: value for path, value in values.items() if path[0] == head and len(path) > 1}
+        return _nested(inside) if inside else values[(head,)]
+
+    return MappingProxyType({head: section(head) for head in dict.fromkeys(path[0] for path in values)})
+
+
+def displayed(snapshot: AgentSnapshot) -> FrozenJsonObject:
+    """The whole configuration with a marker in place of each value that may not be shown."""
+    return _nested({path: leaf.display for path, leaf in leaves(snapshot).items()})
+
+
+def displayed_to_author(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
+    """``displayed``, without what the agents API keeps from members unless this proposal is where it came from."""
+    own: Final = frozenset(path for path, _, _ in _changes(base, proposed))
+
+    def visible(path: Path) -> bool:
+        return path in own or not (path[0] in _ADMIN_COLUMNS or path[:2] in _UPSTREAM_ADDRESSES)
+
+    return _nested({path: leaf.display for path, leaf in leaves(proposed).items() if visible(path)})
+
+
+def _hidden(leaf: Leaf | None) -> bool:
+    return leaf is not None and leaf.hides_something
+
+
+def _same(old: FrozenJsonValue, new: FrozenJsonValue) -> bool:
+    return canonical_json_bytes(old) == canonical_json_bytes(new)
+
+
+def _changes(base: AgentSnapshot | None, proposed: AgentSnapshot) -> tuple[tuple[Path, Leaf | None, Leaf | None], ...]:
+    old: Final[Mapping[Path, Leaf]] = {} if base is None else leaves(base)
+    new: Final = leaves(proposed)
+    pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(old.keys() | new.keys()))
+    return tuple(
+        (path, before, after)
+        for path, before, after in pairs
+        if before is None or after is None or not _same(before.value, after.value)
+    )
+
+
+def _header_names(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
+    def sources(snapshot: AgentSnapshot | None) -> Mapping[str, FrozenJsonObject]:
+        if snapshot is None:
+            return {}
+        sent: Final = (snapshot.litellm_params or {}).get("extra_headers")
+        return {
+            "static_headers": snapshot.static_headers or {},
+            "extra_headers": dict.fromkeys(snapshot.extra_headers or ()),
+            "litellm_extra_headers": sent if isinstance(sent, Mapping) else {},
+        }
+
+    def compare(old: FrozenJsonObject, new: FrozenJsonObject) -> FrozenJsonObject:
+        return {
+            "added": tuple(sorted(new.keys() - old.keys())),
+            "removed": tuple(sorted(old.keys() - new.keys())),
+            "changed": tuple(sorted(name for name in old.keys() & new.keys() if old[name] != new[name])),
+        }
+
+    before, after = sources(base), sources(proposed)
+    return {kind: compare(before.get(kind, {}), names) for kind, names in after.items()}
+
+
+def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
+    """What a reviewer decides on. Every changed setting appears, by its value or as a change to a hidden one."""
+
+    def text(leaf: Leaf | None) -> str | None:
+        # A browser turns 1.0 into 1 and rounds large integers, so it gets the exact text.
+        return None if leaf is None else canonical_json_bytes(leaf.display).decode()
+
+    changes: Final = _changes(base, proposed)
+    old, new = destinations(base), destinations(proposed)
+    return MappingProxyType(
+        {
+            "changed_public_fields": {
+                name_of(path): {"old_json": text(before), "proposed_json": text(after)}
+                for path, before, after in changes
+                if is_public(path) and text(before) != text(after)
+            },
+            "protected_changes": tuple(
+                {
+                    "path": name_of(path),
+                    "change": "modified"
+                    if _hidden(before) and _hidden(after)
+                    else "added"
+                    if _hidden(after)
+                    else "removed",
+                }
+                for path, before, after in changes
+                if _hidden(before) or _hidden(after)
+            ),
+            "destinations": {
+                field: {
+                    "old": public_url(old[field]) if field in old else None,
+                    "proposed": public_url(new[field]) if field in new else None,
+                    "changed": old.get(field) != new.get(field),
+                }
+                for field in sorted(old.keys() | new.keys())
+            },
+            "header_names": _header_names(base, proposed),
+        }
+    )
+
+
+def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
+    """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
+
+    def resubmittable(path: Path, leaf: Leaf | None) -> bool:
+        if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
+            return False
+        if path[1:2] and path[1] in (ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
+            return False
+        if not is_public(path) or (leaf is not None and leaf.hides_something):
+            return False
+        return base is not None or (leaf is not None and leaf.value is not None and leaf.value != {})
+
+    return _nested(
+        {
+            path: None if after is None else after.value
+            for path, _, after in _changes(base, proposed)
+            if resubmittable(path, after)
+        }
+    )
