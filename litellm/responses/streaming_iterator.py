@@ -3255,6 +3255,7 @@ class ResponsesWebSocketStreaming:
         frame_guard: ResponsesWsFrameGuard | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        caller_model: str | None = None,
     ):
         self.websocket = websocket
         self.backend_ws = backend_ws
@@ -3265,7 +3266,7 @@ class ResponsesWebSocketStreaming:
         self.request_data: dict[str, object] = request_data or {}
         litellm_metadata: Final = self.request_data.get("litellm_metadata")
         self.litellm_metadata: dict[str, object] = litellm_metadata if _is_json_object(litellm_metadata) else {}
-        self.model_group: str | None = _connection_model_group(self.litellm_metadata)
+        self.quota_model: str | None = caller_model or _connection_model_group(self.litellm_metadata)
         self.custom_llm_provider: str | None = custom_llm_provider
         self._open_turns: tuple[_ResponsesWsTurn, ...] = ()
         self._failure: Exception | None = None
@@ -3785,7 +3786,7 @@ class ResponsesWebSocketStreaming:
         """
         try:
             return await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.authorized_model, message
+                self.quota_callbacks, self.user_api_key_dict, self.quota_model or self.authorized_model, message
             )
         except RateLimitError as e:
             await self._send_turn_refusal(e)
@@ -3927,6 +3928,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        caller_model: str | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -3939,6 +3941,7 @@ class ManagedResponsesWebSocketHandler:
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
+        self.quota_model: str | None = caller_model or self.model_group
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4504,7 +4507,7 @@ class ManagedResponsesWebSocketHandler:
         turn_message: Final = raw_message if msg_obj is parsed else json.dumps(msg_obj)
         try:
             quota_refunds: Final = await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, turn_message
+                self.quota_callbacks, self.user_api_key_dict, self.quota_model or self.model, turn_message
             )
         except RateLimitError as e:
             await self._send_frame(turn_refusal_frame(e))

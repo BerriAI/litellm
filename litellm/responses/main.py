@@ -3285,6 +3285,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_caller_model: str | None = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3381,5 +3382,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        caller_model=responses_ws_caller_model,
         **remaining_kwargs,
     )

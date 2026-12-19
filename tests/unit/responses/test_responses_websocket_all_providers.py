@@ -2336,15 +2336,18 @@ class TestWebSocketProjectQuotaEnforcement:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("litellm_metadata", "limited_model"),
+        ("litellm_metadata", "caller_model", "limited_model"),
         [
-            ({"model_group": "codex-model"}, "codex-model"),
-            ({"deployment_model_name": "codex-model"}, "codex-model"),
-            ({}, "gpt-6.1-sol"),
+            ({"model_group": "codex-model"}, None, "codex-model"),
+            ({"deployment_model_name": "codex-model"}, None, "codex-model"),
+            ({}, None, "gpt-6.1-sol"),
+            ({"model_group": "model_name_team1_abc"}, "team-codex", "team-codex"),
+            ({"model_group": "backup-model"}, "primary-model", "primary-model"),
         ],
+        ids=["model_group", "deployment_model_name", "authorized_model", "team_public_name", "connection_fallback"],
     )
-    async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_its_model_group(
-        self, litellm_metadata: Mapping[str, str], limited_model: str
+    async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_the_model_the_caller_sent(
+        self, litellm_metadata: Mapping[str, str], caller_model: str | None, limited_model: str
     ):
         from unittest.mock import AsyncMock
 
@@ -2372,14 +2375,15 @@ class TestWebSocketProjectQuotaEnforcement:
             ),
             request_data={"litellm_metadata": dict(litellm_metadata)},
             authorized_model="gpt-6.1-sol",
+            caller_model=caller_model,
             quota_callbacks=[limiter],
         )
 
-        allowed: Final = await handler._enforce_or_reject_frame(
+        quota_refunds: Final = await handler._enforce_or_reject_frame(
             json.dumps({"type": "response.create", "input": "long " * 400})
         )
 
-        assert allowed is False
+        assert quota_refunds is None
         error_event: Final = json.loads(mock_websocket.send_text.call_args[0][0])
         assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
         assert f"ws-project:{limited_model}" in error_event["error"]["message"]
@@ -3806,6 +3810,58 @@ class TestWebSocketTurnAdmission:
 
         assert _errors(client) == [(403, {"type": "invalid_request_error", "message": "blocked"})]
         assert [frame.get("input") for frame in provider.sent] == ["one"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_model", ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5-5"])
+    async def test_routed_relay_checks_frames_against_the_project_cap_of_the_model_the_caller_sent(
+        self, monkeypatch: pytest.MonkeyPatch, provider_model: str
+    ) -> None:
+        from unittest.mock import patch
+
+        import litellm
+        from litellm import Router
+        from litellm.caching.dual_cache import DualCache
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+        from litellm.proxy.utils import InternalUsageCache
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [
+                _PROXY_MaxParallelRequestsHandler_v3(
+                    internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+                )
+            ],
+        )
+        provider: Final = _ProviderResponsesSocket()
+        client: Final = _ClientSocket()
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "model_name_team1_abc",
+                    "litellm_params": {"model": provider_model, "api_key": "sk-fake"},
+                    "model_info": {"id": "ws-team-dep"},
+                }
+            ],
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="model_name_team1_abc",
+                websocket=client,
+                first_message=json.dumps({"type": "response.create", "input": "long " * 400}),
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="hashed-ws-project-key",
+                    project_id="ws-project",
+                    project_metadata={"model_itpm_limit": {"team-codex": 100}},
+                ),
+                responses_ws_caller_model="team-codex",
+            )
+
+        assert provider.sent == []
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")]
 
     @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
