@@ -34,6 +34,7 @@ from litellm.types.decisions import (
     DecisionsIRChoiceProbability,
     DecisionsIRChoiceQuestion,
     DecisionsIRMessages,
+    DecisionsIRMultiChoiceAnswer,
     DecisionsIRPredicateAnswer,
     DecisionsIRPredicateQuestion,
     DecisionsIRQuestion,
@@ -50,6 +51,7 @@ from litellm.types.decisions import (
     DecisionsRequestBody,
     DecisionsResponse,
     DecisionsUsage,
+    MultiChoiceAnswer,
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
@@ -186,6 +188,26 @@ def with_images_where(
             )
         case _:
             assert_never(decision_input)
+
+
+def _kept_image_positions(request: DecisionsIRRequest) -> tuple[int, ...]:
+    total: Final = len(input_images(request.input)) + len(request.dropped_image_positions)
+    return tuple(position for position in range(1, total + 1) if position not in request.dropped_image_positions)
+
+
+def with_request_images_where(
+    request: DecisionsIRRequest, keep: Callable[[DecisionsImage], bool]
+) -> DecisionsIRRequest:
+    dropped: Final = frozenset(
+        position
+        for image, position in zip(input_images(request.input), _kept_image_positions(request))
+        if not keep(image)
+    )
+    return replace(
+        request,
+        input=with_images_where(request.input, keep),
+        dropped_image_positions=request.dropped_image_positions | dropped,
+    )
 
 
 def _is_json_part(part: OpenAIDecisionContentPart) -> bool:
@@ -451,6 +473,20 @@ def _ir_choice_answer(question: DecisionsIRChoiceQuestion, answer: ChoiceAnswer)
     )
 
 
+def _ir_multi_choice_answer(
+    question: DecisionsIRChoiceQuestion, answer: MultiChoiceAnswer
+) -> DecisionsIRMultiChoiceAnswer:
+    typed_values: Final = {systemone_choice_key(option.value): option.value for option in question.choices}
+    return DecisionsIRMultiChoiceAnswer(
+        choices=tuple(typed_values.get(choice, choice) for choice in answer.choices),
+        probabilities=tuple(
+            DecisionsIRChoiceProbability(value=typed_values.get(key, key), probability=probability)
+            for key, probability in answer.probabilities.items()
+        ),
+        extra=MappingProxyType(answer.model_extra or {}),
+    )
+
+
 def _ir_score_answer(question: DecisionsIRScoreQuestion, answer: ScoreAnswer) -> DecisionsIRScoreAnswer:
     return DecisionsIRScoreAnswer(
         score=answer.score,
@@ -474,11 +510,16 @@ def _ir_answer(question: DecisionsIRQuestion, answer: DecisionAnswer | None) -> 
             return DecisionsIRPredicateAnswer(probability=answer.noul, extra=MappingProxyType(answer.model_extra or {}))
         case DecisionsIRChoiceQuestion(), ChoiceAnswer():
             return _ir_choice_answer(question, answer)
+        case DecisionsIRChoiceQuestion(), MultiChoiceAnswer():
+            return _ir_multi_choice_answer(question, answer)
         case DecisionsIRScoreQuestion(), ScoreAnswer():
             return _ir_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), BoxAnswer():
             return DecisionsIRBoxAnswer(
-                box=answer.box, confidence=answer.confidence, extra=MappingProxyType(answer.model_extra or {})
+                box=answer.box,
+                confidence=answer.confidence,
+                found=answer.found,
+                extra=MappingProxyType(answer.model_extra or {}),
             )
         case _:
             return DecisionsIRRefusal()
@@ -570,6 +611,18 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
                     },
                 }
             )
+        case DecisionsIRMultiChoiceAnswer():
+            return MultiChoiceAnswer.model_validate(
+                {
+                    **answer.extra,
+                    "type": "choice",
+                    "multiple": True,
+                    "choices": tuple(map(systemone_choice_key, answer.choices)),
+                    "probabilities": {
+                        systemone_choice_key(item.value): item.probability for item in answer.probabilities
+                    },
+                }
+            )
         case DecisionsIRScoreAnswer():
             return ScoreAnswer.model_validate(
                 {
@@ -583,7 +636,13 @@ def _systemone_answer(answer: DecisionsIRAnswer) -> DecisionAnswer | None:
             )
         case DecisionsIRBoxAnswer():
             return BoxAnswer.model_validate(
-                {**answer.extra, "type": "box", "box": answer.box, "confidence": answer.confidence}
+                {
+                    **answer.extra,
+                    "type": "box",
+                    "box": answer.box,
+                    "confidence": answer.confidence,
+                    "found": answer.found,
+                }
             )
         case DecisionsIRRefusal():
             return None
@@ -665,6 +724,7 @@ class BaseDecisionsConfig(ABC):
     max_total_image_bytes: int | None = None
     image_media_types: frozenset[str] | None = None
     inlines_remote_images: bool = False
+    sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
     confidence_optional: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(

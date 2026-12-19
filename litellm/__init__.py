@@ -785,6 +785,7 @@ eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared 
 strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
@@ -976,6 +977,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "strands_decider": strands_decider_models,
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
+            "eevo": eevo_models,
             "bedrock_mantle": bedrock_mantle_models,
             "anthropic_google_cloud": anthropic_google_cloud_models,
         }
@@ -1310,6 +1312,7 @@ def _known_models() -> frozenset[str]:
         | strands_decider_models
         | parallel_ai_models
         | empiriolabs_models
+        | eevo_models
         | bedrock_mantle_models
         | anthropic_google_cloud_models
         | coralbricks_models
@@ -1472,6 +1475,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "strands_decider": strands_decider_models,
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
+        "eevo": eevo_models,
         "bedrock_mantle": bedrock_mantle_models,
         "anthropic_google_cloud": anthropic_google_cloud_models,
     }
@@ -2002,6 +2006,9 @@ if TYPE_CHECKING:
     )
     from .llms.bespoke.decisions.transformation import (
         BespokeDecisionsConfig as BespokeDecisionsConfig,
+    )
+    from .llms.eevo.decisions.transformation import (
+        EevoDecisionsConfig as EevoDecisionsConfig,
     )
     from .llms.empiriolabs.decisions.transformation import (
         EmpirioLabsDecisionsConfig as EmpirioLabsDecisionsConfig,

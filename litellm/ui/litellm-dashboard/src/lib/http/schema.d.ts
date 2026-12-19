@@ -18576,7 +18576,7 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     TypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
          *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
          *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -25012,7 +25012,7 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
+         *     TypeSafe and Eevo models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
          *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
          *     the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
@@ -31381,9 +31381,15 @@ export interface components {
         };
         /** BoxAnswer */
         BoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
-            confidence: number | null;
+            confidence?: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -36006,7 +36012,7 @@ export interface components {
         DecisionsResponse: {
             /** Answers */
             answers: {
-                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
             };
             /** Model */
             model?: string | null;
@@ -44117,6 +44123,33 @@ export interface components {
             /** Connect Url */
             connect_url: string;
         };
+        /** MultiChoiceAnswer */
+        MultiChoiceAnswer: {
+            /**
+             * Choices
+             * @description The choices at 0.5 or above, in the question's order
+             */
+            choices: string[];
+            /**
+             * Multiple
+             * @constant
+             */
+            multiple: true;
+            /**
+             * Probabilities
+             * @description Each choice's own probability, which need not add up to 1
+             */
+            probabilities: {
+                [key: string]: number;
+            };
+            /**
+             * Type
+             * @constant
+             */
+            type: "choice";
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * MutualTLSSecurityScheme
          * @description Defines a security scheme using mTLS authentication.
@@ -45247,9 +45280,15 @@ export interface components {
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
-            box: components["schemas"]["DecisionsBox"];
+            /** @description Null when the model finds no such object in the image */
+            box: components["schemas"]["DecisionsBox"] | null;
             /** Confidence */
             confidence: number | null;
+            /**
+             * Found
+             * @description How likely the object is in the image at all
+             */
+            found?: number | null;
             /** Name */
             name: string | null;
             /**
@@ -51904,6 +51943,7 @@ export interface components {
             /** Type */
             type: "shell" | string;
         };
+        SingleOrMultiChoiceAnswer: components["schemas"]["ChoiceAnswer"] | components["schemas"]["MultiChoiceAnswer"];
         /**
          * Skill
          * @description Represents a skill from the Anthropic Skills API
@@ -67013,7 +67053,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -85998,7 +86038,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86133,7 +86173,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -86179,7 +86219,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -86327,7 +86367,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -91735,7 +91775,7 @@ export interface operations {
                     } | {
                         /**
                          * Instructions
-                         * @description What to find in the input's image
+                         * @description What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                          */
                         instructions: string;
                         /**
@@ -95611,7 +95651,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Eevo only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -95746,7 +95786,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -95792,7 +95832,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Eevo only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -95940,7 +95980,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
