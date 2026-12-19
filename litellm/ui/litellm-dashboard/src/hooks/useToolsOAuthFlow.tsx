@@ -19,6 +19,7 @@ import { v4 as uuidv4 } from "uuid";
 import { buildMcpOAuthAuthorizeUrl, exchangeMcpOAuthToken, registerMcpOAuthClient } from "@/components/networking";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { OAuthClientMissingError } from "@/utils/oauthClientMissing";
 import { generateCodeChallenge, generateCodeVerifier } from "@/utils/pkce";
 import { getSecureItem, setSecureItem } from "@/utils/secureStorage";
 import { setToken } from "@/utils/mcpTokenStore";
@@ -104,7 +105,8 @@ export const useToolsOAuthFlow = ({
           });
           clientId = reg?.client_id;
           clientSecret = reg?.client_secret;
-        } catch (_) {
+        } catch (err) {
+          if (err instanceof OAuthClientMissingError) throw err;
           // Registration is optional; proceed without client_id
         }
       }

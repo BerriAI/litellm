@@ -14479,6 +14479,7 @@
       "addCustomServer": "添加自定义服务器",
       "configure": "配置",
       "configureServer": "配置 {{server}}",
+      "needsClient": "需要客户端 ID",
       "selectAll": "全选",
       "selectCategory": "全选 {{category}}",
       "clear": "清除",
@@ -14885,6 +14886,10 @@
         "connected": "已连接",
         "update": "更新",
         "connect": "连接"
+      },
+      "oauthClient": {
+        "missing": "需要客户端 ID",
+        "configHint": "请在 config.yaml 中为此服务器设置 client_id"
       }
     },
     "userEnvVarsModal": {

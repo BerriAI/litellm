@@ -430,6 +430,8 @@ export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescripti
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  /** Vendor whose OAuth client an admin still has to add, or null. Only admins receive it. */
+  needs_oauth_client?: string | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;

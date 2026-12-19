@@ -172,3 +172,25 @@ describe("MCPServerCard stdio availability", () => {
     expect(screen.queryByText("stdio disabled")).not.toBeInTheDocument();
   });
 });
+
+describe("MCPServerCard missing vendor client", () => {
+  const renderNeeding = (overrides: Partial<MCPServer>) => {
+    const server = { ...baseServer, ...overrides } as MCPServer;
+    render(<MCPServerCard server={server} onClick={vi.fn()} />);
+  };
+
+  it("points to config.yaml for a server the dashboard cannot edit", () => {
+    renderNeeding({ needs_oauth_client: "github", is_config: true });
+    expect(screen.getByText("Set client_id for this server in config.yaml")).toBeInTheDocument();
+  });
+
+  it("says so when an admin still has to add one", () => {
+    renderNeeding({ needs_oauth_client: "github" });
+    expect(screen.getByText("Client ID needed")).toBeInTheDocument();
+  });
+
+  it("says nothing when the server can sign users in", () => {
+    renderNeeding({ needs_oauth_client: null });
+    expect(screen.queryByText("Client ID needed")).not.toBeInTheDocument();
+  });
+});

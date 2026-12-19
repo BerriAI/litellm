@@ -4,13 +4,16 @@ import functools
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.mcp_server.oauth_utils import get_cimd_client_id
 from litellm.types.mcp import MCPAuthType, MCPTokenEndpointAuthMethod
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CATALOG_PATH: Final = Path(__file__).resolve().parents[1] / "mcp_registry.json"
 
@@ -70,3 +73,44 @@ def mcp_url_key(url: str | None) -> str | None:
         return None
     host: Final = parts.netloc.lower().removesuffix(f":{parts.port}") if is_default_port else parts.netloc.lower()
     return urlunsplit((parts.scheme, host, parts.path.rstrip("/"), parts.query, ""))
+
+
+@functools.lru_cache(maxsize=1)
+def _client_vendor_by_url() -> Mapping[str | None, str]:
+    return MappingProxyType(
+        {
+            mcp_url_key(preset.get("url")): oauth_client["vendor"]
+            for preset in load_mcp_catalog()["servers"]
+            if (oauth_client := preset.get("oauth_client"))
+        }
+    )
+
+
+def missing_client_vendor(server: MCPServer | None) -> str | None:
+    """The vendor whose OAuth client an admin still has to add, or None when LiteLLM can sign users in.
+
+    A registration endpoint the vendor advertises does not count, since some vendors advertise one and accept only
+    partners on it. Only catalog URLs on the vendor's own authorization server count. An admin who set the authorization
+    server by hand may run one where a client named after the server really exists."""
+    if server is None or server.client_id:
+        return None
+    if not (server.is_gateway_managed_oauth2 and server.needs_user_oauth_token):
+        return None
+    if server.configured_authorization_url or server.configured_registration_url or server.issuer_is_anchored:
+        return None
+    if get_cimd_client_id(server):
+        return None
+    return _client_vendor_by_url().get(mcp_url_key(server.url))
+
+
+def missing_client_detail(server: MCPServer) -> Mapping[str, str]:
+    name: Final = server.alias or server.server_name or server.name
+    return MappingProxyType(
+        {
+            "error": "oauth_client_missing",
+            "error_description": (
+                f"{name} needs an OAuth client before anyone can sign in. "
+                "Ask a LiteLLM admin to add a client ID for it."
+            ),
+        }
+    )

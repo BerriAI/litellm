@@ -270,6 +270,7 @@ if MCP_AVAILABLE:
         StdioLauncher,
         load_mcp_catalog,
         mcp_url_key,
+        missing_client_vendor,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
@@ -725,11 +726,14 @@ if MCP_AVAILABLE:
         is_public: Final = global_mcp_server_manager.is_mcp_server_public(redacted_server.server_id)
         return redacted_server.model_copy(
             update={
+                "needs_oauth_client": missing_client_vendor(
+                    global_mcp_server_manager.get_registry().get(redacted_server.server_id)
+                ),
                 "mcp_info": {
                     **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
-                }
+                },
             }
         )
 
@@ -838,6 +842,7 @@ if MCP_AVAILABLE:
         """
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
+        sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
         # URL is the highest-impact vector: many MCP integrations embed
         # the upstream API key directly in the path. spec_path can carry
@@ -884,6 +889,7 @@ if MCP_AVAILABLE:
 
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
+        sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
 
         # Remove potentially sensitive config + identity fields.
