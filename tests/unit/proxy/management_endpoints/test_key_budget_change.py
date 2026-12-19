@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -48,6 +49,7 @@ def _key(
     budget_limits: Sequence[Mapping[str, object]] | None = None,
     budget_id: str | None = None,
     budget_duration: str | None = None,
+    metadata: Mapping[str, object] | None = None,
 ) -> LiteLLM_VerificationToken:
     return LiteLLM_VerificationToken(
         token="hashed-owner-key",
@@ -58,8 +60,19 @@ def _key(
         budget_limits=None if budget_limits is None else [dict(window) for window in budget_limits],
         budget_id=budget_id,
         budget_duration=budget_duration,
-        metadata={},
+        metadata=dict(metadata or {}),
     )
+
+
+_TEMP_EXPIRY: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
+_TEMP_INCREASE: Final = UpdateKeyRequest(key="sk-1", temp_budget_increase=100.0, temp_budget_expiry=_TEMP_EXPIRY)
+_NESTED_TEMP_INCREASE: Final = UpdateKeyRequest(
+    key="sk-1",
+    metadata={"temp_budget_increase": 100.0, "temp_budget_expiry": _TEMP_EXPIRY.isoformat()},
+)
+_STORED_TEMP_INCREASE: Final[Mapping[str, object]] = MappingProxyType(
+    {"temp_budget_increase": 100.0, "temp_budget_expiry": _TEMP_EXPIRY.isoformat()}
+)
 
 
 def _window(duration: str, cap: float) -> Mapping[str, object]:
@@ -179,6 +192,38 @@ def _window(duration: str, cap: float) -> Mapping[str, object]:
         (
             UpdateKeyRequest(key="sk-1", budget_id="shared-tier-10"),
             _key(budget_id="shared-tier-10"),
+            KeyBudgetUnchanged(),
+        ),
+        (_TEMP_INCREASE, _key(max_budget=10.0), KeyBudgetAdminOnly()),
+        (_TEMP_INCREASE, _key(), KeyBudgetAdminOnly()),
+        (
+            UpdateKeyRequest(key="sk-1", temp_budget_increase=200.0, temp_budget_expiry=_TEMP_EXPIRY),
+            _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
+            KeyBudgetAdminOnly(),
+        ),
+        (
+            UpdateKeyRequest(
+                key="sk-1", temp_budget_increase=100.0, temp_budget_expiry=datetime(2100, 1, 1, tzinfo=timezone.utc)
+            ),
+            _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
+            KeyBudgetAdminOnly(),
+        ),
+        (_TEMP_INCREASE, _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE), KeyBudgetUnchanged()),
+        (_NESTED_TEMP_INCREASE, _key(max_budget=10.0), KeyBudgetAdminOnly()),
+        (
+            UpdateKeyRequest(key="sk-1", metadata={"temp_budget_expiry": _TEMP_EXPIRY.isoformat()}),
+            _key(max_budget=10.0),
+            KeyBudgetAdminOnly(),
+        ),
+        (_NESTED_TEMP_INCREASE, _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE), KeyBudgetUnchanged()),
+        (
+            UpdateKeyRequest(key="sk-1", metadata={"team": "search"}),
+            _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
+            KeyBudgetUnchanged(),
+        ),
+        (
+            UpdateKeyRequest(key="sk-1", temp_budget_increase=None, temp_budget_expiry=None),
+            _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
             KeyBudgetUnchanged(),
         ),
     ],
@@ -317,6 +362,9 @@ async def test_owner_changes_team_key_budget_when_policy_allows(
         ("ceiling", _RAISE_WEEKLY_WINDOW, ["/key/update"]),
         ("ceiling", UpdateKeyRequest(key="sk-1", soft_budget=1.0), ["/key/update", "/key/generate"]),
         ("ceiling", UpdateKeyRequest(key="sk-1", spend=0.0), ["/key/update", "/key/generate"]),
+        (None, _TEMP_INCREASE, ["/key/update", "/key/generate"]),
+        ("ceiling", _TEMP_INCREASE, ["/key/update", "/key/generate"]),
+        (None, _NESTED_TEMP_INCREASE, ["/key/update", "/key/generate"]),
     ],
 )
 async def test_owner_team_key_budget_change_needs_admin(

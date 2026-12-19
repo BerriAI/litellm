@@ -43,6 +43,7 @@ SELF_SERVE_BUDGET_POLICY_SETTING: Final = "self_serve_budget_policy"
 SelfServeBudgetPolicy: TypeAlias = Literal["disabled", "lower_only", "ceiling"]
 
 _STORED_WINDOWS: Final = TypeAdapter(list[BudgetLimitEntry])
+_STORED_METADATA: Final = TypeAdapter(dict[str, object])
 _POLICY: Final[TypeAdapter[SelfServeBudgetPolicy]] = TypeAdapter(SelfServeBudgetPolicy)
 
 
@@ -114,6 +115,27 @@ def _changes_budget_id(data: UpdateKeyRequest, existing: LiteLLM_VerificationTok
     return "budget_id" in data.model_fields_set and data.budget_id != existing.budget_id
 
 
+def _metadata_fields(metadata: object) -> Mapping[str, object]:
+    return _STORED_METADATA.validate_python(metadata) if isinstance(metadata, dict) else {}
+
+
+def _changes_temp_budget(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> bool:
+    """
+    The temp fields reach stored metadata from the top-level request fields and from `metadata` itself.
+    A null one never raises the budget, so only a sent value that differs from the stored one counts.
+    """
+    stored: Final = _metadata_fields(existing.metadata)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # stored metadata is a bare dict
+    nested: Final = _metadata_fields(data.metadata)
+    expiry: Final = None if data.temp_budget_expiry is None else data.temp_budget_expiry.isoformat()
+    sent: Final = (
+        ("temp_budget_increase", data.temp_budget_increase),
+        ("temp_budget_expiry", expiry),
+        ("temp_budget_increase", nested.get("temp_budget_increase")),
+        ("temp_budget_expiry", nested.get("temp_budget_expiry")),
+    )
+    return any(value is not None and value != stored.get(field) for field, value in sent)
+
+
 def _budget_duration_change(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> _FieldChange:
     """
     Any new `budget_duration` restarts the reset schedule from now, so only clearing it tightens the
@@ -155,6 +177,7 @@ def classify_key_budget_change(data: UpdateKeyRequest, existing: LiteLLM_Verific
         or "soft_budget" in data.model_fields_set
         or overrides_linked_budget
         or _changes_budget_id(data, existing)
+        or _changes_temp_budget(data, existing)
     ):
         return KeyBudgetAdminOnly()
     changes: Final = frozenset(
