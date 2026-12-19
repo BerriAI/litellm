@@ -238,6 +238,28 @@ def test_get_agent_by_id_not_found(mock_prisma_client, mock_user_api_key_auth, m
     assert "Agent with ID missing-agent not found" in response.json()["detail"]
 
 
+def test_an_agent_a_lagging_replica_lacks_is_still_served_while_the_primary_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    registry: Final = AgentRegistry()
+    registry.register_agent_from_db(_sample_agent_response().model_dump())
+    database: Final = MagicMock()
+    database.writer_db.query_raw = AsyncMock(side_effect=httpx.ConnectError("the primary is down"))
+    database.db.query_raw = AsyncMock(return_value=[])
+    database.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", registry)
+
+    assert client.get("/v1/agents/agent-123").json()["agent_name"] == "Test Agent"
+    assert [agent["agent_id"] for agent in client.get("/v1/agents").json()] == ["agent-123"]
+
+    database.writer_db.query_raw = AsyncMock(return_value=[])
+    assert client.get("/v1/agents/agent-123").status_code == 404
+    assert client.get("/v1/agents").json() == []
+
+
 def test_delete_agent_not_found(mock_prisma_client, mock_user_api_key_auth, monkeypatch):
     mock_prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
     mock_registry = MagicMock()
