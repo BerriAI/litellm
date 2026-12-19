@@ -5,7 +5,11 @@ Scans what the provider or the client reads: system instructions, text and code
 parts, tool results, and functionCall parts, which go to the guardrail as tool
 calls the way chat sends its tool calls, whether parts arrive as a list or as one
 object. Structured values are scanned as one JSON text with numbers quoted so a
-mask can replace them, and a changed value is decoded back in place with the
+mask can replace them. Escaped quotes and backslashes inside string values
+are sent as single placeholder characters, so a mask whose span ends on an
+escape cannot leave half of it behind and break the JSON; placeholders the
+guardrail leaves alone are restored before decoding. A changed value is
+decoded back in place with the
 numbers the guardrail left alone keeping their type. A request rewrite that
 cannot be written back faithfully is rejected (a 500, as on chat) instead of
 being sent unrewritten. Requests and responses may be dicts or google-genai SDK
@@ -53,6 +57,8 @@ _MAX_ALIGNED_ITEM_PAIRS: Final = 250_000
 _JSON_SCALAR: Final = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 _JSON_STRING_ESCAPE: Final = re.compile(r'\\(["\\]|[bfnrt]|u[0-9a-fA-F]{4})')
 _CONTROL_CHARACTER_ESCAPES: Final = MappingProxyType({"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"})
+_JSON_QUOTE_OR_BACKSLASH_ESCAPE: Final = re.compile(r'\\(["\\])')
+_PLACEHOLDER_CANDIDATES: Final = tuple(chr(code) for code in range(0xE000, 0xE100))
 _PARTIAL_ARG_VALUE_FIELDS: Final = (
     ("stringValue", "string_value"),
     ("numberValue", "number_value"),
@@ -93,6 +99,7 @@ class _TextSlot:
     key: str | int
     text: str
     json_value: object = None
+    escape_placeholders: tuple[tuple[str, str], ...] = ()
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -268,10 +275,22 @@ def _with_kept_originals(
     )
 
 
+def _encode_quote_and_backslash_escapes(text: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+    if not _JSON_QUOTE_OR_BACKSLASH_ESCAPE.search(text):
+        return text, ()
+    placeholders: Final = tuple(candidate for candidate in _PLACEHOLDER_CANDIDATES if candidate not in text)
+    if len(placeholders) < 2:
+        return text, ()
+    by_escape: Final = {'\\"': placeholders[0], "\\\\": placeholders[1]}
+    encoded: Final = _JSON_QUOTE_OR_BACKSLASH_ESCAPE.sub(lambda escape: by_escape[escape.group(0)], text)
+    return encoded, tuple((placeholder, escape) for escape, placeholder in by_escape.items())
+
+
 def _json_slot(container: object, key: str | int, value: object) -> tuple[_TextSlot, ...]:
     if not value:
         return ()
-    return (_TextSlot(container=container, key=key, text=_json_scan_text(value), json_value=value),)
+    text, placeholders = _encode_quote_and_backslash_escapes(_json_scan_text(value))
+    return (_TextSlot(container=container, key=key, text=text, json_value=value, escape_placeholders=placeholders),)
 
 
 def _part_field_slots(part: object, part_field: _PartField) -> tuple[_TextSlot, ...]:
@@ -560,8 +579,9 @@ def _texts_payload(
 def _written_value(slot: _TextSlot, text: str, guardrail_name: str | None) -> object:
     if slot.json_value is None:
         return text
+    restored: Final = text.translate(str.maketrans(dict(slot.escape_placeholders)))
     try:
-        decoded: Final = _DECODED_JSON.validate_python(json.loads(text, strict=False))
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(restored, strict=False))
     except json.JSONDecodeError:
         raise unappliable_request_rewrite(guardrail_name) from None
     value: Final = _with_original_numbers(slot.json_value, decoded, depth=0)
