@@ -1,7 +1,10 @@
 import asyncio
 import json
+import re
+import textwrap
 from collections import deque
 from collections.abc import Mapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlencode
@@ -56,11 +59,13 @@ from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeRespo
 _PATH: Final = "/v1/text-to-dialogue/stream-input"
 _GENERATION_MIN_CHARACTERS: Final = 40
 _GENERATION_MIN_WORDS: Final = 8
+_MAX_INPUT_CHARACTERS: Final = 2000
+_WORD_OR_SPACE: Final = re.compile(r"(\S+)|\s+")
 _OPENAI_OUTPUT_FORMATS: Final = MappingProxyType(
     {
-        "pcm_24000": frozenset({"pcm16", "audio/pcm"}),
-        "ulaw_8000": frozenset({"g711_ulaw", "audio/pcmu"}),
-        "alaw_8000": frozenset({"g711_alaw", "audio/pcma"}),
+        "pcm_24000": ("pcm16", "audio/pcm"),
+        "ulaw_8000": ("g711_ulaw", "audio/pcmu"),
+        "alaw_8000": ("g711_alaw", "audio/pcma"),
     }
 )
 
@@ -72,8 +77,13 @@ def _voice_id(voice: str) -> str:
     return ElevenLabsTextToSpeechConfig.VOICE_MAPPINGS.get(name.lower(), name)
 
 
-def _starts_generation(text: str) -> bool:
-    return len(text) >= _GENERATION_MIN_CHARACTERS and len(text.split()) >= _GENERATION_MIN_WORDS
+def _starts_generation(characters: int, word_outline: str) -> bool:
+    return characters >= _GENERATION_MIN_CHARACTERS and len(word_outline.split()) >= _GENERATION_MIN_WORDS
+
+
+def _word_outline(text: str) -> str:
+    outline: Final = _WORD_OR_SPACE.sub(lambda match: "w" if match.group(1) else " ", text)
+    return outline[: 2 * _GENERATION_MIN_WORDS + 1]
 
 
 def _registration(voice: str) -> str:
@@ -94,7 +104,27 @@ def _requested_format(value: JsonValue) -> str | None:
 
 def _keeps_output_format(value: JsonValue, output_format: str) -> bool:
     requested: Final = _requested_format(value)
-    return requested == output_format or requested in _OPENAI_OUTPUT_FORMATS.get(output_format, frozenset())
+    return requested == output_format or requested in _OPENAI_OUTPUT_FORMATS.get(output_format, ())
+
+
+def _openai_output_format(output_format: str) -> str:
+    names: Final = _OPENAI_OUTPUT_FORMATS.get(output_format)
+    return output_format if names is None else names[0]
+
+
+def _input_chunks(text: str) -> tuple[str, ...]:
+    if len(text) <= _MAX_INPUT_CHARACTERS:
+        return (text,)
+    return tuple(
+        textwrap.wrap(
+            text,
+            _MAX_INPUT_CHARACTERS,
+            expand_tabs=False,
+            replace_whitespace=False,
+            drop_whitespace=False,
+            break_on_hyphens=False,
+        )
+    )
 
 
 def _honored(setting: str, value: JsonValue, output_format: str) -> bool:
@@ -175,7 +205,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._closing = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
         self._characters = 0
-        self._unflushed_text = ""
+        self._unflushed_words = ""
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
@@ -233,7 +263,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._backend = backend
         return backend
 
-    def note_client_message_held(self) -> None:
+    def note_client_message(self) -> None:
         if self._backend is not None:
             self._backend.note_client_activity()
 
@@ -257,7 +287,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 "model": normalize_model(model),
                 "voice": self._voice,
                 "modalities": ["audio"],
-                "output_audio_format": self._options.output_format,
+                "output_audio_format": _openai_output_format(self._options.output_format),
             },
         }
 
@@ -315,16 +345,21 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 item: Final = realtime_guarded_item(event)
                 if not isinstance(item, RealtimeMessageText) or item.role != "user":
                     raise ElevenLabsProtocolError("Send a user message with input_text content")
-                texts: Final = (text for text in item.texts if text)
+                chunks: Final = tuple(chain.from_iterable(_input_chunks(text) for text in item.texts))
                 inputs: Final = tuple(
                     {
-                        "text": text,
+                        "text": chunk,
                         "voice_id": self._voice,
                         **({"new_turn": True} if self._new_turn and index == 0 else {}),
                     }
-                    for index, text in enumerate(texts)
+                    for index, chunk in enumerate(chunks)
                 )
-                return (*self._setup(), json.dumps({"inputs": inputs}))
+                frames: Final = (
+                    (inputs,)
+                    if sum(len(chunk) for chunk in chunks) <= _MAX_INPUT_CHARACTERS
+                    else tuple((part,) for part in inputs)
+                )
+                return (*self._setup(), *(json.dumps({"inputs": frame}) for frame in frames))
             case {"type": "response.create"}:
                 response: Final = json_mapping(event.get("response"), "response")
                 refusal: Final = self._refused_settings(
@@ -358,7 +393,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def _reject(self, error: ElevenLabsException) -> None:
         self._closing = True
-        self._unflushed_text = ""
+        self._unflushed_words = ""
         if self._received_audio:
             if self._flushed:
                 self._characters = self._flushed[0]
@@ -386,7 +421,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             if self._characters:
                 self._flushed.append(self._characters)
                 self._characters = 0
-                self._unflushed_text = ""
+                self._unflushed_words = ""
             return
         inputs: Final = json_object(message).get("inputs")
         if isinstance(inputs, list):
@@ -395,7 +430,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 text for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
             )
             self._characters += len(typed)
-            self._unflushed_text += typed
+            self._unflushed_words = _word_outline(self._unflushed_words + typed)
 
     def session_refusal(self) -> Exception | None:
         return self._refusal
@@ -415,14 +450,14 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
         speaking_unflushed: Final = (self._received_audio and not self._flushed) or _starts_generation(
-            self._unflushed_text
+            self._characters, self._unflushed_words
         )
         remaining: Final = sum(self._flushed) + (self._characters if speaking_unflushed else 0)
         if self._refusal is not None or not remaining:
             return None
         self._flushed.clear()
         self._characters = 0
-        self._unflushed_text = ""
+        self._unflushed_words = ""
         return self._done(remaining, "incomplete")
 
     def _finish_turn(self, final: bool) -> tuple[OpenAIRealtimeEvents, ...]:
@@ -432,7 +467,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         characters: Final = sum(self._flushed) + self._characters if drain else self._flushed.popleft()
         if drain:
             self._characters = 0
-            self._unflushed_text = ""
+            self._unflushed_words = ""
             self._flushed.clear()
         audio_done: Final[OpenAIRealtimeResponseAudioDone] = {
             "type": "response.output_audio.done",

@@ -5723,6 +5723,41 @@ async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_sessio
     assert _error_events_sent_to(client) == []
 
 
+async def test_guarded_dialogue_text_held_past_ten_megabytes_is_refused_and_the_rest_is_spoken(
+    phrase_guardrail: None,
+) -> None:
+    near_the_cap: Final = "word " * (RealTimeStreaming._MAX_BUFFERED_BYTES // 5 - 1)
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line(near_the_cap),
+            _dialogue_line("overflowing"),
+            _dialogue_line("end."),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["code"] == "held_text_too_large"
+    assert "".join(_spoken_texts(upstream_frames)) == near_the_cap + "end."
+
+
+async def test_a_dialogue_client_sending_only_session_updates_keeps_the_session_open() -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(14)),
+            _dialogue_line("Still here"),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.05,
+        keepalive_seconds=0.1,
+        max_idle_seconds=0.5,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Still here"]
+    assert '{"close_socket":true}' not in upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert _error_events_sent_to(client) == []
+
+
 async def test_without_a_guardrail_dialogue_text_reaches_elevenlabs_before_the_turn_ends() -> None:
     upstream_frames, _ = await _relay_dialogue((_dialogue_line("Expect a light "),))
 

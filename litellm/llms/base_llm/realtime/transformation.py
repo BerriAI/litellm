@@ -147,7 +147,7 @@ class BaseRealtimeConfig(ABC):
     def has_assistant_turn(self) -> bool:
         return True
 
-    def note_client_message_held(self) -> None:
+    def note_client_message(self) -> None:
         return None
 
     def cancels_responses_locally(self) -> bool:

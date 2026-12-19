@@ -151,6 +151,21 @@ def test_settings_that_match_the_deployment_register_the_voice(session: dict[str
     assert json.loads(registration) == {"voices": ["one"]}
 
 
+@pytest.mark.parametrize(
+    ("output_format", "reported"),
+    (("pcm_24000", "pcm16"), ("ulaw_8000", "g711_ulaw"), ("mp3_44100_128", "mp3_44100_128")),
+)
+def test_the_session_reports_its_output_format_by_a_name_session_update_accepts(
+    output_format: str, reported: str
+) -> None:
+    config: Final = ElevenLabsDialogueConfig(ElevenLabsDialogueOptions(voice="one", output_format=output_format))
+    created: Final = config.transform_session_created_event(MODEL, "session")
+    update: Final = json.dumps({"type": "session.update", "session": {"voice": "one", "output_audio_format": reported}})
+
+    assert created["session"]["output_audio_format"] == reported
+    assert [json.loads(frame) for frame in config.transform_realtime_request(update, MODEL)] == [{"voices": ["one"]}]
+
+
 async def test_every_session_update_is_answered_while_the_voice_is_registered_once(logger: Logging) -> None:
     upstream: Final = FakeUpstream()
     config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
@@ -392,6 +407,26 @@ async def test_a_turn_completed_during_flush_starts_the_next_turn_and_bills_each
         len("Second segment"),
     ]
     assert config.unbilled_response_on_session_close(MODEL) is None
+
+
+async def test_a_turn_over_two_thousand_characters_reaches_elevenlabs_whole_in_frames_it_reads_in_full() -> None:
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        ElevenLabsDialogueOptions(voice="speaker"), connect=RecordingConnect(upstream)
+    )
+    long_text: Final = "A sentence of several words. " * 150
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("First"))
+        await _send(config, backend, '{"type":"response.create"}')
+        await _send(config, backend, _append(long_text, "Then more."))
+
+    second_turn: Final = [json.loads(frame)["inputs"] for frame in upstream.sent[3:]]
+    parts: Final = [part for inputs in second_turn for part in inputs]
+    # ElevenLabs speaks at most 2,000 characters of one request (ttd-websocket API reference, 2026-12-19)
+    assert all(sum(len(part["text"]) for part in inputs) <= 2000 for inputs in second_turn)
+    assert "".join(part["text"] for part in parts) == long_text + "Then more."
+    assert [part.get("new_turn", False) for part in parts] == [True, *(False for _ in parts[1:])]
 
 
 async def test_provider_refusal_is_redacted_and_does_not_create_spend(logger: Logging) -> None:
