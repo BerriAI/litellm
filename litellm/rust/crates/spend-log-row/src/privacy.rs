@@ -426,6 +426,7 @@ pub(crate) const PROMPT_BEARING_PROVIDER_ERROR_KEYS: &[&str] = &[
     "system",
     "instructions",
     "content",
+    "flagged_input",
 ];
 
 pub(crate) fn map_nested_error_strings(
@@ -621,6 +622,7 @@ mod tests {
                 text(r#"{"instructions": "secret system instruction", "meta": {"note": "kept"}}"#),
             ),
             (text("raw"), text(r#"{"note": "no prompt here"}"#)),
+            (text("flagged_input"), text("flagged prompt")),
             (
                 text("upstream"),
                 text(
@@ -647,6 +649,10 @@ mod tests {
         let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
 
         assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        assert_eq!(
+            lookup(stored_entries, "flagged_input"),
+            Some(&text(REDACTED))
+        );
         assert_eq!(
             lookup(stored_entries, "request"),
             Some(&text(&format!(

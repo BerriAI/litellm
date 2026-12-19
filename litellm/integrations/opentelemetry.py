@@ -15,7 +15,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import (
     OpenInferenceSpanKindValues,
 )
@@ -1143,6 +1143,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": original_exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
             parent_otel_span.set_status(Status(StatusCode.ERROR, server_error_message))
 
@@ -2492,7 +2493,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         if isinstance(estimate, int):
             self.safe_set_attribute(span=span, key=ESTIMATED_INPUT_TOKENS_ATTRIBUTE, value=estimate)
 
-    def _record_exception_on_span(self, span: Span, kwargs: _FailureKwargsView) -> str | None:
+    def _record_exception_on_span(
+        self, span: Span, kwargs: _FailureKwargsView, *, redact_provider_prompts: bool = False
+    ) -> str | None:
         """
         Record exception information on the span using OTEL standard methods.
 
@@ -2594,8 +2597,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
                 safe_provider_fields: Final = (
                     provider_specific_fields
-                    if self._capture_in_span()
-                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                    if self._capture_in_span() and not redact_provider_prompts
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields, REDACTED_BY_LITELLM)
                 )
                 self.safe_set_attribute(
                     span=span,
@@ -3864,6 +3867,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": _exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
             management_endpoint_span.set_status(Status(StatusCode.ERROR, server_error_message))
             management_endpoint_span.end(end_time=_end_time_ns)
@@ -3943,6 +3947,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         return self._record_exception_on_span(
             span=span,
             kwargs={"standard_logging_object": {"error_information": error_information}},
+            redact_provider_prompts=True,
         )
 
     def set_preprocessing_duration_attribute(self, span: Span | None, container: object) -> None:

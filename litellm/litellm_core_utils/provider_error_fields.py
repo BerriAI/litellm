@@ -18,7 +18,7 @@ _OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
     {"object", "message", "type", "param", "code", "provider_specific_fields"}
 )
 PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
-    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content"}
+    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content", "flagged_input"}
 )
 
 

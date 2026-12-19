@@ -9959,7 +9959,10 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
             },
             "input": [{"content": "private user prompt"}],
             "request": json.dumps({"instructions": "secret system instruction", "content": "encoded user text"}),
-            "metadata": {"raw": '{"detail":[{"Input":{"role":"narrator","content":"echoed prompt"}}],"code":422}'},
+            "metadata": {
+                "raw": '{"detail":[{"Input":{"role":"narrator","content":"echoed prompt"}}],"code":422}',
+                "flagged_input": "flagged prompt",
+            },
             "upstream": "Provider returned error - {'system': 'echoed system', 'code': 422}",
         },
     }
@@ -9979,7 +9982,10 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert "203.0.113.42" not in str(innererror["origin"])
     assert provider_fields["input"] == "REDACTED_BY_LITELM"
     assert provider_fields["request"] == '{"instructions": "REDACTED_BY_LITELM", "content": "REDACTED_BY_LITELM"}'
-    assert provider_fields["metadata"] == {"raw": '{"detail":[{"Input":"REDACTED_BY_LITELM"}],"code":422}'}
+    assert provider_fields["metadata"] == {
+        "raw": '{"detail":[{"Input":"REDACTED_BY_LITELM"}],"code":422}',
+        "flagged_input": "REDACTED_BY_LITELM",
+    }
     assert provider_fields["upstream"] == "Provider returned error - {'system': \"REDACTED_BY_LITELM\", 'code': 422}"
 
 

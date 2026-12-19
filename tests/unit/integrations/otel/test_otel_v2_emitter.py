@@ -1060,9 +1060,9 @@ def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture
     (span,) = exporter.get_finished_spans()
     stored: Final = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
     assert stored["innererror"] == {"code": "ContentFiltered"}
-    assert stored["input"] == "REDACTED_BY_LITELM"
+    assert stored["input"] == "redacted-by-litellm"
     assert "encoded secret" not in stored["request"]
-    assert json.loads(stored["request"])["messages"] == "REDACTED_BY_LITELM"
+    assert json.loads(stored["request"])["messages"] == "redacted-by-litellm"
 
     from litellm.integrations.otel.plumbing.providers import (
         _redacted_provider_error_attribute,
@@ -1075,7 +1075,7 @@ def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture
     stripped: Final = without_message_content(mixed_span)
     stripped_fields: Final = json.loads(str(stripped.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
     assert stripped_fields["innererror"] == {"code": "ContentFiltered"}
-    assert stripped_fields["input"] == "REDACTED_BY_LITELM"
+    assert stripped_fields["input"] == "redacted-by-litellm"
     assert "encoded secret" not in stripped_fields["request"]
 
     assert _redacted_provider_error_attribute(123) is None

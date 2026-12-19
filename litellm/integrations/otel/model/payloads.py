@@ -14,6 +14,7 @@ from openai.types.responses.response_function_web_search import ResponseFunction
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.model.metadata import (
     RequestContext,
     RequestIdentity,
@@ -1082,7 +1083,9 @@ def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = Fal
     provider_fields: Final = info.get("provider_specific_fields")
     serialized_provider_fields: Final = (
         json.dumps(
-            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            provider_fields
+            if capture_content
+            else redact_prompt_fields_from_provider_error(provider_fields, REDACTED_BY_LITELLM),
             default=str,
         )
         if provider_fields
