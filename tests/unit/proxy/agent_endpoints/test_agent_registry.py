@@ -1291,6 +1291,7 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
     return LiteLLM_AgentsTable.model_validate(
         {
             "agent_id": "agent-123",
+            "version": 0,
             "agent_name": "Test Agent",
             "agent_card_params": "{}",
             "extra_headers": [],
@@ -1495,6 +1496,7 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
     )
     row: Final = LiteLLM_AgentsTable(
         agent_id="agent",
+        version=0,
         agent_name="Bound agent",
         agent_card_params="{}",
         identity_managed=bound,
