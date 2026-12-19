@@ -5013,7 +5013,27 @@ def model_cost_registration_write(
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
-_replaying_onto_a_fresh_table: Final[ContextVar[bool]] = ContextVar("_replaying_onto_a_fresh_table", default=False)
+_name_index_is_current: Final[ContextVar[bool]] = ContextVar("_name_index_is_current", default=False)
+
+
+@contextmanager
+def model_cost_registration_batch() -> Generator[None]:
+    """Register many entries as one batch, as a router registering its deployments does.
+
+    A registration drops the name index over ``litellm.model_cost`` so it heals a key changed by hand
+    in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. A batch
+    drops it once when it starts and each registration inside keeps it current as it writes, so
+    registering N deployments scans the table once instead of N times. A key changed by hand inside
+    the batch, in a way the stamp cannot see, is found by the first registration after it."""
+    if _name_index_is_current.get():
+        yield
+        return
+    model_cost_inputs.invalidate()
+    batching: Final = _name_index_is_current.set(True)
+    try:
+        yield
+    finally:
+        _name_index_is_current.reset(batching)
 
 
 def _register_on_current_map(
@@ -5022,14 +5042,10 @@ def _register_on_current_map(
     """Writes ``entries`` into the live table and returns those no built-in row matched."""
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
-        written = model_cost_inputs.register(
-            live, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
-        )
+        written = model_cost_inputs.register(live, entries, persist, custom_llm_provider, _name_index_is_current.get())
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
-    last: Final = model_cost_inputs.register(
-        None, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
-    )
+    last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider, _name_index_is_current.get())
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
 
@@ -5149,14 +5165,14 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    replaying: Final = _replaying_onto_a_fresh_table.set(True)
+    replaying: Final = _name_index_is_current.set(True)
     try:
         if _LiveDeploymentReplay.callback is not None:
             _LiveDeploymentReplay.callback()
         for extra_replay in _LiveDeploymentReplay.extra:
             extra_replay()
     finally:
-        _replaying_onto_a_fresh_table.reset(replaying)
+        _name_index_is_current.reset(replaying)
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)

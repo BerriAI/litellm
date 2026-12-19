@@ -162,6 +162,7 @@ from litellm.utils import (
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
+    model_cost_registration_batch,
     model_cost_registration_key,
     pricing_with_overrides,
 )
@@ -1358,13 +1359,14 @@ class HostRegistry(HostModelInfo):
         the deployments served before the call are put back and the error is raised."""
         previous: Final = [copy.deepcopy(dict(entry)) for entry in self._core_model_list]
         attempt: Final = _creating(model_list)
-        try:
-            self._replace_model_list(attempt)
-        except Exception:
-            self._replace_model_list(_creating(previous))
-            self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
-            raise
-        self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
+        with model_cost_registration_batch():
+            try:
+                self._replace_model_list(attempt)
+            except Exception:
+                self._replace_model_list(_creating(previous))
+                self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
+                raise
+            self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
 
     def _withdraw_shared_capabilities(
         self, entries: Iterable[Mapping[str, object]], served: Sequence[Mapping[str, object]]
