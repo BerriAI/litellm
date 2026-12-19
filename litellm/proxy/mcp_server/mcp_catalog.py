@@ -1,10 +1,11 @@
-"""The shipped catalog of known MCP servers."""
+"""The shipped catalog of known MCP servers, and the one rule that matches a stored server to it."""
 
 import functools
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -56,3 +57,16 @@ def load_mcp_catalog() -> MCPCatalog:
         verbose_proxy_logger.warning("Failed to load MCP registry from %s: %s", _CATALOG_PATH, e)
         return {"servers": (), "stdio_launchers": ()}
     return catalog
+
+
+def mcp_url_key(url: str | None) -> str | None:
+    """Equal for two spellings of one MCP endpoint. The query stays, since some vendors select behavior with it."""
+    if not url:
+        return None
+    try:
+        parts: Final = urlsplit(url.strip())
+        is_default_port: Final = (parts.scheme, parts.port) in (("http", 80), ("https", 443))
+    except ValueError:
+        return None
+    host: Final = parts.netloc.lower().removesuffix(f":{parts.port}") if is_default_port else parts.netloc.lower()
+    return urlunsplit((parts.scheme, host, parts.path.rstrip("/"), parts.query, ""))
