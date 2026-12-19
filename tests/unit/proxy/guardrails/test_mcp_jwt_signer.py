@@ -1699,23 +1699,27 @@ def _make_a2a_signer(
     return signer
 
 
-def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_initialize_guardrail_accepts_only_mcp_and_a2a_call_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import initialize_guardrail
     from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode
 
-    assert _signer_mod.MCPJWTSigner.get_supported_event_hooks() == [GuardrailEventHooks.pre_mcp_call]
+    assert _signer_mod.MCPJWTSigner.get_supported_event_hooks() == [
+        GuardrailEventHooks.pre_mcp_call,
+        GuardrailEventHooks.pre_a2a_call,
+    ]
 
     monkeypatch.setattr(litellm, "callbacks", [])
-    valid_params: Final = LitellmParams(guardrail="mcp_jwt_signer", mode="pre_mcp_call", default_on=False)
-    valid_spec: Final[Guardrail] = {"guardrail_name": "mcp-signer", "litellm_params": valid_params}
-    assert initialize_guardrail(valid_params, valid_spec).guardrail_name == "mcp-signer"
+    accepted_modes: Final = ("pre_mcp_call", "pre_a2a_call", ["pre_mcp_call", "pre_a2a_call"])
+    for valid_mode in accepted_modes:
+        valid_params = LitellmParams(guardrail="mcp_jwt_signer", mode=valid_mode, default_on=False)
+        valid_spec: Guardrail = {"guardrail_name": "mcp-signer", "litellm_params": valid_params}
+        assert initialize_guardrail(valid_params, valid_spec).guardrail_name == "mcp-signer"
 
     rejected_modes: Final = (
-        "pre_a2a_call",
-        ["pre_mcp_call", "pre_a2a_call"],
         Mode(tags={}, default=["pre_mcp_call", "pre_a2a_call"]),
         "pre_call",
         "post_call",
+        ["pre_a2a_call", "pre_call"],
         [],
         Mode(tags={}, default=[]),
         Mode(tags={"prod": "pre_mcp_call"}),
@@ -1726,7 +1730,6 @@ def test_initialize_guardrail_accepts_only_pre_mcp_call_mode(monkeypatch: pytest
         bad_spec: Guardrail = {"guardrail_name": "bad-signer", "litellm_params": bad_params}
         with pytest.raises(ValueError, match="pre_mcp_call"):
             initialize_guardrail(bad_params, bad_spec)
-
 
 
 @pytest.mark.asyncio
@@ -1839,7 +1842,6 @@ async def test_sign_a2a_request_rs256_and_eddsa_round_trips(
     assert verified_ed_out["sub"] == "end-user-eddsa"
 
 
-
 @pytest.mark.asyncio
 async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
     monkeypatch: pytest.MonkeyPatch,
@@ -1936,7 +1938,6 @@ async def test_gateway_ed25519_signing_key_and_multi_signer_jwks_aggregation(
         options={"verify_exp": False, "verify_nbf": False},
     )
     assert decoded["sub"] == "user-ed-gateway"
-
 
 
 @pytest.mark.asyncio
@@ -2105,7 +2106,6 @@ async def test_sign_a2a_request_fail_closed_verification_matrix_and_log_redactio
     assert err_exc.value.status_code == 401
 
 
-
 @pytest.mark.asyncio
 async def test_sign_a2a_request_multi_hop_act_chain_ttl_clamping_and_replay_defenses(
     monkeypatch: pytest.MonkeyPatch,
@@ -2263,7 +2263,6 @@ async def test_sign_a2a_request_multi_hop_act_chain_ttl_clamping_and_replay_defe
         assert bad_act_exc.value.status_code == 401
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allowed_scopes", [None, [], ["a2a:invoke"]])
 async def test_mcp_minted_token_is_rejected_as_a2a_end_user_token(
@@ -2316,7 +2315,6 @@ async def test_mcp_minted_token_is_rejected_as_a2a_end_user_token(
     assert exc_info.value.status_code == 401
 
 
-
 @pytest.mark.asyncio
 async def test_multi_hop_a2a_chain_succeeds_when_shared_signer_allows_mcp_scopes(
     monkeypatch: pytest.MonkeyPatch,
@@ -2360,7 +2358,6 @@ async def test_multi_hop_a2a_chain_succeeds_when_shared_signer_allows_mcp_scopes
     )
     assert (hop2.claims["aud"], hop2.claims["sub"]) == ("payments_agent", "user-123")
     assert hop2.claims["act"] == {"sub": "team-loans", "act": {"sub": "team-sup"}}
-
 
 
 def _mock_a2a_idp_with_keys(respx_mock: respx.MockRouter, keys: Mapping[str, rsa.RSAPrivateKey]) -> None:
@@ -2579,6 +2576,34 @@ async def test_signer_loaded_with_an_invalid_option_refuses_to_sign_and_publishe
 
 
 @pytest.mark.usefixtures("_clean_signer_state")
+def test_refusing_signer_still_redacts_its_custom_token_headers() -> None:
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    InMemoryGuardrailHandler().sync_guardrail_from_db(
+        {
+            "guardrail_id": "jwt-signer-id",
+            "guardrail_name": "jwt-signer",
+            "litellm_params": {
+                "guardrail": "mcp_jwt_signer",
+                "mode": "pre_a2a_call",
+                "default_on": True,
+                "ttl_seconds": 0,
+                "a2a_target_header": "x-my-assertion",
+                "end_user_token_header": "x-my-user-token",
+            },
+        }
+    )
+    sent: Final = {"x-my-user-token": "user-value", "x-my-assertion": "gateway-value", "x-trace": "trace-value"}
+
+    redacted: Final = redact_credential_headers(sent)
+
+    assert redacted["x-trace"] == "trace-value"
+    assert "user-value" not in redacted.values()
+    assert "gateway-value" not in redacted.values()
+
+
+@pytest.mark.usefixtures("_clean_signer_state")
 @_INVALID_STORED_OPTIONS
 def test_config_signer_with_an_invalid_option_stops_startup_when_invalid_guardrails_must_fail(
     option: str, value: object
@@ -2696,12 +2721,14 @@ async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fre
 def _unusable_signing_key(key: str, missing_dir: pathlib.Path) -> str:
     pkcs8: Final = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8
     keys: Final[Mapping[str, Callable[[], str]]] = {
-        "ec": lambda: ec.generate_private_key(ec.SECP256R1())
-        .private_bytes(*pkcs8, serialization.NoEncryption())
-        .decode(),
-        "encrypted_rsa": lambda: rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        .private_bytes(*pkcs8, serialization.BestAvailableEncryption(b"passphrase"))
-        .decode(),
+        "ec": lambda: (
+            ec.generate_private_key(ec.SECP256R1()).private_bytes(*pkcs8, serialization.NoEncryption()).decode()
+        ),
+        "encrypted_rsa": lambda: (
+            rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            .private_bytes(*pkcs8, serialization.BestAvailableEncryption(b"passphrase"))
+            .decode()
+        ),
         "missing_file": lambda: f"file://{missing_dir / 'signing-key.pem'}",
     }
     return keys[key]()

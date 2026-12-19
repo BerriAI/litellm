@@ -64,6 +64,7 @@ def test_agent_completion_kwargs_drops_model_provider_and_agent_only_keys() -> N
             "agent_name": "dbx",
             "agent_id": "id-1",
             "agent_card_params": {"url": WORKSPACE},
+            "end_user_jwt": {"enabled": True, "header_name": "x-end-user-jwt"},
             A2A_USER_API_KEY_HASH_PARAM: "hash",
         }
     )

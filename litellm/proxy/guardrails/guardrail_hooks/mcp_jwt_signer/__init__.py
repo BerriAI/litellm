@@ -30,7 +30,7 @@ def _not_a_bool(value: object) -> object:
     return value
 
 
-_SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value})
+_SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value, GuardrailEventHooks.pre_a2a_call.value})
 _STR_ADAPTER: Final = TypeAdapter(str)
 _INT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, BeforeValidator(_not_a_bool)])
 _SECONDS_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(Annotated[FiniteFloat, BeforeValidator(_not_a_bool)])
@@ -112,6 +112,16 @@ def _get_optional_claim_map(
     )
 
 
+def _usable_header_name(litellm_params: "LitellmParams", optional_params: object, key: str) -> str | None:
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    if not isinstance(value, str):
+        return None
+    try:
+        return validate_jwt_header_name(value)
+    except ValueError:
+        return None
+
+
 def _build_signer(
     litellm_params: "LitellmParams", guardrail_name: str, *, reject_invalid_options: bool
 ) -> MCPJWTSigner:
@@ -162,6 +172,8 @@ def _build_signer(
             default_on=default_on,
             timeout=litellm_params.timeout,
             config_error=str(exc),
+            a2a_target_header=_usable_header_name(litellm_params, optional_params, "a2a_target_header"),
+            end_user_token_header=_usable_header_name(litellm_params, optional_params, "end_user_token_header"),
         )
         verbose_proxy_logger.error(
             "MCPJWTSigner guardrail '%s' has an invalid configuration and refuses to sign MCP and A2A requests "
@@ -181,7 +193,8 @@ def _checked_guardrail_name(litellm_params: "LitellmParams", guardrail: "Guardra
     hooks: Final = configured_event_hooks(mode)
     if not isinstance(mode, (str, list)) or not hooks or any(hook not in _SUPPORTED_MODES for hook in hooks):
         raise ValueError(
-            f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use mode='pre_mcp_call'."
+            f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use "
+            "a non-empty subset of {'pre_mcp_call', 'pre_a2a_call'}."
         )
     return guardrail_name
 
