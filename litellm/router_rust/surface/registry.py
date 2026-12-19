@@ -737,6 +737,8 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
     model_cost_table.write(
         rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
     )
+    if alone.get("litellm_provider") != row.get("litellm_provider"):
+        model_cost_table.changed_in_place()
 
 
 def register_deployment_in_model_cost(
