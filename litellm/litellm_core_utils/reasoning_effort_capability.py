@@ -130,7 +130,7 @@ _ROUNDING_KEY: Final = "reasoning_effort_rounding"
 _EFFORT_KEY: Final = "effort"
 _LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_ORDER, DEFAULT_REASONING_EFFORT))
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
-_PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
+_PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm", "sglang"))
 
 
 def deployment_reasoning_effort_levels(deployment_model_info: object) -> tuple[str, ...] | None:
