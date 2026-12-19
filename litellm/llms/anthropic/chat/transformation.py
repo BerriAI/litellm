@@ -685,7 +685,9 @@ class _AnthropicResponseContent(BaseModel):
 def content_block_order_entry(block: Mapping[str, object]) -> AnthropicContentBlockOrderEntry:
     match block:
         case {"type": "text", "text": str() as text}:
-            return AnthropicContentBlockOrderEntry(type="text", length=len(text))
+            return AnthropicContentBlockOrderEntry(
+                type="text", length=len(text), citation_count=len(parts_of(block.get("citations"))) or None
+            )
         case {"type": str() as kind, "id": str() as block_id}:
             return AnthropicContentBlockOrderEntry(type=kind, id=block_id)
         case {"type": str() as kind, "tool_use_id": str() as tool_use_id}:
@@ -698,9 +700,13 @@ def recorded_content_block_order(
     entries: Sequence[AnthropicContentBlockOrderEntry],
 ) -> tuple[Mapping[str, object], ...] | None:
     kinds: Final = frozenset(entry.type for entry in entries)
-    if kinds.isdisjoint(("thinking", "redacted_thinking")) or not any(
+    thinks_around_server_tools: Final = not kinds.isdisjoint(("thinking", "redacted_thinking")) and any(
         kind == "server_tool_use" or kind.endswith("_tool_result") for kind in kinds
-    ):
+    )
+    pauses_or_continues_a_search: Final = any(entry.type == "server_tool_use" for entry in entries[-1:]) or any(
+        entry.type.endswith("_tool_result") for entry in entries[:1]
+    )
+    if not (thinks_around_server_tools or pauses_or_continues_a_search):
         return None
     return tuple(entry.model_dump(exclude_none=True) for entry in entries)
 

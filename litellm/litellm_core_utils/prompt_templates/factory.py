@@ -3574,6 +3574,23 @@ def _recorded_content_block_order(order: object) -> tuple[AnthropicContentBlockO
         return None
 
 
+_CITATION_GROUPS: Final = TypeAdapter(tuple[tuple[Mapping[str, JsonValue], ...], ...])
+
+
+def _without_supported_text(citation: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {key: value for key, value in citation.items() if key != "supported_text"}
+
+
+def _recorded_citations(citations: object) -> tuple[Mapping[str, JsonValue], ...] | None:
+    if citations is None:
+        return ()
+    try:
+        groups: Final = _CITATION_GROUPS.validate_python(citations)
+    except ValidationError:
+        return None
+    return tuple(map(_without_supported_text, itertools.chain.from_iterable(groups)))
+
+
 class _PlainTextPart(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -3627,9 +3644,11 @@ def _recorded_block(
     entry: AnthropicContentBlockOrderEntry,
     thinking_seen: int,
     text_end: int,
+    citation_end: int,
     *,
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     text: str,
+    citations: Sequence[Mapping[str, JsonValue]],
     tool_uses: Mapping[object, _AnthropicToolInvokeItem],
     tool_results: Mapping[object, _AnthropicToolInvokeItem],
     drop_params: bool,
@@ -3639,7 +3658,13 @@ def _recorded_block(
         case AnthropicContentBlockOrderEntry(type="thinking" | "redacted_thinking"):
             return tuple(_replayable_thinking_blocks([thinking_blocks[thinking_seen - 1]], drop_params=drop_params))
         case AnthropicContentBlockOrderEntry(type="text", length=int() as length) if length:
-            text_block: Final = AnthropicMessagesTextParam(type="text", text=text[text_end - length : text_end])
+            written: Final = text[text_end - length : text_end]
+            cited: Final = citations[citation_end - (entry.citation_count or 0) : citation_end]
+            text_block: Final = (
+                AnthropicMessagesTextParam(type="text", text=written, citations=list(cited))
+                if cited
+                else AnthropicMessagesTextParam(type="text", text=written)
+            )
             breakpoint_source: Final = _breakpoint_ending_in(text_breakpoints, text_end - length, text_end)
             if breakpoint_source is not None:
                 add_cache_control_to_content(
@@ -3659,6 +3684,7 @@ def _blocks_in_recorded_order(
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
     text: str,
+    citations: Sequence[Mapping[str, JsonValue]],
     *,
     drop_params: bool,
     text_breakpoints: Sequence[_TextBreakpoint],
@@ -3688,6 +3714,7 @@ def _blocks_in_recorded_order(
         tuple(entry.type for entry in order if entry.type in _THINKING_BLOCK_TYPES)
         != tuple(_block_field(block, "type") for block in thinking_blocks),
         sum(entry.length or 0 for entry in order if entry.type == "text") != len(text),
+        sum(entry.citation_count or 0 for entry in order if entry.type == "text") != len(citations),
         recorded_server_tool_uses != server_tool_uses,
         not (recorded_server_tool_uses - trailing_server_tool_use).issubset(tool_results),
         len(frozenset(recorded_ids)) != len(recorded_ids),
@@ -3702,17 +3729,20 @@ def _blocks_in_recorded_order(
                 entry,
                 thinking_seen,
                 text_end,
+                citation_end,
                 thinking_blocks=thinking_blocks,
                 text=text,
+                citations=citations,
                 tool_uses=tool_uses,
                 tool_results=tool_results,
                 drop_params=drop_params,
                 text_breakpoints=text_breakpoints,
             )
-            for entry, thinking_seen, text_end in zip(
+            for entry, thinking_seen, text_end, citation_end in zip(
                 order,
                 itertools.accumulate(int(entry.type in _THINKING_BLOCK_TYPES) for entry in order),
                 itertools.accumulate((entry.length or 0) if entry.type == "text" else 0 for entry in order),
+                itertools.accumulate((entry.citation_count or 0) if entry.type == "text" else 0 for entry in order),
             )
         )
     )
@@ -3743,7 +3773,8 @@ def _replay_in_recorded_order(
     fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
     order: Final = _recorded_content_block_order(fields.get("content_block_order"))
     parts: Final = _plain_text_parts(message.get("content"))
-    if order is None or parts is None:
+    citations: Final = _recorded_citations(fields.get("citations"))
+    if order is None or parts is None or citations is None:
         return None
     if _paused_server_tool_use_ids(tool_invokes) and not is_final_message:
         return None
@@ -3753,6 +3784,7 @@ def _replay_in_recorded_order(
         message.get("thinking_blocks") or (),
         tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids),
         "".join(part.text for part in parts),
+        citations,
         drop_params=drop_params,
         text_breakpoints=_text_breakpoints(parts, message),
     )
