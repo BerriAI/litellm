@@ -62,6 +62,8 @@ OPENED: Final = {
     "POST /guardrails/test_custom_code": {"guardrail.test"},
     "POST /guardrails/apply_guardrail": {"guardrail.test"},
     "POST /apply_guardrail": {"guardrail.test"},
+    "POST /guardrails/submissions/{guardrail_id}/approve": {"guardrail.approve"},
+    "POST /guardrails/submissions/{guardrail_id}/reject": {"guardrail.approve"},
 }
 
 

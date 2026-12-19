@@ -5,11 +5,24 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from litellm.proxy.management.roles.untyped import is_mapping
+from litellm.proxy.management.roles.authorize import Needs, NeedsPermissions, NeedsProxyAdmin
+from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.untyped import is_list, is_mapping
+from litellm.types.guardrails import SupportedGuardrailIntegrations
 
 HIDDEN: Final = "[hidden]"
+_ENVIRONMENT_REFERENCE: Final = "os.environ/"
+_BUILT_IN: Final = frozenset(integration.value for integration in SupportedGuardrailIntegrations)
 _SHOWN_PARAMS: Final = frozenset({"guardrail", "mode", "default_on"})
 _SHOWN_INFO: Final = frozenset({"description", "params", "team_guardrail"})
+
+
+def _names_a_gateway_variable(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().startswith(_ENVIRONMENT_REFERENCE)
+    if is_mapping(value):
+        return any(map(_names_a_gateway_variable, value.values()))
+    return is_list(value) and any(map(_names_a_gateway_variable, value))
 
 
 def as_fields(value: object) -> Mapping[str, object]:
@@ -17,6 +30,17 @@ def as_fields(value: object) -> Mapping[str, object]:
     if isinstance(value, BaseModel):
         return value.model_dump(exclude_unset=True)
     return {str(key): item for key, item in value.items()} if is_mapping(value) else {}
+
+
+def decide_needs(
+    params: Mapping[str, object], submitted_by: object, caller_id: str | None, *, approving: bool
+) -> Needs:
+    """Nobody decides their own submission, and an unknown submitter could be the reviewer."""
+    own: Final = not submitted_by or submitted_by == caller_id
+    reaches_the_gateway: Final = params.get("guardrail") not in _BUILT_IN or _names_a_gateway_variable(params)
+    if own or (approving and reaches_the_gateway):
+        return NeedsProxyAdmin()
+    return NeedsPermissions(frozenset({Permission.GUARDRAIL_APPROVE}))
 
 
 def shown_params(params: Mapping[str, object]) -> Mapping[str, object]:

@@ -1,11 +1,15 @@
+import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
+import psycopg
 import pytest
-from integration._support.client import Scenario
-from integration._support.database import write_rows
-from integration._support.roles import Person, holder, person, unique
+from integration._support.client import Scenario, eventually
+from integration._support.database import read_rows, write_rows
+from integration._support.roles import Person, assign, holder, person, unique, waiting_on
 
+STORED: Final = 'SELECT litellm_params, status FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = %s'
 OUTSIDE: Final = "https://1.1.1.1/check"
 
 
@@ -112,3 +116,60 @@ def _submit(scenario: Scenario, team_id: str, who: Person, **params: object) -> 
     guardrail_id: Final = response.json()["guardrail_id"]
     scenario.cleanups.callback(scenario.gateway.request, "DELETE", f"/guardrails/{guardrail_id}")
     return guardrail_id
+
+
+def test_a_reviewer_sees_the_address_and_decides_only_others_submissions(scenario: Scenario) -> None:
+    team_id: Final = scenario.team()
+
+    def member(*role_ids: str) -> Person:
+        user_id: Final = scenario.member(team_id)
+        for role_id in role_ids:
+            assign(scenario.gateway, user_id, role_id)
+        return Person(user_id, scenario.key(user_id=user_id, team_id=team_id))
+
+    def in_person(who: Person) -> str:
+        return scenario.key(user_id=who.user_id)
+
+    secret: Final = uuid.uuid4().hex
+    submitted: Final = _submit(scenario, team_id, member(), api_key=secret)
+    reviewer: Final = holder(scenario, "guardrail.approve", "guardrail.read")
+    path: Final = f"/guardrails/submissions/{submitted}"
+
+    shown: Final = scenario.gateway.request("GET", path, key=reviewer.key)
+    assert (shown.status_code, shown.json()["litellm_params"]["api_base"]) == (200, OUTSIDE), shown.text
+    assert secret[:4] not in shown.text.replace(submitted, "")
+
+    roles: Final = scenario.gateway.request("GET", f"/management/v1/users/{reviewer.user_id}/roles").json()["roles"]
+    insider: Final = member(roles[0]["role_id"])
+    own: Final = _submit(scenario, team_id, insider)
+    assert (
+        scenario.gateway.request("POST", f"/guardrails/submissions/{own}/approve", key=in_person(insider)).status_code
+        == 403
+    )
+
+    assert scenario.gateway.request("POST", f"{path}/reject", key=reviewer.key).status_code == 200
+    assert read_rows(STORED, (submitted,))[0]["status"] == "rejected"
+    assert read_rows(STORED, (own,))[0]["status"] == "pending_review"
+
+
+def test_one_reviewer_puts_a_submission_in_use_and_the_other_is_told(scenario: Scenario) -> None:
+    team_id: Final = scenario.team()
+    member_id: Final = scenario.member(team_id)
+    submitted: Final = _submit(scenario, team_id, Person(member_id, scenario.key(user_id=member_id, team_id=team_id)))
+    path: Final = f"/guardrails/submissions/{submitted}"
+    reviewers: Final = tuple(holder(scenario, "guardrail.approve", "guardrail.read") for _ in range(2))
+
+    def approve(reviewer: Person) -> int:
+        return scenario.gateway.request("POST", f"{path}/approve", key=reviewer.key).status_code
+
+    with ThreadPoolExecutor(2) as together, psycopg.connect(os.environ["DATABASE_URL"]) as holds_the_row:
+        holds_the_row.execute(
+            'SELECT 1 FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = %s FOR UPDATE', (submitted,)
+        )
+        answers: Final = tuple(together.submit(approve, reviewer) for reviewer in reviewers)
+        eventually(lambda: waiting_on("LiteLLM_GuardrailsTable"), lambda count: count == 2)
+        holds_the_row.rollback()
+        assert sorted(answer.result() for answer in answers) == [200, 409]
+    assert read_rows(STORED, (submitted,))[0]["status"] == "active"
+    decided: Final = scenario.gateway.request("GET", path, key=reviewers[0].key)
+    assert decided.json()["litellm_params"]["api_base"] == "[hidden]", decided.text

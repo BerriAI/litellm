@@ -64,6 +64,7 @@ from litellm.proxy.guardrails.response_handlers import (
 )
 from litellm.proxy.guardrails.role_rules import (
     as_fields,
+    decide_needs,
     info_for_role,
     params_for_role,
     shown_params,
@@ -221,8 +222,10 @@ async def _audit_guardrail_change(
     )
 
 
-def _guardrails_table(prisma_client: "PrismaClient") -> "TableActions[LiteLLM_GuardrailsTable]":
-    return GuardrailsRepository(prisma_client).table
+def _guardrails_table(
+    prisma_client: "PrismaClient", *, use_writer: bool = False
+) -> "TableActions[LiteLLM_GuardrailsTable]":
+    return GuardrailsRepository(prisma_client, use_writer=use_writer).table
 
 
 async def _require_for_guardrails(
@@ -236,6 +239,38 @@ async def _require_for_guardrails(
 
 def _needs(permission: Permission) -> NeedsPermissions:
     return NeedsPermissions(frozenset({permission}))
+
+
+def _rejection(error: object, caller: UserAPIKeyAuth) -> str:
+    """The reason can quote a stored setting, so only a proxy admin reads it."""
+    return str(error) if caller.user_role == LitellmUserRoles.PROXY_ADMIN else "a proxy admin can see why"
+
+
+async def _decide_submission(
+    prisma_client: "PrismaClient",
+    row: "LiteLLM_GuardrailsTable",
+    decision: Literal["active", "rejected"],
+    caller: UserAPIKeyAuth,
+    roles: CallerRoles,
+) -> "LiteLLM_GuardrailsTable | None":
+    """A reviewer decides exactly the submission that was checked, never one that changed since."""
+    now: Final = datetime.now(timezone.utc)
+    data: Final = {"status": decision, "reviewed_at": now, "updated_at": now}
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return await _guardrails_table(prisma_client).update(where={"guardrail_id": row.guardrail_id}, data=data)
+    submitted_by: Final = (_parse_json_field(row.guardrail_info) or {}).get("submitted_by_user_id")
+    params: Final = decrypt_guardrail_litellm_params(_parse_json_field(row.litellm_params) or {})
+    needs: Final = decide_needs(params, submitted_by, caller.user_id, approving=decision == "active")
+    await _require_for_guardrails(caller, roles, needs, "Admin access required")
+    table: Final = _guardrails_table(prisma_client, use_writer=True)
+    decided: Final = await table.update_many(
+        where={"guardrail_id": row.guardrail_id, "status": "pending_review", "updated_at": row.updated_at}, data=data
+    )
+    if not decided:
+        raise HTTPException(
+            status_code=409, detail="This submission was changed or decided already. Reload it and try again."
+        )
+    return await table.find_unique(where={"guardrail_id": row.guardrail_id})
 
 
 async def _create_guardrail_row(prisma_client: "PrismaClient", data: Mapping[str, object]) -> "LiteLLM_GuardrailsTable":
@@ -1145,12 +1180,13 @@ def _row_to_submission_item(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissi
     )
 
 
-def _submission_for_role(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissionItem:
-    """Another team's submission, without the values of its settings."""
+def _submission_for_role(row: "LiteLLM_GuardrailsTable", held: frozenset[Permission]) -> GuardrailSubmissionItem:
+    """Another team's submission. Its reviewer judges the address, so they see it whole until it is decided."""
     params: Final = decrypt_guardrail_litellm_params(_parse_json_field(row.litellm_params) or {})
+    in_review: Final = row.status == "pending_review" and Permission.GUARDRAIL_APPROVE in held
     return _row_to_submission_item(row).model_copy(
         update={
-            "litellm_params": params_for_role(params),
+            "litellm_params": params_for_role(params, ("api_base",) if in_review else ()),
             "guardrail_info": info_for_role(_parse_json_field(row.guardrail_info) or {}),
             "submitted_by_email": None,
         }
@@ -1243,12 +1279,7 @@ async def list_guardrail_submissions(
         if search:
             rows = [r for r in rows if _submission_matches(r, search.lower(), shown_whole(r))]
 
-        items: Final = [
-            _row_to_submission_item(r)
-            if is_admin or visible_team_ids is not None or r.team_id in own_team_ids
-            else _submission_for_role(r)
-            for r in rows
-        ]
+        items: Final = [_row_to_submission_item(r) if shown_whole(r) else _submission_for_role(r, held) for r in rows]
         return ListGuardrailSubmissionsResponse(
             submissions=items,
             summary=GuardrailSubmissionSummary(
@@ -1290,7 +1321,7 @@ async def get_guardrail_submission(
             if row.team_id is None or row.team_id not in visible_team_ids:
                 held: Final = await roles.held()
                 if Permission.GUARDRAIL_READ in held:
-                    return _submission_for_role(row)
+                    return _submission_for_role(row, held)
                 raise HTTPException(
                     status_code=403,
                     detail="You are not a member of the team that owns this submission",
@@ -1310,13 +1341,15 @@ async def get_guardrail_submission(
 async def approve_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """Approve a pending guardrail submission: set status to active and initialize in memory (admin only)."""
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    await _require_for_guardrails(
+        user_api_key_dict, roles, _needs(Permission.GUARDRAIL_APPROVE), "Admin access required"
+    )
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
@@ -1340,11 +1373,7 @@ async def approve_guardrail_submission(
                 "Restart the proxy if the master key was rotated, then approve again.",
             )
 
-        now: Final = datetime.now(timezone.utc)
-        approved: Final = await _guardrails_table(prisma_client).update(
-            where={"guardrail_id": guardrail_id},
-            data={"status": "active", "reviewed_at": now, "updated_at": now},
-        )
+        approved: Final = await _decide_submission(prisma_client, row, "active", user_api_key_dict, roles)
         await _audit_guardrail_change(
             guardrail_id=guardrail_id,
             action="updated",
@@ -1387,7 +1416,8 @@ async def approve_guardrail_submission(
                 "guardrail_id": guardrail_id,
                 "status": "active",
                 "message": "Guardrail approved",
-                "warning": f"Guardrail was marked active but failed to initialize in memory: {init_err}. "
+                "warning": "Guardrail was marked active but failed to initialize in memory: "
+                f"{_rejection(init_err, user_api_key_dict)}. "
                 "It will be picked up on the next sync cycle.",
             }
 
@@ -1410,12 +1440,14 @@ async def approve_guardrail_submission(
 async def reject_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """Reject a guardrail submission (admin only)."""
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    await _require_for_guardrails(
+        user_api_key_dict, roles, _needs(Permission.GUARDRAIL_APPROVE), "Admin access required"
+    )
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
@@ -1430,11 +1462,7 @@ async def reject_guardrail_submission(
                 detail=f"Guardrail is not pending review (status={row.status})",
             )
 
-        now: Final = datetime.now(timezone.utc)
-        rejected: Final = await _guardrails_table(prisma_client).update(
-            where={"guardrail_id": guardrail_id},
-            data={"status": "rejected", "reviewed_at": now, "updated_at": now},
-        )
+        rejected: Final = await _decide_submission(prisma_client, row, "rejected", user_api_key_dict, roles)
         await _audit_guardrail_change(
             guardrail_id=guardrail_id,
             action="updated",
