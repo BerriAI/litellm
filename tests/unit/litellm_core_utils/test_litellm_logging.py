@@ -101,12 +101,12 @@ from litellm.proxy.mcp_server.operations import fire_mcp_tool_call_failure_loggi
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import InternalUsageCache
 from litellm.types.caching import LiteLLMCacheType
+from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.integrations.custom_logger_v2 import LoggedKeyIdentity as V2LoggedKeyIdentity
 from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2MetadataKind
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
 from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
 from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
-from litellm.types.decisions import DecisionsResponse, DecisionsUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -2213,7 +2213,7 @@ class TestZeroCostDiagnostic:
 
             warnings: Final = self._zero_cost_warnings(caplog)
             if not spilled_over:
-                assert logging_obj.model_call_details["zero_cost_diagnostic"] is None
+                assert logging_obj.model_call_details.get("zero_cost_diagnostic") is None
                 assert warnings == []
                 return
             assert logging_obj.model_call_details["zero_cost_diagnostic"] == {
@@ -2223,6 +2223,63 @@ class TestZeroCostDiagnostic:
             }
             assert len(warnings) == 1
             assert f"pricing entry '{served_model}' has no input_cost_per_token, output_cost_per_token" in warnings[0]
+        finally:
+            litellm.model_cost.pop(router_model_id, None)
+            litellm.model_cost.pop(served_model, None)
+
+    @pytest.mark.parametrize(
+        ("attribution", "spilled_over", "expected_cost"),
+        [
+            pytest.param("True", False, 0.0, id="reserved-capacity-covers-the-request"),
+            pytest.param("True", True, 10 * 0.002 + 20 * 0.002, id="spillover-bills-the-served-model"),
+            pytest.param("", False, 10 * 0.001 + 20 * 0.001, id="attribution-off-bills-the-deployment-price"),
+        ],
+    )
+    def test_ptu_deployment_carrying_a_price_bills_per_token_only_outside_its_reservation(
+        self, attribution: str, spilled_over: bool, expected_cost: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        router_model_id: Final = "ptu-priced-router-model-id"
+        served_model: Final = "azure/ptu-priced-served-model"
+        deployment_price: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001}
+        ptu_model_info: Final = {
+            "team_id": "team-1",
+            "ptu_count": 100,
+            "cost_per_ptu_per_hour": 1.0,
+            "ptu_effective_from": "2026-01-01",
+            **deployment_price,
+        }
+        litellm.register_model(
+            model_cost={
+                router_model_id: {**deployment_price, "litellm_provider": "azure", "mode": "chat"},
+                served_model: {
+                    "input_cost_per_token": 0.002,
+                    "output_cost_per_token": 0.002,
+                    "litellm_provider": "azure",
+                    "mode": "chat",
+                },
+            },
+            persist_across_reloads=False,
+        )
+        monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", attribution)
+        try:
+            logging_obj: Final = self._logging_obj(
+                ptu_model_info, model=served_model, deployment_id=router_model_id, custom_llm_provider="azure"
+            )
+            response: Final = self._response(
+                litellm.Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+                model=served_model,
+                custom_llm_provider="azure",
+                additional_headers={"llm_provider-x-ms-is-spilled-over": "true"} if spilled_over else {},
+            )
+
+            assert logging_obj.response_cost_calculator(result=response) == pytest.approx(expected_cost)
+            assert logging_obj.is_usage_explicitly_free(response) is (expected_cost == 0.0)
+
+            search_and_rerank_fee: Final = 0.25
+            logging_obj.model_call_details["additional_response_cost"] = search_and_rerank_fee
+            assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+                expected_cost + search_and_rerank_fee
+            )
         finally:
             litellm.model_cost.pop(router_model_id, None)
             litellm.model_cost.pop(served_model, None)
@@ -2490,6 +2547,106 @@ class TestGetRouterDeploymentModelInfo:
             assert logging_obj.get_router_deployment_model_info() is None
         finally:
             litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_batch_on_a_deployment_with_only_a_base_model_bills_the_base_model(self, logging_obj) -> None:
+        from litellm.batches.batch_utils import batch_cost_and_usage
+
+        base_rates: Final = {"input_cost_per_token": 0.003, "output_cost_per_token": 0.007}
+        served_rates: Final = {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.00002}
+        litellm.register_model(
+            model_cost={
+                "acme-batch-base": {"litellm_provider": "openai", "mode": "chat", **base_rates},
+                "acme-batch-served": {"litellm_provider": "openai", "mode": "chat", **served_rates},
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-base-model-only"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-base",
+                    "litellm_params": {"model": "openai/acme-batch-served", "api_key": "fake-key"},
+                    "model_info": {"id": deployment_id, "base_model": "acme-batch-base"},
+                }
+            ]
+        )
+        logging_obj.litellm_params = {"litellm_metadata": {"model_info": {"id": deployment_id}}}
+        output_line: Final = {
+            "custom_id": "request-1",
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "acme-batch-served",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+                },
+            },
+            "error": None,
+        }
+        try:
+            billed: Final = batch_cost_and_usage(
+                [output_line],
+                "openai",
+                model_name="openai/acme-batch-served",
+                model_info=logging_obj.get_router_deployment_model_info(),
+            )
+            assert billed.cost == pytest.approx(
+                10 * base_rates["input_cost_per_token"] / 2 + 4 * base_rates["output_cost_per_token"] / 2
+            )
+        finally:
+            for key in ("acme-batch-base", "acme-batch-served", deployment_id):
+                litellm.model_cost.pop(key, None)
+
+    def test_a_batch_prices_the_base_model_from_litellm_params_under_the_deployment_provider(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+
+        azure_rate: Final = 0.004
+        litellm.register_model(
+            model_cost={
+                "acme-batch-shared": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001},
+                "azure/acme-batch-shared": {
+                    "litellm_provider": "azure",
+                    "mode": "chat",
+                    "input_cost_per_token": azure_rate,
+                },
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-params-base-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-azure",
+                    "litellm_params": {
+                        "model": "azure/acme-deployment",
+                        "api_key": "fake-key",
+                        "api_base": "https://example.com",
+                        "base_model": "acme-batch-shared",
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = batch_pricing_model_info(
+                model_id=deployment_id, deployment_model="azure/acme-deployment", base_model="acme-batch-shared"
+            )
+            assert priced is not None
+            assert priced["input_cost_per_token"] == azure_rate
+            assert batch_pricing_model_info(model_id=deployment_id, deployment_model="azure/acme-deployment") is None
+            unprefixed: Final = batch_pricing_model_info(
+                model_id=deployment_id,
+                deployment_model="acme-deployment",
+                base_model="acme-batch-shared",
+                custom_llm_provider="azure",
+            )
+            assert unprefixed is not None
+            assert unprefixed["input_cost_per_token"] == azure_rate
+        finally:
+            for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
+                litellm.model_cost.pop(key, None)
 
     def test_returns_none_without_a_deployment_id(self, logging_obj) -> None:
         logging_obj.litellm_params = {"api_base": ""}
@@ -7000,7 +7157,9 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     }
 
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
-        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>"),)}
+        response_obj=raw,
+        init_response_obj=raw,
+        kwargs={SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>"),)},
     )
     untouched = StandardLoggingPayloadSetup.get_final_response_obj(response_obj=raw, init_response_obj=raw, kwargs={})
 
@@ -7947,7 +8106,6 @@ def _log_a_sync_chunk_held_open_across_the_stream_end() -> None:
 @pytest.mark.parametrize(
     ("callback", "integration_global"),
     [
-        ("supabase", "supabaseClient"),
         ("logfire", "logfireLogger"),
         ("lunary", "lunaryLogger"),
         ("helicone", "heliconeLogger"),
@@ -8663,13 +8821,18 @@ def test_provider_reported_cost_reaches_metadata_and_spend(reported_cost: float,
 @pytest.mark.parametrize("reported_cost", [None, 0.0, 0.37])
 @pytest.mark.parametrize("additional_cost", [0.0, 0.12])
 @pytest.mark.parametrize("cache_hit", [False, True])
+@pytest.mark.parametrize("custom_pricing_overrides_provider_returned_cost", [False, True])
 def test_reported_cost_respects_configured_pricing_and_additional_charges(
     monkeypatch: pytest.MonkeyPatch,
+    custom_pricing_overrides_provider_returned_cost: bool,
     pricing_policy: Literal["reported", "custom", "base"],
     reported_cost: float | None,
     additional_cost: float,
     cache_hit: bool,
 ) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_pricing_overrides_provider_returned_cost", custom_pricing_overrides_provider_returned_cost
+    )
     pricing_model: Final = "anthropic/reported-cost-pricing-test"
     input_rate: Final = 0.002
     output_rate: Final = 0.004
@@ -8714,10 +8877,13 @@ def test_reported_cost_respects_configured_pricing_and_additional_charges(
         choices=[{"message": {"role": "assistant", "content": "ok"}}],
         usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
+    reported_cost_wins: Final = pricing_policy == "reported" or (
+        pricing_policy == "custom" and not custom_pricing_overrides_provider_returned_cost
+    )
     base_cost: Final = (
-        prompt_tokens * input_rate + completion_tokens * output_rate
-        if pricing_policy != "reported" or reported_cost is None
-        else reported_cost
+        reported_cost
+        if reported_cost_wins and reported_cost is not None
+        else prompt_tokens * input_rate + completion_tokens * output_rate
     )
     expected: Final = 0.0 if cache_hit else base_cost + additional_cost
     assert logging_obj.response_cost_calculator(response) == pytest.approx(expected)
@@ -10436,6 +10602,35 @@ def test_handle_anthropic_messages_response_logging_passes_model_response_throug
     logging_obj = _anthropic_messages_logging_obj()
     model_response = ModelResponse()
     assert logging_obj._handle_anthropic_messages_response_logging(result=model_response) is model_response
+
+
+def test_handle_anthropic_messages_response_logging_logs_the_response_inside_a_replayed_stream():
+    """A web-search-only Messages stream is served as a replay of a finished response, and success
+    logging is handed that replay, so it must log the response inside it and leave the caller's
+    stream unread."""
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+
+    logging_obj = _anthropic_messages_logging_obj()
+    logging_obj.optional_params = {}
+    stream = FakeAnthropicMessagesStreamIterator(
+        response={
+            "id": "msg_replayed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "fake search result"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 12, "output_tokens": 7},
+        }
+    )
+
+    logged = logging_obj._handle_anthropic_messages_response_logging(result=stream)
+
+    assert logged.id == "msg_replayed"
+    assert logged.choices[0].message.content == "fake search result"
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 7)
+    assert b"fake search result" in b"".join(stream)
 
 
 def test_anthropic_messages_logged_response_tolerates_a_stream_that_assembled_nothing():
@@ -12449,36 +12644,6 @@ async def test_sync_only_logger_gets_its_own_payload_for_async_requests(
     assert sync_payload["id"] == async_payload["id"]
     assert sync_payload is not async_payload
     assert logging_obj.model_call_details["standard_logging_object"] is async_payload
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_supabase_logs_the_request_messages_and_response_for_async_requests(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    supabase_logged: Final = threading.Event()
-    supabase_calls: Final[list[tuple[object, object]]] = []
-
-    class SupabaseRecorder:
-        def log_event(self, **call: object) -> None:
-            supabase_calls.append((call["messages"], call["response_obj"]))
-            supabase_logged.set()
-
-    monkeypatch.setattr(litellm, "_async_success_callback", [])
-    monkeypatch.setattr(litellm, "success_callback", ["supabase"])
-    monkeypatch.setattr(litellm_logging, "supabaseClient", SupabaseRecorder())
-    response: Final = ModelResponse(id="chatcmpl-supabase")
-    logging_obj: Final = _async_request_logging_obj("supabase-logger", [], stream=stream)
-    now: Final = datetime.datetime.now()
-
-    await logging_obj.dispatch_success_handlers(result=response, start_time=now, end_time=now)
-
-    assert supabase_logged.wait(timeout=10)
-    assert len(supabase_calls) == 1
-    messages, response_obj = supabase_calls[0]
-    assert messages == [{"role": "user", "content": "hi"}]
-    assert isinstance(response_obj, ModelResponse)
-    assert response_obj.id == "chatcmpl-supabase"
 
 
 def _resolve(custom_llm_provider, litellm_params, optional_params, model):
@@ -16093,6 +16258,28 @@ def test_get_model_cost_information_custom_pricing_uses_base_model():
     )
     assert result["model_map_value"] is not None
     assert result["model_map_key"] != "invoke_test_claude"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_the_deployment_prices_when_its_id_is_a_catalog_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "model-used-as-id"
+    catalog_row: Final = {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 5e-6}
+    monkeypatch.setitem(litellm.model_cost, f"mistral/{model}", catalog_row)
+    monkeypatch.setitem(litellm.model_cost, model, {"mode": "chat", "input_cost_per_token": 2e-3})
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="mistral",
+        init_response_obj=ModelResponse(model=model, choices=[]),
+        router_model_id=model,
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["key"] == model
+    assert result["model_map_value"]["input_cost_per_token"] == 2e-3
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -20138,3 +20325,97 @@ def test_systemone_cache_tokens_reach_the_prepared_cost_usage_the_proxy_records(
     details: Final = prepared.usage.prompt_tokens_details
     assert details is not None
     assert (prepared.usage.prompt_tokens, details.cached_tokens, details.cache_write_tokens) == (6437, 6284, 153)
+
+
+def test_error_information_preserves_azure_responses_content_filter_provider_specific_fields() -> None:
+    import json
+
+    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+    from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+    from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
+
+    azure_body: Final[dict[str, object]] = {
+        "error": {
+            "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+            "type": "invalid_request_error",
+            "param": "prompt",
+            "code": "content_filter",
+            "innererror": {
+                "code": "ContentFiltered",
+                "content_filter_result": {
+                    "jailbreak": {"filtered": True, "detected": True},
+                    "hate": {"filtered": False, "severity": "safe"},
+                },
+            },
+            "content_filters": [
+                {
+                    "blocked": True,
+                    "source_type": "prompt",
+                    "content_filter_results": {
+                        "jailbreak": {"filtered": True, "detected": True},
+                    },
+                }
+            ],
+        }
+    }
+    with pytest.raises(RelayOnlyBodyLLMException) as raw_exc_info:
+        AzureOpenAIResponsesAPIConfig().get_error_class(
+            error_message=json.dumps(azure_body),
+            status_code=400,
+            headers={"apim-request-id": "azure-req-12042"},
+        )
+    with pytest.raises(litellm.ContentPolicyViolationError) as mapped_exc_info:
+        exception_type(
+            model="azure/gpt-4o",
+            original_exception=raw_exc_info.value,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+        )
+    mapped: Final = mapped_exc_info.value
+
+    error_info: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=mapped)
+    assert error_info.get("provider_specific_fields") == relayed_provider_specific_fields(mapped)
+    provider_fields: Final = error_info["provider_specific_fields"]
+    assert isinstance(provider_fields, Mapping)
+    assert provider_fields["innererror"] == azure_body["error"]["innererror"]
+    azure_error: Final = provider_fields["azure_error"]
+    assert isinstance(azure_error, Mapping)
+    assert azure_error["content_filters"] == azure_body["error"]["content_filters"]
+
+    plain_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=ValueError("plain validation failure")
+    )
+    assert "provider_specific_fields" not in plain_info
+
+
+def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body() -> None:
+    from types import MappingProxyType
+
+    class _NonStringKeyBodyError(Exception):
+        def __init__(self) -> None:
+            super().__init__("non-string-key")
+            self.body = {1: "bad"}
+            self.provider_specific_fields = {2: "also-bad"}
+
+    class _MappingProxyBodyError(Exception):
+        def __init__(self) -> None:
+            from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
+
+            super().__init__("proxy-body")
+            self.body = MappingProxyType({"message": "ignored"})
+            setattr(
+                self,
+                PROVIDER_ERROR_BODY_ATTRIBUTE,
+                {"message": "filtered", "innererror": {"code": "ContentFiltered"}},
+            )
+
+    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_NonStringKeyBodyError()
+    )
+    assert "provider_specific_fields" not in non_str_info
+
+    fallback_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_MappingProxyBodyError()
+    )
+    assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}

@@ -2,7 +2,6 @@
 ``type`` is a required string and ``param`` is nullable, neither of which the literal
 string ``"None"`` satisfies."""
 
-import json
 import re
 import sys
 from collections.abc import Mapping
@@ -12,23 +11,26 @@ from typing import Final
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
 
-from litellm._logging import (
-    redact_internal_details_from_client_fields,
-    redact_internal_details_from_client_message,
-)
+from litellm._logging import redact_internal_details_from_client_message
 from litellm.constants import (
     CREDENTIAL_HEADER_NAMES,
-    PROVIDER_ERROR_BODY_ATTRIBUTE,
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
-from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
+from litellm.litellm_core_utils.core_helpers import error_status_code
+from litellm.litellm_core_utils.provider_error_fields import (
+    redacted_provider_specific_fields as _redacted_provider_specific_fields,
+)
+from litellm.litellm_core_utils.provider_error_fields import (
+    relayed_provider_specific_fields,
+)
 from litellm.llms.openai.common_utils import CreatedResource, create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
+redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
 _SERVER_IS_OVERLOADED_CODE: Final = "server_is_overloaded"
 
@@ -44,8 +46,6 @@ _AUTH_FAILURE_STATUS_CODES: Final = frozenset({status.HTTP_401_UNAUTHORIZED, sta
 
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
-_NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
-
 _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
 
 _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -53,10 +53,6 @@ _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 _UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
-
-_OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
-    {"object", "message", "type", "param", "code", "provider_specific_fields"}
-)
 
 _FAILOVER_SQLSTATES: Final = frozenset({"25006", "57P01", "57P02", "57P03"})
 
@@ -140,61 +136,6 @@ def _relayable_text(carried: object) -> str:
     if not isinstance(carried, str) or carried == STRINGIFIED_NONE:
         return ""
     return redact_internal_details_from_client_message(carried).strip()
-
-
-def relayed_provider_specific_fields(
-    exc: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    carried: Final = attribute_of(exc, "provider_specific_fields")
-    relayed: Final = {
-        **_error_body_provider_specific_fields(exc),
-        **(_ERROR_BODY.validate_python(carried) if isinstance(carried, dict) else {}),
-    }
-    return redacted_provider_specific_fields(relayed) if relayed else None
-
-
-def redacted_provider_specific_fields(
-    carried: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    if not isinstance(carried, dict):
-        return None
-    redacted: Final = _ERROR_BODY.validate_python(
-        redact_internal_details_from_client_fields(_ERROR_BODY.validate_python(carried))
-    )
-    return redacted if _is_json_compliant(redacted) else None
-
-
-def _error_body_provider_specific_fields(exc: object) -> Mapping[str, object]:
-    body: Final = attribute_of(exc, "body")
-    carried: Final = body if isinstance(body, dict) else attribute_of(exc, PROVIDER_ERROR_BODY_ATTRIBUTE)
-    if not isinstance(carried, dict):
-        return _NO_PROVIDER_SPECIFIC_FIELDS
-    error_object: Final = _ERROR_BODY.validate_python(carried)
-    declared: Final = error_object.get("provider_specific_fields")
-    if isinstance(declared, dict):
-        return _ERROR_BODY.validate_python(declared)
-    return _openai_error_object_extras(error_object)
-
-
-def _is_json_compliant(fields: Mapping[str, object]) -> bool:
-    try:
-        _ = json.dumps(fields, allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    return True
-
-
-def _openai_error_object_extras(error_object: Mapping[str, object]) -> Mapping[str, object]:
-    relayable: Final = error_object.keys() if isinstance(error_object.get("message"), str) else {"code"}
-    return MappingProxyType(
-        {key: value for key, value in error_object.items() if key in relayable and _is_provider_specific(key, value)}
-    )
-
-
-def _is_provider_specific(key: str, value: object) -> bool:
-    if key == "code":
-        return value not in (None, "") and http_error_status(value) is None
-    return key not in _OPENAI_ERROR_OBJECT_FIELDS
 
 
 def proxy_exception_for(exc: Exception, default_status_code: int) -> ProxyException:
