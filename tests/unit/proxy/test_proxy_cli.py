@@ -3268,8 +3268,8 @@ class TestRunServerDbSetup:
         ("arguments", "environment", "warned"),
         (
             (("--skip_server_startup", "--enforce_prisma_migration_check"), {}, True),
-            (("--skip_server_startup"), {"ENFORCE_PRISMA_MIGRATION_CHECK": "true"}, False),
-            (("--skip_server_startup"), {"ENFORCE_PRISMA_MIGRATION_CHECK": "false"}, False),
+            (("--skip_server_startup",), {"ENFORCE_PRISMA_MIGRATION_CHECK": "true"}, False),
+            (("--skip_server_startup",), {"ENFORCE_PRISMA_MIGRATION_CHECK": "false"}, False),
         ),
         ids=("cli-flag", "env-true", "env-false"),
     )
@@ -3466,7 +3466,7 @@ class TestRunServerDbSetup:
     @pytest.mark.parametrize(
         ("arguments", "migrated", "exits", "waits_for_the_build"),
         (
-            (("--skip_server_startup"), True, True, True),
+            (("--skip_server_startup",), True, True, True),
             ((), True, False, False),
             ((), False, True, False),
         ),
