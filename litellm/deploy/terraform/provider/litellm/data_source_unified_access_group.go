@@ -35,6 +35,17 @@ func unifiedAccessGroupComputedSchema() map[string]*schema.Schema {
 			Computed: true,
 			Elem:     &schema.Schema{Type: schema.TypeString},
 		},
+		"access_skill_names": {
+			Type:     schema.TypeList,
+			Computed: true,
+			Elem:     &schema.Schema{Type: schema.TypeString},
+		},
+		"mcp_tool_permissions": {
+			Type:        schema.TypeMap,
+			Computed:    true,
+			Elem:        &schema.Schema{Type: schema.TypeList, Elem: &schema.Schema{Type: schema.TypeString}},
+			Description: "Map of MCP server ID to the tool names the access group may call on that server.",
+		},
 		"assigned_team_ids": {
 			Type:     schema.TypeList,
 			Computed: true,
@@ -170,7 +181,9 @@ func unifiedAccessGroupFlatten(group unifiedAccessGroupResponse) map[string]inte
 		"access_group_name":     group.AccessGroupName,
 		"access_model_names":    group.AccessModelNames,
 		"access_mcp_server_ids": group.AccessMCPServerIDs,
+		"mcp_tool_permissions":  unifiedAccessGroupToolPermissionsState(group.MCPToolPermissions),
 		"access_agent_ids":      group.AccessAgentIDs,
+		"access_skill_names":    group.AccessSkillNames,
 		"assigned_team_ids":     group.AssignedTeamIDs,
 		"assigned_key_ids":      group.AssignedKeyIDs,
 		"created_at":            group.CreatedAt,

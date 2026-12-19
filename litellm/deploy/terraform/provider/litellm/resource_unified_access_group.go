@@ -16,23 +16,26 @@ var unifiedAccessGroupListFields = []string{
 	"access_model_names",
 	"access_mcp_server_ids",
 	"access_agent_ids",
+	"access_skill_names",
 	"assigned_team_ids",
 	"assigned_key_ids",
 }
 
 type unifiedAccessGroupResponse struct {
-	AccessGroupID      string   `json:"access_group_id"`
-	AccessGroupName    string   `json:"access_group_name"`
-	Description        *string  `json:"description"`
-	AccessModelNames   []string `json:"access_model_names"`
-	AccessMCPServerIDs []string `json:"access_mcp_server_ids"`
-	AccessAgentIDs     []string `json:"access_agent_ids"`
-	AssignedTeamIDs    []string `json:"assigned_team_ids"`
-	AssignedKeyIDs     []string `json:"assigned_key_ids"`
-	CreatedAt          string   `json:"created_at"`
-	CreatedBy          *string  `json:"created_by"`
-	UpdatedAt          string   `json:"updated_at"`
-	UpdatedBy          *string  `json:"updated_by"`
+	AccessGroupID      string              `json:"access_group_id"`
+	AccessGroupName    string              `json:"access_group_name"`
+	Description        *string             `json:"description"`
+	AccessModelNames   []string            `json:"access_model_names"`
+	AccessMCPServerIDs []string            `json:"access_mcp_server_ids"`
+	MCPToolPermissions map[string][]string `json:"mcp_tool_permissions"`
+	AccessAgentIDs     []string            `json:"access_agent_ids"`
+	AccessSkillNames   []string            `json:"access_skill_names"`
+	AssignedTeamIDs    []string            `json:"assigned_team_ids"`
+	AssignedKeyIDs     []string            `json:"assigned_key_ids"`
+	CreatedAt          string              `json:"created_at"`
+	CreatedBy          *string             `json:"created_by"`
+	UpdatedAt          string              `json:"updated_at"`
+	UpdatedBy          *string             `json:"updated_by"`
 }
 
 func resourceLiteLLMUnifiedAccessGroup() *schema.Resource {
@@ -70,6 +73,19 @@ func resourceLiteLLMUnifiedAccessGroup() *schema.Resource {
 				Optional: true,
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"access_skill_names": {
+				Type:     schema.TypeList,
+				Optional: true,
+				Computed: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"mcp_tool_permissions": {
+				Type:        schema.TypeMap,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeList, Elem: &schema.Schema{Type: schema.TypeString}},
+				Description: "Map of MCP server ID to the tool names this access group may call on that server.",
 			},
 			"assigned_team_ids": {
 				Type:     schema.TypeList,
@@ -117,7 +133,16 @@ func buildUnifiedAccessGroupData(d *schema.ResourceData) map[string]interface{} 
 	for _, key := range unifiedAccessGroupListFields {
 		data[key] = d.Get(key)
 	}
+	data["mcp_tool_permissions"] = d.Get("mcp_tool_permissions")
 	return data
+}
+
+func unifiedAccessGroupToolPermissionsState(permissions map[string][]string) map[string]interface{} {
+	state := make(map[string]interface{}, len(permissions))
+	for serverID, toolNames := range permissions {
+		state[serverID] = toolNames
+	}
+	return state
 }
 
 func setUnifiedAccessGroupFields(d *schema.ResourceData, group unifiedAccessGroupResponse) {
@@ -128,7 +153,9 @@ func setUnifiedAccessGroupFields(d *schema.ResourceData, group unifiedAccessGrou
 	}
 	d.Set("access_model_names", group.AccessModelNames)
 	d.Set("access_mcp_server_ids", group.AccessMCPServerIDs)
+	d.Set("mcp_tool_permissions", unifiedAccessGroupToolPermissionsState(group.MCPToolPermissions))
 	d.Set("access_agent_ids", group.AccessAgentIDs)
+	d.Set("access_skill_names", group.AccessSkillNames)
 	d.Set("assigned_team_ids", group.AssignedTeamIDs)
 	d.Set("assigned_key_ids", group.AssignedKeyIDs)
 	d.Set("created_at", group.CreatedAt)

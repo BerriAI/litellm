@@ -41,6 +41,12 @@ func TestUnifiedAccessGroupDataSourceRead(t *testing.T) {
 	if !reflect.DeepEqual(d.Get("access_model_names"), []interface{}{"gpt-4"}) {
 		t.Fatalf("expected access_model_names [gpt-4], got %v", d.Get("access_model_names"))
 	}
+	if !reflect.DeepEqual(d.Get("mcp_tool_permissions"), map[string]interface{}{"mcp-1": []interface{}{"tool-a", "tool-b"}}) {
+		t.Fatalf("expected mcp_tool_permissions {mcp-1: [tool-a tool-b]}, got %v", d.Get("mcp_tool_permissions"))
+	}
+	if !reflect.DeepEqual(d.Get("access_skill_names"), []interface{}{"skill-1"}) {
+		t.Fatalf("expected access_skill_names [skill-1], got %v", d.Get("access_skill_names"))
+	}
 	if !reflect.DeepEqual(d.Get("assigned_team_ids"), []interface{}{"team-1"}) {
 		t.Fatalf("expected assigned_team_ids [team-1], got %v", d.Get("assigned_team_ids"))
 	}
@@ -72,6 +78,7 @@ func TestUnifiedAccessGroupsDataSourceRead(t *testing.T) {
 		w.Write([]byte(`[` +
 			`{"access_group_id": "uag-1", "access_group_name": "group-one", "description": "first",` +
 			` "access_model_names": ["gpt-4"], "access_mcp_server_ids": [], "access_agent_ids": [],` +
+			` "mcp_tool_permissions": {"mcp-1": ["tool-a"]}, "access_skill_names": ["skill-1"],` +
 			` "assigned_team_ids": ["team-1"], "assigned_key_ids": [],` +
 			` "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z"},` +
 			`{"access_group_id": "uag-2", "access_group_name": "group-two",` +
@@ -101,6 +108,12 @@ func TestUnifiedAccessGroupsDataSourceRead(t *testing.T) {
 	}
 	if first["description"] != "first" {
 		t.Fatalf("expected first description 'first', got %v", first["description"])
+	}
+	if !reflect.DeepEqual(first["mcp_tool_permissions"], map[string]interface{}{"mcp-1": []interface{}{"tool-a"}}) {
+		t.Fatalf("expected first mcp_tool_permissions {mcp-1: [tool-a]}, got %v", first["mcp_tool_permissions"])
+	}
+	if !reflect.DeepEqual(first["access_skill_names"], []interface{}{"skill-1"}) {
+		t.Fatalf("expected first access_skill_names [skill-1], got %v", first["access_skill_names"])
 	}
 	second := groups[1].(map[string]interface{})
 	if !reflect.DeepEqual(second["access_mcp_server_ids"], []interface{}{"mcp-1"}) {

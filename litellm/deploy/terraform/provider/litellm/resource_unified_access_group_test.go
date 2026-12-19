@@ -24,7 +24,9 @@ func unifiedAccessGroupJSON(id string) []byte {
 		Description:        &description,
 		AccessModelNames:   []string{"gpt-4"},
 		AccessMCPServerIDs: []string{"mcp-1"},
+		MCPToolPermissions: map[string][]string{"mcp-1": {"tool-a", "tool-b"}},
 		AccessAgentIDs:     []string{"agent-1"},
+		AccessSkillNames:   []string{"skill-1"},
 		AssignedTeamIDs:    []string{"team-1"},
 		AssignedKeyIDs:     []string{"key-1"},
 		CreatedAt:          "2026-01-01T00:00:00Z",
@@ -54,10 +56,12 @@ func TestUnifiedAccessGroupCreate(t *testing.T) {
 
 	client := NewClient(srv.URL, "test-key", true)
 	d := unifiedAccessGroupTestData(t, map[string]interface{}{
-		"access_group_name":  "prod-group",
-		"description":        "prod access",
-		"access_model_names": []interface{}{"gpt-4"},
-		"assigned_team_ids":  []interface{}{"team-1"},
+		"access_group_name":    "prod-group",
+		"description":          "prod access",
+		"access_model_names":   []interface{}{"gpt-4"},
+		"access_skill_names":   []interface{}{"skill-1"},
+		"mcp_tool_permissions": map[string]interface{}{"mcp-1": []interface{}{"tool-a"}},
+		"assigned_team_ids":    []interface{}{"team-1"},
 	})
 
 	if err := resourceLiteLLMUnifiedAccessGroupCreate(d, client); err != nil {
@@ -72,6 +76,12 @@ func TestUnifiedAccessGroupCreate(t *testing.T) {
 	}
 	if !reflect.DeepEqual(createPayload["access_model_names"], []interface{}{"gpt-4"}) {
 		t.Fatalf("expected access_model_names [gpt-4] in payload, got %v", createPayload["access_model_names"])
+	}
+	if !reflect.DeepEqual(createPayload["access_skill_names"], []interface{}{"skill-1"}) {
+		t.Fatalf("expected access_skill_names [skill-1] in payload, got %v", createPayload["access_skill_names"])
+	}
+	if !reflect.DeepEqual(createPayload["mcp_tool_permissions"], map[string]interface{}{"mcp-1": []interface{}{"tool-a"}}) {
+		t.Fatalf("expected mcp_tool_permissions {mcp-1: [tool-a]} in payload, got %v", createPayload["mcp_tool_permissions"])
 	}
 	if !reflect.DeepEqual(createPayload["assigned_team_ids"], []interface{}{"team-1"}) {
 		t.Fatalf("expected assigned_team_ids [team-1] in payload, got %v", createPayload["assigned_team_ids"])
@@ -114,6 +124,12 @@ func TestUnifiedAccessGroupRead(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d.Get("access_mcp_server_ids"), []interface{}{"mcp-1"}) {
 		t.Fatalf("expected access_mcp_server_ids [mcp-1], got %v", d.Get("access_mcp_server_ids"))
+	}
+	if !reflect.DeepEqual(d.Get("mcp_tool_permissions"), map[string]interface{}{"mcp-1": []interface{}{"tool-a", "tool-b"}}) {
+		t.Fatalf("expected mcp_tool_permissions {mcp-1: [tool-a tool-b]}, got %v", d.Get("mcp_tool_permissions"))
+	}
+	if !reflect.DeepEqual(d.Get("access_skill_names"), []interface{}{"skill-1"}) {
+		t.Fatalf("expected access_skill_names [skill-1], got %v", d.Get("access_skill_names"))
 	}
 	if !reflect.DeepEqual(d.Get("assigned_key_ids"), []interface{}{"key-1"}) {
 		t.Fatalf("expected assigned_key_ids [key-1], got %v", d.Get("assigned_key_ids"))
@@ -163,8 +179,10 @@ func TestUnifiedAccessGroupUpdate(t *testing.T) {
 
 	client := NewClient(srv.URL, "test-key", true)
 	d := unifiedAccessGroupTestData(t, map[string]interface{}{
-		"access_group_name":  "renamed-group",
-		"access_model_names": []interface{}{"gpt-4", "claude-3"},
+		"access_group_name":    "renamed-group",
+		"access_model_names":   []interface{}{"gpt-4", "claude-3"},
+		"access_skill_names":   []interface{}{"skill-2"},
+		"mcp_tool_permissions": map[string]interface{}{"mcp-1": []interface{}{"tool-a"}},
 	})
 	d.SetId("uag-123")
 
@@ -180,6 +198,12 @@ func TestUnifiedAccessGroupUpdate(t *testing.T) {
 	}
 	if !reflect.DeepEqual(updatePayload["access_model_names"], []interface{}{"gpt-4", "claude-3"}) {
 		t.Fatalf("expected access_model_names [gpt-4 claude-3] in payload, got %v", updatePayload["access_model_names"])
+	}
+	if !reflect.DeepEqual(updatePayload["access_skill_names"], []interface{}{"skill-2"}) {
+		t.Fatalf("expected access_skill_names [skill-2] in payload, got %v", updatePayload["access_skill_names"])
+	}
+	if !reflect.DeepEqual(updatePayload["mcp_tool_permissions"], map[string]interface{}{"mcp-1": []interface{}{"tool-a"}}) {
+		t.Fatalf("expected mcp_tool_permissions {mcp-1: [tool-a]} in payload, got %v", updatePayload["mcp_tool_permissions"])
 	}
 }
 
