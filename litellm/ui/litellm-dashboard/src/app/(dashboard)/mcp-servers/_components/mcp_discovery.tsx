@@ -35,6 +35,7 @@ interface MCPDiscoveryProps {
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
   onInstalled: () => void;
+  availableAccessGroups: string[];
   initialQuery?: string;
   accessToken: string | null;
   canInstall: boolean;
@@ -92,12 +93,38 @@ const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) =>
   );
 };
 
+interface CategoryToggleProps {
+  category: string;
+  names: string[];
+  selected: ReadonlySet<string>;
+  onChange: (selected: ReadonlySet<string>) => void;
+}
+
+const CategoryToggle: React.FC<CategoryToggleProps> = ({ category, names, selected, onChange }) => {
+  const { t } = useTranslation();
+  if (names.length === 0) return null;
+  const allSelected = names.every((name) => selected.has(name));
+  return (
+    <Button
+      variant="link"
+      size="xs"
+      aria-label={t(allSelected ? "mcpServers.discovery.clearCategory" : "mcpServers.discovery.selectCategory", {
+        category,
+      })}
+      onClick={() => onChange(toggled(selected, names, !allSelected))}
+    >
+      {allSelected ? t("mcpServers.discovery.clear") : t("mcpServers.discovery.selectAll")}
+    </Button>
+  );
+};
+
 const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   isVisible,
   onClose,
   onSelectServer,
   onCustomServer,
   onInstalled,
+  availableAccessGroups,
   initialQuery = "",
   accessToken,
   canInstall,
@@ -112,6 +139,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   const [categories, setCategories] = useState<string[]>([]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [isAdding, setIsAdding] = useState(false);
+  const [showProxyUrlWarning, setShowProxyUrlWarning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -131,6 +159,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
             ),
           );
           setCategories(data.categories || []);
+          setShowProxyUrlWarning(data.proxy_base_url_configured === false);
         })
         .catch((err: Error) => {
           setError(err.message || t("mcpServers.discovery.errors.loadFailed"));
@@ -245,8 +274,16 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
             !error &&
             Object.entries(groupedServers).map(([category, categoryServers]) => (
               <div key={category} className="mb-4">
-                <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  {categoryLabel(category)}
+                <div className="mb-1 flex items-center justify-between border-b border-border py-1.5">
+                  <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                    {categoryLabel(category)}
+                  </span>
+                  <CategoryToggle
+                    category={categoryLabel(category)}
+                    names={categoryServers.filter(canTick).map((server) => server.name)}
+                    selected={selected}
+                    onChange={setSelected}
+                  />
                 </div>
                 <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
@@ -309,6 +346,8 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
             onSelectedChange={setSelected}
             isAdding={isAdding}
             onAddingChange={setIsAdding}
+            availableAccessGroups={availableAccessGroups}
+            showProxyUrlWarning={showProxyUrlWarning}
             onInstalled={onInstalled}
             onClose={onClose}
           />

@@ -276,6 +276,7 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.oauth_utils import (
         ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        configured_proxy_base_url,
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
@@ -3654,6 +3655,7 @@ if MCP_AVAILABLE:
             ],
             "categories": sorted({server["category"] for server in available}),
             "oauth_callback_url": f"{get_request_base_url(request)}/callback",
+            "proxy_base_url_configured": configured_proxy_base_url() is not None,
         }
 
     # --- OpenAPI Registry ---

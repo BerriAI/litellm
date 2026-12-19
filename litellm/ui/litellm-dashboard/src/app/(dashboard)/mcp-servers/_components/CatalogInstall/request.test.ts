@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
-import { isOneClick, toggled } from "./request";
+import { catalogInstallRequest, isOneClick, toggled } from "./request";
+
+describe("catalogInstallRequest", () => {
+  const names = new Set(["notion", "linear"]);
+
+  it.each([
+    ["admins", { access_groups: [], allow_all_keys: false }],
+    ["everyone", { access_groups: [], allow_all_keys: true }],
+    ["groups", { access_groups: ["support"], allow_all_keys: false }],
+  ] as const)("sends only the access chosen for %s", (access, expected) => {
+    expect(catalogInstallRequest(names, access, ["support"])).toEqual({ servers: ["notion", "linear"], ...expected });
+  });
+});
 
 describe("isOneClick", () => {
   const hosted = { transport: "http", url: "https://mcp.example.com/mcp" } as DiscoverableMCPServer;
