@@ -3,7 +3,9 @@ import os
 import time
 from collections.abc import Mapping
 from functools import lru_cache
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Final
+from urllib.parse import urlencode
 
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -206,7 +208,9 @@ class Authenticator:
             flush=True,
         )
         auth_code: Final = self._poll_for_authorization_code(device_code)
-        tokens: Final = self._exchange_code_for_tokens(auth_code)
+        tokens: Final = self._exchange_code_for_tokens(
+            auth_code["authorization_code"], auth_code["code_verifier"], f"{CHATGPT_AUTH_BASE}/deviceauth/callback"
+        )
         auth_data: Final = self._build_auth_record(tokens)
         self._write_auth_file(auth_data)
         return tokens
@@ -294,32 +298,44 @@ class Authenticator:
             status_code=408,
         )
 
-    def _exchange_code_for_tokens(self, code_data: dict[str, str]) -> dict[str, str]:
+    def finish_browser_login(self, code: str, verifier: str, redirect_uri: str) -> None:
+        tokens: Final = self._exchange_code_for_tokens(code, verifier, redirect_uri)
+        self._ensure_token_dir()
+        with TemporaryDirectory(dir=self.token_dir) as staging:
+            path: Final = os.path.join(staging, "auth.json")
+            with open(path, "x") as output:
+                os.chmod(path, 0o600)
+                json.dump(self._build_auth_record(tokens), output)
+            os.replace(path, self.auth_file)
+
+    def _exchange_code_for_tokens(self, code: str, verifier: str, redirect_uri: str) -> dict[str, str]:
         try:
-            client: Final = get_httpx_client()
-            redirect_uri: Final = f"{CHATGPT_AUTH_BASE}/deviceauth/callback"
-            body: Final = (
-                "grant_type=authorization_code"
-                f"&code={code_data['authorization_code']}"
-                f"&redirect_uri={redirect_uri}"
-                f"&client_id={CHATGPT_CLIENT_ID}"
-                f"&code_verifier={code_data['code_verifier']}"
+            client: Final = get_httpx_client(params={"follow_redirects": False})
+            body: Final = urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": CHATGPT_CLIENT_ID,
+                    "code_verifier": verifier,
+                }
             )
             resp: Final = client.post(
                 CHATGPT_OAUTH_TOKEN_URL,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 content=body,
+                timeout=_token_refresh_timeout(),
             )
             resp.raise_for_status()
             data: Final = _JSON_OBJECT_ADAPTER.validate_python(resp.json())
         except httpx.HTTPStatusError as exc:
             raise GetAccessTokenError(
-                message=f"Token exchange failed: {exc}",
+                message="ChatGPT token exchange failed",
                 status_code=exc.response.status_code,
             )
-        except Exception as exc:
+        except Exception:
             raise GetAccessTokenError(
-                message=f"Token exchange failed: {exc}",
+                message="ChatGPT token exchange failed",
                 status_code=400,
             )
 
@@ -328,7 +344,7 @@ class Authenticator:
         id_token: Final = _optional_str(data.get("id_token"))
         if not access_token or not refresh_token or not id_token:
             raise GetAccessTokenError(
-                message=f"Token exchange response missing fields: {data}",
+                message="Token exchange response missing required fields",
                 status_code=400,
             )
         return {
