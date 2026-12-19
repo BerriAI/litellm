@@ -189,7 +189,6 @@ pub struct TokenCountModel {
 }
 
 /// Declares one provider's `<provider>_chat_model_config` object: the keys only that provider's models have.
-/// A key every chat model has, such as `input_cost_per_token`, is a flat field on the row.
 /// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
 macro_rules! chat_model_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
@@ -208,7 +207,6 @@ macro_rules! chat_model_config {
 }
 
 /// Declares one provider's `<provider>_provider_config` object: the keys only the API serving the model has.
-/// A key every provider has, such as `supports_prompt_caching`, is a flat field on the row.
 /// An unknown key is an error, which `#[serde(flatten)]` of a shared struct could not keep.
 macro_rules! provider_config {
     ($(#[$doc:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
