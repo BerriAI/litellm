@@ -11426,11 +11426,13 @@ class ProviderConfigManager:
             return litellm.LMStudioDecisionsConfig()
         if provider in (LlmProviders.OLLAMA, LlmProviders.OLLAMA_CHAT):
             return litellm.OllamaDecisionsConfig()
-        if provider == LlmProviders.LAYA:
-            return litellm.LayaDecisionsConfig()
-        if provider == LlmProviders.BESPOKE:
-            return litellm.BespokeDecisionsConfig()
+        if provider == LlmProviders.GITHUB_COPILOT:
+            from litellm.llms.github_copilot.decisions.transformation import github_copilot_decisions_config
+
+            return github_copilot_decisions_config(model)
         if provider in (
+            LlmProviders.LAYA,
+            LlmProviders.BESPOKE,
             LlmProviders.EMPIRIOLABS,
             LlmProviders.OPENAI,
             LlmProviders.AZURE,
@@ -11441,6 +11443,8 @@ class ProviderConfigManager:
             LlmProviders.LITELLM_PROXY,
         ):
             configs: Final = {
+                LlmProviders.LAYA: litellm.LayaDecisionsConfig,
+                LlmProviders.BESPOKE: litellm.BespokeDecisionsConfig,
                 LlmProviders.EMPIRIOLABS: litellm.EmpirioLabsDecisionsConfig,
                 LlmProviders.OPENAI: litellm.OpenAIDecisionsConfig,
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,

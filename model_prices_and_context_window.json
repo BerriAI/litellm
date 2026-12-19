@@ -147860,6 +147860,38 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
+    "github_copilot/gpt-6-luna-decisions": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "cache_read_input_token_cost_above_272k_tokens": 2e-08,
+        "input_cost_per_token": 1e-07,
+        "input_cost_per_token_above_272k_tokens": 2e-07,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 872000,
+        "metadata": {
+            "notes": "Copilot answers /v1/decisions for this model with model gpt-6-luna, so the input rates are GitHub's GPT-6 Luna rows in the Copilot models-and-pricing table (read 2026-12-17). Decisions return no billed output tokens. max_input_tokens is max_prompt_tokens from Copilot's /models catalog (read 2026-12-17)."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "supported_endpoints": [
+            "/v1/decisions"
+        ]
+    },
+    "github_copilot/microsoft-decision-1-1": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "github_copilot",
+        "metadata": {
+            "notes": "Copilot's /models catalog lists this decision model on /v1/systemone (read 2026-12-17). GitHub's Copilot models-and-pricing table lists no price for it as of 2026-12-17, so LiteLLM records no spend for it."
+        },
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://blog.github.com/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk/",
+        "supported_endpoints": [
+            "/v1/systemone"
+        ]
+    },
     "replicate/kwaivgi/kling-v4.5-preview": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
