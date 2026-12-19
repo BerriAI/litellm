@@ -19,9 +19,10 @@ from litellm.proxy.client.cli.commands.local_proxy import (
 )
 
 
-def _response(status_code: int, payload: dict[str, object] | None = None) -> MagicMock:
+def _response(status_code: int, payload: dict[str, object] | None = None, *, text: str = "") -> MagicMock:
     resp = MagicMock(spec=requests.Response)
     resp.status_code = status_code
+    resp.text = text
     resp.json.return_value = payload if payload is not None else {}
     if status_code >= 400:
         resp.raise_for_status.side_effect = requests.HTTPError(f"HTTP {status_code}")
@@ -33,10 +34,24 @@ def test_is_local_proxy_running_returns_true_on_healthy_liveliness() -> None:
 
     def fake_get(url: str, *, timeout: float) -> MagicMock:
         calls.append(url)
-        return _response(200)
+        return _response(200, text="\"I'm alive!\"")
 
     assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is True
     assert calls == ["http://127.0.0.1:4000/health/liveliness"]
+
+
+def test_is_local_proxy_running_rejects_unrelated_404_server() -> None:
+    def fake_get(url: str, *, timeout: float) -> MagicMock:
+        return _response(404, text="Not Found")
+
+    assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is False
+
+
+def test_is_local_proxy_running_rejects_unrelated_200_html_server() -> None:
+    def fake_get(url: str, *, timeout: float) -> MagicMock:
+        return _response(200, payload={"hello": "world"}, text="<html>unrelated app</html>")
+
+    assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is False
 
 
 def test_is_local_proxy_running_returns_false_on_connection_error() -> None:

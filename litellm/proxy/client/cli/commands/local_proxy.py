@@ -48,14 +48,25 @@ def is_local_proxy_running(
     get: Callable[..., requests.Response] = requests.get,
 ) -> bool:
     url: Final = base_url.rstrip("/")
-    for path in ("/health/liveliness", "/v1/models"):
-        try:
-            response = get(f"{url}{path}", timeout=timeout_s)
-        except requests.RequestException:
-            continue
-        if response.status_code < 500:
+    try:
+        liveliness: Final = get(f"{url}/health/liveliness", timeout=timeout_s)
+        if liveliness.status_code == 200 and "I'm alive!" in liveliness.text:
             return True
-    return False
+    except requests.RequestException:
+        return False
+
+    try:
+        models_resp: Final = get(f"{url}/v1/models", timeout=timeout_s)
+        if models_resp.status_code != 200:
+            return False
+        payload: Final[object] = models_resp.json()
+        return (
+            isinstance(payload, Mapping)
+            and payload.get("object") == "list"
+            and isinstance(payload.get("data"), list)
+        )
+    except (requests.RequestException, ValueError):
+        return False
 
 
 def proxy_runtime_installed() -> bool:
