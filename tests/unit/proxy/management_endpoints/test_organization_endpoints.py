@@ -1,6 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1350,17 +1351,17 @@ async def test_get_organization_daily_activity_non_admin_without_org_admin_role_
 
 @pytest.mark.asyncio
 async def test_find_member_if_email_missing_row_raises_documented_400():
-    """A user_email lookup that matches nothing returns None instead of raising, so the
-    only failure the surrounding try/except models is never entered. Without an explicit
-    None guard the next line dereferences None and /organization/member_add answers with
-    an AttributeError-driven 500 rather than the documented 400.
+    """A user_email lookup that matches nothing answers with the documented 400.
+
+    user_email is not unique in LiteLLM_UserTable, so the old find_unique call raised
+    for every email, matching or not, and /organization/member_add turned that into a 500.
     """
     from litellm.proxy.management_endpoints.organization_endpoints import (
         find_member_if_email,
     )
 
     prisma_client = AsyncMock()
-    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("missing@example.com", prisma_client)
@@ -1372,6 +1373,127 @@ async def test_find_member_if_email_missing_row_raises_documented_400():
             "non-existent user_email in LiteLLM_UserTable. Use 'user_id' instead."
         )
     }
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_returns_the_single_match():
+    from litellm.proxy.management_endpoints.organization_endpoints import (
+        find_member_if_email,
+    )
+
+    row = MagicMock()
+    row.model_dump.return_value = {"user_id": "user-1", "user_email": "alice@example.com"}
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[row])
+
+    member = await find_member_if_email("alice@example.com", prisma_client)
+
+    assert member.user_id == "user-1"
+    assert member.user_email == "alice@example.com"
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_duplicate_matches_raise_documented_400():
+    from litellm.proxy.management_endpoints.organization_endpoints import (
+        find_member_if_email,
+    )
+
+    row = MagicMock()
+    row.model_dump.return_value = {"user_id": "user-1", "user_email": "alice@example.com"}
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[row, row])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await find_member_if_email("alice@example.com", prisma_client)
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_creates_a_user_for_a_new_email():
+    """Adding a member by an email no user has creates the user instead of failing the lookup."""
+    from litellm.proxy._types import LitellmUserRoles, OrgMember
+    from litellm.proxy.management_endpoints.organization_endpoints import (
+        add_member_to_organization,
+    )
+
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
+    created_user = MagicMock()
+    created_user.model_dump.return_value = {"user_id": "user-new", "user_email": "new@example.com"}
+    prisma_client.insert_data = AsyncMock(return_value=created_user)
+    membership_row = MagicMock()
+    membership_row.model_dump.return_value = {
+        "user_id": "user-new",
+        "organization_id": "org-1",
+        "user_role": "org_admin",
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+    prisma_client.db.litellm_organizationmembership.create = AsyncMock(return_value=membership_row)
+
+    user, membership = await add_member_to_organization(
+        member=OrgMember(user_email="new@example.com", role=LitellmUserRoles.ORG_ADMIN),
+        organization_id="org-1",
+        prisma_client=prisma_client,
+    )
+
+    assert user.user_id == "user-new"
+    assert membership.organization_id == "org-1"
+    prisma_client.insert_data.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_reuses_an_existing_user_found_by_email():
+    from litellm.proxy._types import LitellmUserRoles, OrgMember
+    from litellm.proxy.management_endpoints.organization_endpoints import (
+        add_member_to_organization,
+    )
+
+    existing_user = MagicMock()
+    existing_user.model_dump.return_value = {"user_id": "user-1", "user_email": "alice@example.com"}
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[existing_user])
+    prisma_client.insert_data = AsyncMock()
+    membership_row = MagicMock()
+    membership_row.model_dump.return_value = {
+        "user_id": "user-1",
+        "organization_id": "org-1",
+        "user_role": "internal_user",
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+    prisma_client.db.litellm_organizationmembership.create = AsyncMock(return_value=membership_row)
+
+    user, _ = await add_member_to_organization(
+        member=OrgMember(user_email="alice@example.com", role=LitellmUserRoles.INTERNAL_USER),
+        organization_id="org-1",
+        prisma_client=prisma_client,
+    )
+
+    assert user.user_id == "user-1"
+    prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_organization_member_add_duplicate_emails_raise_a_400_not_a_500():
+    from litellm.proxy._types import LitellmUserRoles, OrgMember
+    from litellm.proxy.management_endpoints.organization_endpoints import (
+        add_member_to_organization,
+    )
+
+    row = MagicMock()
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[row, row])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await add_member_to_organization(
+            member=OrgMember(user_email="duplicate@example.com", role=LitellmUserRoles.INTERNAL_USER),
+            organization_id="org-1",
+            prisma_client=prisma_client,
+        )
+
+    assert exc_info.value.status_code == 400
 
 
 @pytest.mark.asyncio
@@ -2380,6 +2502,8 @@ async def test_organization_member_delete_of_a_non_member_returns_the_same_resul
     assert removed is None
     assert prisma.writer_db.litellm_organizationmembership.rows == set()
     assert prisma.writer_db.litellm_usertable.rows["global-admin"]["user_role"] == "proxy_admin"
+
+
 async def test_new_organization_writes_tool_permissions_as_one_json_string() -> None:
     """mcp_tool_permissions is keyed by server ids, which aren't GraphQL names, so it goes in as JSON text."""
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, NewOrganizationRequest
