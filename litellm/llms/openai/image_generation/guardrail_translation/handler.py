@@ -25,19 +25,21 @@ if TYPE_CHECKING:
 _ROLES: Final = frozenset({"assistant", "developer", "function", "system", "tool", "user"})
 
 
-def _role(message: AllMessageValues) -> str:
+def _role(message: AllMessageValues) -> str | None:
     match dict(message).get("role"):
-        case None:
-            return "user"
-        case Enum(value=str() as name) | (str() as name) if (role := name.strip().lower()) in _ROLES:
+        case Enum(value=str() as role) | (str() as role) if role in _ROLES:
             return role
-        case unsupported:
-            raise ValueError(f"A pre-call hook gave an image prompt message the unsupported role {unsupported!r}")
+        case _:
+            return None
 
 
 def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str, str]]:
     texts: Final = map(convert_content_list_to_str, messages)
-    return [{"role": _role(message), "content": text} for message, text in zip(messages, texts) if text]
+    roles_and_texts: Final = [(_role(message), text) for message, text in zip(messages, texts) if text]
+    placed: Final = [{"role": role, "content": text} for role, text in roles_and_texts if role is not None]
+    if len(placed) == len(roles_and_texts):
+        return placed
+    return [{"role": "user", "content": "".join(text for _, text in roles_and_texts)}]
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
