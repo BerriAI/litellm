@@ -4506,21 +4506,24 @@ async def _team_member_delete(
     return existing_team_row, tuple(fresh_members), tuple(new_team_members)
 
 
-async def _roster_user_id_for_email(
+async def _roster_user_ids_for_email(
     prisma_client: PrismaClient, roster: Sequence[Member], user_email: str | None
-) -> str | None:
-    """The first roster entry `/team/info` shows with this email: its roster email, else its user row's."""
+) -> tuple[str | None, ...]:
+    """The roster entries `/team/info` shows with this email, in roster order: its roster email, else its user row's."""
     if not user_email:
-        return None
-    users_with_email: Final = await _user_db(prisma_client).find_many(where={"user_email": user_email})
+        return ()
+    no_roster_email_ids: Final = tuple(m.user_id for m in roster if not m.user_email and m.user_id is not None)
+    users_with_email: Final = await find_many_in(
+        UserRepository(prisma_client, use_writer=True).table,
+        "user_id",
+        no_roster_email_ids,
+        where={"user_email": user_email},
+    )
     user_ids_with_email: Final = frozenset(user.user_id for user in users_with_email)
-    return next(
-        (
-            m.user_id
-            for m in roster
-            if m.user_email == user_email or (not m.user_email and m.user_id in user_ids_with_email)
-        ),
-        None,
+    return tuple(
+        m.user_id
+        for m in roster
+        if m.user_email == user_email or (not m.user_email and m.user_id in user_ids_with_email)
     )
 
 
@@ -4569,7 +4572,9 @@ async def team_member_update(
     validate_budget_duration(data.budget_duration)
     validate_team_model_max_budget(data.model_max_budget, premium_user=premium_user)
 
-    _existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": data.team_id})
+    _existing_team_row: Final = await TeamRepository(prisma_client, use_writer=True).table.find_unique(
+        where={"team_id": data.team_id}
+    )
 
     if _existing_team_row is None:
         raise HTTPException(
@@ -4590,17 +4595,24 @@ async def team_member_update(
             },
         )
 
-    received_user_id: Final = (
-        data.user_id
-        if data.user_id is not None
-        else await _roster_user_id_for_email(prisma_client, existing_team_row.members_with_roles, data.user_email)
-    )
+    roster: Final = existing_team_row.members_with_roles
+    email_user_ids: Final = await _roster_user_ids_for_email(prisma_client, roster, data.user_email)
+    received_user_id: Final = data.user_id if data.user_id is not None else next(iter(email_user_ids), None)
     if received_user_id is None:
         raise HTTPException(
             status_code=400,
             detail={"error": f"User id doesn't exist in team table. Data={data}"},
         )
-    existing_membership: Final = await _team_membership_db(prisma_client).find_unique(
+    if all(member.user_id != received_user_id for member in roster):
+        raise HTTPException(
+            status_code=404, detail={"error": f"User {received_user_id} is not a member of team {data.team_id}"}
+        )
+    if email_user_ids and received_user_id not in email_user_ids:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"user_id={received_user_id} and user_email={data.user_email} are different team members"},
+        )
+    existing_membership: Final = await TeamMembershipRepository(prisma_client, use_writer=True).table.find_unique(
         where={"user_id_team_id": {"user_id": received_user_id, "team_id": data.team_id}}
     )
     identified_budget_id: Final = existing_membership.budget_id if existing_membership is not None else None
