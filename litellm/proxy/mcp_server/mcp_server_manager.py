@@ -4792,7 +4792,7 @@ class MCPServerManager:
             """Fetch tools from a single server with error handling."""
             server: Final = self.get_mcp_server_by_id(server_id)
             if server is None:
-                verbose_logger.warning("MCP Server %s not found", server_id)
+                verbose_logger.warning("MCP Server %r not found", server_id)
                 return []
 
             server_auth_header: Final = _server_auth_header_for(server, mcp_server_auth_headers, mcp_auth_header)
@@ -8719,7 +8719,7 @@ class MCPServerManager:
 
         server: Final = self.get_mcp_server_by_id(server_id)
         if not server:
-            verbose_logger.warning("MCP Server %s not found", server_id)
+            verbose_logger.warning("MCP Server %r not found", server_id)
             return LiteLLM_MCPServerTable(
                 server_id=server_id,
                 server_name=None,
@@ -8894,7 +8894,7 @@ class MCPServerManager:
         for server_id in allowed_server_ids:
             server = self.get_mcp_server_by_id(server_id)
             if not server:
-                verbose_logger.warning("MCP Server %s not found in registry", server_id)
+                verbose_logger.warning("MCP Server %r not found in registry", server_id)
                 continue
 
             mcp_server_table = self.build_mcp_server_table(server)
