@@ -627,7 +627,10 @@ describe("Anthropic credentials", () => {
       {
         credential_name: "personal-claude",
         custom_llm_provider: "Anthropic",
-        credential_values: { anthropic_auth_type: "claude_subscription", api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN" },
+        credential_values: {
+          anthropic_auth_type: "claude_subscription",
+          api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+        },
       },
       ["api_base"],
     );
