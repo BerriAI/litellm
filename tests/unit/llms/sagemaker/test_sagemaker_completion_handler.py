@@ -481,8 +481,16 @@ def test_completion_sagemaker_prompt_template_non_stream(
         ({}, {}, "us-west-2"),
         ({"AWS_REGION_NAME": "us-east-1"}, {}, "us-east-1"),
         ({"AWS_REGION_NAME": "eu-west-1"}, {"aws_region_name": "us-east-1"}, "us-east-1"),
+        ({"AWS_REGION_NAME": "us-east-1", "AWS_REGION": ""}, {}, "us-east-1"),
+        ({"AWS_REGION_NAME": "", "AWS_REGION": ""}, {}, "us-west-2"),
     ],
-    ids=["default_region", "environment_region", "config_region_beats_environment"],
+    ids=[
+        "default_region",
+        "environment_region",
+        "config_region_beats_environment",
+        "blank_aws_region_is_skipped",
+        "blank_regions_use_the_default",
+    ],
 )
 def test_sagemaker_region_resolution(
     respx_mock: respx.MockRouter,
