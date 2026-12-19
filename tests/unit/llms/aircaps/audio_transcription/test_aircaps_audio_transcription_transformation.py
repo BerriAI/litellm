@@ -75,6 +75,8 @@ def test_transcription_sends_the_audio_to_the_openai_compatible_endpoint(
 
     request: Final = route.calls.last.request
     assert request.headers["authorization"] == f"Bearer {AIRCAPS_API_KEY}"
+    assert request.headers["x-aircaps-client"] == "litellm"
+    assert request.headers["x-aircaps-client-version"]
     assert _form_fields(request) == {"file": (AUDIO[1],), "model": (b"a5s-async-v1",), "language": (b"es",)}
     assert response.text == JSON_RESPONSE["text"]
 
@@ -87,6 +89,8 @@ async def test_atranscription_sends_the_same_request(aircaps_env: None, respx_mo
 
     request: Final = route.calls.last.request
     assert request.headers["authorization"] == f"Bearer {AIRCAPS_API_KEY}"
+    assert request.headers["x-aircaps-client"] == "litellm"
+    assert request.headers["x-aircaps-client-version"]
     assert _form_fields(request) == {"file": (AUDIO[1],), "model": (b"a5s-async-v1",), "language": (b"es",)}
     assert response.text == JSON_RESPONSE["text"]
 

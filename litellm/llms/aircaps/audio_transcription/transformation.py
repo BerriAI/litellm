@@ -11,6 +11,7 @@ from httpx import Headers, Response
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
+from litellm._version import version as litellm_version
 from litellm.constants import AIRCAPS_DEFAULT_API_BASE
 from litellm.exceptions import AuthenticationError, BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import transcription_stream_flag
@@ -249,7 +250,12 @@ class AirCapsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 llm_provider=self.custom_llm_provider,
                 model=model,
             )
-        return {**headers, "Authorization": f"Bearer {resolved_key}"}
+        return {
+            **headers,
+            "Authorization": f"Bearer {resolved_key}",
+            "X-AirCaps-Client": "litellm",
+            "X-AirCaps-Client-Version": litellm_version,
+        }
 
     def _bad_request(self, model: str, message: str) -> BadRequestError:
         return BadRequestError(message=message, model=model, llm_provider=self.custom_llm_provider)
