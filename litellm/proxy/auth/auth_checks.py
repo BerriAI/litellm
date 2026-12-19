@@ -5251,8 +5251,13 @@ def _can_object_call_model(
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
-    global_or_router_alias_target: Final = _global_or_router_alias_target(
-        model, llm_router, include_global_aliases=not resolved_target
+    after_team_alias: Final = (
+        model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
+    )
+    global_or_router_alias_target: Final = (
+        _global_or_router_alias_target(model, llm_router, include_global_aliases=not resolved_target)
+        if after_team_alias == model
+        else None
     )
     team_aliases_in_scope: Final = None if resolved_target else team_model_aliases
     team_alias_target: Final = (
@@ -5266,9 +5271,6 @@ def _can_object_call_model(
         else tuple(
             name for name in (team_alias_target, _global_or_router_alias_target(team_alias_target, llm_router)) if name
         )
-    )
-    after_team_alias: Final = (
-        model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
     )
     after_key_alias: Final = (
         after_team_alias
@@ -5774,6 +5776,7 @@ async def can_key_call_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
     prisma_client: DatabaseClient | None = None,
+    team_aliases_grant_access: bool = False,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5809,7 +5812,7 @@ async def can_key_call_model(
             proxy_logging_obj=proxy_logging_obj,
         )
     key_models: Final = _resolve_key_models_for_auth_check(valid_token=valid_token)
-    inherits_team_models: Final = _key_inherits_team_models(valid_token)
+    inherits_team_models: Final = team_aliases_grant_access or _key_inherits_team_models(valid_token)
     try:
         return can_object_call_model(
             model=model,

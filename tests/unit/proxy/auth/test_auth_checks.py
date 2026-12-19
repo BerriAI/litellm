@@ -1751,6 +1751,26 @@ async def test_can_key_call_model_does_not_accept_a_sibling_team_alias_for_the_r
     assert denial[0] == ProxyErrorTypes.key_model_access_denied
 
 
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: "model-x"}, {}), ({}, {_TEAM_ALIAS: "model-x"})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_ignores_a_proxy_wide_alias_the_team_alias_overrides(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy._types import ProxyErrorTypes
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+
+    denial: Final = await _key_denial(
+        _TEAM_ALIAS, _team_key(models=["model-x"]), _team_alias_router(model_group_alias=model_group_alias)
+    )
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
 @pytest.mark.parametrize(("group_models", "allowed"), [([_TEAM_ALIAS_TARGET], True), (["model-y"], False)])
 @pytest.mark.asyncio
 async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(group_models: list[str], allowed: bool):
