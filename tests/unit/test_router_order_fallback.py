@@ -479,14 +479,19 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
 async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_has_no_matching_deployment():
     class _RefuseOrder1(CustomLogger):
         async def async_filter_deployments(
-            self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
-        ):
+            self,
+            model: str,
+            healthy_deployments: list,
+            messages: Optional[list],
+            request_kwargs: Optional[dict[str, object]] = None,
+            parent_otel_span: object = None,
+        ) -> list[dict[str, object]]:
             if (request_kwargs or {}).get("_target_order") != 2:
                 raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
             return healthy_deployments
 
     refuse_order_1: Final = _RefuseOrder1()
-    router = Router(
+    router: Final = Router(
         model_list=[
             {
                 "model_name": "test-model",

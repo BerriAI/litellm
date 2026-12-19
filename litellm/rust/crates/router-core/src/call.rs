@@ -65,6 +65,8 @@ struct Failed {
     routed: Option<String>,
     /// The group the host stamped that attempt as served for ([`Candidates::served_as`]).
     served_as: Option<String>,
+    /// The pick raised it, so the host never ran this attempt on a deployment.
+    raised_while_picking: bool,
 }
 
 impl From<Error> for Failed {
@@ -74,6 +76,7 @@ impl From<Error> for Failed {
             deployment_id: None,
             routed: None,
             served_as: None,
+            raised_while_picking: false,
         }
     }
 }
@@ -384,6 +387,7 @@ fn context_window_refusal(failed: &Failed) -> Option<Failed> {
                 deployment_id: failed.deployment_id.clone(),
                 routed: failed.routed.clone(),
                 served_as: failed.served_as.clone(),
+                raised_while_picking: failed.raised_while_picking,
             })
         }
         _ => None,
@@ -502,6 +506,7 @@ impl<H: RouterHost> Call<'_, H> {
             deployment_id: failed_id,
             routed,
             served_as,
+            raised_while_picking,
         } = failed;
         let error = *error;
         let last_resort = matches!(
@@ -615,7 +620,7 @@ impl<H: RouterHost> Call<'_, H> {
         // raised while picking (a routing filter's refusal, with its status and headers) when the
         // chain's last tier had no deployment to try.
         let refused_before_any_attempt =
-            failed_id.is_none() && matches!(error, Error::Attempt { .. });
+            raised_while_picking && matches!(error, Error::Attempt { .. });
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
         let keeps_original = (refused_before_any_attempt && last_tier_was_empty)
@@ -1441,7 +1446,12 @@ impl<H: RouterHost> Call<'_, H> {
                 self.pick_failed(level, &failed.error);
                 return self.unrouted_attempt(level, (retry, max_retries)).await;
             }
-            Err(failed) => return Err(failed),
+            Err(failed) => {
+                return Err(Failed {
+                    raised_while_picking: true,
+                    ..failed
+                });
+            }
         };
         self.host.observe(&RouterEvent::Selected {
             model_group: candidates.model_group.clone(),
@@ -1589,6 +1599,7 @@ impl<H: RouterHost> Call<'_, H> {
                         deployment_id: Some(deployment.id.clone()),
                         routed: routed_name(target, &candidates),
                         served_as: candidates.served_as.clone(),
+                        raised_while_picking: false,
                     });
                 }
                 Ok(RouterResponse {
@@ -1648,6 +1659,7 @@ impl<H: RouterHost> Call<'_, H> {
                     deployment_id: failed_deployment,
                     routed: routed_name(target, &candidates),
                     served_as: candidates.served_as.clone(),
+                    raised_while_picking: false,
                 })
             }
         }

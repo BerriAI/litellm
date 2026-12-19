@@ -2023,11 +2023,13 @@ async fn a_failed_order_chain_raises_by_the_error_that_started_it(
 
 /// Order 2 of `primary` is cooling down, so the order chain's last tier has nothing to try.
 #[rstest]
-#[case::a_refusal_raised_while_picking_stays(true, true)]
-#[case::a_failed_attempt_gives_way_to_the_empty_tier(false, false)]
+#[case::a_refusal_raised_while_picking_stays(true, None, true)]
+#[case::a_failed_attempt_gives_way_to_the_empty_tier(false, None, false)]
+#[case::a_mocked_failure_gives_way_to_the_empty_tier(false, Some(MockFailure::Fallbacks), false)]
 #[tokio::test]
 async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_was_tried(
     #[case] refused_while_picking: bool,
+    #[case] mock_failure: Option<MockFailure>,
     #[case] keeps_original: bool,
 ) {
     let host = Arc::new(if refused_while_picking {
@@ -2050,6 +2052,7 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
             Op::from("acompletion"),
             RouterRequest {
                 filter_tags: true,
+                mock_failure,
                 ..request()
             },
         )
