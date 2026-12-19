@@ -906,10 +906,12 @@ async def test_route_a2a_bridge_agent_with_an_unusable_price_still_answers(
     [
         _priced_dbx_agent("text-price", {"input_cost_per_token": "abc", "output_cost_per_token": 0.0002}),
         _priced_url_agent("url-text-price", {"input_cost_per_token": "abc", "output_cost_per_token": 0.0002}),
+        _priced_dbx_agent("text-fee", {"cost_per_query": "abc", "output_cost_per_token": 0.0002}),
+        _priced_url_agent("url-text-fee", {"cost_per_query": "abc", "output_cost_per_token": 0.0002}),
     ],
-    ids=["bridge", "url"],
+    ids=["bridge-token-price", "url-token-price", "bridge-query-fee", "url-query-fee"],
 )
-async def test_route_a2a_agent_with_a_token_price_that_is_not_a_number_answers_and_bills_its_other_price(
+async def test_route_a2a_agent_with_a_price_that_is_not_a_number_answers_and_bills_its_other_price(
     httpx_transport: None, agent: AgentResponse
 ) -> None:
     respx.post(f"{WORKSPACE}/serving-endpoints/my-agent/invocations").mock(
