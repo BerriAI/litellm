@@ -13270,6 +13270,7 @@ async def model_info(
         only_model_access_groups=False,
         return_wildcard_routes=False,
         user_api_key_cache=user_api_key_cache,
+        include_undiscoverable=True,
     )
 
     # Mirror /v1/models' visibility filter so first-occurrence resolution

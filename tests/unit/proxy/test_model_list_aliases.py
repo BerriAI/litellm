@@ -23,7 +23,8 @@ from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, F
 from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGroupCeiling, CeilingResolver
+from litellm.proxy.utils import ProxyLogging, get_available_models_for_user
 
 
 def _deployment(model_name: str, model: str = "openai/gpt-4.1-mini", **model_info: str | bool) -> dict[str, object]:
@@ -506,40 +507,80 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
     assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("target", "gate"),
-    [("paused", None), ("hidden", None), ("gpt-4.1", _ListingGate), ("gpt-4.1", _V2ListingGate)],
-)
-async def test_a_key_does_not_list_a_team_alias_its_team_does_not_list_once_the_listing_hides_the_target(
-    router: Router,
-    monkeypatch: pytest.MonkeyPatch,
-    target: str,
-    gate: type[_ListingGate | _V2ListingGate] | None,
-) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [] if gate is None else [gate(frozenset({target}))])
-    ProxyLogging._callback_capabilities_cache.clear()
-    caller: Final = _team_member(
+def _key_holding_a_team_alias_target(target: str) -> UserAPIKeyAuth:
+    return _team_member(
         models=["gpt-4.1-mini", target], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": target}
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("target", "gated"), [("paused", "unrelated"), ("hidden", "unrelated"), ("gpt-4.1", "gpt-4.1")])
+@_LISTING_GATES
+async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_the_listing_hides_that_model(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    gated: str,
+    gate: type[_ListingGate | _V2ListingGate],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [gate(frozenset({gated}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = _key_holding_a_team_alias_target(target)
+
     assert await _v1_models(caller) == ["gpt-4.1-mini"]
-    assert "fast" not in await _model_group_rows(caller)
+    assert list(await _model_group_rows(caller)) == ["gpt-4.1-mini"]
 
 
 @pytest.mark.asyncio
-async def test_a_healthy_only_listing_drops_a_team_alias_its_team_does_not_list_once_its_target_fails(
+async def test_a_team_alias_to_an_undiscoverable_model_its_team_does_not_list_stays_retrievable(router: Router) -> None:
+    target: Final = await proxy_server.model_info(model_id="hidden", user_api_key_dict=_team_member(models=["hidden"]))
+    caller: Final = _key_holding_a_team_alias_target("hidden")
+
+    assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
+
+
+@pytest.mark.asyncio
+async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_healthy_only_hides_that_model(
     router: Router,
 ) -> None:
     router.health().health_checks.set_deployment_health_states(
-        {"gpt-4.1-id": {"is_healthy": False, "timestamp": time.time(), "reason": "health check failed"}}
+        {"gpt-4.1-id": {"is_healthy": False, "timestamp": time.time(), "reason": "down"}}
     )
-    caller: Final = _team_member(
-        models=["gpt-4.1-mini", "gpt-4.1"], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": "gpt-4.1"}
-    )
+    caller: Final = _key_holding_a_team_alias_target("gpt-4.1")
 
-    listing: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None, healthy_only=True)
-    assert [row["id"] for row in listing["data"]] == ["gpt-4.1-mini"]
+    healthy: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None, healthy_only=True)
+    assert [row["id"] for row in healthy["data"]] == ["gpt-4.1-mini"]
+    assert sorted(await _v1_models(caller)) == ["fast", "gpt-4.1-mini"]
+
+
+def _agent_ceiling(models: frozenset[str]) -> CeilingResolver:
+    async def resolve(agent_id: str) -> AgentAccessGroupCeiling:
+        return AgentAccessGroupCeiling(
+            access_group_ids=("ag-agent",), models=models, mcp_server_ids=frozenset(), agent_ids=frozenset()
+        )
+
+    return resolve
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ceiling", "listed"), [(frozenset({"gpt-4.1"}), ["fast"]), (frozenset({"gpt-4.1-mini"}), ["gpt-4.1-mini"])]
+)
+async def test_an_agent_key_lists_a_team_alias_to_a_model_its_team_does_not_list_only_inside_its_ceiling(
+    router: Router, ceiling: frozenset[str], listed: list[str]
+) -> None:
+    caller: Final = _key_holding_a_team_alias_target("gpt-4.1").model_copy(update={"agent_id": "agent-1"})
+
+    assert (
+        await get_available_models_for_user(
+            user_api_key_dict=caller,
+            llm_router=router,
+            general_settings={},
+            user_model=None,
+            resolve_agent_ceiling=_agent_ceiling(ceiling),
+        )
+        == listed
+    )
 
 
 @pytest.mark.asyncio

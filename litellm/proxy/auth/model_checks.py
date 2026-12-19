@@ -410,18 +410,30 @@ class ModelListing:
         default_factory=lambda: MappingProxyType[str, tuple[str, ...]]({})
     )
 
-    def _listed_as(self, name: str, hidden_targets: Container[str]) -> tuple[str, ...]:
+    def _listed_as(
+        self, name: str, hidden_targets: Container[str], unaliased_targets: Container[str]
+    ) -> tuple[str, ...]:
         aliases: Final = self.team_aliases_by_target.get(name)
-        if aliases is None:
+        if aliases is None or name in unaliased_targets:
             return (name,)
         return () if name in hidden_targets else aliases
 
     def with_team_aliases(
-        self, names: Iterable[str], hidden_targets: Container[str] = frozenset[str]()
+        self,
+        names: Iterable[str],
+        hidden_targets: Container[str] = frozenset[str](),
+        unaliased_targets: Container[str] = frozenset[str](),
     ) -> tuple[str, ...]:
         return tuple(
-            dict.fromkeys(itertools.chain.from_iterable(self._listed_as(name, hidden_targets) for name in names))
+            dict.fromkeys(
+                itertools.chain.from_iterable(
+                    self._listed_as(name, hidden_targets, unaliased_targets) for name in names
+                )
+            )
         )
+
+
+_NO_ACCESS_GROUPS: Final[Mapping[str, Sequence[str]]] = MappingProxyType({})
 
 
 def _intersect_key_and_team_models(
@@ -585,7 +597,7 @@ def get_complete_model_listing(
     infer_model_from_keys: bool | None,
     return_wildcard_routes: bool | None = False,
     llm_router: Router | None = None,
-    model_access_groups: Mapping[str, Sequence[str]] = MappingProxyType({}),
+    model_access_groups: Mapping[str, Sequence[str]] = _NO_ACCESS_GROUPS,
     include_model_access_groups: bool | None = False,
     only_model_access_groups: bool | None = False,
     team_id: str | None = None,
@@ -673,7 +685,7 @@ def get_complete_model_list(
     infer_model_from_keys: bool | None,
     return_wildcard_routes: bool | None = False,
     llm_router: Router | None = None,
-    model_access_groups: Mapping[str, Sequence[str]] = MappingProxyType({}),
+    model_access_groups: Mapping[str, Sequence[str]] = _NO_ACCESS_GROUPS,
     include_model_access_groups: bool | None = False,
     only_model_access_groups: bool | None = False,
     team_id: str | None = None,

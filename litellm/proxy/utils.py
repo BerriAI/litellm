@@ -851,6 +851,7 @@ def _drop_token_ids_ahead_of_chunk_check(
 
 _PLAIN_STREAM_FIELDS: Final = TypeAdapter(dict[str, object])
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_GENERAL_SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _EMPTY_STREAM_VALUES: Final[tuple[object, ...]] = (None, "", [], {})
 
 
@@ -11939,9 +11940,6 @@ async def _agent_access_group_visible_models(
     )
 
 
-_GENERAL_SETTINGS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-
-
 async def get_available_models_for_user(
     user_api_key_dict: "UserAPIKeyAuth",
     llm_router: Optional["Router"],
@@ -11956,6 +11954,7 @@ async def get_available_models_for_user(
     user_api_key_cache: Optional["UserApiKeyCache"] = None,
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
     healthy_only: bool | None = None,
+    include_undiscoverable: bool = False,
 ) -> list[str]:
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -11971,6 +11970,8 @@ async def get_available_models_for_user(
         include_model_access_groups: Whether to include model access groups
         only_model_access_groups: Whether to only return model access groups
         return_wildcard_routes: Whether to return wildcard routes
+        healthy_only: Whether the request asked to hide unhealthy models
+        include_undiscoverable: Whether to keep an undiscoverable team alias target under its own name
 
     Returns:
         List of model names available to the user
@@ -11988,6 +11989,7 @@ async def get_available_models_for_user(
         run_model_listing,
         team_visible_model_access_groups,
     )
+    from litellm.proxy.common_utils.discoverable_model_filter import undiscoverable_model_names
 
     effective_team_id: Final = team_id or user_api_key_dict.team_id
 
@@ -12146,43 +12148,46 @@ async def get_available_models_for_user(
         resolve_agent_ceiling=resolve_agent_ceiling,
     )
     visible_models: Final = all_models if agent_visible is None else [m for m in all_models if m in agent_visible]
+    team_alias_targets: Final = tuple(model for model in visible_models if model in listing.team_aliases_by_target)
+    if not team_alias_targets:
+        return visible_models
+    undiscoverable_targets: Final = undiscoverable_model_names(
+        team_alias_targets, llm_router, user_api_key_dict, effective_team_id
+    )
     return list(
         listing.with_team_aliases(
             visible_models,
             await _team_alias_targets_the_listing_hides(
-                tuple(model for model in visible_models if model in listing.team_aliases_by_target),
+                team_alias_targets,
+                undiscoverable_targets,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
                 general_settings=_GENERAL_SETTINGS.validate_python(general_settings),
                 proxy_logging_obj=proxy_logging_obj,
-                team_id=effective_team_id,
                 healthy_only=healthy_only,
             ),
+            undiscoverable_targets if include_undiscoverable else frozenset[str](),
         )
     )
 
 
 async def _team_alias_targets_the_listing_hides(
     targets: Sequence[str],
+    undiscoverable: frozenset[str],
     *,
     user_api_key_dict: "UserAPIKeyAuth",
     llm_router: Optional["Router"],
     general_settings: Mapping[str, object],
     proxy_logging_obj: Optional["ProxyLogging"],
-    team_id: str | None,
     healthy_only: bool | None,
 ) -> frozenset[str]:
-    from litellm.proxy.common_utils.discoverable_model_filter import undiscoverable_model_names
     from litellm.proxy.common_utils.healthy_model_filter import get_hidden_unhealthy_model_names
     from litellm.proxy.common_utils.model_listing_utils import TeamModelNameTranslator
 
-    if not targets:
-        return frozenset()
     blocked: Final = (
         frozenset(llm_router.health().fully_blocked_model_names()) if llm_router is not None else frozenset[str]()
     )
     unhealthy: Final = await get_hidden_unhealthy_model_names(healthy_only, general_settings, llm_router)
-    undiscoverable: Final = undiscoverable_model_names(targets, llm_router, user_api_key_dict, team_id)
     internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
     hidden_by_callbacks: Final = (
         await proxy_logging_obj.hidden_by_listing_callbacks(
