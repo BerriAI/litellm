@@ -2919,7 +2919,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "notholy/notholy-vector-1214"
+    "default_model_placeholder": "notholy/notholy-vector"
   },
   {
     "provider": "NOVITA",

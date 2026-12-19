@@ -65597,7 +65597,7 @@
             "max"
         ]
     },
-    "notholy/notholy-vector-1214": {
+    "notholy/notholy-vector": {
         "cache_read_input_token_cost": 2.4e-08,
         "input_cost_per_token": 1.4e-07,
         "litellm_provider": "notholy",

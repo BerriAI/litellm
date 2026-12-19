@@ -11,15 +11,15 @@ from litellm.utils import trim_messages
 
 def test_notholy_resolves_environment_and_explicit_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NOTHOLY_API_KEY", "<ENVIRONMENT_API_KEY>")
-    assert get_llm_provider(model="notholy/notholy-vector-1214") == (
-        "notholy-vector-1214",
+    assert get_llm_provider(model="notholy/notholy-vector") == (
+        "notholy-vector",
         "notholy",
         "<ENVIRONMENT_API_KEY>",
         "https://api.notholy.com/v1",
     )
     assert get_llm_provider(
-        model="notholy/notholy-vector-1214", api_key="<EXPLICIT_API_KEY>", api_base="https://gateway.example/v1"
-    ) == ("notholy-vector-1214", "notholy", "<EXPLICIT_API_KEY>", "https://gateway.example/v1")
+        model="notholy/notholy-vector", api_key="<EXPLICIT_API_KEY>", api_base="https://gateway.example/v1"
+    ) == ("notholy-vector", "notholy", "<EXPLICIT_API_KEY>", "https://gateway.example/v1")
 
 
 def test_notholy_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost_map: None) -> None:
@@ -30,7 +30,7 @@ def test_notholy_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "notholy-vector-1214",
+                "model": "notholy-vector",
                 "choices": [
                     {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
                 ],
@@ -43,7 +43,7 @@ def test_notholy_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost
             },
         )
         response: Final = litellm.completion(
-            model="notholy/notholy-vector-1214",
+            model="notholy/notholy-vector",
             api_key="<API_KEY>",
             messages=[{"role": "user", "content": "Say hello"}],
             reasoning_effort="low",
@@ -51,10 +51,10 @@ def test_notholy_chat_forwards_reasoning_and_accounts_for_cache(local_model_cost
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert request.headers["authorization"] == "Bearer <API_KEY>"
-    assert body["model"] == "notholy-vector-1214"
+    assert body["model"] == "notholy-vector"
     assert body["reasoning_effort"] == "low"
     assert response.choices[0].message.content == "hello"
-    rates: Final = litellm.model_cost["notholy/notholy-vector-1214"]
+    rates: Final = litellm.model_cost["notholy/notholy-vector"]
     expected: Final = (
         20 * rates["input_cost_per_token"]
         + 80 * rates["cache_read_input_token_cost"]
@@ -71,7 +71,7 @@ def test_notholy_uses_native_responses_endpoint() -> None:
                 "id": "resp-test",
                 "object": "response",
                 "created_at": 1,
-                "model": "notholy-vector-1214",
+                "model": "notholy-vector",
                 "status": "completed",
                 "output": [
                     {
@@ -86,13 +86,13 @@ def test_notholy_uses_native_responses_endpoint() -> None:
             },
         )
         response: Final = litellm.responses(
-            model="notholy/notholy-vector-1214",
+            model="notholy/notholy-vector",
             api_key="<API_KEY>",
             input="Say hello",
             store=False,
         )
     assert route.calls.last.request.headers["authorization"] == "Bearer <API_KEY>"
-    assert json.loads(route.calls.last.request.content)["model"] == "notholy-vector-1214"
+    assert json.loads(route.calls.last.request.content)["model"] == "notholy-vector"
     assert response.output[0].content[0].text == "hello"
 
 
