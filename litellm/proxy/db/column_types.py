@@ -62,6 +62,7 @@ FALLBACK_SPEND_LOG_COLUMNS: Final[Mapping[str, tuple[str, bool]]] = MappingProxy
         "billing_agent_id": ("String", True),
         "agent_id": ("String", True),
         "litellm_call_id": ("String", True),
+        "provider_response_id": ("String", True),
         "created_at": ("DateTime", False),
         "updated_at": ("DateTime", False),
     }
