@@ -18,7 +18,6 @@ async function assertFits(page: Page) {
   }))).toEqual({ overflow: 0, outside: 0 });
 }
 
-// Both tests depend on one proxy-wide setting, so they cannot overlap.
 test.describe.configure({ mode: "serial" });
 
 const headers = { Authorization: `Bearer ${masterKey()}` };

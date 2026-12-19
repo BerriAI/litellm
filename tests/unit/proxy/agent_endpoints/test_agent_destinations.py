@@ -91,6 +91,20 @@ def test_an_agentcore_model_cannot_name_a_host_outside_aws(region: str, allowed:
     assert check_destinations(runtime(region), runtime(region)) is None
 
 
+@pytest.mark.parametrize("field", ["aws_bedrock_runtime_endpoint", "aws_sts_endpoint"])
+def test_an_aws_address_is_held_to_the_same_rules(field: str) -> None:
+    def calling(url: str) -> AgentSnapshot:
+        params: Final = {"custom_llm_provider": "bedrock", "aws_secret_access_key": "stored", field: url}
+        return agent(litellm_params=params)
+
+    live: Final = calling("https://aws.example.com")
+    internal: Final = check_destinations(live, calling("http://127.0.0.1:9"))
+    elsewhere: Final = check_destinations(live, calling("https://other.example.com"))
+    assert (internal and internal.message) == "Destination not allowed."
+    assert (elsewhere and elsewhere.message) == "Replace inherited credentials before changing origin."
+    assert check_own_key(live, calling("https://other.example.com")) is not None
+
+
 def test_an_operator_can_allow_an_internal_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["localhost"], raising=False)
     assert check_destinations(None, agent(litellm_params={"api_base": "http://localhost:9000"})) is None

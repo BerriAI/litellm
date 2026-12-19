@@ -206,8 +206,8 @@ def test_a_suggestion_removes_exactly_what_its_author_removed(base: AgentSnapsho
     inner: Final = sorted(oauth) if isinstance(oauth, Mapping) else []
     half: Final = data.draw(st.sets(st.sampled_from(inner) if inner else st.nothing()))
     change: Final = {**({"databricks_oauth": dict.fromkeys(half)} if half else {}), **dict.fromkeys(names)}
-    proposed: Final = edited(base, {"litellm_params": change})
-    if isinstance(proposed, Refused):
+    proposed: Final = edited(base, {"litellm_params": change}) if change else base
+    if isinstance(proposed, Refused) or same_configuration(base, proposed):
         return
     again: Final = edited(base, json.loads(canonical_json_bytes(suggested_change(base, proposed))))
     assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)

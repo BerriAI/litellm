@@ -58,6 +58,8 @@ def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
         ("litellm_params.api_base", base),
         ("litellm_params.base_url", params.get("base_url")),
         ("litellm_params.cp4d_host", params.get("cp4d_host")),
+        ("litellm_params.aws_bedrock_runtime_endpoint", params.get("aws_bedrock_runtime_endpoint")),
+        ("litellm_params.aws_sts_endpoint", params.get("aws_sts_endpoint")),
         ("litellm_params.workspace_url", params.get("workspace_url", base if uses_oauth else None)),
         (
             "litellm_params.databricks_oauth.workspace_url",

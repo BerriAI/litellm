@@ -8,11 +8,10 @@ const record = (value: unknown) => object.safeParse(value).data ?? {};
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const pretty = (value: unknown) => (value === undefined ? "" : JSON.stringify(value, null, 2));
 
-// Whether the browser would send a number as a different one.
-function inexact(value: unknown): boolean {
+function losesPrecision(value: unknown): boolean {
   if (typeof value === "number")
     return Number.isInteger(value) ? !Number.isSafeInteger(value) : !Number.isFinite(value);
-  return value !== null && typeof value === "object" && Object.values(value).some(inexact);
+  return value !== null && typeof value === "object" && Object.values(value).some(losesPrecision);
 }
 
 export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
@@ -48,7 +47,7 @@ type Section = { fields: Record<string, unknown> } | Invalid;
 function parse<T>(input: string, schema: z.ZodType<T>) {
   try {
     const value: unknown = JSON.parse(input);
-    return inexact(value) ? undefined : schema.safeParse(value).data;
+    return losesPrecision(value) ? undefined : schema.safeParse(value).data;
   } catch {
     return undefined;
   }
