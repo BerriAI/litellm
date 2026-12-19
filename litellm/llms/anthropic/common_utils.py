@@ -268,6 +268,8 @@ def _mcp_toolset(server: Mapping[object, object]) -> Mapping[str, object] | None
         return None
     toolset: Final[Mapping[str, object]] = {"type": "mcp_toolset", "mcp_server_name": server.get("name")}
     enabled: Final = settings.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        return None
     if settings.get("allowed_tools") is not None:
         try:
             allowed_tools: Final = _MCP_TOOL_NAMES_ADAPTER.validate_python(settings.get("allowed_tools"))
@@ -278,9 +280,7 @@ def _mcp_toolset(server: Mapping[object, object]) -> Mapping[str, object] | None
             "default_config": {"enabled": False},
             "configs": {name: {"enabled": enabled is not False} for name in allowed_tools},
         }
-    if isinstance(enabled, bool):
-        return {**toolset, "default_config": {"enabled": enabled}}
-    return toolset
+    return toolset if enabled is None else {**toolset, "default_config": {"enabled": enabled}}
 
 
 def with_mcp_toolsets(request: Mapping[str, object], headers: Mapping[str, str]) -> Mapping[str, object]:

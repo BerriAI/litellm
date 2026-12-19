@@ -12056,6 +12056,30 @@ def test_completion_never_widens_an_mcp_allowlist_it_cannot_translate_into_a_too
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("enabled", ["no", 0])
+def test_completion_never_enables_an_mcp_server_whose_enabled_flag_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, enabled: object
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "switched_off",
+        "tool_configuration": {"enabled": enabled},
+    }
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        mcp_servers=[server],
+    )
+
+    assert server in body["mcp_servers"]
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
 @pytest.mark.parametrize("headers", [{}, {"anthropic-beta": "mcp-client-2026-11-21"}])
 def test_completion_forwards_mcp_servers_it_cannot_read_for_the_provider_to_reject(
     respx_mock: respx.MockRouter, headers: dict[str, str]
