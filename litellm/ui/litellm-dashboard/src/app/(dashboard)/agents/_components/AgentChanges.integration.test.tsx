@@ -77,7 +77,12 @@ const row: ChangeDetail = {
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
 const onDeployed = vi.fn();
-const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] as Team[] | null };
+const server = {
+  enabled: true,
+  agents: [agent] as ManagedAgent[] | null,
+  teams: [team] as Team[] | null,
+  ready: Promise.resolve(),
+};
 const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
 const ui = <AgentChanges onDeployed={onDeployed} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
@@ -102,13 +107,14 @@ function surroundings(pathname: string) {
 
 beforeEach(() => {
   Object.assign(session, { userId: "admin", userRole: "Admin", isViewOnly: false });
-  Object.assign(server, { enabled: true, agents: [agent], teams: [team] });
+  Object.assign(server, { enabled: true, agents: [agent], teams: [team], ready: Promise.resolve() });
   registerAuthTokenGetter(() => "test-token");
   registerBaseUrlGetter(() => window.location.origin);
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(url instanceof Request ? url : new URL(String(url), window.location.origin), init);
     const { pathname, search } = new URL(request.url);
     const body = await request.text();
+    await server.ready;
     return surroundings(pathname) ?? requested(request.method, pathname + search, body ? JSON.parse(body) : null);
   });
   respond();
@@ -137,14 +143,17 @@ describe("agent change requests", () => {
 
   it("sends a rejected suggestion again with the author's edits", async () => {
     const user = userEvent.setup();
-    const suggested = { litellm_params: { cost_per_query: 2, extra_body: { items: [1.5, 0, false, null] } } };
+    const suggested = {
+      litellm_params: { cost_per_query: 2, extra_body: { items: [1.5, 0, false, null] } },
+      static_headers: { "X-Removed": null },
+    };
     respond({ status: "rejected", actions: [], suggested_change: suggested });
     asMember();
     renderWithProviders(ui, detail);
     await user.click(await screen.findByRole("button", { name: "Revise and propose again" }));
     fireEvent.change(await screen.findByLabelText("Cost per query"), { target: { value: "0.25" } });
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
-    const change = { litellm_params: { ...suggested.litellm_params, cost_per_query: 0.25 } };
+    const change = { ...suggested, litellm_params: { ...suggested.litellm_params, cost_per_query: 0.25 } };
     const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 3, change };
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
@@ -374,7 +383,11 @@ describe("agent change requests", () => {
     renderWithProviders(ui, { searchParams: { changes: "propose" } });
     fireEvent.change(await screen.findByLabelText("Description"), { target: { value: "my draft" } });
     server.agents = [agent];
+    const slow = Promise.withResolvers<void>();
+    server.ready = slow.promise;
     await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(testQueryClient.isFetching({ queryKey: ["agentChangeTargets"] })).toBe(1));
+    slow.resolve();
     expect(await screen.findByRole("option", { name: /Version 3/ })).toBeInTheDocument();
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
   });

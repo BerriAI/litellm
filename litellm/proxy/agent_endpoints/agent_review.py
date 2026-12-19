@@ -29,7 +29,7 @@ _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_swit
 _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
 )
-_PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "extra_headers"))
+_PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_params", "static_headers", "extra_headers"))
 
 
 def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
@@ -65,10 +65,17 @@ def _same(old: FrozenJsonValue, new: FrozenJsonValue) -> bool:
     return canonical_json_bytes(old) == canonical_json_bytes(new)
 
 
+def _sections(path: Path) -> Iterator[Path]:
+    return (path[:end] for end in range(1, len(path)))
+
+
 def _changes(base: AgentSnapshot | None, proposed: AgentSnapshot) -> tuple[tuple[Path, Leaf | None, Leaf | None], ...]:
     old: Final[Mapping[Path, Leaf]] = {} if base is None else leaves(base)
     new: Final = leaves(proposed)
-    pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(old.keys() | new.keys()))
+    paths: Final = old.keys() | new.keys()
+    # A section that was empty on one side is described by the settings it holds on the other.
+    settings: Final = paths - frozenset(chain.from_iterable(map(_sections, paths)))
+    pairs: Final = ((path, old.get(path), new.get(path)) for path in sorted(settings))
     return tuple(
         (path, before, after)
         for path, before, after in pairs
@@ -139,22 +146,16 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
     )
 
 
-def _sections(path: Path) -> Iterator[Path]:
-    return (path[:end] for end in range(1, len(path)))
-
-
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
-    sections: Final = frozenset(chain.from_iterable(map(_sections, leaves(proposed))))
-
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False
         if path[1:2] and path[1] in (ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
             return False
         if leaf is None:
-            # An empty section that now holds settings was filled, not removed. Removing a secret shows nothing of it.
-            return path not in sections and (is_public(path) or (path[0] == "litellm_params" and path[1] in PARAMS))
+            # Removing a secret shows nothing of it.
+            return is_public(path) or path[0] == "static_headers" or (path[0] == "litellm_params" and path[1] in PARAMS)
         if not is_public(path) or leaf.hides_something:
             return False
         # A new agent has every column, used or not. Inside a card, even an empty object may be required.

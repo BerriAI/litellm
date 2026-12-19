@@ -29,7 +29,7 @@ export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
     model: text(model === undefined ? agent?.litellm_params?.model : model),
     cost: cost == null ? "" : pretty(cost),
     options: Object.keys(options).length ? pretty(options) : "",
-    headers: "",
+    headers: pretty(patch?.static_headers),
     forward: pretty(patch?.extra_headers),
   };
 }

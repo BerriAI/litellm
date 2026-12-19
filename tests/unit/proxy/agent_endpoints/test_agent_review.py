@@ -36,12 +36,14 @@ def test_no_hidden_value_is_ever_shown(base: AgentSnapshot | None, proposed: Age
 
 @given(st.none() | agents, agents)
 def test_every_change_reaches_the_reviewer(base: AgentSnapshot | None, proposed: AgentSnapshot) -> None:
-    """An empty hidden setting holds nothing, so only those may go unmentioned."""
+    """An empty hidden setting holds nothing, and an empty section that was filled is named by its settings."""
     old, new = ({} if base is None else leaves(base)), leaves(proposed)
+    paths: Final = old.keys() | new.keys()
     changed: Final = {
         name_of(path)
-        for path in old.keys() | new.keys()
-        if (is_public(path) or any(side[path].hides_something for side in (old, new) if path in side))
+        for path in paths
+        if not any(inside[: len(path)] == path for inside in paths - {path})
+        and (is_public(path) or any(side[path].hides_something for side in (old, new) if path in side))
         and (
             path not in old
             or path not in new
@@ -84,6 +86,14 @@ def test_restoring_the_current_version_changes_nothing(live: AgentSnapshot) -> N
     assert isinstance(result, AgentSnapshot)
     assert canonical_json_bytes(result.litellm_params or {}) == canonical_json_bytes(live.litellm_params or {})
     assert canonical_json_bytes(result.agent_card_params or {}) == canonical_json_bytes(live.agent_card_params or {})
+
+
+def test_filling_an_empty_section_is_not_shown_as_removing_it() -> None:
+    empty, filled = agent(litellm_params={}), agent(litellm_params={"model": "m"})
+    for base, proposed, old, new in ((empty, filled, None, '"m"'), (filled, empty, '"m"', None)):
+        assert review_diff(base, proposed)["changed_public_fields"] == {
+            "litellm_params.model": {"old_json": old, "proposed_json": new}
+        }
 
 
 @pytest.mark.parametrize(("old", "new"), [(False, 0), (1, True), (1, 1.0), (10**20, 10**20 + 1)])
@@ -162,13 +172,19 @@ def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
 
 
 def test_a_suggestion_still_removes_the_credential_its_author_removed() -> None:
-    base: Final = agent(litellm_params={"model": "m", "api_key": "k", "extra_headers": {"X-Key": "v"}})
-    proposed: Final = edited(base, {"litellm_params": None})
+    base: Final = agent(
+        litellm_params={"model": "m", "api_key": "k", "extra_headers": {"X-Key": "v"}},
+        static_headers={"X-Static": "v", "X-Kept": "v"},
+    )
+    proposed: Final = edited(base, {"litellm_params": None, "static_headers": {"X-Static": None}})
     assert isinstance(proposed, AgentSnapshot)
     suggestion: Final = json.loads(canonical_json_bytes(suggested_change(base, proposed)))
-    assert suggestion == {"litellm_params": {"model": None, "api_key": None, "extra_headers": {"X-Key": None}}}
+    assert suggestion == {
+        "litellm_params": {"model": None, "api_key": None, "extra_headers": {"X-Key": None}},
+        "static_headers": {"X-Static": None},
+    }
     again: Final = edited(base, suggestion)
-    assert isinstance(again, AgentSnapshot)
+    assert isinstance(again, AgentSnapshot) and again.static_headers == {"X-Kept": "v"}
     assert not {"model", "api_key"} & (again.litellm_params or {}).keys()
 
 
