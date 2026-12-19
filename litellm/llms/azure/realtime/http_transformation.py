@@ -4,17 +4,12 @@ from collections.abc import Mapping
 from typing import Final
 
 import litellm
-from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.azure.common_utils import get_azure_ad_token
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 
 _CALLER_AUTH_HEADERS: Final = frozenset({"authorization", "api-key"})
-
-
-def _azure_resource_base(api_base: str) -> str:
-    return api_base.rstrip("/").removesuffix("/openai/v1").removesuffix("/openai")
 
 
 def _azure_realtime_v1_url(api_base: str, endpoint: str) -> str:
@@ -73,9 +68,7 @@ class AzureRealtimeHTTPConfig(BaseRealtimeHTTPConfig):
         return _azure_realtime_v1_url(self.get_api_base(api_base), "calls")
 
     def get_transcription_session_url(self, api_base: str | None, model: str, api_version: str | None = None) -> str:
-        base: Final = _azure_resource_base(self.get_api_base(api_base))
-        version: Final = api_version or get_secret_str("AZURE_API_VERSION") or "2024-12-17"
-        return f"{join_api_base(base, 'openai/realtime/transcription_sessions')}?api-version={version}"
+        return _azure_realtime_v1_url(self.get_api_base(api_base), "transcription_sessions")
 
     def get_translation_client_secret_url(
         self, api_base: str | None, model: str, api_version: str | None = None
