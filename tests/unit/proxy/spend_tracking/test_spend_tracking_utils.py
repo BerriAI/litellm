@@ -6704,6 +6704,49 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+_RERANK_CONTENT: Final = MappingProxyType(
+    {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
+)
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_headers,stored_content",
+    [
+        pytest.param(
+            {"x-litellm-enable-message-redaction": "true"},
+            dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"),
+            id="redaction_on",
+        ),
+        pytest.param({}, _RERANK_CONTENT, id="redaction_off"),
+    ],
+)
+def test_spend_log_stores_rerank_request_content_only_while_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    request_headers: Mapping[str, str],
+    stored_content: Mapping[str, object],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"model": "rerank-model", **_RERANK_CONTENT, "top_n": 3}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "rerank-model",
+            "call_type": "arerank",
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj={"id": "rerank-response"},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert {field: stored[field] for field in _RERANK_CONTENT} == dict(stored_content)
+    assert (stored["model"], stored["top_n"]) == ("rerank-model", 3)
+
+
 def _attribution_row(
     request_metadata: Mapping[str, object],
     payload_fields: Mapping[str, object],

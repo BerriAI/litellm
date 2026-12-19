@@ -221,6 +221,7 @@ def _is_redactable_response(response_obj: object) -> bool:
             litellm.TextCompletionResponse,
             litellm.ResponsesAPIResponse,
             litellm.EmbeddingResponse,
+            litellm.RerankResponse,
             *_ANSWER_RESPONSE_TYPES,
         ),
     ) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
@@ -981,6 +982,9 @@ def _redact_responses_api_output_dict(output_items: Sequence[object], redacted_s
 
 _REDACTED_REQUEST_FIELDS: Final = (
     "instructions",
+    "instruction",
+    "query",
+    "documents",
     "query_image",
     "images",
     "retried_request_body",

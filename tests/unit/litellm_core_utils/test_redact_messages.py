@@ -4178,6 +4178,53 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
+def _rerank_request() -> dict[str, object]:
+    return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
+
+
+def _rerank_details(sent: dict[str, object]) -> dict[str, object]:
+    return {
+        "optional_params": sent,
+        "litellm_params": {"proxy_server_request": {"body": {"model": "rerank-model", **sent}}},
+        "additional_args": {"complete_input_dict": {"model": "rerank-model", **sent}},
+        "standard_logging_object": {"model_parameters": dict(sent), "messages": [], "response": {}},
+    }
+
+
+def test_redaction_removes_rerank_request_content_from_every_logged_copy() -> None:
+    sent: Final = _rerank_request()
+    details: Final = _rerank_details(sent)
+    redacted_request: Final = {**dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), "top_n": 3}
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["optional_params"] == redacted_request
+    assert details["standard_logging_object"]["model_parameters"] == redacted_request
+    assert details["additional_args"]["complete_input_dict"] == {"model": "rerank-model", **redacted_request}
+    assert sent == _rerank_request()
+
+
+def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself() -> None:
+    details: Final = _rerank_details(_rerank_request())
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _rerank_details(_rerank_request())
+
+
+def test_one_callback_opting_out_does_not_receive_reranked_document_text() -> None:
+    response: Final = litellm.RerankResponse(
+        id="rerank-response", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]
+    )
+
+    redacted: Final = redacted_response_obj_for_custom_logger(response, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert redacted_response_obj_for_custom_logger(response, TestCustomLogger()) is response
+
+
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
     details: Final[dict[str, object]] = {
         "litellm_params": {"proxy_server_request": {"body": {"images": [f"data:image/png;base64,{SECRET}"]}}},
