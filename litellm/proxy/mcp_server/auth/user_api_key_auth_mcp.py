@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator,
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
@@ -67,6 +67,11 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+from litellm.proxy.mcp_server.auth.access_rule import (
+    ServerGrants,
+    reachable_servers,
+    settled,
+)
 from litellm.proxy.mcp_server.catalog import global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_resource_metadata_url,
@@ -2302,119 +2307,71 @@ class MCPRequestHandler:
                     user_api_key_auth,
                 )
 
-            # Get allowed servers from key and team
-            allowed_mcp_servers_for_key = await MCPRequestHandler._get_allowed_mcp_servers_for_key(user_api_key_auth)
-
-            # Only an explicit opt-out overrides additive grants. An empty group
-            # scope uses the same marker to restrict inheritance below.
-            if SpecialMCPServerNames.no_mcp_servers.value in allowed_mcp_servers_for_key and (
-                user_api_key_auth is None
-                or (permission := await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)) is None
-                or SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or [])
-            ):
+            key_servers: Final = frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_key(user_api_key_auth))
+            # Only an explicit opt-out settles the answer. An empty group scope uses the same marker to
+            # restrict inheritance, and the rule treats it as a grant that reaches nothing.
+            key_grants: Final = ServerGrants(
+                key=key_servers,
+                keyless=keyless_source,
+                opted_out=SpecialMCPServerNames.no_mcp_servers.value in key_servers
+                and (
+                    user_api_key_auth is None
+                    or (permission := await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth))
+                    is None
+                    or SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or [])
+                ),
+            )
+            if settled(key_grants):
+                verbose_logger.debug("No MCP servers allowed, the key opted out")
                 return MCPServerAccess(server_ids=(), scope="scoped")
 
-            allowed_mcp_servers_for_team = await MCPRequestHandler._get_allowed_mcp_servers_for_policy(
-                user_api_key_auth,
-                require_readable_policy=require_readable_team_policy,
-            )
-
-            key_access_group_grants = await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
-
-            #########################################################
-            # Calculate key/team allowed servers using inheritance and intersection logic
-            #########################################################
-            key_set: Final = set(allowed_mcp_servers_for_key)
-            team_set: Final = set(allowed_mcp_servers_for_team)
-            grants_set: Final = set(key_access_group_grants)
-
-            # A DECLARED toolset restricts even when it resolves to no servers: the org
-            # ceiling below may only cap it, never substitute the org's full server list.
-            has_lower_level_mcp_restrictions = bool(key_set or team_set or grants_set) or (
-                await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
-            )
-
-            # 1. Key/team ceiling. An empty set means "this level does not restrict".
-            if not team_set:
-                base = key_set  # no team restriction
-            elif not key_set:
-                # A key that grants no MCP servers of its own inherits the
-                # team's by default. With require_key_mcp_access_defined the
-                # team is a ceiling rather than a default, so the key must
-                # grant servers explicitly (or via an access group) to reach
-                # any — it inherits none. That ceiling is for VIRTUAL KEYS that
-                # can declare their own access; a keyless gateway/bridge-admitted
-                # user has no key to declare access on — team membership IS their
-                # only access path — so the flag must not zero their team grants.
-                # A keyless admitted subject returned above and never reaches this virtual-key ceiling,
-                # so require_key_mcp_access_defined can only ever zero a real key's inherited team grants.
-                # ``keyless_source`` marks one grant source of an admitted subject, which has no key
-                # to declare access on, so the flag must not zero its team grants.
-                require_key_access: Final = (
-                    general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
+            team_servers: Final = frozenset(
+                await MCPRequestHandler._get_allowed_mcp_servers_for_policy(
+                    user_api_key_auth,
+                    require_readable_policy=require_readable_team_policy,
                 )
-                base = team_set if not require_key_access else set()
-            else:
-                base = key_set & team_set  # both restrict → intersect
+            )
+            group_servers: Final = frozenset(
+                await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth)
+            )
+            declares_toolsets: Final = not (
+                key_servers or team_servers or group_servers
+            ) and await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
+            names_end_user: Final = bool(user_api_key_auth and user_api_key_auth.end_user_id)
+            end_user_grants: Final = replace(
+                key_grants,
+                team=team_servers,
+                groups=group_servers,
+                declares_toolsets=declares_toolsets,
+                key_must_declare=bool(
+                    general_settings.get("require_key_mcp_access_defined", False)  # pyright: ignore[reportUnknownArgumentType]  # legacy global is declared as a bare dict
+                ),
+                end_user=frozenset(
+                    await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(user_api_key_auth)
+                    if names_end_user
+                    else ()
+                ),
+                end_user_must_declare=names_end_user
+                and bool(
+                    general_settings.get("require_end_user_mcp_access_defined", False)  # pyright: ignore[reportUnknownArgumentType]  # legacy global is declared as a bare dict
+                ),
+            )
+            if settled(end_user_grants):
+                verbose_logger.debug("No MCP servers allowed, an end user needs a list of its own: %s", end_user_grants)
+                return MCPServerAccess(server_ids=(), scope="scoped")
 
-            # 2. Add the key's access-group grants on top. These are additive:
-            # attaching a group to the key grants its servers regardless of the
-            # team ceiling.
-            allowed_mcp_servers: list[str] = list(base | grants_set)
-
-            #########################################################
-            # Check end_user permissions if end_user_id is set
-            #########################################################
-            if user_api_key_auth and user_api_key_auth.end_user_id:
-                allowed_mcp_servers_for_end_user: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_end_user(
-                    user_api_key_auth
-                )
-
-                # If end_user has explicit MCP server permissions, apply intersection
-                if len(allowed_mcp_servers_for_end_user) > 0:
-                    has_lower_level_mcp_restrictions = True
-                    verbose_logger.debug(
-                        "End user %s has explicit MCP permissions: %s",
-                        user_api_key_auth.end_user_id,
-                        allowed_mcp_servers_for_end_user,
-                    )
-
-                    # Always apply intersection: key/team AND end_user
-                    # This ensures end_user can only access servers that both they AND their key/team are authorized for
-                    filtered_servers: Final = []
-                    for _mcp_server in allowed_mcp_servers:
-                        if _mcp_server in allowed_mcp_servers_for_end_user:
-                            filtered_servers.append(_mcp_server)
-                    allowed_mcp_servers = filtered_servers
-                    verbose_logger.debug(
-                        "Applied end_user intersection filter. Final allowed servers: %s", allowed_mcp_servers
-                    )
-                # If flag is enabled but end_user has no permissions, block all access
-                elif general_settings.get("require_end_user_mcp_access_defined", False):
-                    verbose_logger.debug(
-                        "require_end_user_mcp_access_defined=True and end_user %s has no MCP permissions - blocking MCP access",
-                        user_api_key_auth.end_user_id,
-                    )
-                    return MCPServerAccess(server_ids=(), scope="scoped")
-
-            #########################################################
-            # Check agent permissions if agent_id is set on the key
-            #########################################################
+            servers, limited = reachable_servers(end_user_grants)
             agent_capped: Final = _agent_capped_servers(
-                allowed_mcp_servers, *await MCPRequestHandler._agent_server_limits(user_api_key_auth)
+                tuple(servers), *await MCPRequestHandler._agent_server_limits(user_api_key_auth)
             )
-            if agent_capped is not None:
-                has_lower_level_mcp_restrictions = True
-                allowed_mcp_servers = list(agent_capped)
-                verbose_logger.debug(
-                    "Applied agent intersection filter. Final allowed servers: %s", allowed_mcp_servers
-                )
+            granted_servers: Final = tuple(servers) if agent_capped is None else agent_capped
+            verbose_logger.debug("MCP servers the key, team, end user and agent allow: %s", granted_servers)
 
             #########################################################
             # Cap an agent key at what the user and team that invoked the agent may reach
             #########################################################
             caller_capped, caller_restricts = await MCPRequestHandler.apply_agent_caller_ceiling(
-                allowed_mcp_servers, user_api_key_auth
+                granted_servers, user_api_key_auth
             )
 
             #########################################################
@@ -2423,14 +2380,15 @@ class MCPRequestHandler:
             capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(
                 caller_capped, user_api_key_auth, keyless_source=keyless_source
             )
-            allowed_mcp_servers = list(capped)
-            has_lower_level_mcp_restrictions = has_lower_level_mcp_restrictions or caller_restricts or user_restricts
+            has_lower_level_mcp_restrictions: Final = (
+                limited or agent_capped is not None or caller_restricts or user_restricts
+            )
 
             #########################################################
             # Apply org-level ceiling if org_id is set
             #########################################################
             allowed_mcp_servers, org_restricts = await MCPRequestHandler._apply_primary_org_ceiling(
-                allowed_mcp_servers,
+                list(capped),
                 user_api_key_auth,
                 has_lower_level_mcp_restrictions,
                 keyless_source=keyless_source,
