@@ -1118,7 +1118,7 @@ def test_an_agent_whose_row_cannot_be_read_is_served_as_this_worker_last_knew_it
 ) -> None:
     from litellm.proxy import proxy_server
 
-    agent: Final = _card_agent(rpm_limit=7)
+    agent: Final = _card_agent(rpm_limit=7, execution_mode="both")
     test_client: Final = _client_with_agent_card(monkeypatch, LitellmUserRoles.PROXY_ADMIN, agent)
     unreadable: Final = {**agent.model_dump(), "execution_mode": "from-a-newer-version", "version": 4}
     proxy_server.prisma_client.writer_db.query_raw = AsyncMock(return_value=[unreadable])
