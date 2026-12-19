@@ -7,10 +7,12 @@ import { getAgentsList } from "@/components/networking";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
-import type { components } from "@/lib/http/schema";
+import type { components, operations } from "@/lib/http/schema";
 
 export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
+export type Proposal =
+  operations["propose_agent_change_v1_change_requests_post"]["requestBody"]["content"]["application/json"];
 
 export type ManagedAgent = Agent & { version: number };
 export function managed(agent: Agent): agent is ManagedAgent {
