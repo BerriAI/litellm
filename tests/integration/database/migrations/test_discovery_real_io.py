@@ -39,3 +39,30 @@ def test_active_sources_share_one_claim_per_installation() -> None:
                 insert_source(db, installation, name, scope)
         db.execute("""UPDATE "LiteLLM_ResourceDiscoverySource" SET state='retired' WHERE source_id=%s""", (second,))
         assert insert_source(db, installation, "billing", "west") != second
+
+
+def test_inventory_key_includes_source_resource_type_and_external_id() -> None:
+    with psycopg.connect(os.environ["DATABASE_URL"]) as db:
+        db.execute(SOURCE.read_bytes())
+        migration: Final = MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql"
+        db.execute(migration.read_bytes())
+        installation: Final = uuid4()
+        first: Final = insert_source(db, installation, "sales", "east")
+        second: Final = insert_source(db, installation, "billing", "west")
+        insert: Final = """INSERT INTO "LiteLLM_ResourceDiscoveryInventory"
+            (source_id, resource_type, external_id, name, first_seen, last_seen)
+            VALUES (%s, %s, %s, 'test', now(), now())"""
+        for source, kind, agent in (
+            (first, "agent", "one"),
+            (first, "agent", "two"),
+            (first, "other", "one"),
+            (second, "agent", "one"),
+        ):
+            assert db.execute(insert, (source, kind, agent)).rowcount == 1
+        db.execute(migration.read_bytes())
+        with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
+            db.execute(insert, (first, "agent", "one"))
+        # PostgreSQL 18 reports RESTRICT with its own error.
+        blocked: Final = (psycopg.errors.ForeignKeyViolation, psycopg.errors.RestrictViolation)
+        with pytest.raises(blocked), db.transaction():
+            db.execute('DELETE FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s', (first,))
