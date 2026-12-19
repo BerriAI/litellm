@@ -33,10 +33,10 @@ def request_set_prices(kwargs: Mapping[str, object]) -> bool:
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """The call's params as its loggers receive them. Only the call's own kwargs keep the mark, where the routes that
     apply request prices read it."""
-    return {key: _unmarked(value) if key == "model_info" else value for key, value in litellm_params.items()}
+    return {key: unmarked_model_info(value) if key == "model_info" else value for key, value in litellm_params.items()}
 
 
-def _unmarked(model_info: object) -> object:
+def unmarked_model_info(model_info: object) -> object:
     fields: Final = as_str_mapping(model_info)
     if fields is None or _REQUEST_SET_PRICES not in fields:
         return model_info

@@ -1937,6 +1937,40 @@ async def test_router_responses_call_bills_the_rates_its_request_sent_over_the_d
     )
 
 
+@pytest.mark.asyncio
+async def test_router_responses_call_with_client_credentials_and_no_rates_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-mini",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+                "model_info": {"id": "openrouter-client-credentials"},
+            }
+        ]
+    )
+    provider_total: Final = 0.00000315
+    payload: Final = _minimal_responses_api_payload("resp_client_credentials", "openai/gpt-4o-mini")
+    respx_mock.post("https://client-gateway.example/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(
+        model="openrouter-mini", input="hi", api_base="https://client-gateway.example/api/v1"
+    )
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
 def test_responses_with_a_call_id_that_is_not_a_string_still_sends_the_request(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
         return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_wrong_typed_call_id", "gpt-4o"))
