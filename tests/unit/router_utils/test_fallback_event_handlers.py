@@ -2709,12 +2709,14 @@ def test_is_bad_request_without_fallback_only_stops_on_a_real_400_when_the_flag_
     assert is_bad_request_without_fallback(exception, fallback_on_unsupported_params=True) is False
 
 
-class _FailureBillingCapture(CustomLogger):
+class _AttemptBillingCapture(CustomLogger):
     billed: tuple[object, object] | None = None
+    served_tokens: tuple[object, object] | None = None
 
     def __init__(self) -> None:
         super().__init__()
         self.logged: Final = asyncio.Event()
+        self.served: Final = asyncio.Event()
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
@@ -2723,6 +2725,14 @@ class _FailureBillingCapture(CustomLogger):
         assert isinstance(payload, dict)
         self.billed = (payload.get("response_cost"), payload.get("prompt_tokens"))
         self.logged.set()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        assert isinstance(payload, dict)
+        self.served_tokens = (payload.get("prompt_tokens"), payload.get("completion_tokens"))
+        self.served.set()
 
 
 class _StreamCutAfterFirstEvent(httpx.AsyncByteStream):
@@ -2773,7 +2783,7 @@ async def test_a_stream_fallback_still_bills_the_broken_stream_on_its_failure_lo
     broken_path: str,
     first_event: bytes,
 ) -> None:
-    capture: Final = _FailureBillingCapture()
+    capture: Final = _AttemptBillingCapture()
     monkeypatch.setattr(litellm, "callbacks", [capture])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     sse_headers: Final = {"content-type": "text/event-stream"}
@@ -2787,6 +2797,8 @@ async def test_a_stream_fallback_still_bills_the_broken_stream_on_its_failure_lo
             content=(
                 b'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"gpt-5.4-mini",'
                 b'"choices":[{"index":0,"delta":{"role":"assistant","content":"ready"},"finish_reason":"stop"}]}\n\n'
+                b'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"gpt-5.4-mini",'
+                b'"choices":[],"usage":{"prompt_tokens":333,"completion_tokens":44,"total_tokens":377}}\n\n'
                 b"data: [DONE]\n\n"
             ),
         )
@@ -2823,8 +2835,10 @@ async def test_a_stream_fallback_still_bills_the_broken_stream_on_its_failure_lo
     response: Final = await router.acompletion(**request, litellm_logging_obj=request_logging)
     content: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in response if chunk is not None])
     await asyncio.wait_for(capture.logged.wait(), timeout=30)
+    await asyncio.wait_for(capture.served.wait(), timeout=30)
 
     assert content == "ready"
+    assert capture.served_tokens == (333, 44)
     assert capture.billed is not None
     billed_cost, billed_prompt_tokens = capture.billed
     assert isinstance(billed_cost, float) and billed_cost > 0

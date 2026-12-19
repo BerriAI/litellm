@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from typing_extensions import TypedDict, Unpack
 
+from litellm.litellm_core_utils.agentic_followup_failure import later_round_failures_marked
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_kept_on_follow_up,
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
@@ -629,46 +630,47 @@ async def acompletion_with_mcp(
         )
         return initial_response
 
-    # Execute tool calls
-    tool_results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
-        tool_server_map=tool_server_map,
-        tool_calls=tool_calls,
-        served_tools=deduplicated_mcp_tools,
-        user_api_key_auth=user_api_key_auth,
-        mcp_auth_header=mcp_auth_header,
-        mcp_server_auth_headers=mcp_server_auth_headers,
-        oauth2_headers=oauth2_headers,
-        raw_headers=raw_headers,
-        litellm_call_id=context.litellm_call_id,
-        litellm_trace_id=context.litellm_trace_id,
-        request_tags=request_tags,
-        guardrail_context=context.guardrail_context,
-    )
-
-    if not tool_results:
-        _add_mcp_metadata_to_response(
-            response=initial_response,
-            openai_tools=openai_tools,
+    with later_round_failures_marked():
+        # Execute tool calls
+        tool_results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map=tool_server_map,
             tool_calls=tool_calls,
+            served_tools=deduplicated_mcp_tools,
+            user_api_key_auth=user_api_key_auth,
+            mcp_auth_header=mcp_auth_header,
+            mcp_server_auth_headers=mcp_server_auth_headers,
+            oauth2_headers=oauth2_headers,
+            raw_headers=raw_headers,
+            litellm_call_id=context.litellm_call_id,
+            litellm_trace_id=context.litellm_trace_id,
+            request_tags=request_tags,
+            guardrail_context=context.guardrail_context,
         )
-        return initial_response
 
-    # Create follow-up messages with tool results
-    follow_up_messages: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_messages_for_chat(
-        original_messages=messages,
-        response=initial_response,
-        tool_results=tool_results,
-    )
+        if not tool_results:
+            _add_mcp_metadata_to_response(
+                response=initial_response,
+                openai_tools=openai_tools,
+                tool_calls=tool_calls,
+            )
+            return initial_response
 
-    # Make follow-up call with original stream setting
-    follow_up_call_args: Final = {
-        **base_call_args,
-        **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
-        "messages": follow_up_messages,
-        "stream": stream,
-    }
+        # Create follow-up messages with tool results
+        follow_up_messages: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_messages_for_chat(
+            original_messages=messages,
+            response=initial_response,
+            tool_results=tool_results,
+        )
 
-    response = await litellm_acompletion(**follow_up_call_args)
+        # Make follow-up call with original stream setting
+        follow_up_call_args: Final = {
+            **base_call_args,
+            **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
+            "messages": follow_up_messages,
+            "stream": stream,
+        }
+
+        response = await litellm_acompletion(**follow_up_call_args)
     if isinstance(response, (ModelResponse, CustomStreamWrapper)):
         _add_mcp_metadata_to_response(
             response=response,
