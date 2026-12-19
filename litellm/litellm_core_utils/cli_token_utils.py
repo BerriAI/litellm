@@ -526,6 +526,11 @@ def is_cli_token_fresh(
     return age_hours < (CLI_JWT_EXPIRATION_HOURS - buffer_hours)
 
 
+def cli_token_file_holds_secret() -> bool:
+    record: Final = _read_token_file()
+    return record is not None and _holds_a_secret(record)
+
+
 def _read_token_file() -> CliTokenRecord | None:
     try:
         raw: Final = Path(get_cli_token_file_path()).read_text()

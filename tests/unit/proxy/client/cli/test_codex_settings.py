@@ -1,6 +1,9 @@
 import json
+import os
 import stat
+import sys
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -13,6 +16,7 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_launch_args,
     codex_config_path,
 )
+from litellm.proxy.client.cli.commands.claude_settings import installed_executable
 from litellm.proxy.client.cli.commands.codex_settings import (
     CodexSettingsError,
     _snapshot,
@@ -20,7 +24,10 @@ from litellm.proxy.client.cli.commands.codex_settings import (
     codex_configure_state_path,
     configure_codex_settings,
     preflight_codex_settings,
+    read_codex_section,
     unconfigure_codex_settings,
+    with_codex_tables,
+    write_codex_settings,
 )
 
 GATEWAY: Final = "https://gateway.example.com/team"
@@ -299,7 +306,35 @@ def test_version_probe_handles_missing_or_failed_executable(
     fake_codex_version: Callable[[str | None, int], Path], output: str | None, returncode: int
 ) -> None:
     fake_codex_version(output, returncode)
-    assert codex_settings_module._codex_version() is None
+    assert codex_settings_module.installed_codex_version() is None
+
+
+def _script(path: Path, body: str) -> None:
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the planted codex is a sh script")
+def test_version_probe_runs_the_codex_it_resolved_and_never_one_planted_in_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo: Final = tmp_path / "repo"
+    on_path: Final = tmp_path / "bin"
+    scripts: Final = tmp_path / "scripts"
+    for directory in (repo, on_path, scripts):
+        directory.mkdir()
+    planted_ran: Final = tmp_path / "planted-codex-ran"
+    for planted in (repo / "codex", repo / "codex.exe"):
+        _script(planted, f"touch '{planted_ran}'\necho 'codex-cli 9.9.9'")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", os.pathsep + str(on_path))
+    resolve: Final = partial(installed_executable, scripts_dir=str(scripts), platform="win32")
+
+    assert codex_settings_module.installed_codex_version(resolve) is None
+
+    _script(on_path / "codex.exe", "echo 'codex-cli 0.150.0'")
+    assert codex_settings_module.installed_codex_version(resolve) == "codex-cli 0.150.0\n"
+    assert not planted_ran.exists()
 
 
 @pytest.mark.parametrize("output,returncode", [
@@ -339,3 +374,21 @@ def test_undo_does_not_require_codex_to_remain_installed(
     assert outcome.restored and not outcome.kept
     assert tomlkit.parse(path.read_text()) == tomlkit.parse(original)
     assert not codex_configure_state_path(path).exists()
+
+
+def test_a_section_write_that_cannot_land_leaves_the_settings_as_they_were_and_no_staged_copy(tmp_path: Path) -> None:
+    settings: Final = tmp_path / "codex-home" / "config.toml"
+    settings.parent.mkdir()
+    settings.write_text('model = "kept"\n')
+    document, _ = read_codex_section(settings, "mcp_servers")
+
+    def refuse(staged: str, target: str) -> None:
+        raise OSError("read-only file system")
+
+    updated: Final = with_codex_tables(document, "mcp_servers", {"docs": {"url": "https://x.example/mcp"}})
+
+    with pytest.raises(CodexSettingsError, match="Could not write Codex settings"):
+        write_codex_settings(settings, updated, commit=refuse)
+
+    assert settings.read_text() == 'model = "kept"\n'
+    assert list(settings.parent.iterdir()) == [settings]
