@@ -2,10 +2,11 @@
 
 One sync run per proxy. Proxy A uses only the original `ldap_sync` keys and covers nested groups (including a
 cycle, a group reached by two paths, and a nested group outside the group base), member lists served in 1,500-value
-ranges, and a ranged group whose second range fails. Proxy B turns on provisioning for members with no LiteLLM user.
-Proxy C runs at the shortest interval, where a ranged group that takes minutes to read must not hold back the other
-groups and still syncs once its read finishes. Proxy D syncs `memberUid` groups through a lookup attribute alias that
-the server answers under its primary name, including names stored with stray whitespace.
+ranges, a ranged group whose second range fails, and members the bind can read but not search for. Proxy B turns
+on provisioning for members with no LiteLLM user. Proxy C runs at the shortest interval, where a ranged group that
+takes minutes to read must not hold back the other groups and still syncs once its read finishes. Proxy D syncs
+`memberUid` groups through a lookup attribute alias that the server answers under its primary name, including names
+stored with stray whitespace.
 """
 
 import os
@@ -30,6 +31,8 @@ SUFFIX: Final = "DC=example,DC=test"
 PEOPLE: Final = f"OU=people,{SUFFIX}"
 GROUPS: Final = f"OU=groups,{SUFFIX}"
 ELSEWHERE: Final = f"OU=elsewhere,{SUFFIX}"
+RESTRICTED: Final = f"OU=restricted,{PEOPLE}"
+RESTRICTED_USERS: Final = ("rita", "ryan")
 BIND_DN: Final = f"CN=litellm-sync,{SUFFIX}"
 BIND_PASSWORD: Final = uuid.uuid4().hex
 RANGE_SIZE: Final = 1500
@@ -44,6 +47,7 @@ SELECTED: Final = (
     "ldap-diamond",
     "ldap-with-foreign",
     "ldap-twins",
+    "ldap-restricted",
 )
 TWINS: Final = MappingProxyType({"max-weiss": "Max Weiss", "max-weisz": "Max Wei\u00df"})
 SYNC_SECONDS: Final = 240
@@ -71,17 +75,17 @@ OWNED_PROXY_SECONDS: Final = int(2 * graceful_stop_seconds() + SYNC_SECONDS + GA
 pytestmark: Final = pytest.mark.timeout(OWNED_PROXY_SECONDS)
 
 
-def _person_dn(uid: str) -> str:
-    return f"CN={uid},{PEOPLE}"
+def _person_dn(uid: str, container: str = PEOPLE) -> str:
+    return f"CN={uid},{container}"
 
 
 def _group_dn(name: str, container: str = GROUPS) -> str:
     return f"CN={name},{container}"
 
 
-def _person(uid: str, *extra: tuple[str, str]) -> DirectoryEntry:
+def _person(uid: str, *extra: tuple[str, str], container: str = PEOPLE) -> DirectoryEntry:
     return DirectoryEntry(
-        _person_dn(uid),
+        _person_dn(uid, container),
         MappingProxyType(
             {
                 "objectClass": ("top", "person", "organizationalPerson", "user"),
@@ -138,6 +142,7 @@ CONTAINERS: Final = (
     _container(PEOPLE),
     _container(GROUPS),
     _container(ELSEWHERE),
+    _container(RESTRICTED),
 )
 NESTED_DIRECTORY: Final = (
     *CONTAINERS,
@@ -161,6 +166,8 @@ NESTED_DIRECTORY: Final = (
     _group("ldap-outsider", (_person_dn("alice"), _person_dn("bob"))),
     *(_named_person(uid, cn) for uid, cn in TWINS.items()),
     _group("ldap-twins", tuple(f"CN={cn},{PEOPLE}" for cn in TWINS.values())),
+    *(_person(uid, container=RESTRICTED) for uid in RESTRICTED_USERS),
+    _group("ldap-restricted", tuple(_person_dn(uid, RESTRICTED) for uid in RESTRICTED_USERS)),
 )
 PROVISIONING_DIRECTORY: Final = (
     *CONTAINERS,
@@ -424,6 +431,7 @@ def synced(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -
             range_size=RANGE_SIZE,
             failing_range_reads=(_group_dn(BROKEN),),
             gate_base=GROUPS,
+            unsearchable=MappingProxyType({"cn": RESTRICTED}),
         ) as peer,
         owned_proxy(
             session_gateway,
@@ -433,7 +441,7 @@ def synced(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -
             state=OwnedState.PRIVATE,
         ) as proxy,
     ):
-        _seed_users(proxy, ("alice", "bob", *TWINS, *BULK_USERS))
+        _seed_users(proxy, ("alice", "bob", *TWINS, *RESTRICTED_USERS, *BULK_USERS))
         proxy.post(
             "/team/new",
             {"team_id": BROKEN, "team_alias": BROKEN, "members_with_roles": [{"role": "user", "user_id": "alice"}]},
@@ -565,6 +573,14 @@ def test_every_range_of_a_large_group_joins_the_team(synced: SyncedDirectory) ->
     _assert_team(synced.proxy, "ldap-big", frozenset(BULK_USERS))
 
 
+def test_members_of_a_large_group_the_batched_search_returns_are_never_read_one_by_one(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-big", frozenset(BULK_USERS))
+    entry_reads: Final = tuple(
+        request for request in synced.peer.requests() if request.scope == "base" and request.mentions("bulk-")
+    )
+    assert entry_reads == (), f"{len(entry_reads)} member entries read one by one, first {entry_reads[:2]}"
+
+
 def test_failed_range_read_leaves_the_team_roster_unchanged(synced: SyncedDirectory) -> None:
     before: Final = synced.broken_roster_before_sync
     roster: Final = held(
@@ -598,6 +614,10 @@ def test_unselected_group_is_never_read(synced: SyncedDirectory) -> None:
 
 def test_member_dns_the_directory_keeps_apart_join_the_team_as_separate_users(synced: SyncedDirectory) -> None:
     _assert_team(synced.proxy, "ldap-twins", frozenset(TWINS))
+
+
+def test_members_the_bind_can_read_but_not_search_for_join_the_team(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-restricted", frozenset(RESTRICTED_USERS))
 
 
 def test_member_uid_lookup_attribute_the_server_returns_under_its_primary_name_resolves_members(posix: Gateway) -> None:

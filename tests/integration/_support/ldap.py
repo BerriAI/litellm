@@ -160,10 +160,12 @@ def _index(entries: tuple[DirectoryEntry, ...]) -> _Index:
     )
 
 
-def _matching(index: _Index, condition: object, aliases: Mapping[str, str]) -> frozenset[int] | None:
+def _matching(
+    index: _Index, condition: object, aliases: Mapping[str, str], hidden: Mapping[str, frozenset[int]]
+) -> frozenset[int] | None:
     match condition.getName():
         case "and" | "or" as kind:
-            parts: Final = tuple(_matching(index, part, aliases) for part in condition[kind])
+            parts: Final = tuple(_matching(index, part, aliases, hidden) for part in condition[kind])
             known: Final = tuple(part for part in parts if part is not None)
             if len(known) != len(parts):
                 return None
@@ -171,15 +173,16 @@ def _matching(index: _Index, condition: object, aliases: Mapping[str, str]) -> f
                 return reduce(frozenset.intersection, known, index.everything)
             return frozenset().union(*known)
         case "notFilter":
-            inner: Final = _matching(index, condition["notFilter"]["innerNotFilter"], aliases)
+            inner: Final = _matching(index, condition["notFilter"]["innerNotFilter"], aliases, hidden)
             return None if inner is None else index.everything - inner
         case "equalityMatch":
             assertion: Final = condition["equalityMatch"]
             named: Final = str(assertion["attributeDesc"]).lower()
             key: Final = (aliases.get(named, named), _folded(bytes(assertion["assertionValue"]).decode()))
-            return index.equality.get(key, frozenset())
+            return index.equality.get(key, frozenset()) - hidden.get(key[0], frozenset())
         case "present":
-            return index.present.get(str(condition["present"]).lower(), frozenset())
+            present: Final = str(condition["present"]).lower()
+            return index.present.get(present, frozenset()) - hidden.get(present, frozenset())
         case _:
             return None
 
@@ -290,7 +293,9 @@ class LDAPPeer:
     and incremental retrieval (`member;range=low-high`) for any attribute with more values than `range_size`.
     `slow_bases` delays every answer to a search of that base by the given seconds, on top of `latency_seconds`.
     DNs and values compare like OpenLDAP's caseIgnoreMatch, one character lowercased at a time, so ß stays apart
-    from ss. An attribute named by one of its `attribute_aliases` is matched and returned under its primary name."""
+    from ss. An attribute named by one of its `attribute_aliases` is matched and returned under its primary name.
+    `unsearchable` maps an attribute to a subtree whose entries no filter on that attribute matches, as for a bind
+    that may read the attribute there but not search on it."""
 
     def __init__(
         self,
@@ -305,6 +310,7 @@ class LDAPPeer:
         gate_base: str | None = None,
         slow_bases: Mapping[str, float] = NO_DELAYS,
         attribute_aliases: Mapping[str, str] = NO_ALIASES,
+        unsearchable: Mapping[str, str] = NO_ALIASES,
     ) -> None:
         self.ca_cert_path, key_path = write_self_signed_cert(directory, ("localhost", "127.0.0.1"))
         self.port: Final = allocate_port()
@@ -317,6 +323,9 @@ class LDAPPeer:
         self._gate_base: Final = None if gate_base is None else normalized_dn(gate_base)
         self._slow_bases: Final = MappingProxyType({normalized_dn(dn): delay for dn, delay in slow_bases.items()})
         self._aliases: Final = MappingProxyType({alias.lower(): name for alias, name in attribute_aliases.items()})
+        self._hidden: Final = MappingProxyType(
+            {name.lower(): self._index.subtree[normalized_dn(dn)] for name, dn in unsearchable.items()}
+        )
         self._gate_reached: Final = threading.Event()
         self._gate_open: Final = asyncio.Event()
         self._gated = False
@@ -402,7 +411,7 @@ class LDAPPeer:
         scoped: Final = _scoped(self._index, base, request["scope"])
         if isinstance(scoped, int):
             return _done(message_id, scoped)
-        matched: Final = _matching(self._index, component["filter"], self._aliases)
+        matched: Final = _matching(self._index, component["filter"], self._aliases, self._hidden)
         if matched is None:
             return _done(message_id, RESULT_UNWILLING_TO_PERFORM)
         positions: Final = sorted(scoped & matched)

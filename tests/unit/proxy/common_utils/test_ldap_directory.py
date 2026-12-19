@@ -11,7 +11,12 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
-from ldap3.core.exceptions import LDAPInsufficientAccessRightsResult, LDAPOperationsErrorResult, LDAPSocketReceiveError
+from ldap3.core.exceptions import (
+    LDAPInsufficientAccessRightsResult,
+    LDAPNoSuchObjectResult,
+    LDAPOperationsErrorResult,
+    LDAPSocketReceiveError,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.ldap_directory import (
@@ -146,28 +151,35 @@ def _schema(directory: Sequence[Entry]) -> frozenset[str]:
     return frozenset(name.casefold() for name in classes)
 
 
-def _children(text: str, schema: frozenset[str], exact: frozenset[str]) -> tuple[tuple[Predicate, ...], str]:
+def _children(
+    text: str, schema: frozenset[str], exact: frozenset[str], hidden: frozenset[str]
+) -> tuple[tuple[Predicate, ...], str]:
     if text[0] == ")":
         return (), text[1:]
-    child, rest = _parse(text, schema, exact)
-    siblings, remaining = _children(rest, schema, exact)
+    child, rest = _parse(text, schema, exact, hidden)
+    siblings, remaining = _children(rest, schema, exact, hidden)
     return (child, *siblings), remaining
 
 
-def _parse(text: str, schema: frozenset[str], exact: frozenset[str] = frozenset()) -> tuple[Predicate, str]:
+def _parse(
+    text: str, schema: frozenset[str], exact: frozenset[str] = frozenset(), hidden: frozenset[str] = frozenset()
+) -> tuple[Predicate, str]:
     """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence, evaluated with
-    RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None). Attributes in
-    `exact` compare case-sensitively, as caseExactMatch does. Equality assertion values are stripped with str.strip()
-    before sending, as ldap3 2.9.1 does in operation/search.py."""
+    RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None), and so is any
+    assertion on an attribute in `hidden`, which the bind has no search access to. Attributes in `exact` compare
+    case-sensitively, as caseExactMatch does. Equality assertion values are stripped with str.strip() before sending,
+    as ldap3 2.9.1 does in operation/search.py."""
     if text[1] in "&|":
-        children, rest = _children(text[2:], schema, exact)
+        children, rest = _children(text[2:], schema, exact, hidden)
         combine: Final = _every if text[1] == "&" else _some
         return (lambda attributes: combine(child(attributes) for child in children)), rest
     if text[1] == "!":
-        negated, rest = _parse(text[2:], schema, exact)
+        negated, rest = _parse(text[2:], schema, exact, hidden)
         return (lambda attributes: _negated(negated(attributes))), rest[1:]
     end: Final = text.index(")")
     name, _, value = text[1:end].partition("=")
+    if name.lower() in hidden:
+        return (lambda _: None), text[end + 1 :]
     if value == "*":
         return (lambda attributes: bool(_values(attributes, name))), text[end + 1 :]
     form: Final = _exact_form if name.lower() in exact else _server_form
@@ -183,10 +195,12 @@ def _parse(text: str, schema: frozenset[str], exact: frozenset[str] = frozenset(
 class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
     `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
-    for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
+    for each of `references`, BASE reads of `member;range=...` answer from `ranges`, other BASE reads evaluate their
+    filter on the entry named by their base or raise noSuchObject when there is none, and entries carry only
     requested attributes. An attribute named by one of its `aliases` is filtered and returned under its primary name,
-    attributes in `case_exact` compare case-sensitively, and attributes in `unreadable` match filters but are never
-    returned."""
+    attributes in `case_exact` compare case-sensitively, attributes in `unreadable` match filters but are never
+    returned, and attributes in `unsearchable` are returned but any filter on them is Undefined. A `failing` key
+    that names a DN answers BASE reads of that DN."""
 
     def __init__(
         self,
@@ -202,12 +216,14 @@ class Connection:
         aliases: Mapping[str, str] = MappingProxyType({}),
         case_exact: frozenset[str] = frozenset(),
         unreadable: frozenset[str] = frozenset(),
+        unsearchable: frozenset[str] = frozenset(),
     ) -> None:
         self.selected = selected
         self.references = references
         self.aliases = aliases
         self.case_exact = case_exact
         self.unreadable = unreadable
+        self.unsearchable = unsearchable
         self.directory = directory
         self.schema = _schema(directory)
         self.failing = failing
@@ -297,7 +313,7 @@ class Connection:
         )
         primary_names: Final = (self.aliases.get(name.lower(), name) for name in attributes)
         returned: Final = tuple(name for name in primary_names if name.lower() not in self.unreadable)
-        matches: Final = _parse(primary_filter, self.schema, self.case_exact)[0]
+        matches: Final = _parse(primary_filter, self.schema, self.case_exact, self.unsearchable)[0]
         found: Final = tuple(
             _project(item, returned)
             for item in self.directory
@@ -318,8 +334,26 @@ class Connection:
         self.searches.append((search_base, search_filter, search_scope))
         if self.stop_after_search is not None:
             self.stop_after_search.set()
-        self.response = self._answer(self.ranges.get((search_base, attributes[0]), ()))
+        ranged: Final = ";range=" in attributes[0].lower()
+        answer: Final = (
+            self.ranges.get((search_base, attributes[0]), ())
+            if ranged
+            else self._read(search_base, search_filter, attributes)
+        )
+        self.response = self._answer(answer)
         return self.result.get("result") == 0
+
+    def _read(self, dn: str, search_filter: str, attributes: Sequence[str]) -> Answer:
+        injected: Final = self.failing.get(dn)
+        if injected is not None:
+            return injected
+        held: Final = next((item for item in self.directory if _server_form(str(item["dn"])) == _server_form(dn)), None)
+        if held is None:
+            return LDAPNoSuchObjectResult(result=32)
+        matches: Final = _parse(search_filter, self.schema, self.case_exact, self.unsearchable)[0]
+        if matches(_ATTRIBUTES.validate_python(held["attributes"])) is not True:
+            return ()
+        return (_project(held, tuple(name for name in attributes if name.lower() not in self.unreadable)),)
 
 
 def member_searches(connection: Connection, marker: str = "") -> list[str]:
@@ -328,6 +362,10 @@ def member_searches(connection: Connection, marker: str = "") -> list[str]:
         for _, search_filter, scope in connection.searches
         if search_filter != SETTINGS.group_filter and scope == "SUBTREE" and marker in search_filter
     ]
+
+
+def entry_reads(connection: Connection) -> list[str]:
+    return [search_base for search_base, _, scope in connection.searches if scope == "BASE"]
 
 
 def read_directory(
@@ -358,6 +396,64 @@ def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members()
         team("project-a", "alice", ignored=(BOB,)),
         team("project-b", ignored=(BOB,)),
     )
+
+
+def test_member_the_bind_can_read_but_not_search_for_is_resolved_by_reading_its_entry_once():
+    connection: Final = Connection(
+        [group(member=[ALICE, BOB, "UID=Alice,OU=People,dc=example,dc=org"])],
+        [person("alice"), person("bob")],
+        unsearchable=frozenset({"uid"}),
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+    assert entry_reads(connection) == [ALICE, BOB]
+
+
+def test_members_and_nested_groups_the_searches_return_are_never_read_one_by_one():
+    settings: Final = SETTINGS.model_copy(
+        update={"user_search_base": "dc=example,dc=org", "group_search_base": "dc=example,dc=org"}
+    )
+    connection: Final = Connection(
+        [group(member=[ALICE, group_dn("staff")])], [person("alice"), person("bob"), group("staff", member=[BOB])]
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    assert entry_reads(connection) == []
+
+
+def test_member_outside_the_user_search_base_is_never_read_and_stays_out_of_the_team():
+    outsider: Final = "uid=erin,ou=elsewhere,dc=example,dc=org"
+    connection: Final = Connection(
+        [group(member=[ALICE, outsider])],
+        [person("alice"), entry(outsider, uid=["erin"], mail=["erin@example.org"], objectClass=["person"])],
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", ignored=(outsider,)),)
+    assert entry_reads(connection) == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [LDAPInsufficientAccessRightsResult(result=50), Partial(3, []), 10],
+    ids=["insufficient_access", "time_limit", "referral"],
+)
+def test_member_entry_read_that_fails_fails_only_its_group(failure: Answer):
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE, BOB]), group("project-b", member=[ALICE])],
+        [person("alice")],
+        failing={BOB: failure},
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member read did not complete successfully", group_dn("project-a")),
+        team("project-b", "alice"),
+    )
+
+
+def test_member_entry_reads_stop_at_the_first_one_that_fails():
+    connection: Final = Connection(
+        [group(member=[ALICE, BOB, CAROL])], [], failing={ALICE: LDAPInsufficientAccessRightsResult(result=50)}
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member read did not complete successfully", group_dn("project-a")),
+    )
+    assert entry_reads(connection) == [ALICE]
 
 
 @pytest.mark.parametrize(
