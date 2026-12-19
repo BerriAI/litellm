@@ -16372,9 +16372,9 @@ def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str
     if custom_llm_provider == "cohere_chat" or custom_llm_provider == "cohere":
         return "with_provider_config"
     if custom_llm_provider == "maritalk":
-        return "maritalk"
+        return "with_provider_config"
     if custom_llm_provider == "amazon_nova":
-        return "amazon_nova"
+        return "with_provider_config"
     if custom_llm_provider == "huggingface":
         return "with_provider_config"
     if custom_llm_provider == "oci":

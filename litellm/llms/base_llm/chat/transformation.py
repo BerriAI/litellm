@@ -558,6 +558,21 @@ class BaseConfig(ABC):
         return False
 
     @property
+    def tracks_async_llm_api_timing(self) -> bool:
+        """False while a provider's async non-stream call keeps going untimed, as its own handler left it."""
+        return True
+
+    @property
+    def marks_statusless_errors_as_synthesized(self) -> bool:
+        """False while a provider's failures without an HTTP status keep the plain 500 its own handler raised."""
+        return True
+
+    @property
+    def attaches_provider_reply_to_errors(self) -> bool:
+        """False while a provider's errors keep the empty `response` its own handler raised them with."""
+        return True
+
+    @property
     def uses_async_transform_request(self) -> bool:
         return False
 

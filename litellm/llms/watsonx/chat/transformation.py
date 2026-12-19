@@ -28,9 +28,11 @@ from ....utils import (
     remove_additional_properties,
     remove_strict_from_schema,
 )
+from ...base_llm.chat.transformation import BaseLLMException
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
+from ...openai_like.chat.handler_call import OpenAILikeHandlerStreamCall
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
-from ..common_utils import IBMWatsonXMixin, get_api_params
+from ..common_utils import IBMWatsonXMixin, WatsonXAIError, get_api_params
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -70,7 +72,7 @@ def _without_a_logit_bias_to_drop(params: Mapping[str, object], drop_params: boo
     return {param: value for param, value in params.items() if not (drops and param == "logit_bias")}
 
 
-class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
+class IBMWatsonXChatConfig(OpenAILikeHandlerStreamCall, IBMWatsonXMixin, OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         params: Final = [
             "temperature",  # equivalent to temperature
@@ -227,6 +229,12 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
     def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
         model_id: Final = optional_params.get("model_id")
         return model_id if isinstance(model_id, str) else ""
+
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
+        # FIXME: the watsonx chat handler dropped the provider's response headers from its errors
+        return WatsonXAIError(status_code=status_code, message=error_message)
 
     def get_complete_url(
         self,

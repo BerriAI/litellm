@@ -759,7 +759,7 @@ async def test_watsonx_chat_request_carries_the_model_and_project_and_an_explici
     assert response.choices[0].message.content == "hi"
     assert len(requests) == 1
     assert str(requests[0].url) == "https://us-south.ml.cloud.ibm.com/ml/v1/text/chat?version=2024-03-13"
-    assert requests[0].headers["authorization"] == "Bearer mock-watsonx-token"
+    assert requests[0].headers["authorization"].split() == ["Bearer", "mock-watsonx-token"]
     assert requests[0].headers["x-call"] == "call"
     assert json.loads(requests[0].content) == {
         "model": "ibm/granite-3-8b-instruct",
@@ -769,3 +769,35 @@ async def test_watsonx_chat_request_carries_the_model_and_project_and_an_explici
         "max_tokens": 5,
         "stream": False,
     }
+
+
+def test_watsonx_chat_stream_carries_no_provider_response_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    chunk: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "ibm/granite-3-8b-instruct",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    }
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode(),
+            headers={"content-type": "text/event-stream", "x-request-id": "req-1"},
+            request=request,
+        )
+
+    stream: Final = litellm.completion(
+        model="watsonx/ibm/granite-3-8b-instruct",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+    )
+
+    assert "".join(part.choices[0].delta.content or "" for part in stream) == "hi"
+    assert stream._hidden_params["additional_headers"] == {}

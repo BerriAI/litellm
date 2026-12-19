@@ -1164,7 +1164,7 @@ class BaseLLMHTTPHandler:
                     data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
                     timeout=timeout,
                     stream=stream,
-                    logging_obj=logging_obj,
+                    logging_obj=logging_obj if provider_config.tracks_async_llm_api_timing else None,
                 )
             except httpx.HTTPStatusError as e:
                 hit_max_retry = i + 1 == max_retry_on_unprocessable_entity_error
@@ -7342,6 +7342,8 @@ class BaseLLMHTTPHandler:
             )
         except (BaseLLMException, openai.APIError) as raised_by_config:
             raise with_provider_reply(raised_by_config, response)
+        if not getattr(provider_config, "attaches_provider_reply_to_errors", True):
+            raise provider_error
         raise with_provider_reply(provider_error, response)
 
     def _handle_error(
@@ -7411,8 +7413,12 @@ class BaseLLMHTTPHandler:
             )
         except (BaseLLMException, openai.APIError) as raised_by_config:
             raise with_provider_reply(raised_by_config, error_response)
-        if not isinstance(received_status_code, int):
+        if not isinstance(received_status_code, int) and getattr(
+            provider_config, "marks_statusless_errors_as_synthesized", True
+        ):
             provider_error.status_code_is_synthesized = True
+        if not getattr(provider_config, "attaches_provider_reply_to_errors", True):
+            raise provider_error from error
         raise with_provider_reply(provider_error, error_response) from error
 
     def handle_error(

@@ -2118,6 +2118,9 @@ _PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
 _PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
     {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai"}
 )
+# FIXME: these providers' dispatch functions never passed `acompletion` on, so `acompletion()` sends their calls
+# with the sync client and their async streams fail on the first chunk
+_PROVIDERS_CALLED_SYNC_ONLY: Final = frozenset({"maritalk", "amazon_nova"})
 _PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
     {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
 )
@@ -2149,7 +2152,7 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
             model_response=ctx.model_response,
             api_key=target.api_key,
             api_base=target.api_base,
-            acompletion=ctx.acompletion,
+            acompletion=ctx.acompletion and provider not in _PROVIDERS_CALLED_SYNC_ONLY,
             logging_obj=ctx.logging,
             optional_params=target.optional_params,
             litellm_params=target.litellm_params,
@@ -2963,77 +2966,6 @@ def _complete_aleph_alpha(ctx: CompletionDispatchContext) -> _CompletionDispatch
             logging_obj=logging,
         )
     return model_response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
-
-
-def _complete_maritalk(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    custom_prompt_dict: Final = ctx.custom_prompt_dict
-    litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    timeout: Final = ctx.timeout
-
-    maritalk_key: Final = api_key or litellm.maritalk_key or get_secret("MARITALK_API_KEY") or litellm.api_key
-
-    api_base = api_base or litellm.api_base or get_secret("MARITALK_API_BASE") or "https://chat.maritaca.ai/api"
-
-    return openai_like_chat_completion.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        model_response=model_response,
-        print_verbose=print_verbose,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        logger_fn=logger_fn,
-        encoding=_get_encoding(),
-        api_key=maritalk_key,
-        logging_obj=logging,
-        timeout=timeout,
-        custom_llm_provider="maritalk",
-        custom_prompt_dict=custom_prompt_dict,
-    )
-
-
-def _complete_amazon_nova(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    custom_prompt_dict: Final = ctx.custom_prompt_dict
-    litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.amazon_nova_api_key or get_secret_str("AMAZON_NOVA_API_KEY") or litellm.api_key
-    api_base = (
-        api_base or litellm.api_base or get_secret_str("AMAZON_NOVA_API_BASE") or "https://api.nova.amazon.com/v1"
-    )
-    return openai_like_chat_completion.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        model_response=model_response,
-        print_verbose=print_verbose,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        logger_fn=logger_fn,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        timeout=timeout,
-        custom_llm_provider=custom_llm_provider,
-        custom_prompt_dict=custom_prompt_dict,
-    )
 
 
 def _complete_oobabooga(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4464,8 +4396,8 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "aleph_alpha": _complete_aleph_alpha,
             "cohere_chat": _complete_with_provider_config,
             "cohere": _complete_with_provider_config,
-            "maritalk": _complete_maritalk,
-            "amazon_nova": _complete_amazon_nova,
+            "maritalk": _complete_with_provider_config,
+            "amazon_nova": _complete_with_provider_config,
             "huggingface": _complete_with_provider_config,
             "oci": _complete_with_provider_config,
             "compactifai": _complete_with_provider_config,
