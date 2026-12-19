@@ -45,7 +45,8 @@ _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
 _PROXY_METADATA: Final = "metadata"
-_PROXY_PARAMS: Final = frozenset((*_RERANK_INPUT, _REQUEST_SNAPSHOT, _PROXY_METADATA))
+_REQUEST_BODY_PARAMS: Final = frozenset((*_RERANK_INPUT, _PROXY_METADATA))
+_PROXY_PARAMS: Final = frozenset((*_REQUEST_BODY_PARAMS, _REQUEST_SNAPSHOT))
 _PROXY_FIELD_NAME_LISTS: Final = ("caller_credential_fields", "credential_fields")
 _FIELD_NAMES: Final = TypeAdapter(tuple[CallerCredentialField, ...])
 _RECORD_LIST: Final = TypeAdapter(Sequence[object])
@@ -138,48 +139,55 @@ _PROXY_METADATA_RECORD: Final = _ProxyRecord(
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        name: _request_snapshot_safe_to_log(value)
-        if name == _REQUEST_SNAPSHOT
-        else _proxy_record_safe_to_log(name, value, _PROXY_METADATA_RECORD)
-        if name == _PROXY_METADATA
-        else value
-        for name, value in _request_fields_safe_to_log(optional_rerank_params, _PROXY_PARAMS).items()
+        name: _request_snapshot_safe_to_log(value) if name == _REQUEST_SNAPSHOT else value
+        for name, value in _request_body_safe_to_log(optional_rerank_params, _PROXY_PARAMS).items()
     }
 
 
-def _proxy_record_safe_to_log(name: str, value: object, record: _ProxyRecord) -> object:
+def _request_body_safe_to_log(request: Mapping[str, object], unmasked: frozenset[str]) -> Mapping[str, object]:
+    return {
+        name: _proxy_record_safe_to_log(name, value, _PROXY_METADATA_RECORD, depth=0)
+        if name == _PROXY_METADATA
+        else value
+        for name, value in _request_fields_safe_to_log(request, unmasked).items()
+    }
+
+
+def _proxy_record_safe_to_log(name: str, value: object, record: _ProxyRecord, depth: int) -> object:
     fields: Final = as_str_mapping(value.model_dump()) if isinstance(value, BaseModel) else as_str_mapping(value)
     if fields is None:
-        return _field_safe_to_log(name, value)
+        return _field_safe_to_log(name, value, depth)
     special: Final = frozenset((*record.readable, *record.records, *record.record_lists))
-    other_fields: Final = _fields_safe_to_log({field: item for field, item in fields.items() if field not in special})
+    other_fields: Final = _fields_safe_to_log(
+        {field: item for field, item in fields.items() if field not in special}, depth
+    )
     return {
-        field: mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
+        field: mask_credentials_in_payload(item, _CREDENTIAL_NAMES, depth=depth + 1)
         if field in record.readable
-        else _proxy_record_safe_to_log(field, item, record.records[field])
+        else _proxy_record_safe_to_log(field, item, record.records[field], depth + 1)
         if field in record.records
-        else _proxy_record_list_safe_to_log(field, item, record.record_lists[field])
+        else _proxy_record_list_safe_to_log(field, item, record.record_lists[field], depth + 1)
         if field in record.record_lists
         else other_fields[field]
         for field, item in fields.items()
     }
 
 
-def _proxy_record_list_safe_to_log(name: str, value: object, record: _ProxyRecord) -> object:
+def _proxy_record_list_safe_to_log(name: str, value: object, record: _ProxyRecord, depth: int) -> object:
     try:
         items: Final = _RECORD_LIST.validate_python(value, strict=True)
     except ValidationError:
-        return _field_safe_to_log(name, value)
-    safe_items: Final = tuple(_proxy_record_safe_to_log(name, item, record) for item in items)
+        return _field_safe_to_log(name, value, depth)
+    safe_items: Final = tuple(_proxy_record_safe_to_log(name, item, record, depth + 1) for item in items)
     return safe_items if isinstance(items, tuple) else list(safe_items)
 
 
-def _field_safe_to_log(name: str, value: object) -> object:
-    return _fields_safe_to_log({name: value})[name]
+def _field_safe_to_log(name: str, value: object, depth: int) -> object:
+    return _fields_safe_to_log({name: value}, depth - 1)[name]
 
 
-def _fields_safe_to_log(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return as_str_mapping(mask_credentials_in_payload(fields, _CREDENTIAL_NAMES)) or {}
+def _fields_safe_to_log(fields: Mapping[str, object], depth: int) -> Mapping[str, object]:
+    return as_str_mapping(mask_credentials_in_payload(fields, _CREDENTIAL_NAMES, depth=depth)) or {}
 
 
 def _request_fields_safe_to_log(request: Mapping[str, object], unmasked: frozenset[str]) -> Mapping[str, object]:
@@ -197,9 +205,9 @@ def _request_snapshot_safe_to_log(value: object) -> object:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
     request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
     return {
-        **_fields_safe_to_log(request_line),
+        **_fields_safe_to_log(request_line, depth=0),
         **_proxy_field_names(request_line),
-        "body": _request_fields_safe_to_log(body, _RERANK_INPUT),
+        "body": _request_body_safe_to_log(body, _REQUEST_BODY_PARAMS),
     }
 
 

@@ -5,6 +5,7 @@ import queue
 import threading
 from collections.abc import Mapping
 from datetime import datetime
+from functools import reduce
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ import respx
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -930,7 +932,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
             "query": "hello",
             "documents": documents,
             "pwd": credential,
-            "metadata": {**proxy_identity, "key_type": "caller-key-type", "upstream": {"jwt": credential}},
+            "metadata": metadata,
         },
     }
 
@@ -966,6 +968,22 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         with pytest.raises(litellm.InternalServerError):
             call_rerank()
 
+    expected_metadata: Final = {
+        **metadata,
+        "key_id": "*" * len("caller-key-id"),
+        "requester_metadata": {
+            "key_alias": "*" * len("caller-alias"),
+            "mcp_access_groups": ["*" * len("caller-group")],
+        },
+        "user_api_key_auth": {
+            **metadata["user_api_key_auth"],
+            "token": masked,
+            "api_key": masked,
+            "key_name": masked,
+            "committed_budget_spend": {"key": masked},
+        },
+        "headers": {"authorization": masked},
+    }
     expected_params: Final = {
         "query": "hello",
         "documents": documents,
@@ -976,22 +994,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "token_count": 13,
         "token_limit": 128,
         "return_token_count": True,
-        "metadata": {
-            **metadata,
-            "key_id": "*" * len("caller-key-id"),
-            "requester_metadata": {
-                "key_alias": "*" * len("caller-alias"),
-                "mcp_access_groups": ["*" * len("caller-group")],
-            },
-            "user_api_key_auth": {
-                **metadata["user_api_key_auth"],
-                "token": masked,
-                "api_key": masked,
-                "key_name": masked,
-                "committed_budget_spend": {"key": masked},
-            },
-            "headers": {"authorization": masked},
-        },
+        "metadata": expected_metadata,
         "proxy_server_request": {
             "method": "POST",
             "caller_credential_fields": expected_fields,
@@ -1002,7 +1005,7 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
                 "model": "rerank",
                 "query": "hello",
                 "documents": documents,
-                "metadata": {**proxy_identity, "key_type": "*" * len("caller-key-type"), "upstream": {"jwt": masked}},
+                "metadata": expected_metadata,
             },
         },
         "extra_body": {"priority": "high", "apiKey": masked, "upstreams": [{"name": "a", "access_token": masked}]},
@@ -1084,6 +1087,53 @@ def test_nvidia_nim_rerank_callbacks_mask_values_written_under_proxy_field_names
         "method": "POST",
         "body": {"model": "rerank", "metadata": masked_caller_metadata},
     }, logged
+
+
+def _nested_under(path: tuple[str | int, ...], value: object) -> object:
+    return reduce(lambda inner, step: [inner] if isinstance(step, int) else {step: inner}, reversed(path), value)
+
+
+def _wrapped_in_next(times: int, value: object) -> object:
+    return reduce(lambda inner, _: {"next": inner}, range(times), value)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("vendor",),
+        ("user_api_key_customer_usage",),
+        ("user_api_key_auth", "metadata"),
+        ("user_api_key_auth", "object_permission", "mcp_access_groups"),
+        ("user_api_key_customer_hierarchy", "scopes", 0, "key"),
+        ("user_api_key_auth", 0),
+        ("user_api_key_customer_hierarchy", "scopes"),
+    ],
+    ids=[
+        "caller_field",
+        "readable_field",
+        "key_record_field",
+        "permission_record_field",
+        "customer_scope_field",
+        "key_record_sent_as_a_list",
+        "customer_scopes_sent_as_a_mapping",
+    ],
+)
+def test_nvidia_nim_rerank_callbacks_redact_metadata_nested_past_the_masking_depth_limit(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, path: tuple[str | int, ...]
+) -> None:
+    levels_below_path: Final = DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER - len(path)
+    metadata: Final = _nested_under(path, _wrapped_in_next(levels_below_path, {"leaf_note": "visible"}))
+
+    logged: Final = _logged_nvidia_nim_rerank_params(
+        respx_mock,
+        monkeypatch,
+        metadata=metadata,
+        proxy_server_request={"method": "POST", "body": {"model": "rerank", "metadata": metadata}},
+    )
+
+    expected: Final = _nested_under(path, _wrapped_in_next(levels_below_path, REDACTED))
+    assert logged["metadata"] == expected, logged
+    assert logged["proxy_server_request"]["body"]["metadata"] == expected, logged
 
 
 def test_nvidia_nim_rerank_callbacks_mask_a_key_record_passed_as_a_string(
