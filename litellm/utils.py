@@ -11641,6 +11641,12 @@ class ProviderConfigManager:
             )
 
             return ScalewayAudioTranscriptionConfig()
+        elif litellm.LlmProviders.YOOB == provider:
+            from litellm.llms.yoob.audio_transcription.transformation import (
+                YoobAudioTranscriptionConfig,
+            )
+
+            return YoobAudioTranscriptionConfig()
         elif litellm.LlmProviders.MISTRAL == provider:
             from litellm.llms.mistral.audio_transcription.transformation import (
                 MistralAudioTranscriptionConfig,
@@ -12770,7 +12776,7 @@ class ProviderConfigManager:
         return VertexAITextToSpeechConfig()
 
     @staticmethod
-    def get_provider_text_to_speech_config(
+    def get_provider_text_to_speech_config(  # noqa: C901  # provider dispatch table, one branch per provider
         model: str,
         provider: LlmProviders,
     ) -> BaseTextToSpeechConfig | None:
@@ -12806,6 +12812,12 @@ class ProviderConfigManager:
             )
 
             return GradiumTextToSpeechConfig()
+        elif litellm.LlmProviders.YOOB == provider:
+            from litellm.llms.yoob.text_to_speech.transformation import (
+                YoobTextToSpeechConfig,
+            )
+
+            return YoobTextToSpeechConfig()
         elif litellm.LlmProviders.RUNWAYML == provider:
             from litellm.llms.runwayml.text_to_speech.transformation import (
                 RunwayMLTextToSpeechConfig,
