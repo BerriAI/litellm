@@ -989,21 +989,21 @@ def _personal_key_generation_check(user_api_key_dict: UserAPIKeyAuth, data: Gene
     return True
 
 
-async def run_custom_key_generate_hook(data: GenerateKeyRequest) -> None:
-    """Asks the operator's `custom_key_generate` hook about `data` as it stands. Key generation asks it about the
-    request as the caller sent it, so a caller runs this before it applies key defaults and caps."""
+async def enforce_personal_key_request_policy(user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest) -> None:
+    """Asks the operator's `custom_key_generate` hook, then the personal key role gate and required params, about
+    `data` as it stands. Key generation asks them in that order about the request as the caller sent it, so a
+    caller runs this before it applies key defaults and caps."""
     from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
 
     await _run_custom_key_generate_hook(proxy_server, data)
+    _personal_key_generation_check(user_api_key_dict=user_api_key_dict, data=data)
 
 
-async def enforce_personal_key_generation_policy(
-    user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest, now: datetime
-) -> None:
-    """Asks the operator's policy about `data` as it stands, so the caller applies key defaults and caps first."""
+async def enforce_custom_key_policy_on_personal_key(data: GenerateKeyRequest, now: datetime) -> None:
+    """Asks the operator's `custom_key_policy` about the key `data` makes as it stands, so the caller applies key
+    defaults and caps first."""
     from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
 
-    _personal_key_generation_check(user_api_key_dict=user_api_key_dict, data=data)
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
         build_policy_request=lambda: CustomKeyPolicyRequest(

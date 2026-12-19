@@ -830,28 +830,43 @@ def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gat
         assert before + timedelta(hours=1) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=1)
 
 
-def test_the_key_generate_hook_is_asked_about_a_tokens_request_as_sent_exactly_as_it_is_for_a_key(
-    gateway: Gateway, tmp_path: Path
+@pytest.mark.parametrize(
+    ("policy", "refusal"),
+    [
+        ("custom_key_generate", "A key needs a duration its caller chose"),
+        ("required_params", "Required param duration not in data"),
+    ],
+)
+def test_the_key_policy_is_asked_about_a_tokens_request_as_sent_exactly_as_it_is_for_a_key(
+    gateway: Gateway, tmp_path: Path, policy: str, refusal: str
 ) -> None:
     base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     litellm_settings: Final = base["litellm_settings"]
     general_settings: Final = base["general_settings"]
     assert isinstance(litellm_settings, dict) and isinstance(general_settings, dict)
-    message: Final = "A key needs a duration its caller chose"
     (tmp_path / "duration_hook.py").write_text(
         "async def refuse_a_request_that_sends_no_duration(data):\n"
-        f"    return {{'decision': data.duration is not None, 'message': {message!r}}}\n"
+        f"    return {{'decision': data.duration is not None, 'message': {refusal!r}}}\n"
     )
-    config: Final = tmp_path / "duration-hook.yaml"
+    asked_by: Final[Mapping[str, tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]]] = {
+        "custom_key_generate": ({"custom_key_generate": "duration_hook.refuse_a_request_that_sends_no_duration"}, {}),
+        "required_params": (
+            {},
+            {"key_generation_settings": {"personal_key_generation": {"required_params": ["duration"]}}},
+        ),
+    }
+    general_policy, litellm_policy = asked_by[policy]
+    config: Final = tmp_path / "key-request-policy.yaml"
     config.write_text(
         yaml.safe_dump(
             {
                 **base,
-                "general_settings": {
-                    **general_settings,
-                    "custom_key_generate": "duration_hook.refuse_a_request_that_sends_no_duration",
+                "general_settings": {**general_settings, **general_policy},
+                "litellm_settings": {
+                    **litellm_settings,
+                    **litellm_policy,
+                    "default_key_generate_params": {"duration": "30d"},
                 },
-                "litellm_settings": {**litellm_settings, "default_key_generate_params": {"duration": "30d"}},
             }
         )
     )
@@ -863,7 +878,7 @@ def test_the_key_generate_hook_is_asked_about_a_tokens_request_as_sent_exactly_a
         token_without: Final = _create(owned, member_key)
         assert key_without.status_code != 200, key_without.text
         assert token_without.status_code == key_without.status_code
-        assert message in key_without.text and message in token_without.text
+        assert refusal in key_without.text and refusal in token_without.text
         assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
 
         key_with: Final = owned.post("/key/generate", {"user_id": member, "duration": "2h"}, key=member_key)

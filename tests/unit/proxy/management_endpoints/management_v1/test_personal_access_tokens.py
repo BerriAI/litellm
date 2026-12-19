@@ -256,10 +256,13 @@ def test_a_policy_that_restricts_only_team_keys_leaves_token_creation_open(monke
     )
 
 
-def test_a_required_key_param_refuses_a_token_that_does_not_carry_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_required_key_param_refuses_a_token_whose_request_does_not_send_it_whatever_a_default_would_fill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         litellm, "key_generation_settings", {"personal_key_generation": {"required_params": ["key_alias", "duration"]}}
     )
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"duration": "30d"})
     database: Final = TokenDatabase()
     client: Final = _client(ALICE, database)
     unbounded: Final = client.post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})

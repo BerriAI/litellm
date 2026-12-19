@@ -16,9 +16,9 @@ from litellm.proxy.auth.v2.token import key_alias, mint
 from litellm.proxy.deps.database import DatabaseDep
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management_endpoints.key_management_endpoints import (
-    enforce_personal_key_generation_policy,
+    enforce_custom_key_policy_on_personal_key,
+    enforce_personal_key_request_policy,
     personal_key_settings,
-    run_custom_key_generate_hook,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.repositories.personal_access_token_repository import (
@@ -166,10 +166,10 @@ async def create_personal_access_token(
         user_id=caller.user_id, key_alias=key_alias(token_id), duration=data.duration
     )
     try:
-        await run_custom_key_generate_hook(key_request)
+        await enforce_personal_key_request_policy(caller, key_request)
         beyond_a_token: Final = personal_key_settings(key_request, caller) - _SETTINGS_A_TOKEN_CARRIES
         if not beyond_a_token:
-            await enforce_personal_key_generation_policy(caller, key_request, now)
+            await enforce_custom_key_policy_on_personal_key(key_request, now)
     except HTTPException as refusal:
         raise _key_policy_problem(refusal) from refusal
     if beyond_a_token:
