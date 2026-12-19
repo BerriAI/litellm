@@ -88,6 +88,15 @@ AdminChange: TypeAlias = Create | Replace | Patch | Delete
 
 
 @dataclass(frozen=True, slots=True)
+class LiveAgent:
+    version: int
+    _row: Mapping[str, object] = field(repr=False)
+
+    def snapshot(self) -> AgentSnapshot:
+        return _snapshot_of(self._row)
+
+
+@dataclass(frozen=True, slots=True)
 class Saved:
     """One agent change and the version it became. Call ``publish`` once its transaction has committed."""
 
@@ -200,6 +209,11 @@ def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
         ).normalized()
     except (TypeError, ValueError):
         raise UnreadableRevision("The stored agent configuration has an unexpected shape.") from None
+
+
+async def read_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
+    row: Final = await tx.query_first(f"SELECT * FROM {_AGENT} WHERE agent_id = $1", agent_id)
+    return None if row is None else LiveAgent(_VERSION.validate_python(row["version"]), row)
 
 
 async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | None) -> int | Refused:

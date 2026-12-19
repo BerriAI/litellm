@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Final
 import psycopg
 import pytest
 
-from litellm.proxy.agent_endpoints import agent_history
+from litellm.proxy.agent_endpoints import agent_history, change_views
 from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_history import Revision, TeamIdentity
+from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot
 from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
 
+_ADMIN: Final = Actor("reviewer", admin=True)
+_ALICE: Final = Actor("alice", admin=False)
 _TEAM: Final = TeamIdentity("team", datetime(2026, 1, 1, tzinfo=timezone.utc))
 _HIDDEN: Final = "hidden-marker"
 
@@ -82,3 +86,38 @@ async def test_a_proposal_is_found_by_its_author_and_decided_once(database: str)
         assert deployed == replace(
             proposed, status="deployed", version=1, decided_by="reviewer", decided_at=deployed.decided_at, note="good"
         )
+
+
+@pytest.mark.asyncio
+async def test_each_person_sees_the_part_of_a_change_that_is_theirs_to_see(database: str) -> None:
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(database) as client:
+        live: Final = await registry.add_agent_to_db(
+            {"agent_name": "seen", "agent_card_params": {"description": "old"}, "static_headers": {"X-Key": _HIDDEN}},
+            client,
+            "reviewer",
+        )
+        edited: Final = AgentSnapshot(
+            "seen", agent_card_params={"description": "new"}, litellm_params={}, static_headers={"X-Key": _HIDDEN}
+        )
+        proposed: Final = await _propose(client, live.agent_id, edited, made_from=1)
+
+        async def seen(actor: Actor) -> AgentChangeDetail | Refused:
+            return await transaction(client, lambda tx: change_views.read(tx, actor, proposed.id))
+
+        admin, author = await seen(_ADMIN), await seen(_ALICE)
+        assert not isinstance(admin, Refused) and not isinstance(author, Refused)
+        assert admin.diff is not None and admin.config is not None and author.config is not None
+        assert admin.diff["changed_public_fields"] == {
+            "agent_card_params.description": {"old_json": '"old"', "proposed_json": '"new"'}
+        }
+        assert (admin.actions, author.actions) == (("deploy", "reject"), ("withdraw",))
+        assert (author.diff, author.suggested_change, "static_headers" in author.config) == (None, None, False)
+        assert _HIDDEN not in repr((admin, author))
+        assert await seen(Actor("bob", admin=False)) == NOT_FOUND
+
+        await registry.patch_agent_in_db(live.agent_id, {"rpm_limit": 1}, client, "reviewer")
+        outdated, revisable = await seen(_ADMIN), await seen(_ALICE)
+        assert not isinstance(outdated, Refused) and not isinstance(revisable, Refused)
+        assert (outdated.current_version, outdated.actions) == (2, ("reject",))
+        assert revisable.suggested_change == {"agent_card_params": {"description": "new"}}
