@@ -756,3 +756,35 @@ def test_a_custom_tool_call_replays_with_its_custom_output(stream: bool) -> None
         },
         {"type": "custom_tool_call_output", "call_id": "call_patch_readme", "output": "applied"},
     ]
+
+
+def test_a_custom_shaped_tool_call_replays_from_stored_fields() -> None:
+    message: Final = {
+        "role": "assistant",
+        "content": "Checking the weather.",
+        "tool_calls": [
+            {
+                "id": "call_patch_readme",
+                "type": "custom",
+                "custom": {"name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"},
+                "index": 0,
+            }
+        ],
+    }
+    fields: Final = history.replay_fields(
+        (COMMENTARY, PATCH_CALL), message, completed=True, first_message_only=False
+    )
+
+    assert "openai_responses_replay" in fields
+    replayed: Final = history.replay_items(
+        {**message, "provider_specific_fields": fields}, replay_tool_search=False
+    )
+
+    assert replayed is not None
+    assert replayed.custom_call_ids == frozenset({"call_patch_readme"})
+    assert replayed.items[1] == {
+        "type": "custom_tool_call",
+        "call_id": "call_patch_readme",
+        "name": "apply_patch",
+        "input": "*** Begin Patch\n*** End Patch",
+    }
