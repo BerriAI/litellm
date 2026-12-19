@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import functools
+import io
 import json
 import time
 import traceback
@@ -649,7 +650,8 @@ class RealTimeStreaming:
         # When a text message is blocked, hold the guardrail reason so the next
         # response.create can be rewritten to include the failure context.
         self._pending_guardrail_message: str | None = None
-        self._held_spoken_text: str = ""
+        self._held_spoken_text = io.StringIO()
+        self._held_spoken_text_bytes = 0
         self._replayed_client_messages: tuple[str, ...] = ()
         # Track whether session.created has already been sent to the client
         # (e.g. synthetic event in deferred setup mode).
@@ -2014,15 +2016,18 @@ class RealTimeStreaming:
         return guarded_item.texts if screening else None
 
     async def _hold_spoken_text(self, spoken_text: tuple[str, ...], client_event_id: object) -> None:
-        held: Final = self._held_spoken_text + "".join(spoken_text)
-        if len(held.encode("utf-8")) > RealTimeStreaming._MAX_BUFFERED_BYTES:
+        text: Final = "".join(spoken_text)
+        held_bytes: Final = self._held_spoken_text_bytes + len(text.encode("utf-8"))
+        if held_bytes > RealTimeStreaming._MAX_BUFFERED_BYTES:
             await self.websocket.send_text(json.dumps(_held_spoken_text_too_large_error_event(client_event_id)))
             return
-        self._held_spoken_text = held
+        self._held_spoken_text.write(text)
+        self._held_spoken_text_bytes = held_bytes
 
     async def _screen_held_spoken_texts(self) -> tuple[str, ...] | None:
-        held: Final = (self._held_spoken_text,)
-        self._held_spoken_text = ""
+        held: Final = (self._held_spoken_text.getvalue(),)
+        self._held_spoken_text = io.StringIO()
+        self._held_spoken_text_bytes = 0
         match await self._screen_client_item(RealtimeMessageText(role="user", texts=held)):
             case RealtimeGuardrailBlock():
                 self._pending_guardrail_message = held[0]
@@ -2820,7 +2825,10 @@ class RealTimeStreaming:
                     if not replayed and (spoken_text := self._spoken_text_to_hold(guarded_item)) is not None:
                         await self._hold_spoken_text(spoken_text, client_event.get("event_id"))
                         continue
-                    if self._held_spoken_text and (screened_text := await self._screen_held_spoken_texts()) is not None:
+                    if (
+                        self._held_spoken_text_bytes
+                        and (screened_text := await self._screen_held_spoken_texts()) is not None
+                    ):
                         self._replayed_client_messages = (_spoken_text_item(screened_text), message)
                         continue
 

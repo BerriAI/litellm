@@ -1,7 +1,6 @@
 import asyncio
 import json
 import re
-import textwrap
 from collections import deque
 from collections.abc import Mapping
 from itertools import chain
@@ -61,6 +60,9 @@ _GENERATION_MIN_CHARACTERS: Final = 40
 _GENERATION_MIN_WORDS: Final = 8
 _MAX_INPUT_CHARACTERS: Final = 2000
 _WORD_OR_SPACE: Final = re.compile(r"(\S+)|\s+")
+_INPUT_CHUNK: Final = re.compile(
+    rf".{{1,{_MAX_INPUT_CHARACTERS - 1}}}(?:\s|\Z)|.{{1,{_MAX_INPUT_CHARACTERS}}}", re.DOTALL
+)
 _OPENAI_OUTPUT_FORMATS: Final = MappingProxyType(
     {
         "pcm_24000": ("pcm16", "audio/pcm"),
@@ -115,16 +117,7 @@ def _openai_output_format(output_format: str) -> str:
 def _input_chunks(text: str) -> tuple[str, ...]:
     if len(text) <= _MAX_INPUT_CHARACTERS:
         return (text,)
-    return tuple(
-        textwrap.wrap(
-            text,
-            _MAX_INPUT_CHARACTERS,
-            expand_tabs=False,
-            replace_whitespace=False,
-            drop_whitespace=False,
-            break_on_hyphens=False,
-        )
-    )
+    return tuple(_INPUT_CHUNK.findall(text))
 
 
 def _honored(setting: str, value: JsonValue, output_format: str) -> bool:
