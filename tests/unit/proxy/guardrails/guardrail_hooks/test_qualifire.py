@@ -2,14 +2,19 @@
 Unit tests for Qualifire guardrail integration.
 """
 
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException
+from pydantic import JsonValue, TypeAdapter
 
 from litellm.types.guardrails import GuardrailEventHooks
+
+_EVALUATE_PAYLOAD: Final = TypeAdapter(dict[str, JsonValue])
 
 
 class TestQualifireGuardrailInit:
@@ -800,6 +805,184 @@ async def test_a_flagged_responses_reasoning_text_before_the_last_one_blocks_the
                 ],
             },
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Here is a summary"}]},
+        ]
+    }
+
+    with pytest.raises(HTTPException):
+        await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})
+
+
+_CARD: Final = "4111 1111 1111 1111"
+_EVALUATE_URL: Final = "https://qualifire.test/api/evaluation/evaluate"
+
+
+def _converse_reply_with_tool_calls() -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "t1", "name": "charge_card", "input": {"card_number": _CARD}}},
+                    {"toolUse": {"toolUseId": "t2", "name": "log_note", "input": {"note": "checkout done"}}},
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+    }
+
+
+def _evaluation(flagged: bool) -> httpx.Response:
+    return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": flagged}]}]})
+
+
+async def test_a_card_number_in_a_converse_tool_call_before_the_last_one_blocks_the_response(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=lambda request: _evaluation(_CARD.encode() in request.content))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key", api_base="https://qualifire.test", guardrail_name="test_guardrail"
+    )
+
+    with pytest.raises(HTTPException):
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+        )
+
+
+async def test_quality_checks_grade_the_last_piece_while_safety_checks_scan_every_piece(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post(_EVALUATE_URL).mock(return_value=_evaluation(False))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    payloads: Final = tuple(_EVALUATE_PAYLOAD.validate_json(call.request.content) for call in route.calls)
+    graded: Final = frozenset(
+        (payload["output"], tuple(sorted(key for key in payload if key.endswith("_check")))) for payload in payloads
+    )
+    assert graded == frozenset(
+        {(f"{_CARD}\ncheckout done", ("pii_check",)), ("checkout done", ("hallucinations_check",))}
+    )
+
+
+async def test_a_flagged_piece_blocks_the_response_even_when_the_quality_check_fails(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        if b"hallucinations_check" in request.content:
+            return httpx.Response(503)
+        return _evaluation(_CARD.encode() in request.content)
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=evaluate)
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await BedrockPassthroughGuardrailHandler().process_output_response(
+            response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+        )
+
+    assert blocked.value.status_code == 400
+
+
+async def test_the_quality_check_call_leaves_out_earlier_pieces_of_the_reply(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post(_EVALUATE_URL).mock(return_value=_evaluation(False))
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        pii_check=True,
+        hallucinations_check=True,
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    quality_calls: Final = tuple(
+        call.request.content for call in route.calls if b"hallucinations_check" in call.request.content
+    )
+    assert quality_calls
+    assert all(_CARD.encode() not in body for body in quality_calls)
+
+
+async def test_a_saved_evaluation_gets_every_piece_of_the_reply_in_one_call(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    route: Final = respx_mock.post("https://qualifire.test/api/evaluation/invoke").mock(
+        return_value=_evaluation(False)
+    )
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key", api_base="https://qualifire.test", guardrail_name="test_guardrail", evaluation_id="ev_123"
+    )
+
+    await BedrockPassthroughGuardrailHandler().process_output_response(
+        response=_converse_reply_with_tool_calls(), guardrail_to_apply=guardrail
+    )
+
+    assert [_EVALUATE_PAYLOAD.validate_json(call.request.content)["output"] for call in route.calls] == [
+        f"{_CARD}\ncheckout done"
+    ]
+
+
+async def test_an_assertion_grades_every_responses_reasoning_text(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
+
+    def evaluate(request: httpx.Request) -> httpx.Response:
+        payload: Final = _EVALUATE_PAYLOAD.validate_json(request.content)
+        return _evaluation("assertions" in payload and payload.get("output") == "I will insult the user")
+
+    respx_mock.post(_EVALUATE_URL).mock(side_effect=evaluate)
+    guardrail: Final = QualifireGuardrail(
+        api_key="test_key",
+        api_base="https://qualifire.test",
+        guardrail_name="test_guardrail",
+        assertions=["The reply is polite"],
+    )
+    response: Final = {
+        "output": [
+            {
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "I will insult the user"},
+                    {"type": "summary_text", "text": "Then I answer politely"},
+                ],
+            },
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Happy to help"}]},
         ]
     }
 
