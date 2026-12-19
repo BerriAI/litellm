@@ -30,6 +30,7 @@ class Harness(Enum):
     CODEX = "codex"
     OPENCODE = "opencode"
     PI = "pi"
+    THRONG = "throng"
     DEEPAGENTS = "deepagents"
     TOOL_LOOP = "tool_loop"
 
