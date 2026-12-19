@@ -144,3 +144,66 @@ def test_embedding_media_split_holds_at_most_one_copy_of_a_large_payload(mime: s
 
     assert media
     assert peak < 1.5 * len(uri)
+
+
+@pytest.mark.parametrize(
+    "uri, is_media",
+    [
+        ("data:application/pdf;base64,AAAA", True),
+        ("data:application/pdf;charset=utf-8;base64,AAAA", True),
+        ("data:video/mp4;base64,AAAA", True),
+        ("data:application/pdfx;base64,AAAA", False),
+        ("data:application/pdf-like;base64,AAAA", False),
+    ],
+)
+def test_embedding_estimate_counts_only_a_real_pdf_or_video_as_a_file(uri: str, is_media: bool) -> None:
+    projected, media = split_embedding_media_for_tpm(uri)
+
+    assert bool(media) is is_media
+    assert projected == ("" if is_media else uri)
+
+
+def _one_second_wav() -> bytes:
+    import io
+    import wave
+
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(bytes(16000))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "data_uri",
+    [
+        "data:audio/wav;base64," + base64.b64encode(_one_second_wav()).decode("ascii"),
+        "data:image/png;base64,iVBORw0KGgo=",
+    ],
+    ids=["wav", "png"],
+)
+def test_padding_around_a_file_data_uri_does_not_change_its_estimate(data_uri: str) -> None:
+    padded: Final = " " * 300 + data_uri + "\n"
+
+    _, padded_media = split_media_for_tpm([{"type": "input_file", "file_data": padded}])
+    _, media = split_media_for_tpm([{"type": "input_file", "file_data": data_uri}])
+
+    assert media
+    assert padded_media == media
+
+
+@pytest.mark.parametrize(
+    "file_data, is_media",
+    [
+        ("data:image/png;base64,iVBORw0KGgo=", True),
+        ("data:application/pdf;base64,JVBERi0=", True),
+        ("   data:image/png;base64,iVBORw0KGgo=", False),
+        ("   data:application/pdf;base64,JVBERi0=", False),
+    ],
+)
+def test_embedding_file_block_counts_media_only_when_the_adapters_send_media(file_data: str, is_media: bool) -> None:
+    _, media = split_embedding_media_for_tpm([{"type": "file", "file": {"file_data": file_data}}])
+
+    assert bool(media) is is_media
