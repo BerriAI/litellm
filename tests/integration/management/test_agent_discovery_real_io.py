@@ -8,9 +8,14 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from litellm.proxy.agent_discovery.database import Store, Unavailable
+from litellm.proxy.agent_discovery.contracts import DiscoverySource
+from litellm.proxy.agent_discovery.database import Conflict, Store, Unavailable
+from litellm.proxy.agent_discovery.sources import create
 
 pytestmark: Final = pytest.mark.asyncio
+AWS: Final = DiscoverySource(
+    provider="aws_agentcore", name="prod", identity_ref="qa", account="123456789012", region="us-east-1"
+)
 
 
 def isolated_store() -> Iterator[Store]:
@@ -83,6 +88,29 @@ async def test_stalled_first_statement_is_abandoned(store: Store, monkeypatch: p
             assert isinstance(task.exception(), asyncio.TimeoutError)
         finally:
             task.cancel()
+
+
+async def test_unknown_identity_cannot_initialize_an_installation(store: Store):
+    with pytest.raises(ValueError, match="Unknown identity"):
+        await create(replace(store, identities={}), AWS)
+    with psycopg.connect(store.connection()[0]) as db:
+        assert (
+            db.execute(
+                'SELECT param_name FROM "LiteLLM_Config" WHERE param_name IN (%s,%s)',
+                (store.key, store.key + ":initialized"),
+            ).fetchall()
+            == []
+        )
+
+
+async def test_one_foundry_project_cannot_have_two_sources_that_differ_in_case(store: Store) -> None:
+    azure: Final = replace(store, identities={"qa": "azure_foundry"})
+    project: Final = DiscoverySource(
+        provider="azure_foundry", account="finance", project="Billing", identity_ref="qa", name="one"
+    )
+    await create(azure, project)
+    with pytest.raises(Conflict, match="Duplicate name or scope"):
+        await create(azure, project.model_copy(update={"name": "two", "project": "billing"}))
 
 
 @pytest.mark.parametrize(
