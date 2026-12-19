@@ -44,6 +44,8 @@ class _ModelInfoLike(Protocol):
     @overload
     def get(self, key: Literal["allow_fail_open"], /) -> bool | None: ...
     @overload
+    def get(self, key: Literal["id"], /) -> object: ...
+    @overload
     def get(self, key: Literal["enable_tag_filtering"], /) -> bool | None: ...
 
 
@@ -331,6 +333,42 @@ def _trusted_only_pool(
     return _require_all_tags(_exclude_deployments(healthy_deployments, trusted_excluded), trusted_required)
 
 
+def _pinned_deployment(
+    healthy_deployments: _DeploymentPool, pinned_deployment_id: str | None
+) -> _DeploymentLike | None:
+    if pinned_deployment_id is None:
+        return None
+    return next(
+        (
+            d
+            for d in healthy_deployments
+            if (model_info := d.get("model_info")) is not None and model_info.get("id") == pinned_deployment_id
+        ),
+        None,
+    )
+
+
+def _pin_meets_inherited_policy(
+    pinned: _DeploymentLike,
+    inherited_tags: object,
+    routing_prefix: str,
+    match_any: bool,
+) -> bool:
+    inherited_required, inherited_excluded, inherited_positive = _inherited_constraint_sets(
+        inherited_tags, routing_prefix
+    )
+    if inherited_required is None or inherited_excluded is None:
+        return True
+    if not _require_all_tags(_exclude_deployments((pinned,), inherited_excluded), inherited_required):
+        return False
+    if not inherited_positive:
+        return True
+    pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
+    if match_any:
+        return any(not tag.startswith(SYSTEM_TAG_PREFIXES) for tag in pinned_tags)
+    return is_valid_deployment_tag(pinned_tags, inherited_positive, match_any)
+
+
 def _resolve_or_fail_open(
     request_deployments: Iterable[_DeploymentLike | _DeploymentWithModelInfo],
     pool: Sequence[_DeploymentLike],
@@ -428,7 +466,7 @@ def _chain_tag_filtering_override(
 
 def _inherited_constraint_sets(
     inherited_tags: object, routing_prefix: str
-) -> tuple[frozenset[str] | None, frozenset[str] | None]:
+) -> tuple[frozenset[str] | None, frozenset[str] | None, tuple[str, ...]]:
     # None means no origin information is available at all (e.g. this request
     # bypassed the proxy layer that populates metadata.inherited_tags, as direct
     # SDK Router usage does) -- callers of this must treat that as "nothing is
@@ -442,10 +480,10 @@ def _inherited_constraint_sets(
     # correctly against the (already-stripped) required_set/excluded_set computed
     # from request_tags.
     if not isinstance(inherited_tags, (list, tuple)):
-        return None, None
+        return None, None, ()
     rewritten_inherited_tags: Final = _strip_routing_prefix(inherited_tags, routing_prefix)[0]
-    inherited_required, _inherited_positive, inherited_excluded = _split_tags(rewritten_inherited_tags)
-    return frozenset(inherited_required), frozenset(inherited_excluded)
+    inherited_required, inherited_positive, inherited_excluded = _split_tags(rewritten_inherited_tags)
+    return frozenset(inherited_required), frozenset(inherited_excluded), tuple(inherited_positive)
 
 
 def _tags_that_route(request_tags: Sequence[str], metadata: object, routing_prefix: str) -> tuple[str, ...]:
@@ -572,6 +610,7 @@ async def get_deployments_for_tag(
     metadata_variable_name: Literal["metadata", "litellm_metadata"] = "metadata",
     *,
     request_deployments: Iterable[_DeploymentLike | _DeploymentWithModelInfo],
+    pinned_deployment_id: str | None = None,
 ) -> _DeploymentPool:
     """
     Returns a list of deployments that match the requested model and tags in the request.
@@ -584,6 +623,10 @@ async def get_deployments_for_tag(
     group, if set on any of its deployments, overrides the router-wide default.
     A request-level False never disables either of those, so per-request settings
     cannot escape an operator's or a chain owner's tag-routing policy.
+
+    A call on an existing upstream object (a video poll) names the deployment that object lives on
+    in pinned_deployment_id. That deployment is kept whenever the key and team tags in
+    metadata.inherited_tags allow it, whatever routing tags the caller adds.
     """
     if request_kwargs is None or not healthy_deployments:
         verbose_logger.debug(
@@ -600,6 +643,10 @@ async def get_deployments_for_tag(
     )
     if request_enable_tag_filtering is not True and chain_default is not True:
         return healthy_deployments
+
+    pinned: Final = _pinned_deployment(healthy_deployments, pinned_deployment_id)
+    if pinned is not None and metadata_variable_name not in request_kwargs:
+        return [pinned]
 
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
     if metadata_variable_name in request_kwargs:
@@ -624,12 +671,16 @@ async def get_deployments_for_tag(
         required_tags, positive_tags, excluded_patterns = _split_tags(
             _tags_that_route(request_tags or (), metadata, routing_prefix)
         )
-        inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
+        inherited_required_set, inherited_excluded_set, _ = _inherited_constraint_sets(
             metadata.get("inherited_tags"), routing_prefix
         )
 
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
+        if pinned is not None and _pin_meets_inherited_policy(
+            pinned, metadata.get("inherited_tags"), routing_prefix, match_any
+        ):
+            return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
         candidates: Final = _require_all_tags(allowed_deployments, required_set)
 
@@ -793,18 +844,24 @@ def get_tags_from_request_kwargs(
 _get_tags_from_request_kwargs = get_tags_from_request_kwargs
 
 
+def _carries_caller_tags(metadata: Mapping[str, object]) -> bool:
+    if ROUTING_REQUEST_TAGS_METADATA_KEY in metadata:
+        return bool(metadata[ROUTING_REQUEST_TAGS_METADATA_KEY])
+    return "tags" in metadata
+
+
 def get_tag_metadata_variable_name_from_kwargs(
     request_kwargs: Mapping[str, object],
 ) -> Literal["metadata", "litellm_metadata"]:
     metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_kwargs)
-    metadata: Final = request_kwargs.get("litellm_metadata")
-    legacy_metadata: Final = request_kwargs.get("metadata")
+    metadata: Final = as_str_mapping(request_kwargs.get("litellm_metadata"))
+    legacy_metadata: Final = as_str_mapping(request_kwargs.get("metadata"))
     if (
         metadata_variable_name == "litellm_metadata"
-        and isinstance(metadata, Mapping)
-        and "tags" not in metadata
+        and metadata is not None
+        and not _carries_caller_tags(metadata)
         and "inherited_tags" not in metadata
-        and isinstance(legacy_metadata, Mapping)
+        and legacy_metadata is not None
         and "inherited_tags" in legacy_metadata
     ):
         return "metadata"
