@@ -5,8 +5,9 @@ from collections.abc import Mapping
 from datetime import datetime as dt
 from enum import Enum
 from typing import Any, Final, Literal, Optional, Union
+from uuid import UUID
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -193,6 +194,8 @@ class AlertType(str, Enum):
     # Deployment alerts
     cooldown_deployment = "cooldown_deployment"
     new_model_added = "new_model_added"
+    agent_change_proposed = "agent_change_proposed"
+    agent_change_decided = "agent_change_decided"
     model_deprecation_warnings = "model_deprecation_warnings"
     performance_alerts = "performance_alerts"
     service_alerts = "service_alerts"
@@ -242,6 +245,8 @@ DEFAULT_ALERT_TYPES: Final[list[AlertType]] = [
     # Deployment alerts
     AlertType.cooldown_deployment,
     AlertType.new_model_added,
+    AlertType.agent_change_proposed,
+    AlertType.agent_change_decided,
     AlertType.model_deprecation_warnings,
     # Outage alerts
     AlertType.outage_alerts,
@@ -365,6 +370,14 @@ class CallInfo(LiteLLMPydanticObjectBase):
         default=None,
         description="Map of threshold percentage to email recipients (e.g., {'50': ['a@co.com'], '75': ['a@co.com', 'b@co.com']})",
     )
+
+
+class AgentChangeEvent(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    event: Literal[AlertType.agent_change_proposed, AlertType.agent_change_decided]
+    proposal_id: UUID
+    status: Literal["proposed", "rejected", "deployed", "withdrawn"]
+    version: int | None
 
 
 class WebhookEvent(CallInfo):

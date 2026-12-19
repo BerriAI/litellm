@@ -16,6 +16,7 @@ from pydantic import (
     field_validator,
 )
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints import agent_commit, agent_history, proposal_config, team_grant
 from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, read_live, transaction
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_resolution
@@ -26,6 +27,7 @@ from litellm.proxy.agent_endpoints.change_refusal import Refused, explain, stale
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, detail
 from litellm.proxy.agent_endpoints.team_grant import TEAM_CHANGED, TeamAccess
 from litellm.proxy.utils import PrismaClient
+from litellm.types.integrations.slack_alerting import AgentChangeEvent, AlertType
 
 if TYPE_CHECKING:
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
@@ -141,6 +143,21 @@ def _needs_review(refusal: Refused) -> Refused:
     return replace(refusal, code="review_required") if refusal.code == "invalid_field" else refusal
 
 
+def _alert(change: AgentChangeDetail) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    try:
+        event: Final = AgentChangeEvent(
+            event=AlertType.agent_change_proposed if change.status == "proposed" else AlertType.agent_change_decided,
+            proposal_id=uuid.UUID(change.id),
+            status=change.status,
+            version=change.version,
+        )
+        proxy_logging_obj.slack_alerting_instance.change_alerts.enqueue(event)
+    except Exception as exc:  # noqa: BLE001  # the change is already saved, and an alert must not report it as failed
+        verbose_proxy_logger.warning("Agent change alert unavailable: %s", type(exc).__name__)
+
+
 async def propose(
     client: PrismaClient, registry: AgentRegistry, actor: Actor, request: Submit, *, proxy_url: str
 ) -> AgentChangeDetail | Refused:
@@ -191,7 +208,10 @@ async def propose(
         )
         return await detail(tx, actor, revision)
 
-    return await transaction(client, save)
+    proposed: Final = await transaction(client, save)
+    if not isinstance(proposed, Refused):
+        _alert(proposed)
+    return proposed
 
 
 def _decidable(revision: Revision | None, actor: Actor, *, withdrawing: bool) -> Revision | Refused:
@@ -214,7 +234,10 @@ async def _close(
         closed: Final = await agent_history.close(tx, proposal_id, status=status, actor=actor.user_id, note=note)
         return _ALREADY_DECIDED if closed is None else await detail(tx, actor, closed)
 
-    return await transaction(client, save)
+    decided: Final = await transaction(client, save)
+    if not isinstance(decided, Refused):
+        _alert(decided)
+    return decided
 
 
 async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
@@ -230,6 +253,7 @@ async def decide(
     deployed: Final = await _deploy(client, registry, actor, proposal_id, decision.note)
     if isinstance(deployed, Refused):
         return _needs_review(deployed)
+    _alert(deployed.detail)
     return await deployed.publish(client, registry)
 
 
