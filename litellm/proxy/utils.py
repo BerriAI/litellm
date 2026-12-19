@@ -109,7 +109,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_log_error_logger import spend_db_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import (
@@ -10605,9 +10605,7 @@ async def _park_spend_logs_in_redis(proxy_logging_obj: ProxyLogging, rows: Seque
     try:
         return await proxy_logging_obj.db_spend_update_writer.redis_update_buffer.store_spend_logs_in_redis(rows)
     except Exception as e:  # noqa: BLE001  # a Redis fault falls back to the in-memory queue, never loses the rows
-        verbose_proxy_logger.warning(
-            "Spend tracking - could not park spend logs in Redis, keeping them in memory: %s", e
-        )
+        verbose_db_logger.warning("Spend tracking - could not park spend logs in Redis, keeping them in memory: %s", e)
         return False
 
 
@@ -10633,7 +10631,7 @@ async def recover_parked_spend_logs(
             await proxy_logging_obj.db_spend_update_writer.redis_update_buffer.get_spend_logs_from_redis_buffer(limit)
         )
     except Exception as e:  # noqa: BLE001  # Redis being down must not stop the regular in-memory flush
-        verbose_proxy_logger.warning("Spend tracking - could not read parked spend logs from Redis: %s", e)
+        verbose_db_logger.warning("Spend tracking - could not read parked spend logs from Redis: %s", e)
         return 0
     if len(rows) == 0:
         return 0
@@ -10642,7 +10640,7 @@ async def recover_parked_spend_logs(
     except BaseException:
         await _park_spend_logs_in_redis(proxy_logging_obj, rows)
         raise
-    verbose_proxy_logger.info("Spend tracking - recovered %d parked spend log rows from Redis", len(rows))
+    verbose_db_logger.info("Spend tracking - recovered %d parked spend log rows from Redis", len(rows))
     return len(rows)
 
 
@@ -10837,7 +10835,7 @@ async def _run_spend_logs_job(
                     *tool_usage_to_process,
                     *prisma_client.tool_usage_transactions,
                 ]
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend tracking - database unavailable or rollup row lock timed out during tool usage "
                 "flush, requeued %s tool usage transactions for the next flush: %s",
                 len(tool_usage_to_process),
@@ -10846,7 +10844,7 @@ async def _run_spend_logs_job(
             if _rollup_failure_stops_job(tool_tracking_err):
                 raise
         else:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - tool usage flush failed; %s tool usage transactions dropped: %s",
                 len(tool_usage_to_process),
                 tool_tracking_err,
@@ -10869,7 +10867,7 @@ async def _run_spend_logs_job(
                     *model_usage_to_process,
                     *prisma_client.model_usage_transactions,
                 ]
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend tracking - database unavailable or rollup row lock timed out during model usage "
                 "flush, requeued %s model usage transactions for the next flush: %s",
                 len(model_usage_to_process),
@@ -10878,7 +10876,7 @@ async def _run_spend_logs_job(
             if _rollup_failure_stops_job(model_usage_err):
                 raise
         else:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "Spend tracking - model usage flush failed; %s model usage transactions dropped: %s",
                 len(model_usage_to_process),
                 model_usage_err,
@@ -10900,7 +10898,7 @@ async def _run_spend_logs_job(
                 *unwritten_autorouter_turns.turns,
                 *prisma_client.autorouter_turn_transactions,
             ]
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - database unavailable during auto-router session rollup flush, "
             "requeued %s unwritten turn transactions for the next flush: %s",
             len(unwritten_autorouter_turns.turns),
@@ -10913,7 +10911,7 @@ async def _run_spend_logs_job(
 
         await flush_shadow_eval_funnel(prisma_client)
     except Exception as funnel_err:  # noqa: BLE001  # a drain bug must not abort the spend job
-        verbose_proxy_logger.error("Spend tracking - shadow eval funnel drain failed: %s", funnel_err)
+        verbose_db_logger.error("Spend tracking - shadow eval funnel drain failed: %s", funnel_err)
 
 
 async def _flush_autorouter_turns(
@@ -10924,7 +10922,7 @@ async def _flush_autorouter_turns(
     try:
         return await flush_autorouter_turn_transactions(prisma_client=prisma_client, transactions=turns)
     except Exception as autorouter_tracking_err:  # noqa: BLE001  # a drain bug must not abort the spend job
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Spend tracking - auto-router session rollup drain failed; %s turn transactions dropped: %s",
             len(turns),
             autorouter_tracking_err,
@@ -10968,7 +10966,7 @@ async def _drain_spend_logs_queue_to_db(
 
     remaining: Final = await _total_queued_spend_transactions(prisma_client)
     if remaining > 0:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - %d spend log rows still queued after %d drain passes",
             remaining,
             MAX_SPEND_LOG_DRAIN_ITERATIONS,
@@ -10980,7 +10978,7 @@ async def _park_remaining_spend_logs(prisma_client: PrismaClient, proxy_logging_
     if len(rows) == 0 or await _park_spend_logs_in_redis(proxy_logging_obj, rows):
         return
     await enqueue_spend_logs(prisma_client, rows, at_head=True)
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - %d spend log rows could not be written or parked in Redis and will be lost on exit",
         len(rows),
     )
@@ -11014,7 +11012,7 @@ async def monitor_spend_logs_queue(
     flush_requested: Final = asyncio.Event()
     prisma_client.spend_log_flush_requested = flush_requested  # rebind-ok: the client owns its monitor's flush signal
 
-    verbose_proxy_logger.info(
+    verbose_db_logger.info(
         "Starting spend logs queue monitor (threshold: %s, poll_interval: %ss)", threshold, base_interval
     )
 
@@ -11027,7 +11025,7 @@ async def monitor_spend_logs_queue(
 
             if queue_size > 0:
                 if queue_size >= threshold:
-                    verbose_proxy_logger.debug(
+                    verbose_db_logger.debug(
                         "Spend logs queue size (%s) reached threshold (%s), triggering processing",
                         queue_size,
                         threshold,
@@ -11035,7 +11033,7 @@ async def monitor_spend_logs_queue(
                     # Reset to base interval when threshold is reached
                     current_interval = base_interval
                 else:
-                    verbose_proxy_logger.debug(
+                    verbose_db_logger.debug(
                         "Spend logs queue size (%s) below threshold (%s), processing with backoff",
                         queue_size,
                         threshold,
@@ -11057,7 +11055,7 @@ async def monitor_spend_logs_queue(
             if await _wait_for_spend_log_flush_request(flush_requested, current_interval):
                 current_interval = base_interval
         except Exception as e:
-            spend_log_error("Error in spend logs queue monitor: %s", str(e), exc=e)
+            spend_db_error("Error in spend logs queue monitor: %s", str(e), exc=e)
             # Continue monitoring even if there's an error, with exponential backoff
             current_interval = min(current_interval * backoff_multiplier, max_backoff)
             await asyncio.sleep(current_interval)
@@ -11121,7 +11119,7 @@ async def _keep_charges_of_dropped_logs(repo: SpendLogsRepository, rows: Sequenc
             or isinstance(e, (UnicodeEncodeError, RejectedSpendLogRow))
         ):
             raise
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - could not keep the charges of %d dropped spend log rows. error=%s",
             len(charged),
             str(e),
@@ -11172,7 +11170,7 @@ async def _create_spend_logs_with_poison_isolation(
         budget_left: Final = max(failure_budget - 1, 0)
         if len(rows) == 1:
             request_id: Final = rows[0].get("request_id")
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping spend log row Postgres rejected. request_id=%s error=%s",
                 request_id,
                 str(e),
@@ -11181,7 +11179,7 @@ async def _create_spend_logs_with_poison_isolation(
             await _keep_charges_of_dropped_logs(repo, rows)
             return budget_left
         if budget_left <= 0:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping %d spend log rows without per-row isolation; "
                 "isolation failure budget exhausted for this flush",
                 len(rows),
@@ -11191,7 +11189,7 @@ async def _create_spend_logs_with_poison_isolation(
         mid: Final = len(rows) // 2
         remaining: Final = await _create_spend_logs_with_poison_isolation(repo, rows[:mid], budget_left)
         if remaining <= 0:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - dropping %d spend log rows without per-row isolation; "
                 "isolation failure budget exhausted for this flush",
                 len(rows) - mid,

@@ -104,7 +104,7 @@ from litellm.proxy.spend_tracking.savings import (
     marks_gateway_injection,
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_log_error_logger import spend_db_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
     note_spend_logs_delivery_stored,
     spend_logs_ledger_enabled,
@@ -558,7 +558,7 @@ def _spend_tables_left_to_send(
         frozenset() if in_flight is None or db_write_failure_is_requeue_safe(failure) else frozenset({in_flight})
     )
     if dropped and in_flight is not None:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - dropped %d %s increments: the failed statement may have applied or the "
             "database refused the data, so re-sending it is not safe. Error: %s",
             len(cast(dict[str, dict[str, float] | None], transactions).get(in_flight) or ()),
@@ -588,7 +588,7 @@ def _merged_spend_restore(first: _SpendRestore, second: _SpendRestore) -> _Spend
 
 
 def _report_spend_update_step_failure(step_name: str, *, payload: Mapping[str, object], exc: Exception) -> None:
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - %s failed, this request is missing from that spend rollup. request_id=%s api_key=%s",
         step_name,
         payload.get("request_id"),
@@ -608,7 +608,7 @@ def _parse_spend_log_metadata(payload: Mapping[str, object]) -> SpendLogsMetadat
     try:
         parsed: Final[SpendLogsMetadata] = json.loads(raw)
     except json.JSONDecodeError as e:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - unreadable spend log metadata, rollups for this request are written without "
             "metadata-derived fields. request_id=%s api_key=%s",
             payload.get("request_id"),
@@ -726,7 +726,7 @@ async def _requeue_daily_spend_the_commit_left_behind(
     failure: Final = commit_task.exception()
     if failure is None:
         return
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - daily %s spend commit interrupted by shutdown failed. Re-queued %d rows for the "
         "shutdown flush. Error: %s",
         entity_type,
@@ -1122,7 +1122,7 @@ class DBSpendUpdateWriter:
             verbose_db_logger.debug("Runs spend update on all tables")
             return True
         except Exception:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - update_database failed. Spend log insertion or daily transaction enqueue "
                 "may not have completed for this request. "
                 "response_cost=%s, token=%s, user_id=%s, team_id=%s, org_id=%s, end_user_id=%s",
@@ -1755,7 +1755,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
+            spend_db_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
             raise e
 
     async def _update_user_db(
@@ -1795,7 +1795,7 @@ class DBSpendUpdateWriter:
                         )
                     )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue user spend update. "
                 "user_id=%s, end_user_id=%s, response_cost=%s - %s",
                 user_id,
@@ -1840,7 +1840,7 @@ class DBSpendUpdateWriter:
                         )
                     )
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to enqueue team member spend update. "
                     "team_id=%s, user_id=%s, response_cost=%s - %s",
                     team_id,
@@ -1850,7 +1850,7 @@ class DBSpendUpdateWriter:
                     exc=e,
                 )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue team spend update. team_id=%s, response_cost=%s - %s",
                 team_id,
                 response_cost,
@@ -1903,7 +1903,7 @@ class DBSpendUpdateWriter:
                     )
                 )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue org spend update. org_id=%s, response_cost=%s - %s",
                 org_id,
                 response_cost,
@@ -1929,7 +1929,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue project spend update. project_id=%s, response_cost=%s - %s",
                 project_id,
                 response_cost,
@@ -1956,7 +1956,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue agent spend update. agent_id=%s, response_cost=%s - %s",
                 agent_id,
                 response_cost,
@@ -2001,7 +2001,7 @@ class DBSpendUpdateWriter:
                         )
                     )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue tag spend update. request_tags=%s, response_cost=%s - %s",
                 request_tags,
                 response_cost,
@@ -2045,7 +2045,7 @@ class DBSpendUpdateWriter:
                     )
                 )
         except Exception as e:  # noqa: BLE001  # isolation: a helper failure must not stop the batch
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue model access group spend update. "
                 "model_access_groups=%s, response_cost=%s - %s",
                 request_model_access_groups,
@@ -2330,7 +2330,7 @@ class DBSpendUpdateWriter:
                     except Exception as e:
                         if not db_write_failure_is_requeue_safe(e):
                             uncommitted.pop("window_spend_update_transactions", None)
-                            spend_log_error(
+                            spend_db_error(
                                 "Spend tracking - dropped %d budget window increments: the failed statement may have "
                                 "applied or the database refused the data, so re-sending it is not safe. Error: %s",
                                 len(window_spend_update_transactions),
@@ -2340,7 +2340,7 @@ class DBSpendUpdateWriter:
                         raise
                 uncommitted.pop("window_spend_update_transactions", None)
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit spend updates from Redis to DB. "
                     "Re-queuing uncommitted transactions to Redis for retry on next tick. Error: %s",
                     str(e),
@@ -2389,7 +2389,7 @@ class DBSpendUpdateWriter:
         except Exception as e:  # noqa: BLE001  # whatever failed here, the other tables must still flush
             if not transactions:
                 return
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to commit daily %s spend updates. "
                 "Re-queued %d rows for retry on next tick. Error: %s",
                 entity_type,
@@ -2503,7 +2503,7 @@ class DBSpendUpdateWriter:
             )
         except Exception as e:  # noqa: BLE001  # the increments go back on the queue; the rest of the flush must run
             if db_write_failure_is_requeue_safe(e):
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit budget window spend updates. "
                     "Re-queued %d window increments for retry on next tick. Error: %s",
                     len(window_spend_update_transactions),
@@ -2512,7 +2512,7 @@ class DBSpendUpdateWriter:
                 )
                 await self.window_spend_update_queue.update_queue.put(window_spend_update_transactions)
             else:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - dropped %d budget window increments: the failed statement may have "
                     "applied or the database refused the data, so re-sending it is not safe. Error: %s",
                     len(window_spend_update_transactions),
@@ -2568,7 +2568,7 @@ class DBSpendUpdateWriter:
                     proxy_logging_obj=proxy_logging_obj,
                 )
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit daily tag spend updates from Redis to DB. "
                     "Re-queuing to Redis for retry on next tick. Error: %s",
                     str(e),
@@ -3379,7 +3379,7 @@ class DBSpendUpdateWriter:
                                 ):
                                     continue
                             if db_write_failure_is_requeue_safe(batch_error):
-                                spend_log_error(
+                                spend_db_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d, Error: %s",
                                     entity_type,
                                     table.name,
@@ -3390,7 +3390,7 @@ class DBSpendUpdateWriter:
                                 raise
                             for key in transactions_to_process:
                                 daily_spend_transactions.pop(key, None)
-                            spend_log_error(
+                            spend_db_error(
                                 "Spend tracking - dropped %d daily %s spend rows: the failed statement may have "
                                 "applied or the database refused the data, so re-sending it is not safe. "
                                 "Table: %s, Error: %s",

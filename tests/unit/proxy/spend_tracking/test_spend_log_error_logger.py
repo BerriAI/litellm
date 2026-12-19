@@ -16,10 +16,12 @@ import logging
 
 import pytest
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_proxy_logger
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.proxy.spend_tracking.spend_log_error_logger import (
     SUPPRESS_SPEND_LOG_TRACEBACKS_ENV,
     should_suppress_spend_log_tracebacks,
+    spend_db_error,
     spend_log_error,
 )
 
@@ -137,3 +139,32 @@ def test_spend_log_error_uses_active_exception_when_exc_omitted(
     record = caplog.records[0]
     assert record.exc_info is not None
     assert record.exc_info[0] is KeyError
+
+
+def test_database_spend_errors_follow_the_database_facility_level(reset_env_and_level, caplog):
+    original_db_level = verbose_db_logger.level
+    caplog.set_level(logging.DEBUG)
+    try:
+        configure_logging_facilities({"facilities": {"proxy": "CRITICAL", "database": "ERROR"}})
+        spend_db_error("Daily spend batch upsert failed: %s", "connection refused")
+        spend_log_error("Error in tracking cost callback - %s", "boom")
+    finally:
+        configure_logging_facilities(None)
+        verbose_db_logger.setLevel(original_db_level)
+
+    assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("LiteLLM Proxy.database", "ERROR", "Daily spend batch upsert failed: connection refused")
+    ]
+
+
+def test_database_spend_errors_keep_the_traceback_while_the_database_logger_is_at_debug(reset_env_and_level, caplog):
+    reset_env_and_level.setenv(SUPPRESS_SPEND_LOG_TRACEBACKS_ENV, "true")
+    verbose_proxy_logger.setLevel(logging.INFO)
+    caplog.set_level(logging.ERROR, logger=verbose_db_logger.name)
+    verbose_db_logger.setLevel(logging.DEBUG)
+    try:
+        raise ConnectionError("database unreachable")
+    except ConnectionError as e:
+        spend_db_error("Spend logs write failed: %s", str(e), exc=e)
+
+    assert [r.exc_info[0] if r.exc_info else None for r in caplog.records] == [ConnectionError]

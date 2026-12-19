@@ -27,7 +27,7 @@ import logging
 import os
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_proxy_logger
 from litellm.secret_managers.main import str_to_bool
 
 SUPPRESS_SPEND_LOG_TRACEBACKS_ENV: Final = "LITELLM_SUPPRESS_SPEND_LOG_TRACEBACKS"
@@ -43,7 +43,7 @@ def _is_suppression_env_enabled() -> bool:
     return str_to_bool(os.getenv(SUPPRESS_SPEND_LOG_TRACEBACKS_ENV)) is True
 
 
-def should_suppress_spend_log_tracebacks() -> bool:
+def should_suppress_spend_log_tracebacks(logger: logging.Logger = verbose_proxy_logger) -> bool:
     """Return ``True`` when spend-log traceback suppression should apply.
 
     Suppression only kicks in when both:
@@ -53,13 +53,14 @@ def should_suppress_spend_log_tracebacks() -> bool:
     """
     if not _is_suppression_env_enabled():
         return False
-    return not verbose_proxy_logger.isEnabledFor(logging.DEBUG)
+    return not logger.isEnabledFor(logging.DEBUG)
 
 
 def spend_log_error(
     message: str,
     *args: object,
     exc: BaseException | None = None,
+    logger: logging.Logger = verbose_proxy_logger,
 ) -> None:
     """Log a spend-tracking error, with the traceback gated on the env var.
 
@@ -73,11 +74,15 @@ def spend_log_error(
     sites still own the alerting path. This helper is purely about console /
     structured-log output volume.
     """
-    if should_suppress_spend_log_tracebacks():
-        verbose_proxy_logger.error(message, *args)
+    if should_suppress_spend_log_tracebacks(logger):
+        logger.error(message, *args)
         return
 
     if exc is not None:
-        verbose_proxy_logger.error(message, *args, exc_info=(type(exc), exc, exc.__traceback__))
+        logger.error(message, *args, exc_info=(type(exc), exc, exc.__traceback__))
     else:
-        verbose_proxy_logger.error(message, *args, exc_info=True)
+        logger.error(message, *args, exc_info=True)
+
+
+def spend_db_error(message: str, *args: object, exc: BaseException | None = None) -> None:
+    spend_log_error(message, *args, exc=exc, logger=verbose_db_logger)
