@@ -19,6 +19,8 @@ from litellm.proxy.db.prisma_query_span import UNKNOWN_PRISMA_QUERY, parse_prism
 _REPO: Final = Path(__file__).resolve().parents[4]
 _SOURCE_ROOTS: Final = ("litellm", "enterprise", "litellm-proxy-extras")
 _RAW_METHODS: Final = frozenset({"query_first", "query_raw", "execute_raw"})
+# Prisma's query_first is query_raw with the first row picked out, so the engine sees a query_raw.
+_ENGINE_METHOD: Final[Mapping[str, str]] = {"query_first": "query_raw"}
 _CROSS_MODULE_FORWARDERS: Final = frozenset({"query_raw_within_statement_timeout"})
 _MODEL_METHODS: Final = frozenset(
     {
@@ -341,7 +343,7 @@ def _render_statement(method: str, text: str) -> str | None:
     verb, target = sql_operation(text)
     if verb is not None and target is None and verb != "ping" and _DYNAMIC in text:
         return f"postgres.{verb} {{relation built at runtime}}"
-    return _render(method, target, verb) if verb is not None else None
+    return _render(_ENGINE_METHOD.get(method, method), target, verb) if verb is not None else None
 
 
 def _render(call_type: str, table: str | None, operation: str | None = None) -> str:
