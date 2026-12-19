@@ -26,6 +26,7 @@ from litellm.types.llms.openai import *
 from litellm.types.responses.main import *
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+from litellm.utils import catalog_declared_flag
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -133,6 +134,9 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
     @staticmethod
     def _is_gpt_5_model(model: str) -> bool:
         return AzureOpenAIGPT5Config.is_model_gpt_5_model(model)
+
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return catalog_declared_flag(model, self.custom_llm_provider.value, "supports_sampling_params")
 
     def _prompt_cache_breakpoint_to_wire(
         self, litellm_params: GenericLiteLLMParams, reads_breakpoints: bool, known_support: bool | None

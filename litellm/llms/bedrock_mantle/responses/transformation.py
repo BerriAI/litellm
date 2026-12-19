@@ -55,6 +55,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+from litellm.utils import catalog_declared_flag
 
 # Checked longest/most-specific first so a full endpoint URL collapses to host
 # in one pass and the appended path never doubles.
@@ -359,6 +360,9 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
         return model.split("/")[-1].removeprefix("openai.")
+
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return catalog_declared_flag(model, self.custom_llm_provider.value, "supports_sampling_params")
 
     def map_openai_params(
         self,
