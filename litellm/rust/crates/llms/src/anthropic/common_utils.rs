@@ -19,7 +19,7 @@ use litellm_llms_types::{
     },
     providers::anthropic::{
         API_BASE, API_KEY_HEADER, AnthropicBeta, BETA_HEADER, BetaSet,
-        DIRECT_BROWSER_ACCESS_HEADER, MESSAGES_PATH, is_anthropic_thinking_binding_mismatch_error,
+        DIRECT_BROWSER_ACCESS_HEADER, MESSAGES_PATH,
     },
     recognized::{Recognized, map_known_runs},
 };
@@ -1469,9 +1469,11 @@ pub fn messages_with_renamed_tool_use_ids(request_body: &Value) -> Option<Vec<Va
     (renamed != *messages).then_some(renamed)
 }
 
-pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {
-    is_anthropic_invalid_thinking_block_error(error_text)
-        && !is_anthropic_thinking_binding_mismatch_error(error_text)
+pub fn anthropic_request_errors_on_thinking_binding_mismatch(request_body: &Value) -> bool {
+    request_body
+        .pointer("/thinking/block_binding/prefix_mismatch_behavior")
+        .and_then(Value::as_str)
+        == Some("error")
 }
 
 fn is_thinking_value_block(block: &Value) -> bool {
@@ -1603,6 +1605,7 @@ pub fn tools_without_strict(tools: Option<&Value>) -> Option<ToolsWithoutStrict>
 #[cfg(test)]
 mod tests {
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use litellm_llms_types::providers::anthropic::is_anthropic_thinking_binding_mismatch_error;
     use rstest::{fixture, rstest};
     use serde_json::json;
     use strum::VariantArray;
@@ -3701,6 +3704,22 @@ mod tests {
             .map(|(name, _, _)| name)
             .collect();
         assert_eq!(mismatched, Vec::<&String>::new());
+    }
+
+    #[rstest]
+    #[case::pinned(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}), true)]
+    #[case::other_behavior(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "drop"}}}), false)]
+    #[case::string_binding(json!({"thinking": {"block_binding": "strict"}}), false)]
+    #[case::no_thinking(json!({"messages": []}), false)]
+    #[case::not_an_object(json!(["thinking"]), false)]
+    fn a_pinned_binding_is_the_caller_asking_for_the_error(
+        #[case] body: Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            anthropic_request_errors_on_thinking_binding_mismatch(&body),
+            expected
+        );
     }
 
     #[rstest]

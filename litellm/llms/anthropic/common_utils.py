@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -108,6 +108,7 @@ from litellm.types.utils import (
 )
 
 _MessageT = TypeVar("_MessageT")
+_SentT = TypeVar("_SentT")
 
 DROP_FORCED_TOOL_CHOICE_WARNING: Final = (
     "Downgrading forced tool_choice to 'auto' for model=%s (drop_params=True): this model rejects tool_choice type "
@@ -2474,11 +2475,13 @@ def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     return "bound to a different conversation" in error_text.lower()
 
 
-def is_anthropic_thinking_strip_error(error_text: str) -> bool:
-    """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
-    return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
-        error_text
-    )
+def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
+    """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
+    for the 400, so a retry that strips thinking must not override it."""
+    body: Final = validated_object_mapping(request_body)
+    thinking: Final = validated_object_mapping(body.get("thinking")) if body is not None else None
+    binding: Final = validated_object_mapping(thinking.get("block_binding")) if thinking is not None else None
+    return binding is not None and binding.get("prefix_mismatch_behavior") == "error"
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(
@@ -2816,6 +2819,19 @@ def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -
             **({} if messages is None else {"messages": strip_thinking_blocks_from_anthropic_messages(messages)}),
         }
     )
+
+
+async def resend_without_thinking_on_a_binding_mismatch(
+    send: Callable[[Mapping[str, object]], Awaitable[_SentT]], request: Mapping[str, object]
+) -> _SentT:
+    """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent."""
+    try:
+        return await send(request)
+    except litellm.BadRequestError as error:
+        unbound: Final = anthropic_messages_request_without_thinking(request)
+        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or unbound == request:
+            raise
+        return await send(unbound)
 
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:

@@ -185,6 +185,7 @@ class MessagesSettings:
     detached_drain_limit: int | None = None
     connect_retry: bool = False
     pricing: PricingIdentity | None = None
+    litellm_runs_a_tool: bool = False
 
 
 class PricingIdentity(TypedDict):
@@ -1729,6 +1730,9 @@ def _with_call_settings(
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
         pricing=_pricing_identity(request, logger),
+        litellm_runs_a_tool=BaseLLMHTTPHandler.sends_a_tool_litellm_runs(
+            logger if isinstance(logger, LiteLLMLoggingObj) else None, request.get("tools")
+        ),
     )
 
 

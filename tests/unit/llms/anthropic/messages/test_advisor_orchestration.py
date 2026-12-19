@@ -1413,55 +1413,76 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert "system" in executor_roles
 
 
-async def test_advisor_context_drops_the_executors_thinking_blocks():
+_EXECUTOR_THINKING_HISTORY: Final = [
+    *MESSAGES,
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": "sig-executor"},
+            {"type": "text", "text": "Here is a first draft."},
+        ],
+    },
+    {"role": "user", "content": "Make it faster."},
+]
+
+
+def _bad_request(model: str, message: str) -> litellm.BadRequestError:
+    return litellm.BadRequestError(message=message, model=model, llm_provider="vertex_ai")
+
+
+async def _advise_on_executor_thinking(mock_call) -> dict:
     from litellm.llms.anthropic.messages.native.interceptors.advisor import (
         AdvisorOrchestrationHandler,
     )
-
-    draft = {"type": "text", "text": "Here is a first draft."}
-    history = [
-        *MESSAGES,
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": "sig-executor"},
-                {"type": "redacted_thinking", "data": "opaque"},
-                draft,
-            ],
-        },
-        {"role": "user", "content": "Make it faster."},
-    ]
-
-    sub_calls = []
-
-    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
-        sub_calls.append(messages)
-        if len(sub_calls) == 1:
-            return _make_advisor_tool_use_response()
-        if tools is None:
-            return _make_text_response("Advice.", model="claude-opus-4-6")
-        return _make_text_response("Final answer.")
 
     with patch(
         "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
         side_effect=mock_call,
     ):
-        await AdvisorOrchestrationHandler().handle(
-            model="anthropic/claude-sonnet-4-6",
-            messages=history,
+        return await AdvisorOrchestrationHandler().handle(
+            model="vertex_ai/claude-fable-5-2",
+            messages=_EXECUTOR_THINKING_HISTORY,
             tools=[ADVISOR_TOOL],
             stream=False,
             max_tokens=512,
-            custom_llm_provider="anthropic",
+            custom_llm_provider="vertex_ai",
         )
 
-    assert sub_calls[0] == history
-    assert sub_calls[1] == [
-        *MESSAGES,
-        {"role": "assistant", "content": [draft]},
-        {"role": "user", "content": "Make it faster."},
-        {"role": "user", "content": "How should I approach this?"},
-    ]
+
+async def test_advisor_sub_calls_resend_once_without_thinking_on_a_binding_mismatch():
+    sent_thinking = []
+
+    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
+        sent_thinking.append("sig-executor" in str(messages))
+        if sent_thinking[-1]:
+            raise _bad_request(
+                model,
+                "messages.3.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation.",
+            )
+        if tools is None:
+            return _make_text_response("Advice.", model="claude-opus-4-6")
+        if len(sent_thinking) == 2:
+            return _make_advisor_tool_use_response()
+        return _make_text_response("Final answer.")
+
+    result = await _advise_on_executor_thinking(mock_call)
+
+    assert sent_thinking == [True, False, True, False, True, False]
+    assert "Final answer." in result["content"][0]["text"]
+
+
+async def test_advisor_sub_calls_raise_other_bad_requests_without_a_resend():
+    sent = []
+
+    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
+        sent.append(messages)
+        raise _bad_request(model, "messages.3.content.0: Invalid `signature` in `thinking` block")
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid `signature`"):
+        await _advise_on_executor_thinking(mock_call)
+
+    assert sent == [_EXECUTOR_THINKING_HISTORY]
 
 
 def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:

@@ -18,15 +18,13 @@ import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from pydantic import TypeAdapter
-
 import litellm
 import litellm.constants as _c
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import (
+    resend_without_thinking_on_a_binding_mismatch,
     strip_advisor_blocks_from_messages,
-    strip_thinking_blocks_from_anthropic_messages,
 )
 from litellm.router_api import mark_advisor_orchestration_failure
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
@@ -127,20 +125,23 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
 
         while True:
             # --- Executor call (always non-streaming) ---
-            executor_response: AnthropicMessagesResponse = await _call_messages_handler(
-                model=model,
-                messages=current_messages,
-                tools=executor_tools,
-                stream=False,
-                max_tokens=max_tokens,
-                custom_llm_provider=custom_llm_provider,
-                metadata={
-                    **metadata_base,
-                    "advisor_sub_call": False,
-                    "parent_request_id": parent_request_id,
+            executor_response: AnthropicMessagesResponse = await resend_without_thinking_on_a_binding_mismatch(
+                lambda request: _call_messages_handler(**request),
+                {
+                    "model": model,
+                    "messages": current_messages,
+                    "tools": executor_tools,
+                    "stream": False,
+                    "max_tokens": max_tokens,
+                    "custom_llm_provider": custom_llm_provider,
+                    "metadata": {
+                        **metadata_base,
+                        "advisor_sub_call": False,
+                        "parent_request_id": parent_request_id,
+                    },
+                    "drop_params": drop_params,
+                    **kwargs,
                 },
-                drop_params=drop_params,
-                **kwargs,
             )
 
             advisor_use_block = _find_advisor_tool_use(executor_response)
@@ -165,29 +166,23 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
 
             # --- Advisor sub-call (always non-streaming, no tools) ---
             try:
-                advisor_response: AnthropicMessagesResponse = (
-                    await advisor_router.aanthropic_messages(
-                        model=advisor_model,
-                        messages=advisor_messages,
-                        tools=None,
-                        stream=False,
-                        max_tokens=max_tokens,
-                        metadata=advisor_metadata,
-                        **advisor_drop_params,
-                    )
+                advisor_response: AnthropicMessagesResponse = await resend_without_thinking_on_a_binding_mismatch(
+                    (lambda request: advisor_router.aanthropic_messages(**request))
                     if advisor_router is not None
-                    else await _call_messages_handler(
-                        model=advisor_model,
-                        messages=advisor_messages,
-                        tools=None,
-                        stream=False,
-                        max_tokens=max_tokens,
-                        custom_llm_provider=None,
-                        metadata=advisor_metadata,
-                        api_key=advisor_api_key,
-                        api_base=advisor_api_base,
+                    else (
+                        lambda request: _call_messages_handler(
+                            **request, custom_llm_provider=None, api_key=advisor_api_key, api_base=advisor_api_base
+                        )
+                    ),
+                    {
+                        "model": advisor_model,
+                        "messages": advisor_messages,
+                        "tools": None,
+                        "stream": False,
+                        "max_tokens": max_tokens,
+                        "metadata": advisor_metadata,
                         **advisor_drop_params,
-                    )
+                    },
                 )
             except Exception as advisor_sub_call_exception:
                 mark_advisor_orchestration_failure(advisor_sub_call_exception)
@@ -307,7 +302,6 @@ def _extract_response_text(response: object) -> str:
 
 
 _PROVIDER_SPECIFIC_KEYS: Final = frozenset({"provider_specific_fields"})
-_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
 def _build_advisor_context(
@@ -328,9 +322,6 @@ def _build_advisor_context(
     excluded: they are executor-directed, and a trailing one becomes invalid
     once the question turn is appended after it (a system row must precede an
     assistant message or end the array).
-
-    Thinking blocks are excluded too: the provider binds them to the executor's
-    prefix, which the advisor call drops by sending no system, tools or thinking.
     """
     question: Final = (advisor_use_block.get("input") or {}).get("question") or (
         "Please provide guidance on the current task."
@@ -342,9 +333,7 @@ def _build_advisor_context(
         for block in raw_content
         if isinstance(block, dict) and block.get("type") == "text"
     ]
-    result: Final = _MESSAGES.validate_python(
-        strip_thinking_blocks_from_anthropic_messages([m for m in messages if m.get("role") != "system"])
-    )
+    result: Final = [m for m in messages if m.get("role") != "system"]
     if executor_text_blocks:
         result.append({"role": "assistant", "content": executor_text_blocks})
     result.append({"role": "user", "content": question})
@@ -398,15 +387,7 @@ def _resolve_advisor_router(advisor_model: str) -> "Router | None":
     return None
 
 
-async def _call_messages_handler(
-    model: str,
-    messages: Sequence[Mapping[str, object]],
-    tools: Sequence[Mapping[str, object]] | None,
-    stream: bool,
-    max_tokens: int,
-    custom_llm_provider: str | None,
-    **kwargs: object,
-) -> Any:
+async def _call_messages_handler(**request: object) -> Any:  # kwargs-ok: forwarded to anthropic_messages as given
     """
     Call anthropic_messages() — the public async /messages entry point — for
     orchestration sub-calls (executor or advisor).
@@ -416,12 +397,4 @@ async def _call_messages_handler(
     """
     from litellm.messages import anthropic_messages
 
-    return await anthropic_messages(
-        model=model,
-        messages=messages,
-        tools=tools,
-        stream=stream,
-        max_tokens=max_tokens,
-        custom_llm_provider=custom_llm_provider,
-        **kwargs,
-    )
+    return await anthropic_messages(**request)

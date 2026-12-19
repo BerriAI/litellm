@@ -778,20 +778,9 @@ async def _acreate_anthropic_messages(
 async def _acreate_anthropic_agentic_follow_up(
     request: Mapping[str, object],
 ) -> AnthropicMessagesResponse | AsyncIterator[object]:
-    """An agentic follow-up's prefix is LiteLLM's own edit, so a thinking block the provider binds to the
-    caller's prefix is stripped and the follow-up sent once more, where a caller's own request gets the 400."""
-    from litellm.llms.anthropic.common_utils import (
-        anthropic_messages_request_without_thinking,
-        is_anthropic_thinking_binding_mismatch_error,
-    )
+    from litellm.llms.anthropic.common_utils import resend_without_thinking_on_a_binding_mismatch
 
-    try:
-        return await _acreate_anthropic_messages(request)
-    except litellm.BadRequestError as error:
-        unbound: Final = anthropic_messages_request_without_thinking(request)
-        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or unbound == request:
-            raise
-        return await _acreate_anthropic_messages(unbound)
+    return await resend_without_thinking_on_a_binding_mismatch(_acreate_anthropic_messages, request)
 
 
 _GOAWAY_RETRY_MESSAGE: Final = "Vector store search connection was closed by an HTTP/2 GOAWAY, retrying once"
@@ -2995,13 +2984,13 @@ class BaseLLMHTTPHandler:
         if native_output_rebuild:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
+            is_anthropic_invalid_thinking_block_error,
             is_anthropic_missing_leading_thinking_error,
-            is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_thinking_strip_error(
+        strips_thinking: Final = is_anthropic_invalid_thinking_block_error(
             error_text
         ) or is_anthropic_missing_leading_thinking_error(error_text)
         triggers: Final = tuple(
@@ -3111,6 +3100,7 @@ class BaseLLMHTTPHandler:
     ) -> httpx.Response:
         max_attempts: Final = max(provider_config.max_retry_on_anthropic_messages_http_error, 1)
         litellm_params_dict: Final = dict(litellm_params)
+        litellm_runs_a_tool: Final = self.sends_a_tool_litellm_runs(logging_obj, request_body.get("tools"))
         optional_params_dict: Final = dict(litellm_params)
         recovered_errors: tuple[httpx.HTTPStatusError, ...] = ()  # rebind-ok: a rebuilt body replays every recovery
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
@@ -3137,7 +3127,11 @@ class BaseLLMHTTPHandler:
                 )
                 hit_max_attempt = len(recovered_errors) + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
+                    e=e,
+                    litellm_params=litellm_params_dict,
+                    request_body=request_body,
+                    caller_messages=caller_messages,
+                    litellm_runs_a_tool=litellm_runs_a_tool,
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -6716,6 +6710,16 @@ class BaseLLMHTTPHandler:
             for cb in _custom_logger_callbacks(logging_obj)
             for name in getattr(cb, "server_fulfilled_tool_names", frozenset())
             if has_tool_with_name(tools, name)
+        )
+
+    @staticmethod
+    def sends_a_tool_litellm_runs(logging_obj: LiteLLMLoggingObj | None, tools: object) -> bool:
+        """Web search interception or a server-fulfilled callback tool, whose loop edits the history it resends."""
+        from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+        from litellm.litellm_core_utils.prompt_templates.factory import has_tool_with_name
+
+        return has_tool_with_name(tools, LITELLM_WEB_SEARCH_TOOL_NAME) or (
+            logging_obj is not None and bool(BaseLLMHTTPHandler._server_fulfilled_tools_in_request(logging_obj, tools))
         )
 
     @staticmethod

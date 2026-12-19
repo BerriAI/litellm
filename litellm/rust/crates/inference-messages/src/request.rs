@@ -268,6 +268,7 @@ pub(super) async fn provider_call(
         caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
             &trimmed.messages,
         ),
+        litellm_runs_a_tool: shaping.settings.litellm_runs_a_tool,
         ..transform_context
     };
     let transformed = transform.transform_request(

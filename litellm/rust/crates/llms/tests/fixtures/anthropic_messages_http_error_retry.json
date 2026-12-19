@@ -234,7 +234,18 @@
           "type": "adaptive"
         },
         "retried": false,
-        "stripped": false
+        "stripped": true
+      },
+      {
+        "name": "unpinned_binding_mismatch_on_a_tool_litellm_runs",
+        "status": 400,
+        "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+        "thinking": {
+          "type": "adaptive"
+        },
+        "litellm_runs_a_tool": true,
+        "retried": true,
+        "stripped": true
       },
       {
         "name": "caller_pinned_binding",
@@ -247,7 +258,21 @@
           }
         },
         "retried": false,
-        "stripped": false
+        "stripped": true
+      },
+      {
+        "name": "caller_pinned_binding_on_a_tool_litellm_runs",
+        "status": 400,
+        "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+        "thinking": {
+          "type": "adaptive",
+          "block_binding": {
+            "prefix_mismatch_behavior": "error"
+          }
+        },
+        "litellm_runs_a_tool": true,
+        "retried": false,
+        "stripped": true
       },
       {
         "name": "caller_pinned_binding_other_signature_error",
@@ -1661,7 +1686,7 @@
         },
         "drops_unsupported_params": true,
         "retried": false,
-        "stripped": false,
+        "stripped": true,
         "strict_dropped": true
       },
       {
@@ -1676,7 +1701,7 @@
         },
         "drops_unsupported_params": true,
         "retried": false,
-        "stripped": false,
+        "stripped": true,
         "strict_dropped": true
       },
       {
@@ -1691,7 +1716,7 @@
         },
         "drops_unsupported_params": false,
         "retried": false,
-        "stripped": false,
+        "stripped": true,
         "strict_dropped": true
       }
     ]

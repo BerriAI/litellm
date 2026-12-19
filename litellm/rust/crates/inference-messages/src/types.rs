@@ -138,6 +138,9 @@ pub struct MessagesSettings {
     /// Each streamed usage event carries its cost as `usage.cost`
     #[serde(default)]
     pub inject_stream_cost: bool,
+    /// The request carries a tool LiteLLM runs itself (web search interception, a callback's retrieval tool)
+    #[serde(default)]
+    pub litellm_runs_a_tool: bool,
 }
 
 impl MessagesSettings {
