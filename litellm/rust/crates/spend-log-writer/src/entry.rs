@@ -258,7 +258,11 @@ impl QueuedSpendLog {
 
     /// Retains only the settlement receipt of a legacy job, with neutral request fields.
     pub(crate) fn strip_to_legacy_cost_receipt(&mut self) -> bool {
-        let Some(row) = self.row.as_mut().filter(|row| row.settles_once()) else {
+        let Some(row) = self
+            .row
+            .as_mut()
+            .filter(|row| row.keeps_cost_receipt_without_logs())
+        else {
             return false;
         };
         *row = SpendLogRow {

@@ -11,9 +11,9 @@ use litellm_python_compat::{Value, json, number, pydantic};
 use serde::{Deserialize, Serialize};
 
 use crate::consts::{
-    ACCOUNTING_FIELDS, ACCOUNTING_METADATA_FIELDS, BATCH_COST_REQUEST_ID_SUFFIX,
-    GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS, VIDEO_COST_REQUEST_ID_SUFFIX,
-    VIDEO_STATUS_CALL_TYPES,
+    ACCOUNTING_FIELDS, ACCOUNTING_METADATA_FIELDS, BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    BATCH_COST_REQUEST_ID_SUFFIX, GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS,
+    VIDEO_COST_REQUEST_ID_SUFFIX, VIDEO_STATUS_CALL_TYPES,
 };
 use crate::py::{
     Dict, SafeJsonOptions, as_str, big_to_f64, entries, get, get_or_none, lookup,
@@ -210,20 +210,39 @@ fn integer(value: i64) -> Value {
     Value::Int(value.into())
 }
 
+/// `_is_settle_once_cost_row` without its status check: a row of `call_type` under `request_id`
+/// carries a batch's, a video's, or a pass-through background response's cost.
+pub fn is_settle_once_cost_row(call_type: &str, request_id: &str) -> bool {
+    match call_type {
+        "aretrieve_batch" => request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
+        "pass_through_endpoint" => request_id.ends_with(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX),
+        kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
+            request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
+        }
+        _ => false,
+    }
+}
+
 impl SpendLogRow {
-    /// `_is_settle_once_cost_row(payload)`: a successful poll that carries a batch's or a video's
-    /// cost, which is charged once by the first poll that sees it.
+    /// `_is_settle_once_cost_row(payload)`: a successful poll that carries a batch's, a video's, or a
+    /// pass-through background response's cost, which is charged once by the first poll that sees it.
     pub fn settles_once(&self) -> bool {
-        if self.status != SpendLogStatus::Success {
-            return false;
-        }
-        match self.call_type.as_str() {
-            "aretrieve_batch" => self.request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
-            kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
-                self.request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
-            }
-            _ => false,
-        }
+        self.status == SpendLogStatus::Success
+            && is_settle_once_cost_row(&self.call_type, &self.request_id)
+    }
+
+    /// `_keeps_cost_receipt_without_logs(payload)`: a batch's or video's cost row, which charges the
+    /// job once even while spend logs are off. A background response is charged once by its
+    /// settlement claim, so its cost row is not written then.
+    pub fn keeps_cost_receipt_without_logs(&self) -> bool {
+        self.settles_once() && self.call_type != "pass_through_endpoint"
+    }
+
+    /// `_claims_its_cost_row(payload)` for a ledger row: a $0 background response cost row is
+    /// the response's final row, written like any other row. Only a batch's or video's $0 row is a
+    /// poll of a job still running, which must not claim the charge.
+    pub fn claims_its_charge(&self, spend: f64) -> bool {
+        self.settles_once() && (spend > 0.0 || self.call_type != "pass_through_endpoint")
     }
 
     /// The row's columns the accounting payload keeps, after the ledger set its spend and the

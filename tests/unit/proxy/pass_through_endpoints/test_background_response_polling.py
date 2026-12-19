@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -773,3 +774,16 @@ async def test_a_restart_with_only_interactions_to_resume_reads_no_openai_creden
     await asyncio.gather(*polls)
 
     assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_without_a_database_or_prisma_neither_records_nor_finds_a_creator(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(sys.modules, "prisma", None)
+    monkeypatch.setitem(sys.modules, "prisma.errors", None)
+    store: Final = PrismaBackgroundResponseCreatorStore(table=lambda: None)
+
+    await store.register(_creator(), RESUMED_AT)
+
+    assert await store.creator(RESPONSE_ID) is None
