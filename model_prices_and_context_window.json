@@ -53482,6 +53482,7 @@
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "mistral",
         "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
@@ -61265,7 +61266,7 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1000000,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
@@ -68576,7 +68577,7 @@
         "supports_vision": true
     },
     "zai/glm-latest": {
-        "alias_of": "zai/glm-5.3"
+        "alias_of": "zai/glm-5.4"
     },
     "zai/glm-5.3-flash": {
         "cache_creation_input_token_cost": 0,
@@ -99181,7 +99182,7 @@
         "cache_read_input_token_cost": 6e-09,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1000000,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
@@ -143316,7 +143317,7 @@
         "cache_read_input_token_cost": 1.2e-08,
         "input_cost_per_token": 6e-07,
         "litellm_provider": "together_ai",
-        "max_input_tokens": 1000000,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 2.4e-06,
