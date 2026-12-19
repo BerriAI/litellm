@@ -3286,6 +3286,37 @@ async def test_local_embedding_cache_refresh_restarts_entry_lifetime_from_reques
 
 
 @pytest.mark.asyncio
+async def test_multi_input_embedding_cache_pipeline_uses_distinct_keys_with_litellm_params() -> None:
+    cache: Final = Cache(type="local")
+    resp: Final = EmbeddingResponse(
+        model="text-embedding-3-small",
+        data=[
+            {"object": "embedding", "index": 0, "embedding": [1.0, 0.0]},
+            {"object": "embedding", "index": 1, "embedding": [0.0, 1.0]},
+        ],
+        usage=Usage(prompt_tokens=4, total_tokens=4),
+    )
+    litellm_params: Final[dict[str, object]] = {"metadata": {"tenant": "a"}}
+    await cache.async_add_cache_pipeline(
+        resp,
+        model="text-embedding-3-small",
+        input=["hello", "world"],
+        litellm_params=litellm_params,
+    )
+
+    k0: Final = cache.get_cache_key(model="text-embedding-3-small", input="hello")
+    k1: Final = cache.get_cache_key(model="text-embedding-3-small", input="world")
+    assert k0 != k1
+    assert "preset_cache_key" not in litellm_params
+    entry0: Final = cache.cache.get_cache(k0)
+    entry1: Final = cache.cache.get_cache(k1)
+    assert isinstance(entry0, dict)
+    assert isinstance(entry1, dict)
+    assert entry0["response"]["embedding"] == [1.0, 0.0]
+    assert entry1["response"]["embedding"] == [0.0, 1.0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [TypeError, RuntimeError])
 async def test_local_embedding_cache_refresh_with_unconvertible_request_ttl_keeps_live_entry_expiry(
     caplog: pytest.LogCaptureFixture, error: type[Exception]
