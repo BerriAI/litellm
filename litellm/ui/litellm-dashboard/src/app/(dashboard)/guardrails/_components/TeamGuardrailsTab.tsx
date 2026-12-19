@@ -857,8 +857,8 @@ interface TeamGuardrailsTabProps {
 
 export function TeamGuardrailsTab({ accessToken }: TeamGuardrailsTabProps) {
   const { t } = useTranslation();
-  const { userRole } = useAuthorized();
-  const isAdmin = userRole ? isProxyAdminRole(userRole) : false;
+  const { userRole, isViewOnly } = useAuthorized();
+  const isAdmin = userRole ? isProxyAdminRole(userRole) && !isViewOnly : false;
   const [guardrails, setGuardrails] = useState<TeamGuardrail[]>([]);
   const [summary, setSummary] = useState({
     total: 0,
@@ -1067,14 +1067,16 @@ export function TeamGuardrailsTab({ accessToken }: TeamGuardrailsTabProps) {
             <option value="active">{t("guardrails.teamTab.toolbar.statusFilter.active")}</option>
             <option value="rejected">{t("guardrails.teamTab.toolbar.statusFilter.rejected")}</option>
           </select>
-          <button
-            type="button"
-            onClick={() => setIsSubmitModalOpen(true)}
-            className="ml-auto flex items-center gap-2 bg-info hover:bg-info/80 text-info-foreground text-sm font-medium px-4 py-2 rounded-md transition-colors"
-          >
-            <PlusIcon className="h-4 w-4" />
-            {t("guardrails.teamTab.toolbar.addGuardrail")}
-          </button>
+          {!isViewOnly && (
+            <button
+              type="button"
+              onClick={() => setIsSubmitModalOpen(true)}
+              className="ml-auto flex items-center gap-2 bg-info hover:bg-info/80 text-info-foreground text-sm font-medium px-4 py-2 rounded-md transition-colors"
+            >
+              <PlusIcon className="h-4 w-4" />
+              {t("guardrails.teamTab.toolbar.addGuardrail")}
+            </button>
+          )}
         </div>
         <div className="space-y-3">
           {isLoading && (

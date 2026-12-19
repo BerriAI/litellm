@@ -273,6 +273,27 @@ describe("useProxyConfig", () => {
 
     expect(result.current.data).toEqual([]);
   });
+
+  it.each(["Internal User", "Internal Viewer", "org_admin"])(
+    "should not fetch proxy config for non-proxy-admin role %s",
+    (role) => {
+      mockUseAuthorized.mockReturnValue({
+        accessToken: mockAccessToken,
+        userId: "test-user-id",
+        userRole: role,
+        token: "test-token",
+        userEmail: "test@example.com",
+        premiumUser: false,
+        disabledPersonalKeyCreation: null,
+        showSSOBanner: false,
+      });
+
+      const { result } = renderHook(() => useProxyConfig(ConfigType.GENERAL_SETTINGS), { wrapper });
+
+      expect(result.current.fetchStatus).toBe("idle");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("useDeleteProxyConfigField", () => {

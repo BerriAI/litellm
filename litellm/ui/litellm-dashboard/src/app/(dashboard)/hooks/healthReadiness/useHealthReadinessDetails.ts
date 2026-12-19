@@ -1,6 +1,8 @@
 import { proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import { useQuery, UseQueryResult } from "@tanstack/react-query";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
+import { useOptionalAuth } from "@/contexts/AuthContext";
+import { isProxyAdminRole } from "@/utils/roles";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
 const healthReadinessDetailsKeys = createQueryKeys("healthReadinessDetails");
@@ -42,10 +44,12 @@ const fetchHealthReadinessDetails = async (accessToken: string): Promise<HealthR
 export const useHealthReadinessDetails = (
   accessToken: string | null | undefined,
 ): UseQueryResult<HealthReadinessDetailsResponse> => {
+  const auth = useOptionalAuth();
+  const canReadHealthDetails = auth === null || (isProxyAdminRole(auth.userRole) && !auth.isViewOnly);
   return useQuery<HealthReadinessDetailsResponse>({
     queryKey: healthReadinessDetailsKeys.detail("readiness"),
     queryFn: () => fetchHealthReadinessDetails(accessToken!),
-    enabled: Boolean(accessToken),
+    enabled: Boolean(accessToken) && canReadHealthDetails,
     staleTime: 5 * 60 * 1000,
     // The response feeds a passive navbar tag and a debug banner — a failed
     // call (e.g. expired token → 401) shouldn't fan out into three retries.

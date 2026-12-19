@@ -2,6 +2,7 @@ import { useQuery, UseQueryResult } from "@tanstack/react-query";
 import { createQueryKeys } from "../common/queryKeysFactory";
 import { getGuardrailsList } from "@/components/networking";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { rolesAllowedToViewWriteScopedPages } from "@/utils/roles";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -33,10 +34,11 @@ const guardrailKeys = createQueryKeys("guardrails");
 
 export const useGuardrails = (): UseQueryResult<GuardrailsListData> => {
   const { accessToken, userId, userRole } = useAuthorized();
+  const canReadGuardrails = rolesAllowedToViewWriteScopedPages.includes(userRole);
   return useQuery<GuardrailsListResponse, Error, GuardrailsListData>({
     queryKey: guardrailKeys.list({}),
     queryFn: async () => getGuardrailsList(accessToken!),
-    enabled: Boolean(accessToken && userId && userRole),
+    enabled: Boolean(accessToken && userId && canReadGuardrails),
     select: (data) => {
       const guardrails: GuardrailListItem[] = data?.guardrails ?? [];
       const globalGuardrailNames = new Set<string>();

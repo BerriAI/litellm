@@ -39,7 +39,7 @@ import React, { useCallback, useMemo, useState } from "react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import { canModifyKey } from "@/utils/keyPermissions";
-import { hasProxyWideSpendView, isProxyAdminRole } from "@/utils/roles";
+import { hasProxyWideSpendView, isAdminRole, isProxyAdminRole } from "@/utils/roles";
 
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import KeyInfoView from "../templates/key_info_view";
@@ -125,6 +125,21 @@ function useScopedRowSelection(scope: string) {
   return { rowSelection, onRowSelectionChange, selectionMode, setSelectionMode };
 }
 
+function buildMemberBudgetUserIds(
+  keyList: KeyResponse[],
+  userRole: string | null | undefined,
+  allTeams: Team[],
+): Record<string, string[]> {
+  const canReadAllTeams = isAdminRole(userRole ?? "");
+  const accessibleTeamIds = new Set(allTeams.map((team) => team.team_id));
+  return keyList.reduce<Record<string, string[]>>((byTeam, key) => {
+    const hasAccessibleTeam = Boolean(key.team_id) && (canReadAllTeams || accessibleTeamIds.has(key.team_id!));
+    if (key.max_budget != null || !key.user_id || !hasAccessibleTeam) return byTeam;
+    const teamId = key.team_id!;
+    return { ...byTeam, [teamId]: [...(byTeam[teamId] ?? []), key.user_id] };
+  }, {});
+}
+
 export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const { t } = useTranslation();
   const { accessToken, token, userId, userRole, isViewOnly, isAuthorized, isLoading: isAuthLoading } = useAuthorized();
@@ -183,15 +198,8 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
   const rowCount = keys?.total_count ?? 0;
 
   const memberBudgetUserIds = useMemo(
-    () =>
-      keyList.reduce<Record<string, string[]>>(
-        (byTeam, key) =>
-          key.max_budget == null && key.team_id && key.user_id
-            ? { ...byTeam, [key.team_id]: [...(byTeam[key.team_id] ?? []), key.user_id] }
-            : byTeam,
-        {},
-      ),
-    [keyList],
+    () => buildMemberBudgetUserIds(keyList, userRole, allTeams),
+    [keyList, userRole, allTeams],
   );
   const teamMemberBudgets = useTeamMemberBudgets(memberBudgetUserIds);
   const applyUserBudgetToTeamKeys = useApplyUserBudgetToTeamKeys();

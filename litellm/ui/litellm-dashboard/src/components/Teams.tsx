@@ -6,7 +6,7 @@ import useCan from "@/app/(dashboard)/hooks/useCan";
 import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
 import TeamInfoView from "@/components/team/TeamInfo";
 import TeamSSOSettings from "@/components/TeamSSOSettings";
-import { isProxyAdminRole } from "@/utils/roles";
+import { isProxyAdminRole, rolesAllowedToViewWriteScopedPages } from "@/utils/roles";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -345,9 +345,9 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
       }
     };
 
-    fetchGuardrails();
+    if (rolesAllowedToViewWriteScopedPages.includes(userRole ?? "")) fetchGuardrails();
     if (canViewPolicies) fetchPolicies();
-  }, [accessToken, canViewPolicies]);
+  }, [accessToken, canViewPolicies, userRole]);
 
   const openCreateTeamModal = () => {
     // Org admins must scope a team to an org, so with exactly one we preselect it.

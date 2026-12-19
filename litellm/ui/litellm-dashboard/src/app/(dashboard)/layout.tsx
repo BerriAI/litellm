@@ -39,16 +39,18 @@ import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { controlPlaneModeDestination, controlPlanePageReason, controlPlanePages } from "@/lib/controlPlaneNavigation";
 import { controlPlaneModeHref } from "@/lib/controlPlaneModeUrl";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const pluginApiClient = createApiClient({ getBaseUrl: () => getProxyBaseUrl() ?? "" });
 
 // Wrapper so PluginModeProvider receives the live accessToken from auth context,
 // which means plugin data refreshes on login/logout without stale cookie reads.
 function PluginModeProviderWithAuth({ children }: { children: React.ReactNode }) {
-  const { accessToken } = useAuth();
+  const { accessToken, userRole, isViewOnly } = useAuth();
   const controlPlane = useControlPlane();
   if (controlPlane) return children;
-  return <PluginModeProvider accessToken={accessToken}>{children}</PluginModeProvider>;
+  const canReadPlugins = isProxyAdminRole(userRole) && !isViewOnly;
+  return <PluginModeProvider accessToken={canReadPlugins ? accessToken : null}>{children}</PluginModeProvider>;
 }
 
 export function AgentControlPlaneView() {

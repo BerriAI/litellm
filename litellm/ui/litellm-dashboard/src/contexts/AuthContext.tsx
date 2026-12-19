@@ -4,7 +4,7 @@ import React, { createContext, useContext, useEffect, useState } from "react";
 import { jwtDecode } from "jwt-decode";
 import { clearTokenCookies, getCookie } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
-import { effectiveSessionRole } from "@/utils/roles";
+import { effectiveSessionRole, isViewOnlySessionRole } from "@/utils/roles";
 import { getUiConfig, setGlobalLitellmHeaderName } from "@/components/networking";
 
 function deleteCookie(name: string, path = "/") {
@@ -19,6 +19,7 @@ type AuthContextValue = {
   token: string | null;
   userID: string | null;
   userRole: string;
+  isViewOnly: boolean;
   userEmail: string | null;
   accessToken: string | null;
   premiumUser: boolean;
@@ -59,6 +60,7 @@ export function ControlPlaneAuthProvider({
         token: null,
         userID: subject,
         userRole: canWrite ? "Admin" : "Admin Viewer",
+        isViewOnly: !canWrite,
         userEmail: email,
         accessToken,
         premiumUser: true,
@@ -84,6 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = useState<string | null>(null);
   const [userID, setUserID] = useState<string | null>(null);
   const [userRole, setUserRole] = useState("");
+  const [isViewOnly, setIsViewOnly] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [premiumUser, setPremiumUser] = useState(false);
@@ -152,6 +155,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (decoded.user_role) {
       setUserRole(effectiveSessionRole(decoded.user_role));
+      setIsViewOnly(isViewOnlySessionRole(decoded.user_role));
     }
     if (decoded.user_email) {
       setUserEmail(decoded.user_email);
@@ -176,6 +180,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     token,
     userID,
     userRole,
+    isViewOnly,
     userEmail,
     accessToken,
     premiumUser,
@@ -192,6 +197,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useOptionalAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
 }
 
 export function useAuth(): AuthContextValue {
