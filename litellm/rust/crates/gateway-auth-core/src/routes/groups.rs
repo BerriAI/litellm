@@ -1,8 +1,13 @@
 use std::{collections::HashMap, sync::Arc};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use strum::VariantArray;
 
-use super::{MissingRouteGroup, table::RouteGroup, template::Template};
+use super::{
+    MissingRouteGroup,
+    table::{FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, RouteGroup},
+    template::Template,
+};
 
 #[derive(Debug)]
 pub(super) struct Entries {
@@ -116,12 +121,15 @@ impl RouteGroups {
 
     /// `_allowed_routes_check` over an operator's list: each entry is a `LiteLLMRoutes` group name
     /// whose templates match as starlette `compile_path` compiles them,
-    /// an exact route, or a prefix ending in `*`.
+    /// an exact route, or a prefix ending in `*`. A group never grants a fine-tuning job read by
+    /// the provider's own id, which the proxy would fetch with its own credentials.
     pub fn is_route_allowed<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
         allowed_routes
             .iter()
             .any(|allowed| match self.0.get(allowed.as_ref()) {
-                Some(entries) => entries.matches_compiled(route),
+                Some(entries) => {
+                    entries.matches_compiled(route) && !is_raw_provider_fine_tuning_job_route(route)
+                }
                 None => matches_wildcard(route, allowed.as_ref()),
             })
     }
@@ -143,6 +151,18 @@ impl RouteGroups {
             })
             .collect()
     }
+}
+
+/// `RouteChecks.is_raw_provider_fine_tuning_job_route`: a read of one fine-tuning job whose id is
+/// not one the proxy issued, which is base64 of text starting with [`MANAGED_ID_PREFIX`].
+pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
+    if !FINE_TUNING_JOB_ROUTES.matches(route) {
+        return false;
+    }
+    let id = route.rsplit('/').next().unwrap_or_default();
+    !URL_SAFE_NO_PAD
+        .decode(id.trim_end_matches('='))
+        .is_ok_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX.as_bytes()))
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.
@@ -192,6 +212,36 @@ mod tests {
         false
     )]
     fn allowed_routes(#[case] allowed: &str, #[case] route: &str, #[case] expected: bool) {
+        assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
+    }
+
+    #[rstest]
+    #[case::raw_id("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123", false)]
+    #[case::raw_id_unversioned("openai_routes", "/fine_tuning/jobs/ftjob-abc123", false)]
+    #[case::managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ",
+        true
+    )]
+    #[case::padded_managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ==",
+        true
+    )]
+    #[case::base64_of_other_text("openai_routes", "/v1/fine_tuning/jobs/b3RoZXI", false)]
+    #[case::list("openai_routes", "/v1/fine_tuning/jobs", true)]
+    #[case::cancel("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123/cancel", true)]
+    #[case::raw_id_named_exactly(
+        "/v1/fine_tuning/jobs/ftjob-abc123",
+        "/v1/fine_tuning/jobs/ftjob-abc123",
+        true
+    )]
+    #[case::raw_id_under_a_wildcard("/v1/fine_tuning/*", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    fn groups_never_grant_a_fine_tuning_job_by_provider_id(
+        #[case] allowed: &str,
+        #[case] route: &str,
+        #[case] expected: bool,
+    ) {
         assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
     }
 
