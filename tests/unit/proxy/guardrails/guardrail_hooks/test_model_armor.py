@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -1088,7 +1089,7 @@ async def test_model_armor_streaming_logging_redacts_scanned_content(sanitize: b
     ):
         pass
 
-    logged_response = request_data["metadata"]["_model_armor_response"]
+    logged_response = request_data["metadata"][guardrail.logged_response_key]
     if sanitize:
         assert logged_response == {
             "sanitizationResult": {
@@ -1142,7 +1143,7 @@ async def test_model_armor_match_found_sanitizes_caller_and_logging(sanitize: bo
         )
 
     detail = exc_info.value.detail
-    logged_response = request_data["metadata"]["_model_armor_response"]
+    logged_response = request_data["metadata"][guardrail.logged_response_key]
     if sanitize:
         assert detail == {"error": "Content blocked by Model Armor"}
         assert logged_response == {
@@ -2108,8 +2109,8 @@ async def test_async_moderation_hook_success_no_blocking():
         # Should return the original data unchanged
         assert result == request_data
         # Should have metadata added
-        assert "_model_armor_response" in request_data["metadata"]
-        assert request_data["metadata"]["_model_armor_status"] == "success"
+        assert guardrail.logged_response_key in request_data["metadata"]
+        assert request_data["metadata"][guardrail.logged_status_key] == "success"
 
 
 @pytest.mark.asyncio
@@ -2162,8 +2163,8 @@ async def test_async_moderation_hook_content_blocked():
         assert exc_info.value.status_code == 400
         assert "Content blocked by Model Armor" in str(exc_info.value.detail)
         # Should have metadata added even when blocked
-        assert "_model_armor_response" in request_data["metadata"]
-        assert request_data["metadata"]["_model_armor_status"] == "blocked"
+        assert guardrail.logged_response_key in request_data["metadata"]
+        assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
 
         # IMPORTANT: Verify that applied_guardrails is populated even when blocked
         # This is a regression test for the issue where applied_guardrails was null when blocked
@@ -2238,8 +2239,8 @@ async def test_async_moderation_hook_with_sanitization():
         assert sanitized_content == "Hello, my phone number is [REDACTED]"
         assert sanitized_content != original_content
         # Should have metadata added
-        assert "_model_armor_response" in request_data["metadata"]
-        assert request_data["metadata"]["_model_armor_status"] == "success"
+        assert guardrail.logged_response_key in request_data["metadata"]
+        assert request_data["metadata"][guardrail.logged_status_key] == "success"
 
 
 @pytest.mark.asyncio
@@ -2498,7 +2499,7 @@ async def test_pre_call_blocks_harmful_pdf_attachment():
     assert base64.b64decode(byte_items[0]["byteData"]) == PDF_BYTES
 
     assert "model-armor-test" in request_data["metadata"]["applied_guardrails"]
-    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -2711,7 +2712,7 @@ async def test_pre_call_blocks_remote_document_without_format_or_filename(uri: s
 
     assert exc_info.value.status_code == 400
     assert "could not scan" in str(exc_info.value.detail)
-    assert data["metadata"]["_model_armor_status"] == "blocked"
+    assert data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -3121,7 +3122,7 @@ async def test_pre_call_blocks_pii_document_even_when_masking_enabled():
             )
 
     assert exc_info.value.status_code == 400
-    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -3513,7 +3514,7 @@ async def test_file_and_text_responses_are_both_recorded():
             call_type="completion",
         )
 
-    recorded = request_data["metadata"]["_model_armor_response"]
+    recorded = request_data["metadata"][guardrail.logged_response_key]
     # A list (not a tuple) so the guardrail logging redaction/serialization can walk it
     assert isinstance(recorded, list)
     assert len(recorded) == 2
@@ -3542,7 +3543,7 @@ async def test_single_scan_response_stays_a_dict():
             call_type="completion",
         )
 
-    assert isinstance(request_data["metadata"]["_model_armor_response"], dict)
+    assert isinstance(request_data["metadata"][guardrail.logged_response_key], dict)
 
 
 @pytest.mark.asyncio
@@ -3572,8 +3573,8 @@ async def test_scan_result_reaches_the_logger_on_a_seeded_route():
             call_type="completion",
         )
 
-    assert "_model_armor_response" not in request_data["metadata"]
-    assert "_model_armor_response" in request_data["litellm_metadata"]
+    assert guardrail.logged_response_key not in request_data["metadata"]
+    assert guardrail.logged_response_key in request_data["litellm_metadata"]
 
     before = len(request_data["litellm_metadata"].get("standard_logging_guardrail_information", []))
     guardrail._process_response(response=None, request_data=request_data)
@@ -4790,7 +4791,7 @@ async def test_streaming_deidentify_match_logs_masked_run_as_success_not_blocked
     with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
         await _drain_surface_hook(guardrail, _chat_completion_chunks(), request_data=request_data)
 
-    assert request_data["metadata"]["_model_armor_status"] == "success"
+    assert request_data["metadata"][guardrail.logged_status_key] == "success"
 
 
 # A de-identify template that matched but handed back no rewrite, e.g. because the transformation
@@ -4844,7 +4845,7 @@ async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_
     body = _delivered_bytes(delivered)
     assert b"4111-1111-1111-1111" not in body
     assert b"Streaming response blocked by Model Armor" in body
-    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 def _responses_api_events_truncated(terminal: str):
@@ -6703,7 +6704,7 @@ async def test_streaming_masks_every_event_that_spells_out_a_responses_part(part
             )
         ]
 
-    assert request_data["metadata"]["_model_armor_status"] == "success"
+    assert request_data["metadata"][guardrail.logged_status_key] == "success"
     assert "4111" not in str(released)
     assert "".join(event.delta for event in released[:2]) == "I cannot help card [REDACTED]"
     assert getattr(released[2], field) == "I cannot help card [REDACTED]"
@@ -6746,7 +6747,7 @@ async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cann
         delivered: Final = await _drain_surface_hook(guardrail, (first_delta, stray, terminal), request_data)
 
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
-    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -6779,13 +6780,16 @@ _ARMOR_TOOL_CALL: Final = {
 
 
 def _tool_turn_guardrail(
-    responses: Sequence[dict[str, object] | Exception], event_hook: GuardrailEventHooks, **overrides: object
+    responses: Sequence[dict[str, object] | Exception],
+    event_hook: GuardrailEventHooks,
+    guardrail_name: str = "model-armor-test",
+    **overrides: object,
 ) -> ModelArmorGuardrail:
     return ModelArmorGuardrail(
         template_id="test-template",
         project_id="test-project",
         location="us-central1",
-        guardrail_name="model-armor-test",
+        guardrail_name=guardrail_name,
         event_hook=event_hook,
         async_handler=_FakeArmorHandler(responses),
         access_token_provider=_async_token_provider,
@@ -6828,7 +6832,7 @@ async def test_request_hooks_block_a_flagged_current_turn_tool_output(event_hook
 
     assert exc_info.value.status_code == 400
     assert _scanned_prompt_texts(guardrail) == ["flagged tool output"]
-    assert data["metadata"]["_model_armor_status"] == "blocked"
+    assert data["metadata"][guardrail.logged_status_key] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -6853,9 +6857,9 @@ async def test_pre_call_scans_the_user_prompt_and_each_current_turn_tool_output_
     assert _scanned_prompt_texts(guardrail) == ["and then?", "first tool output", "second tool output"]
     metadata = cast(dict[str, object], data["metadata"])
     assert metadata["applied_guardrails"] == ["model-armor-test"]
-    assert metadata["_model_armor_status"] == "success"
-    assert isinstance(metadata["_model_armor_response"], list)
-    assert len(metadata["_model_armor_response"]) == 3
+    assert metadata[guardrail.logged_status_key] == "success"
+    assert isinstance(metadata[guardrail.logged_response_key], list)
+    assert len(metadata[guardrail.logged_response_key]) == 3
 
 
 @pytest.mark.asyncio
@@ -6877,6 +6881,39 @@ async def test_a_pre_call_with_several_scans_logs_them_under_the_model_armor_pro
     entries: Final = cast(list[dict[str, object]], metadata["standard_logging_guardrail_information"])
     assert [entry["guardrail_provider"] for entry in entries] == ["model_armor"]
     assert len(cast(list[object], entries[0]["guardrail_response"])) == 2
+
+
+@pytest.mark.parametrize(
+    ("first_response", "first_overrides"),
+    [
+        pytest.param(_deidentified_armor_response("my email is [REDACTED]"), {"mask_request_content": True}, id="masks"),
+        pytest.param(_flagged_armor_response(), {}, id="blocks"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_second_model_armor_guardrail_logs_only_its_own_scan_and_status(
+    first_response: dict[str, object], first_overrides: dict[str, object]
+):
+    first: Final = _tool_turn_guardrail(
+        [first_response], GuardrailEventHooks.during_call, guardrail_name="model-armor-first", **first_overrides
+    )
+    second: Final = _tool_turn_guardrail([_clean_armor_response()], GuardrailEventHooks.during_call)
+    data: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "my email is someone@example.com"}],
+        "metadata": {"guardrails": ["model-armor-first", "model-armor-test"]},
+    }
+
+    with contextlib.suppress(HTTPException):
+        await _run_request_hook(first, data)
+    await _run_request_hook(second, data)
+
+    metadata: Final = cast(dict[str, object], data["metadata"])
+    entries: Final = cast(list[dict[str, object]], metadata["standard_logging_guardrail_information"])
+    assert [
+        (entry["guardrail_status"], entry["guardrail_response"])
+        for entry in entries
+        if entry["guardrail_name"] == "model-armor-test"
+    ] == [("success", _clean_armor_response())]
 
 
 @pytest.mark.parametrize(
