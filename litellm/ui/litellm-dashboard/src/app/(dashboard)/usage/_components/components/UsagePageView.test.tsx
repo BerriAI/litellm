@@ -916,6 +916,44 @@ describe("UsagePage", () => {
     },
   );
 
+  describe("spend against the signed-in user's budget", () => {
+    const spendCell = () => overview().getByRole("group", { name: "Spend" });
+    const setOwnBudget = () =>
+      mockUseCurrentUser.mockReturnValue({
+        data: { user_id: "user-123", max_budget: 50 },
+        isLoading: false,
+        error: null,
+      } as any);
+
+    it("shows the budget beside the user's own spend in Your Usage", async () => {
+      setOwnBudget();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
+    it("shows the budget to a non-admin, who only ever sees their own spend", async () => {
+      setOwnBudget();
+      mockUseAuthorized.mockReturnValue({ ...nonAdminSession, userId: "user-123", userRole: "Internal User" });
+      renderWithProviders(<UsagePage {...defaultProps} />);
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
+    it("says when the user has no budget in Your Usage", async () => {
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("No budget set"));
+    });
+
+    it.each(["", "?user=user-001"])(
+      "keeps the admin's budget away from spend that is not theirs %s",
+      async (searchParams) => {
+        setOwnBudget();
+        renderWithProviders(<UsagePage {...defaultProps} />, { searchParams });
+        await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
+        expect(spendCell()).not.toHaveTextContent("budget");
+      },
+    );
+  });
+
   it.each([
     ["View all models", "Model Activity"],
     ["View all virtual keys", "Key Activity"],
