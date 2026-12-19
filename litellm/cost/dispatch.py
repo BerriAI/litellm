@@ -139,6 +139,14 @@ def cost_per_token(
     caller_priced: Final = _caller_priced_cost(
         model=model,
         custom_llm_provider=custom_llm_provider,
+        subscription_chat_usage=(
+            custom_cost_per_token is not None
+            and custom_llm_provider in (None, "anthropic")
+            and (
+                anthropic_auth_type == "claude_subscription"
+                or claude_subscription_usage({"custom_llm_provider": "anthropic"}, response) is not None
+            )
+        ),
         usage_object=usage_object,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -259,6 +267,7 @@ def _caller_priced_cost(
     *,
     model: object,
     custom_llm_provider: str | None,
+    subscription_chat_usage: bool,
     usage_object: Usage | None,
     prompt_tokens: int,
     completion_tokens: int,
@@ -290,12 +299,15 @@ def _caller_priced_cost(
         or (not usage_read and bool(cache_read_input_tokens))
         or (not usage_creation and bool(cache_creation_input_tokens))
     )
-    copilot_chat_usage: Final = usage_object is not None and (
-        custom_llm_provider == "github_copilot"
+    # Both clients include cache reads and writes in prompt_tokens even when they also
+    # expose Anthropic's top-level counters. Raw counters without a Usage object stay additive.
+    prompt_includes_cache: Final = usage_object is not None and (
+        subscription_chat_usage
+        or custom_llm_provider == "github_copilot"
         or (custom_llm_provider is None and isinstance(model, str) and model.startswith("github_copilot/"))
     )
     cache_tokens_outside_prompt: Final = (
-        cache_read_tokens + cache_creation_tokens if anthropic_style and not copilot_chat_usage else 0
+        cache_read_tokens + cache_creation_tokens if anthropic_style and not prompt_includes_cache else 0
     )
 
     priced: Final = _cost_per_token_custom_pricing_helper(

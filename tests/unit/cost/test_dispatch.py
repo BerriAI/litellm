@@ -17368,3 +17368,41 @@ def test_claude_subscription_logger_uses_per_call_prices() -> None:
     )
     assert logger.response_cost_calculator(response) == pytest.approx(1.2)
     assert logger.response_cost_calculator(response, cache_hit=True) == 0
+
+
+def test_claude_subscription_prices_cached_input_once() -> None:
+    # LiteLLM has already folded Anthropic's cache reads and writes into the SDK prompt total.
+    model: Final = "claude-sonnet-5-5"
+    usage: Final = Usage(
+        prompt_tokens=1517,
+        completion_tokens=11,
+        total_tokens=1528,
+        cache_read_input_tokens=1500,
+        cache_creation_input_tokens=8,
+    )
+    response: Final = ModelResponse(model=model, usage=usage)
+    response._hidden_params.update({"custom_llm_provider": "anthropic", "anthropic_auth_type": "claude_subscription"})
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+    ) == pytest.approx(1.528)
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "cache_read_input_token_cost": 0.0001,
+            "cache_creation_input_token_cost": 0.00125,
+        },
+    ) == pytest.approx(9 * 0.001 + 1500 * 0.0001 + 8 * 0.00125 + 11 * 0.002)
+    # A direct caller passing separate counters still supplies uncached prompt tokens.
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=9,
+        completion_tokens=11,
+        cache_read_input_tokens=1500,
+        cache_creation_input_tokens=8,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+    ) == pytest.approx((1.517, 0.011))
