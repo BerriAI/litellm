@@ -4,8 +4,13 @@ Unit tests for CoroutineChecker utility class.
 Focused test suite covering core functionality and main edge cases.
 """
 
-import pytest
+from collections.abc import Callable, Mapping
+from functools import partial, partialmethod
+from types import MappingProxyType
+from typing import Final
 from unittest.mock import patch
+
+import pytest
 
 from litellm.litellm_core_utils.coroutine_checker import (
     CoroutineChecker,
@@ -147,9 +152,38 @@ class TestCoroutineChecker:
         assert self.checker.is_async_callable(sync_generator) is False
         assert self.checker.is_async_callable(async_generator) is False
 
-        # Test partial functions (don't preserve coroutine nature)
         assert self.checker.is_async_callable(sync_partial) is False
-        assert self.checker.is_async_callable(async_partial) is False
+        assert self.checker.is_async_callable(async_partial) is True
+
+    @pytest.mark.parametrize("binding", ("function", "method", "partialmethod"))
+    @pytest.mark.parametrize("is_async", (False, True))
+    def test_partially_bound_callbacks_keep_their_async_status(self, binding: str, is_async: bool) -> None:
+        async def async_callback(first: int, second: int) -> int:
+            return first + second
+
+        def sync_callback(first: int, second: int) -> int:
+            return first + second
+
+        class Callbacks:
+            async def async_method(self, first: int, second: int) -> int:
+                return first + second
+
+            def sync_method(self, first: int, second: int) -> int:
+                return first + second
+
+            bound_async: Final = partialmethod(async_method, 1)
+            bound_sync: Final = partialmethod(sync_method, 1)
+
+        callbacks: Final = Callbacks()
+        options: Final[Mapping[str, Callable[..., object]]] = MappingProxyType({
+            "function": partial(async_callback if is_async else sync_callback, 1),
+            "method": partial(callbacks.async_method if is_async else callbacks.sync_method, 1),
+            "partialmethod": callbacks.bound_async if is_async else callbacks.bound_sync,
+        })
+        callback: Final = options[binding]
+
+        assert self.checker.is_async_callable(callback) is is_async
+        assert self.checker.is_async_callable(callback) is is_async
 
     def test_error_handling_in_inspect(self):
         """Test error handling when inspect.iscoroutinefunction raises exception."""
