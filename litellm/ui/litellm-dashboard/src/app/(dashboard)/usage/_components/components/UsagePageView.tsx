@@ -33,6 +33,7 @@ import { cn } from "@/lib/cva.config";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
@@ -166,6 +167,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   const [fetchedTags, setFetchedTags] = useState<FetchedForRange<EntityList[]> | null>(null);
   const { data: agentsResponse } = useAgents();
+  const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
   const controlPlane = useControlPlane();
   const canViewErrors = isAdmin && !controlPlane;
@@ -704,6 +706,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       totals={totals}
                       loading={loading}
                       requestCountsPending={requestCountsPending}
+                      ownBudget={
+                        effectiveUserId !== null && effectiveUserId === userID
+                          ? currentUser?.max_budget ?? null
+                          : undefined
+                      }
                       onOpenModels={openModels}
                       onOpenKeys={openKeys}
                       onOpenUsers={openUsers}
