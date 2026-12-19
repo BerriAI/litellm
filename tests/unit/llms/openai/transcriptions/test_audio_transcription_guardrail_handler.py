@@ -4044,7 +4044,7 @@ class TestPIIMaskingScenario:
             ) -> dict:
                 return {"texts": [text.replace(" ", "").replace("李培", "[人名]") for text in inputs["texts"]]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(spoken),
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
@@ -4280,7 +4280,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, WordListOnlyNameMask(guardrail_name="word_list_name")
         )
 
@@ -4303,7 +4303,7 @@ class TestPIIMaskingScenario:
             " The Smith-Jones account is overdue.",
         )
         spoken: Final = "Please call John Smith today Send it to john smith at example com The Smith Jones account is overdue"
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(sentences).strip(),
             segments=[
                 {"id": index, "start": float(index), "end": index + 1.0, "text": sentence}
@@ -4315,7 +4315,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, WordListOnlyNameMask(guardrail_name="word_list_name")
         )
 
@@ -4361,12 +4361,12 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     async def test_a_name_masked_among_repeated_words_is_masked_in_place_when_the_guardrail_returns_one_text(self):
         spoken: Final = ["bye", "Dana", "bye", "bye", "Dana", "bye"]
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._first_text_only_name_mask()
         )
 
@@ -5048,6 +5048,24 @@ class TestPIIMaskingScenario:
                 ("I", "read", "J", "R", "Tolkien", "Dana", "loved", "it", "Thank", "you"),
                 "I read [PERSON] **** **** [PERSON] loved it Thank you",
                 ("I", "read", "[PERSON]", "****", "****", "[PERSON]", "loved", "it", "Thank", "you"),
+            ),
+            (
+                (" I read J.R. Tolkien.", " Dana loved it.", " Thank you."),
+                ("I", "read", "J", "R", "Tolkien", "Dana", "loved", "it", "Thank", "you"),
+                "I read **** **** Tolkien. **** **** loved it. Thank you.",
+                ("I", "read", "****", "****", "Tolkien", "**** ****", "loved", "it", "Thank", "you"),
+            ),
+            (
+                (" I read J.R.R. Tolkien.", " Dana agreed.", " Thank you."),
+                ("I", "read", "J", "R", "R", "Tolkien.", "Dana", "agreed.", "Thank", "you."),
+                "I read **** **** **** **** Tolkien. **** **** agreed. Thank you.",
+                ("I", "read", "**** ****", "****", "****", "Tolkien.", "**** ****", "agreed.", "Thank", "you."),
+            ),
+            (
+                (" We met Dana Whitfield.", " Thank you all."),
+                ("We", "met", "D", "ana", "Whit", "field.", "Thank", "you", "all."),
+                "We met **** **** **** ****. Thank you all.",
+                ("We", "met", "****", "****", "****", "****.", "Thank", "you", "all."),
             ),
             (
                 (" We met Dana Whitfield.", " Thank you all."),

@@ -1020,11 +1020,11 @@ def _carried_word(
 
 def _masks_per_piece(copies: tuple[str, ...], change: str) -> tuple[str, ...] | None:
     bare: Final = change.rstrip(_WORD_END_MARKS)
-    masks: Final = tuple(_GLUED_MASK.findall(bare)) if _MASK_RUN.fullmatch(bare) else ()
+    masks: Final = tuple(chain.from_iterable(map(_GLUED_MASK.findall, _bare_mask_runs(bare))))
     if len(copies) < 2 or len(masks) < 2 or not all(map(_holds_letters, copies)):
         return None
     used: Final = min(len(masks), len(copies))
-    pieces: Final = (*masks[: used - 1], "".join(masks[used - 1 :]), *("" for _ in copies[used:]))
+    pieces: Final = (*masks[: used - 1], _glued_masks(" ".join(masks[used - 1 :])), *("" for _ in copies[used:]))
     return (*pieces[:-1], pieces[-1] + change[len(bare) :])
 
 
@@ -1414,8 +1414,13 @@ def _bare_mask_runs(text: str) -> tuple[str, ...]:
     return units if all(map(_MASK_RUN.fullmatch, bare)) else ()
 
 
+def _mask_joint(left: str, right: str) -> str:
+    return " " if left.endswith("*") and right.startswith("*") else ""
+
+
 def _glued_masks(change: str) -> str:
-    return "".join(_bare_mask_runs(change)) or change
+    runs: Final = _bare_mask_runs(change)
+    return "".join(_mask_joint(left, right) + right for left, right in pairwise(("", *runs))) or change
 
 
 def _respaced_masks(original: str, text: str, spacing: _ReplySpacing) -> str:
