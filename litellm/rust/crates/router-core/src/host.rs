@@ -120,9 +120,12 @@ pub struct RouterRequest {
     pub unrouted: bool,
     /// `passthrough_on_no_deployment`: a pick that fails hands the attempt to the host under the
     /// requested name, inside the level's retries and fallbacks, with no outcome recorded for a
-    /// deployment (`_ageneric_api_call_with_fallbacks_helper`). A callback filter's refusal is the
-    /// exception: the group has deployments, so the level fails with the filter's error.
+    /// deployment (`_ageneric_api_call_with_fallbacks_helper`).
     pub passthrough_on_no_deployment: bool,
+    /// With `passthrough_on_no_deployment`, a callback filter's refusal is the level's failure
+    /// instead of a pick that failed: the group has deployments, so the caller gets the filter's
+    /// error (`allm_passthrough_route`).
+    pub keep_callback_filter_refusal: bool,
     /// The endpoint's attempt stamps no `failed_deployment_id` on its error (file and batch
     /// creation, whose result belongs to the deployment that served it), so weighted failover
     /// never runs for it.
@@ -777,7 +780,7 @@ pub trait RouterHost: Send + Sync {
     /// turn, and may name one deployment they prefer, which the pick takes only when the filters
     /// after the callbacks keep it. A filter that raises fails the try with [`Error::Attempt`],
     /// which the call retries and falls back from like any attempt failure, and which a
-    /// `passthrough_on_no_deployment` request raises instead of handing the name to the host. A
+    /// `keep_callback_filter_refusal` request raises instead of handing the name to the host. A
     /// host without filters keeps every candidate and prefers none.
     fn filter_deployments_by_callbacks(
         &self,

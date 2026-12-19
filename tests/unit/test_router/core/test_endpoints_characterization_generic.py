@@ -694,6 +694,17 @@ async def test_llm_passthrough_with_an_unknown_model_still_calls_the_handler_whe
     assert [(call.model, call.deployment_id) for call in host.calls] == [("not-a-group", None)]
 
 
+async def test_a_container_call_naming_a_group_still_calls_the_handler_when_a_filter_refuses_the_group(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    await core.alist_containers(model="g")
+
+    assert [(call.op, call.model, call.deployment_id) for call in host.calls] == [("alist_containers", "g", None)]
+
+
 async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_provider_model(
     make_core: MakeCore, host: EndpointHost
 ):

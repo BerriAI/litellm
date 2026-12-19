@@ -4975,12 +4975,14 @@ fn tagged_request() -> RouterRequest {
 }
 
 #[rstest]
-#[case::a_group_the_filter_refused("primary", (false, 0))]
-#[case::a_name_no_deployment_serves("unlisted", (true, 1))]
+#[case::a_group_the_filter_refused("primary", true, (false, 0))]
+#[case::a_name_no_deployment_serves("unlisted", true, (true, 1))]
+#[case::a_refused_group_of_a_request_that_does_not_keep_refusals("primary", false, (true, 1))]
 #[tokio::test]
-async fn a_pass_through_hands_the_host_only_a_name_no_callback_filter_refused(
+async fn a_pass_through_that_keeps_refusals_hands_the_host_only_a_name_no_callback_filter_refused(
     mut config: RouterConfig,
     #[case] model: &str,
+    #[case] keep_callback_filter_refusal: bool,
     #[case] served_and_attempts: (bool, usize),
 ) {
     config.callback_filters = true;
@@ -4991,6 +4993,7 @@ async fn a_pass_through_hands_the_host_only_a_name_no_callback_filter_refused(
     let request = RouterRequest {
         model: model.to_owned(),
         passthrough_on_no_deployment: true,
+        keep_callback_filter_refusal,
         ..RouterRequest::default()
     };
     let served = router(config, json!({"num_retries": 0}), host.clone())
