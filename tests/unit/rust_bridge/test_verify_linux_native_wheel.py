@@ -45,7 +45,7 @@ _SPEC.loader.exec_module(_LOADED_VERIFIER)
 verifier: Final = cast(_VerifierModule, _LOADED_VERIFIER)
 
 _EXPECTED_TAG: Final = "cp310-abi3-linux_x86_64"
-_NATIVE_MEMBER: Final = "litellm/rust_bridge/_native.abi3.so"
+_NATIVE_MEMBER: Final = "litellm/rust_bridge/_rust.abi3.so"
 _DIST_INFO: Final = "litellm-1.100.0.dist-info"
 
 
@@ -93,7 +93,7 @@ def _fake_subprocess_run(
     if "--sections" in command:
         return subprocess.CompletedProcess(command, 0, stdout="[ 1] .text PROGBITS\n", stderr="")
     if "--dyn-syms" in command:
-        return subprocess.CompletedProcess(command, 0, stdout="PyInit__native\n", stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="PyInit__rust\n", stderr="")
     raise AssertionError(f"unexpected subprocess command: {command}")
 
 
@@ -108,9 +108,9 @@ def _run_verifier(
     exposes_panic: bool = False,
 ) -> int:
     native_module: Final = (
-        _NativeModuleWithPanicHook("litellm.rust_bridge._native")
+        _NativeModuleWithPanicHook("litellm.rust_bridge._rust")
         if exposes_panic
-        else ModuleType("litellm.rust_bridge._native")
+        else ModuleType("litellm.rust_bridge._rust")
     )
 
     def _fake_load_native_module(_: Path) -> ModuleType:

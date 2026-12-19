@@ -1,0 +1,75 @@
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+      model_info: {access_groups: [fast]}
+    - model_name: model_name_team-a_private
+      litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+      model_info: {team_id: team-a, team_public_model_name: claude, access_groups: [restricted]}
+    - model_name: model_name_team-b_private
+      litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
+      model_info: {team_id: team-b, team_public_model_name: claude, access_groups: [restricted]}
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      team_ids_jwt_field: groups
+      team_id_jwt_field: team_id
+
+teams:
+  team-a: {models: [fast]}
+  team-b: {models: [claude]}
+  team-shared: {models: [claude]}
+
+requests:
+  - name: model selection declines when the team lists the global access group
+    jwt: {claims: {groups: [team-a]}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: invalid_token
+
+  - name: header selection declines when the team lists the global access group
+    jwt: {claims: {groups: [team-a]}}
+    headers: {x-litellm-team-id: team-a}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_owned_deployment
+
+  - name: scalar claim selection declines when the team lists the global access group
+    jwt: {claims: {team_id: team-a}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_owned_deployment
+
+  - name: model selection declines when the team lists the model name
+    jwt: {claims: {groups: [team-b]}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: invalid_token
+
+  - name: header selection declines when the team lists the model name
+    jwt: {claims: {groups: [team-b]}}
+    headers: {x-litellm-team-id: team-b}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_owned_deployment
+
+  - name: scalar claim selection declines when the team lists the model name
+    jwt: {claims: {team_id: team-b}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: team_owned_deployment
+
+  - name: header selection serves a model that resolves the same for the team
+    jwt: {claims: {groups: [team-shared]}}
+    headers: {x-litellm-team-id: team-shared}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

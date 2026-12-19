@@ -262,12 +262,15 @@ def call_surface(
     key: str,
     marker: str,
     no_cache: bool = True,
+    extra_headers: Mapping[str, str] = MappingProxyType({}),
 ) -> tuple[str, str | None]:
     """Drive one request through the given surface; return (client-visible response id, x-litellm-call-id)."""
     base: Final = str(candidate.client.base_url).rstrip("/")
-    headers: Final = {"Authorization": f"Bearer {key}"}
+    headers: Final = {"Authorization": f"Bearer {key}", **extra_headers}
     if surface == "chat":
-        reply: Final = openai.OpenAI(base_url=f"{base}/v1", api_key=key).chat.completions.create(
+        reply: Final = openai.OpenAI(
+            base_url=f"{base}/v1", api_key=key, default_headers=dict(extra_headers)
+        ).chat.completions.create(
             model=openai_model,
             messages=[{"role": "user", "content": marker}],
             extra_body={"cache": {"no-cache": True}} if no_cache else {},
@@ -275,7 +278,9 @@ def call_surface(
         return reply.id, None
 
     async def chat_stream() -> str:
-        stream = await openai.AsyncOpenAI(base_url=f"{base}/v1", api_key=key).chat.completions.create(
+        stream: Final = await openai.AsyncOpenAI(
+            base_url=f"{base}/v1", api_key=key, default_headers=dict(extra_headers)
+        ).chat.completions.create(
             model=openai_model,
             messages=[{"role": "user", "content": marker}],
             stream=True,
@@ -306,6 +311,7 @@ def call_surface(
             "/v1/responses",
             {"model": openai_model, "input": marker, **({"cache": {"no-cache": True}} if no_cache else {})},
             key=key,
+            headers=extra_headers,
         )
         assert response.status_code == 200, response.text
         return str(response.json()["id"]), response.headers.get("x-litellm-call-id")

@@ -6,7 +6,6 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -58,14 +57,12 @@ def per_call_model_info(
     catalog: Final = (
         {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
     )
-    zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
     return _MODEL_INFO.validate_python(
         {
             **catalog,
             **_token_rates_cleared_for_per_second_overrides(custom),
             **custom,
             **_tiers_with_flat_overrides(catalog, custom),
-            **(zeroed or {}),
             "mode": catalog.get("mode") or mode,
         }
     )
