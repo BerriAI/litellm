@@ -5437,6 +5437,33 @@ async def test_ProxyConfig__update_general_settings_applies_every_other_setting_
     assert any(failing_setting in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing_setting", "stored_value"),
+    [
+        ("alerting_args", {"daily_report_frequency": "soon"}),
+        ("alert_to_webhook_url", {"llm_exceptions": "os.environ/LITELLM_TEST_UNSET_WEBHOOK_URL"}),
+    ],
+)
+async def test_ProxyConfig__update_general_settings_serves_pass_through_routes_when_an_earlier_setting_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_setting: str,
+    stored_value: JsonValue,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    route: Final = {"path": "/still-served", "target": "http://upstream.test"}
+    initialize_endpoints: Final = AsyncMock()
+    monkeypatch.delenv("LITELLM_TEST_UNSET_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(proxy_server, "initialize_pass_through_endpoints", initialize_endpoints)
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+
+    await pc._update_general_settings({failing_setting: stored_value, "pass_through_endpoints": [route]})
+
+    initialize_endpoints.assert_awaited_once_with(pass_through_endpoints=[route])
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig._update_general_settings
 # ---------------------------------------------------------------------------

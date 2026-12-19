@@ -8,9 +8,12 @@ router, because the exception propagated up and was caught by the
 catch-all handler in _update_llm_router.
 """
 
+import logging
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from litellm import Router
 from litellm.proxy.proxy_server import ProxyConfig
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -111,6 +114,39 @@ class TestUpdateLlmRouterResilience:
             )
 
             mock_add.assert_called_once_with(db_models=db_models)
+
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_router_setting_lets_the_db_sync_continue(self, caplog):
+        proxy_config = ProxyConfig()
+        stored_router_settings = MagicMock()
+        stored_router_settings.param_value = {"routing_strategy": "nope"}
+        prisma = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+
+        with (
+            patch.object(proxy_config, "get_config", new_callable=AsyncMock, return_value={"model_list": []}),
+            patch.object(proxy_config, "_add_deployment", return_value=0),
+            patch.object(
+                proxy_config,
+                "_delete_deployment",
+                new_callable=AsyncMock,
+                return_value=frozenset({"db-id-1"}),
+            ),
+            patch("litellm.proxy.proxy_server.llm_router", Router(model_list=[])),
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),
+            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.general_settings", {}),
+            caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+        ):
+            still_desired = await proxy_config._update_llm_router(
+                new_models=[_make_db_model("gpt-5.1", "db-id-1")],
+                proxy_logging_obj=MagicMock(),
+            )
+
+        assert still_desired == frozenset({"db-id-1"})
+        assert any("router_settings" in record.getMessage() for record in caplog.records)
 
 
 class TestDeleteDeploymentResilience:

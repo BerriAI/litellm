@@ -26,6 +26,7 @@ from collections.abc import (
     Collection,
     Container,
     Coroutine,
+    Generator,
     Iterable,
     Mapping,
     MutableMapping,
@@ -359,7 +360,7 @@ def generate_feedback_box():
 
 import contextlib
 from collections import defaultdict
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from functools import lru_cache, partial
 
 import litellm
@@ -5696,6 +5697,19 @@ def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
 
+@contextmanager
+def _applying_db_setting(setting: str) -> Generator[None]:
+    try:
+        yield
+    except Exception as error:
+        verbose_proxy_logger.exception(
+            "Could not apply %s from the DB, the other settings still apply and this one is retried "
+            "on the next sync: %s",
+            setting,
+            error,
+        )
+
+
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
@@ -8169,8 +8183,8 @@ class ProxyConfig:
         if config_data is not None:
             self._add_callbacks_from_db_config(config_data)
 
-        # router settings
-        await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
+        with _applying_db_setting("router_settings"):
+            await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
 
         return still_desired_ids
 
@@ -8508,15 +8522,8 @@ class ProxyConfig:
             ("URL validation", self._apply_ssrf_settings),
         )
         for setting, effect in effects:
-            try:
+            with _applying_db_setting(f"general_settings {setting}"):
                 await effect(db_values)
-            except Exception as error:
-                verbose_proxy_logger.exception(
-                    "Could not apply general_settings %s from the DB, the other settings still apply. "
-                    "Fix or remove the stored value: %s",
-                    setting,
-                    error,
-                )
 
     async def _apply_request_tag_mappings_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "request_tag_mappings" not in db_values:
