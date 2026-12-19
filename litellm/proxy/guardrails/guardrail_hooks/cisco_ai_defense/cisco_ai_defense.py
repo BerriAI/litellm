@@ -106,6 +106,7 @@ class _ScanContext:
 
     surface: str
     direction: str
+    sent_roles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,7 +799,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
-        payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
+        inspected_messages: Final = (
+            self._trailing_assistant_turn_as_user(messages) if direction == "input" else messages
+        )
+        payload: Final = self._build_chat_payload(inspected_messages, request_data, user_api_key_dict)
         start_time: Final = datetime.now()
         try:
             inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
@@ -818,14 +822,18 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=_ScanContext(
+                surface="chat",
+                direction=direction,
+                sent_roles=tuple(message.get("role", "") for message in messages),
+            ),
             start_time=start_time,
             response_obj=response_obj,
         )
 
     def _build_chat_payload(
         self,
-        messages: list[dict[str, str]],
+        messages: Sequence[Mapping[str, str]],
         request_data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> dict[str, object]:
@@ -834,6 +842,39 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             "metadata": self._build_metadata(request_data, user_api_key_dict),
             "config": self._build_config(),
         }
+
+    @classmethod
+    def _trailing_assistant_turn_as_user(cls, messages: Sequence[Mapping[str, str]]) -> tuple[Mapping[str, str], ...]:
+        turn_start: Final = max(
+            (index + 1 for index, message in enumerate(messages) if cls._is_prompt_role(message.get("role"))),
+            default=0,
+        )
+        return tuple(
+            {**message, "role": "user"}
+            if index >= turn_start and cls._is_assistant_role(message.get("role"))
+            else message
+            for index, message in enumerate(messages)
+        )
+
+    @classmethod
+    def _is_prompt_role(cls, role: object) -> bool:
+        return not (cls._is_assistant_role(role) or cls._is_instruction_role(role))
+
+    @staticmethod
+    def _is_assistant_role(role: object) -> bool:
+        return isinstance(role, str) and role.lower() == "assistant"
+
+    @staticmethod
+    def _with_sent_roles(verdict: _CiscoVerdict, sent_roles: tuple[str, ...]) -> _CiscoVerdict:
+        sanitized_messages: Final = verdict.sanitized_messages
+        if sanitized_messages is None or len(sanitized_messages) != len(sent_roles):
+            return verdict
+        return replace(
+            verdict,
+            sanitized_messages=[
+                {**message, "role": role} for message, role in zip(sanitized_messages, sent_roles, strict=True)
+            ],
+        )
 
     # ------------------------------------------------------------------
     # Shared HTTP / metadata helpers
@@ -1402,7 +1443,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+            caller_roles_verdict: Final = self._with_sent_roles(verdict, context.sent_roles)
+            return self._redact_chat_input(
+                request_data, caller_roles_verdict.sanitized_text, caller_roles_verdict.sanitized_messages
+            )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False

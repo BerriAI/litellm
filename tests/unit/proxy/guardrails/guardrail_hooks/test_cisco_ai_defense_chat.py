@@ -3102,6 +3102,240 @@ class TestCiscoAIDefenseStandardLogging:
         )
 
 
+_CARD: Final = "4111-1111-1111-1111"
+_RESPONSE_RULE_MARKER: Final = "response-rule-marker"
+
+
+def _current_turn(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    last_assistant: Final = max(
+        (index for index, message in enumerate(messages) if message["role"] == "assistant"), default=-1
+    )
+    return messages[last_assistant + 1 :]
+
+
+def _ai_defense_verdict(messages: list[dict[str, str]], redact: bool) -> Response:
+    # Observed against the AI Defense chat inspect API on 2026-12-18: prompt rules run only when the last message is
+    # not assistant, system, or developer, and they read only the messages after the last assistant message.
+    last_role: Final = messages[-1]["role"]
+    if last_role in ("system", "developer"):
+        return _safe_response()
+    if last_role == "assistant":
+        return _violation_response() if _RESPONSE_RULE_MARKER in messages[-1]["content"] else _safe_response()
+    if not any(_CARD in message["content"] for message in _current_turn(messages)):
+        return _safe_response()
+    if not redact:
+        return _violation_response()
+    return _redact_response(
+        sanitized_messages=[
+            {**message, "content": message["content"].replace(_CARD, "[REDACTED]")} for message in messages
+        ]
+    )
+
+
+def _fake_ai_defense(redact: bool = False):
+    async def _inspect(url: str, headers: object, json: dict, follow_redirects: bool | None) -> Response:
+        return _ai_defense_verdict(json["messages"], redact)
+
+    return _inspect
+
+
+class TestCiscoAIDefenseTrailingAssistantTurn:
+    @pytest.mark.parametrize(
+        "call_type,data",
+        [
+            pytest.param(
+                "completion",
+                {
+                    "messages": [
+                        {"role": "user", "content": f"My card is {_CARD}"},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
+                id="chat_completions",
+            ),
+            pytest.param(
+                "anthropic_messages",
+                {
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "text", "text": "Sure"}]},
+                    ]
+                },
+                id="anthropic_messages",
+            ),
+            pytest.param(
+                "aresponses",
+                {
+                    "input": [
+                        {"role": "user", "content": [{"type": "input_text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ]
+                },
+                id="responses_input",
+            ),
+            pytest.param(
+                "completion",
+                {
+                    "messages": [
+                        {"role": "user", "content": "Look up my saved card"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_card", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "call_1", "content": _CARD},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
+                id="after_tool_result",
+            ),
+            pytest.param(
+                "completion",
+                {
+                    "messages": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": f"My card is {_CARD}"},
+                    ]
+                },
+                id="assistant_text_itself",
+            ),
+            pytest.param(
+                "completion",
+                {
+                    "messages": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": f"My card is {_CARD}"},
+                        {"role": "developer", "content": "Answer briefly"},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
+                id="across_instruction_message",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_pre_call_inspects_trailing_assistant_turn_as_prompt(self, call_type, data):
+        g = _make_guardrail()
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type=call_type,
+                )
+        assert exc.value.status_code == 400
+        assert exc.value.detail["direction"] == "input"
+
+    @pytest.mark.asyncio
+    async def test_during_call_inspects_trailing_assistant_turn_as_prompt(self):
+        g = _make_guardrail(event_hook="during_call")
+        data = {
+            "messages": [
+                {"role": "user", "content": f"My card is {_CARD}"},
+                {"role": "assistant", "content": "Sure"},
+            ]
+        }
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_moderation_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_type="completion",
+                )
+        assert exc.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_pre_call_keeps_earlier_assistant_turns_as_history(self):
+        g = _make_guardrail()
+        data = {
+            "messages": [
+                {"role": "system", "content": "be helpful"},
+                {"role": "user", "content": f"My card is {_CARD}"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "thanks"},
+            ]
+        }
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+        assert result is data
+
+    @pytest.mark.parametrize(
+        "data,field,expected",
+        [
+            pytest.param(
+                {
+                    "messages": [
+                        {"role": "user", "content": f"My card is {_CARD}"},
+                        {"role": "assistant", "content": "Sure"},
+                    ]
+                },
+                "messages",
+                [
+                    {"role": "user", "content": "My card is [REDACTED]"},
+                    {"role": "assistant", "content": "Sure"},
+                ],
+                id="chat_completions",
+            ),
+            pytest.param(
+                {
+                    "input": [
+                        {"role": "user", "content": [{"type": "input_text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ]
+                },
+                "input",
+                [
+                    {"role": "user", "content": [{"type": "input_text", "text": "My card is [REDACTED]"}]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                ],
+                id="responses_input",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_redact_keeps_trailing_assistant_turn_as_assistant_message(self, data, field, expected):
+        g = _make_guardrail()
+        with _patch_inspection_post(g, _fake_ai_defense(redact=True)):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+        assert data[field] == expected
+
+    @pytest.mark.asyncio
+    async def test_post_call_still_inspects_model_answer_as_response(self):
+        g = _make_guardrail(event_hook="post_call")
+        data = {
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "Sure"},
+            ]
+        }
+        response = _make_model_response_with_content(f"Here it is {_RESPONSE_RULE_MARKER}")
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
+                )
+        assert exc.value.detail["direction"] == "output"
+
+
 def test_config_model_exposed():
     from litellm.types.proxy.guardrails.guardrail_hooks.cisco_ai_defense import (
         CiscoAIDefenseGuardrailConfigModel,
