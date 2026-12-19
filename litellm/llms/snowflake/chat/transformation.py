@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 import httpx
 from typing_extensions import ReadOnly
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -29,7 +31,12 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk, ChatCompletionToolMessage
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionToolCallChunk,
+    ChatCompletionToolMessage,
+    ChatCompletionUsageBlock,
+)
 from litellm.types.utils import (
     Choices,
     GenericStreamingChunk,
@@ -248,6 +255,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         ]
         if is_snowflake_claude_model(model):
             params.append("thinking")
+        else:
+            params.append("stream_options")
         return params
 
     def get_complete_url(
@@ -255,8 +264,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         api_base = self._get_api_base(api_base, optional_params)
@@ -266,14 +275,14 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         headers = super().validate_environment(
             headers=headers,
             model=model,
@@ -287,7 +296,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             headers["anthropic-version"] = ANTHROPIC_VERSION
         return headers
 
-    def _transform_tools_to_anthropic(self, tools: list[dict]) -> list[dict]:
+    def _transform_tools_to_anthropic(self, tools: list[dict]) -> list[dict[str, object]]:
         """
         Convert tools from OpenAI format to Anthropic format.
 
@@ -319,7 +328,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 )
         return anthropic_tools
 
-    def _extract_system_and_messages(self, messages: list[AllMessageValues]) -> tuple[list[dict] | None, list[dict]]:
+    def _extract_system_and_messages(
+        self, messages: list[AllMessageValues]
+    ) -> tuple[list[dict[str, object]] | None, list[dict[str, object]]]:
         """
         Split messages into system prompt and conversation turns for Anthropic format.
 
@@ -327,8 +338,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         - assistant messages with tool_calls → tool_use content blocks
         - tool role messages → user role with tool_result content blocks
         """
-        system_parts: Final[list[dict]] = []  # mutable-ok: JSON wire messages
-        conversation: Final[list[dict]] = []  # mutable-ok: JSON wire messages
+        system_parts: Final[list[dict[str, object]]] = []  # mutable-ok: JSON wire messages
+        conversation: Final[list[dict[str, object]]] = []  # mutable-ok: JSON wire messages
 
         for msg in messages:
             if isinstance(msg, dict):
@@ -426,9 +437,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         stream: Final[bool] = optional_params.pop("stream", False) or False
         extra_body: Final = optional_params.pop("extra_body", {})
 
@@ -457,16 +468,16 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
+        optional_params: dict[str, object],
         stream: bool,
-        extra_body: dict,
-    ) -> dict:
+        extra_body: Mapping[str, object],
+    ) -> dict[str, object]:
         """OpenAI format for /chat/completions endpoint."""
         max_tokens: Final = optional_params.pop("max_tokens", None)
         max_completion_tokens: Final = optional_params.pop("max_completion_tokens", None)
         resolved_max: Final = max_completion_tokens or max_tokens
 
-        body: Final[dict] = {
+        body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
             "messages": messages,
             "stream": stream,
@@ -507,8 +518,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         messages: list[AllMessageValues],
         optional_params: dict,
         stream: bool,
-        extra_body: dict,
-    ) -> dict:
+        extra_body: Mapping[str, object],
+    ) -> dict[str, object]:
         """Anthropic Messages format for /messages endpoint."""
         passthrough_system: Final = optional_params.pop("system", None)
         extracted_system, conversation = self._extract_system_and_messages(messages)
@@ -549,10 +560,10 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: object,
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -569,7 +580,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
     ) -> ModelResponse:
         """Parse standard OpenAI chat completions response."""
@@ -584,6 +595,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         returned_response: Final = ModelResponse(**response_json)
         returned_response.model = "snowflake/" + (returned_response.model or "")
+        set_hidden_param(returned_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
 
         if model is not None:
             returned_response.hidden_params["model"] = model
@@ -596,7 +608,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
     ) -> ModelResponse:
         """Parse Anthropic Messages response into OpenAI format."""
@@ -648,6 +660,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         model_response.choices = [choice]
         model_response.usage = usage
         model_response.model = "snowflake/" + response_json.get("model", model)
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "snowflake/")
         model_response.id = response_json.get("id", "")
 
         if model is not None:
@@ -666,6 +679,26 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+
+
+def _openai_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock | None:
+    usage: Final = as_str_mapping(chunk.get("usage"))
+    if usage is None:
+        return None
+    prompt_tokens: Final = usage.get("prompt_tokens")
+    completion_tokens: Final = usage.get("completion_tokens")
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return None
+    total_tokens: Final = usage.get("total_tokens")
+    prompt_details: Final = as_str_mapping(usage.get("prompt_tokens_details"))
+    completion_details: Final = as_str_mapping(usage.get("completion_tokens_details"))
+    return ChatCompletionUsageBlock(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens if isinstance(total_tokens, int) else prompt_tokens + completion_tokens,
+        prompt_tokens_details=None if prompt_details is None else dict(prompt_details),
+        completion_tokens_details=None if completion_details is None else dict(completion_details),
+    )
 
 
 class SnowflakeStreamingHandler(BaseModelResponseIterator):
@@ -692,19 +725,19 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             json_mode=json_mode,
         )
 
-    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
+    def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
         if "choices" in chunk:
-            return self._parse_openai_chunk(chunk)
+            return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)
 
-    def _parse_openai_chunk(self, chunk: dict) -> GenericStreamingChunk:
+    def _parse_openai_chunk(self, chunk: dict, usage: ChatCompletionUsageBlock | None) -> GenericStreamingChunk:
         choices: Final = chunk.get("choices", [])
         if not choices:
             return GenericStreamingChunk(
                 text="",
                 is_finished=False,
                 finish_reason="",
-                usage=None,
+                usage=usage,
                 index=0,
                 tool_use=None,
             )
@@ -733,7 +766,7 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             text=text,
             is_finished=finish_reason != "",
             finish_reason=finish_reason,
-            usage=None,
+            usage=usage,
             index=choice.get("index", 0),
             tool_use=tool_use,
         )

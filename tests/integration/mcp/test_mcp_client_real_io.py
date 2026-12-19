@@ -1,10 +1,10 @@
 import asyncio
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -41,7 +41,9 @@ from litellm.mcp_client.client import (
     _TransportContext,
     as_mcp_read_timeout,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.clock_loops import AutojumpClockLoop, ManualClockLoop
 
 _JSONRPC_MESSAGE_ADAPTER: Final = TypeAdapter(JSONRPCMessage)
@@ -1456,6 +1458,7 @@ async def test_persistent_session_ends_after_a_broken_stream_so_the_next_call_ge
         await asyncio.wait_for(session.wait_closed(), 5)
         assert session.closed, "a dead transport must end the session instead of being reused"
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_callback", [False, True])
 async def test_tool_progress_preserves_message_and_legacy_callback(legacy_callback: bool) -> None:
@@ -1525,3 +1528,180 @@ async def test_cancelling_persistent_operation_stops_work_and_keeps_session_usab
             session.close()
             await asyncio.wait_for(session.wait_closed(), 5)
             await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_upstream_tool_call_propagates_its_own_send_span(
+    transport: Literal["http", "sse"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from integration._support.mcp import mcp_peer, tool_calls
+    from mcp.shared import _otel
+    from opentelemetry import baggage, trace
+    from opentelemetry.context import Context as OtelContext
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    from litellm.integrations.otel.plumbing.context import (
+        reset_mcp_message_transport_span,
+        set_mcp_message_transport_span,
+    )
+
+    provider: Final = TracerProvider()
+    exporter: Final = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer: Final = provider.get_tracer("mcp-test")
+    monkeypatch.setattr(_otel, "_tracer", tracer)
+
+    with mcp_peer(transport) as peer, tracer.start_as_current_span("distributed trace", context=OtelContext()) as root:
+        client: Final = MCPClient(peer.url, transport_type=MCPTransport(transport), protocol_version="2025-11-25")
+        root_context: Final = trace.set_span_in_context(root)
+        expected: Final[dict[int, trace.SpanContext | None]] = {}
+
+        async def call(a: int, session: PersistentMCPSession | None) -> None:
+            with tracer.start_as_current_span("message transport", context=root_context) as incoming:
+                token: Final = set_mcp_message_transport_span(incoming)
+                try:
+                    # A stale sibling can share the trace ID while belonging to a different message.
+                    ambient_parent: Final = root_context if session else trace.set_span_in_context(incoming)
+                    ambient_context: Final = baggage.set_baggage("private-key", "private-value", context=ambient_parent)
+                    with tracer.start_as_current_span("ambient", context=ambient_context) as ambient:
+                        expected[a] = (incoming if session else ambient).get_span_context()
+                        await client.call_tool(
+                            CallToolRequestParams(name="add", arguments={"a": a, "b": 1}),
+                            raise_on_error=True,
+                            persistent_session=session,
+                        )
+                finally:
+                    reset_mcp_message_transport_span(token)
+
+        await asyncio.create_task(call(1, None))
+        session: Final = client.open_persistent_session()
+        try:
+            await asyncio.gather(call(2, session), call(3, session))
+            with trace.use_span(trace.INVALID_SPAN):
+                expected[4] = None
+                await client.call_tool(
+                    CallToolRequestParams(name="add", arguments={"a": 4, "b": 1}),
+                    raise_on_error=True,
+                    persistent_session=session,
+                )
+        finally:
+            session.close()
+            await session.wait_closed()
+
+        calls: Final = tool_calls(peer.drain())
+        assert len(calls) == 4
+        finished: Final = {span.context.span_id: span for span in exporter.get_finished_spans()}
+        for observed in calls:
+            headers: Final = httpx2.Headers(observed["headers"])
+            params: Final = observed["body"]["params"]
+            assert headers["traceparent"] == params["_meta"]["traceparent"]
+            assert "baggage" not in headers
+            remote: Final = trace.get_current_span(TraceContextTextMapPropagator().extract(headers)).get_span_context()
+            argument: Final = params["arguments"]["a"]
+            parent: Final = expected.pop(argument)
+            if argument != 1:
+                assert "baggage" not in params["_meta"]
+            if parent is not None:
+                assert remote.trace_id == parent.trace_id
+            assert finished[remote.span_id].parent == parent
+
+
+_STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE: Final = """
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("method") == "initialize":
+        result = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "slow", "version": "1"}, "capabilities": {"tools": {}}}
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    elif message.get("method") in ("tools/call", "tools/list"):
+        open(sys.argv[1], "w").close()
+open(sys.argv[2], "w").close()
+"""
+
+
+async def _call_tool_on(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await manager._call_regular_mcp_tool(
+        mcp_server=upstream,
+        original_tool_name="slow",
+        arguments={},
+        tasks=[],
+        mcp_auth_header=None,
+        mcp_server_auth_headers=None,
+        oauth2_headers=None,
+        raw_headers=None,
+        proxy_logging_obj=None,
+    )
+
+
+async def _list_tools_of_every_server(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await asyncio.gather(manager.get_tools_from_server(upstream, use_tool_list_cache=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_request", [_call_tool_on, _list_tools_of_every_server])
+async def test_cancelled_stdio_request_returns_and_lets_the_server_process_exit(
+    send_request: Callable[[MCPServerManager, MCPServer], Awaitable[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    call_received: Final = tmp_path / "call_received"
+    server_exited: Final = tmp_path / "server_exited"
+    upstream: Final = MCPServer(
+        server_id="slow-stdio",
+        name="slow_stdio",
+        url=None,
+        transport=MCPTransport.stdio,
+        command=sys.executable,
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
+        env={},
+    )
+    manager: Final = MCPServerManager()
+    request_scope: Final = anyio.CancelScope()
+
+    async def handle_request() -> None:
+        with request_scope:
+            await send_request(manager, upstream)
+
+    handler: Final = asyncio.create_task(handle_request())
+    with anyio.fail_after(10):
+        while not call_received.exists():
+            await anyio.sleep(0.01)
+    request_scope.cancel()
+    await asyncio.wait((handler,), timeout=5)
+
+    assert handler.done()
+    with anyio.fail_after(10):
+        while not server_exited.exists():
+            await anyio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_stdio_request_cancelled_once_waits_for_the_server_process_to_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    call_received: Final = tmp_path / "call_received"
+    server_exited: Final = tmp_path / "server_exited"
+    upstream: Final = MCPServer(
+        server_id="slow-stdio",
+        name="slow_stdio",
+        url=None,
+        transport=MCPTransport.stdio,
+        command=sys.executable,
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
+        env={},
+    )
+    handler: Final = asyncio.create_task(_call_tool_on(MCPServerManager(), upstream))
+    with anyio.fail_after(10):
+        while not call_received.exists():
+            await anyio.sleep(0.01)
+    handler.cancel()
+    await asyncio.wait((handler,), timeout=5)
+
+    assert handler.cancelled()
+    assert server_exited.exists()
