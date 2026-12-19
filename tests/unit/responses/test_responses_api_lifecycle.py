@@ -203,11 +203,12 @@ async def test_router_moves_compact_calls_to_the_deployment_in_the_group_that_ca
                     "model": "azure_ai/claude-sonnet-4-6",
                     "api_base": "https://example-resource.services.ai.azure.com",
                     "api_key": "test-key",
+                    "weight": 1_000_000,
                 },
             },
             {
                 "model_name": "mixed",
-                "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "test-key"},
+                "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "test-key", "weight": 1},
             },
         ],
         num_retries=2,
