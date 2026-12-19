@@ -1,4 +1,4 @@
-import { createParser, parseAsStringLiteral, useQueryStates } from "nuqs";
+import { createParser, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import type { components } from "@/lib/http/schema";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -27,19 +27,36 @@ const filters = {
     serialize: String,
   }).withDefault(""),
   agentState: parseAsStringLiteral(["listed", "missing"] as const).withDefault("listed"),
+  agentCursor: parseAsString.withDefault(""),
 };
 
 const identity = (row: Agent) => JSON.stringify([row.source_id, row.external_id]);
 
+function PreviousResults({ page }: { page: InventoryPage }) {
+  const { t } = useTranslation();
+  return (
+    <p role="status" className="[overflow-wrap:anywhere]">
+      {t("agents.discovery.previous", {
+        source: page.sources.find((s) => s.source_id === page.source)?.name ?? t("agents.discovery.all"),
+        state: t(page.state === "listed" ? "agents.discovery.listed" : "agents.discovery.missing"),
+      })}
+    </p>
+  );
+}
+
 export function DiscoveredAgents({ token }: { token: string }) {
   const { t } = useTranslation();
-  const [{ agentSource: source, agentState: state }, setFilters] = useQueryStates(filters);
+  const localTime = (val: string) => t("format.timestamp", { val });
+  const [{ agentSource: source, agentState: state, agentCursor: cursor }, setFilters] = useQueryStates(filters);
   const [refresh, setRefresh] = useState(0);
-  const [loaded, setPage] = useState<InventoryPage>();
+  const [page, setPage] = useState<InventoryPage>();
   const [selection, setSelection] = useState("");
   const [notice, setNotice] = useState("");
+  const [advancing, setAdvancing] = useState(false);
+  const [conflict, setConflict] = useState<string>();
+  const [unknownSource, setUnknownSource] = useState<string>();
+  const selectionKey = JSON.stringify([source, state, cursor, refresh]);
   const [revoked, setRevoked] = useState(false);
-  const page = loaded?.source === source && loaded.state === state ? loaded : undefined;
 
   function revoke() {
     setPage(undefined);
@@ -51,32 +68,67 @@ export function DiscoveredAgents({ token }: { token: string }) {
     if (revoked) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const query = { state, source_id: source || undefined };
+    const query = { state, source_id: source || undefined, cursor: cursor || undefined };
     async function load() {
       try {
         const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
         if (!signal.aborted) {
           setPage({ ...data, source, state });
+          setConflict(undefined);
+          setUnknownSource(undefined);
           setNotice("");
         }
       } catch (error) {
         if (signal.aborted) return;
+        if (source && notFound(error, "Unknown source")) {
+          setUnknownSource(source);
+          setNotice(t("agents.discovery.unknownSource"));
+          return;
+        }
         if (discoveryUnavailable(error) || (error instanceof ApiError && error.status === 403)) return revoke();
+        if (error instanceof ApiError && error.status === 409) {
+          setPage(
+            (old) =>
+              old && {
+                ...old,
+                rows: old.rows.map((row) =>
+                  row.registration === "No matching registration"
+                    ? { ...row, registration: t("agents.discovery.unknown") }
+                    : row,
+                ),
+              },
+          );
+          setConflict(selectionKey);
+          setNotice(t("agents.discovery.changed"));
+          return;
+        }
         setNotice(t("agents.discovery.unavailable"));
+      } finally {
+        if (!signal.aborted) setAdvancing(false);
       }
     }
     void load();
     return () => controller.abort();
-  }, [token, source, state, refresh, t, revoked]);
+  }, [token, source, state, cursor, selectionKey, t, revoked]);
 
   function startOver(filter?: { agentSource: string } | { agentState: "missing" | "listed" }) {
-    void setFilters({ ...filter });
+    void setFilters({ ...(source === unknownSource ? { agentSource: null } : {}), ...filter, agentCursor: null });
     setSelection("");
     setRefresh((value) => value + 1);
   }
 
+  function nextPage() {
+    setAdvancing(true);
+    if (cursor === page?.next) {
+      setRefresh((value) => value + 1);
+    } else {
+      void setFilters({ agentCursor: page?.next ?? null });
+    }
+    setSelection("");
+  }
+
   function coverage() {
-    if (!page) return t("agents.discovery.loading");
+    if (!page || previous) return t("agents.discovery.loading");
     return t(state === "listed" ? "agents.discovery.coverage" : "agents.discovery.missingCoverage", {
       count: page.count,
       covered: page.covered,
@@ -85,10 +137,12 @@ export function DiscoveredAgents({ token }: { token: string }) {
   }
 
   function sourceOptions() {
+    const missingSource = source && !page?.sources.some((s) => s.source_id === source);
     return (
       <>
         <option value="">{t("agents.discovery.all")}</option>
-        {loaded?.sources.map((s) => (
+        {missingSource && <option value={source}>{source}</option>}
+        {page?.sources.map((s) => (
           <option value={s.source_id} key={s.source_id}>
             {s.name}
           </option>
@@ -98,6 +152,9 @@ export function DiscoveredAgents({ token }: { token: string }) {
   }
 
   if (revoked) return <p role="alert">{t("agents.discovery.revoked")}</p>;
+  const previous = page && (page.source !== source || page.state !== state) ? page : undefined;
+  const restartRequired = Boolean(previous || conflict || source === unknownSource);
+  const showPagination = page && (page.next || cursor);
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap gap-3">
@@ -122,6 +179,7 @@ export function DiscoveredAgents({ token }: { token: string }) {
         </Button>
       </div>
       <p role="status">{notice || coverage()}</p>
+      {previous && <PreviousResults page={previous} />}
       {page && (
         <Table className="table-fixed [overflow-wrap:anywhere]">
           <TableHeader>
@@ -145,6 +203,10 @@ export function DiscoveredAgents({ token }: { token: string }) {
                     <summary>{row.name}</summary>
                     <p>{row.external_id}</p>
                     <p>{row.version}</p>
+                    <p>
+                      {t("agents.discovery.seen", { start: localTime(row.first_seen), end: localTime(row.last_seen) })}
+                    </p>
+                    {row.missing_since && <p>{t("agents.discovery.since", { time: localTime(row.missing_since) })}</p>}
                   </details>
                 </TableCell>
                 <TableCell className="whitespace-normal">
@@ -157,6 +219,15 @@ export function DiscoveredAgents({ token }: { token: string }) {
         </Table>
       )}
       {page?.rows.length === 0 && page.covered === page.configured && <p>{t("agents.discovery.empty")}</p>}
+      {showPagination && (
+        <Button
+          disabled={restartRequired || advancing || !page.next}
+          focusableWhenDisabled={advancing || !page.next}
+          onClick={nextPage}
+        >
+          {t("agents.discovery.next")}
+        </Button>
+      )}
     </section>
   );
 }

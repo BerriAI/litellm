@@ -598,14 +598,21 @@
       "listed": "Listed",
       "missing": "No longer listed",
       "refresh": "Refresh",
+      "next": "Next",
       "agent": "Agent",
       "registration": "LiteLLM registration",
+      "changed": "Inventory changed. Refresh to continue.",
+      "unknownSource": "Unknown source. Refresh to see all sources.",
       "unavailable": "Discovery unavailable. Refresh to retry.",
       "revoked": "Access unavailable",
       "loading": "Loading inventory",
       "empty": "No agents in this view",
+      "unknown": "Unknown. Refresh inventory to check registration.",
+      "previous": "Showing previous results for {{source}} ({{state}}).",
       "missingCoverage": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
-      "coverage": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)"
+      "coverage": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
+      "seen": "Observed from {{start}} to {{end}}",
+      "since": "Missing since {{time}}"
     },
     "killSwitchConfig": {
       "authTypes": {
