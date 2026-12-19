@@ -6,7 +6,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, public_url, shown
+from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, shown
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
     displayed_to_author,

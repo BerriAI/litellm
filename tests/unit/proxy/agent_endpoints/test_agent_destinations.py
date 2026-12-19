@@ -4,10 +4,12 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key, destinations
+from litellm.proxy.agent_endpoints.agent_fields import public_url
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, card, strings
+from tests.unit.proxy.agent_endpoints.agent_examples import agent, card
 
 
 def test_every_destination_is_shown_without_credentials() -> None:
@@ -25,7 +27,7 @@ def test_every_destination_is_shown_without_credentials() -> None:
         },
     )
     assert {field: public_url(url) for field, url in destinations(snapshot).items()} == {
-        "agent_card_params.url": f"https://card.example.com/a?{MARKER}",
+        "agent_card_params.url": f"https://card.example.com/a?{REDACTED_BY_LITELM_STRING}",
         "litellm_params.api_base": "https://base.example.com/d",
         "litellm_params.workspace_url": "https://base.example.com/d",
         "litellm_params.databricks_oauth.workspace_url": "https://base.example.com/d",
