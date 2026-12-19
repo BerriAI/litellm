@@ -335,9 +335,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if aws_access_key_id and aws_access_key_id.startswith(_LONG_TERM_ACCESS_KEY_ID_PREFIX):
             return None
         env_access_key_id: Final = os.getenv("AWS_ACCESS_KEY_ID")
-        if env_access_key_id and (aws_access_key_id, aws_secret_access_key) != (
-            env_access_key_id,
-            os.getenv("AWS_SECRET_ACCESS_KEY"),
+        if not env_access_key_id:
+            return os.getenv("AWS_SESSION_TOKEN")
+        env_secret_access_key: Final = os.getenv("AWS_SECRET_ACCESS_KEY")
+        if aws_access_key_id != env_access_key_id or (
+            env_secret_access_key and aws_secret_access_key != env_secret_access_key
         ):
             return None
         return os.getenv("AWS_SESSION_TOKEN")

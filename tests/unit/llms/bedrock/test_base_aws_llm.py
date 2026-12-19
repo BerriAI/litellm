@@ -312,6 +312,20 @@ DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
             id="config-pairs-the-env-key-id-with-another-secret",
         ),
         pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "secret-kept-under-another-name"},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="env-holds-the-key-id-and-token-of-a-pair-whose-secret-lives-elsewhere",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            None,
+            id="env-holds-another-key-id-and-its-token-with-no-secret",
+        ),
+        pytest.param(
             ENV_TEMPORARY_CREDENTIALS,
             {"aws_access_key_id": "", "aws_secret_access_key": ""},
             "",

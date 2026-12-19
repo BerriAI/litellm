@@ -1191,13 +1191,13 @@ fn env_session_token_for_key_pair(
     let belongs_to_the_pair = env_lookup(AWS_ACCESS_KEY_ID)
         .filter(|key| !key.is_empty())
         .is_none_or(|env_access_key_id| {
-            (
-                access_key_id.map(SecretValue::expose),
-                secret_access_key.map(SecretValue::expose),
-            ) == (
-                Some(env_access_key_id.as_str()),
-                env_lookup(AWS_SECRET_ACCESS_KEY).as_deref(),
-            )
+            access_key_id.map(SecretValue::expose) == Some(env_access_key_id.as_str())
+                && env_lookup(AWS_SECRET_ACCESS_KEY)
+                    .filter(|secret| !secret.is_empty())
+                    .is_none_or(|env_secret_access_key| {
+                        secret_access_key.map(SecretValue::expose)
+                            == Some(env_secret_access_key.as_str())
+                    })
         });
     belongs_to_the_pair
         .then(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new))
@@ -2949,6 +2949,16 @@ mod tests {
     #[case::keys_naming_the_environment_key_with_another_secret_sign_without_its_token(
         params_keys(AwsParams::default()),
         &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_naming_the_environment_key_whose_secret_lives_elsewhere_keep_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, ""), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_another_environment_key_with_no_secret_sign_without_its_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SESSION_TOKEN, "ambient-token")],
         AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
     )]
     #[case::keys_with_their_own_session_token_keep_it(
