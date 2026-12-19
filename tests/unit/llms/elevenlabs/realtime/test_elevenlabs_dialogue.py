@@ -272,7 +272,9 @@ async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audi
     assert cost == pytest.approx(characters * litellm.get_model_info(f"elevenlabs/{MODEL}")["input_cost_per_character"])
 
 
-async def test_unflushed_text_is_billed_on_disconnect_only_once_elevenlabs_speaks_it(logger: Logging) -> None:
+async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_starts_generating_it(
+    logger: Logging,
+) -> None:
     silent: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
     silent_backend: Final = await silent.open_backend("wss://example.test", {})
     async with silent_backend:
@@ -292,7 +294,23 @@ async def test_unflushed_text_is_billed_on_disconnect_only_once_elevenlabs_speak
         _events(queued, logger, '{"audio":"AQI="}')
         await _send(queued, queued_backend, _append("Typed next"))
 
+    long_text: Final = ("Our long story begins in a small harbor ", "town where the boats leave at dawn. ")
+    buffered: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    buffered_backend: Final = await buffered.open_backend("wss://example.test", {})
+    async with buffered_backend:
+        for text in long_text:
+            await _send(buffered, buffered_backend, _append(text))
+
+    few_words: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    few_words_backend: Final = await few_words.open_backend("wss://example.test", {})
+    async with few_words_backend:
+        await _send(few_words, few_words_backend, _append("Supercalifragilisticexpialidocious is long. "))
+
     assert silent.unbilled_response_on_session_close(MODEL) is None
+    assert few_words.unbilled_response_on_session_close(MODEL) is None
+    generating: Final = buffered.unbilled_response_on_session_close(MODEL)
+    assert generating is not None
+    assert generating["response"]["usage"]["input_characters"] == len("".join(long_text))
     spoken: Final = speaking.unbilled_response_on_session_close(MODEL)
     assert spoken is not None
     assert spoken["response"]["id"] == delta["response_id"]

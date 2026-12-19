@@ -5625,14 +5625,31 @@ def _dialogue_line(text: str) -> str:
     return json.dumps({"type": "conversation.item.create", "item": item})
 
 
-async def _relay_dialogue(client_frames: Sequence[str]) -> tuple[list[str], MagicMock]:
+async def _relay_dialogue(
+    client_frames: Sequence[str],
+    *,
+    typing_pause_seconds: float = 0.0,
+    keepalive_seconds: float = 5.0,
+    max_idle_seconds: float = 300.0,
+) -> tuple[list[str], MagicMock]:
     from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
 
     upstream: Final = FakeUpstream()
-    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    config: Final = ElevenLabsDialogueConfig(
+        connect=RecordingConnect(upstream), keepalive_seconds=keepalive_seconds, max_idle_seconds=max_idle_seconds
+    )
     backend: Final = await config.open_backend("wss://example.test", {})
     client: Final = _client_ws_that_never_sends()
-    client.receive_text = AsyncMock(side_effect=[*client_frames, WebSocketDisconnect(code=1000)])
+    remaining: Final = iter((*client_frames, WebSocketDisconnect(code=1000)))
+
+    async def type_next_frame() -> str:
+        await asyncio.sleep(typing_pause_seconds)
+        frame: Final = next(remaining)
+        if isinstance(frame, WebSocketDisconnect):
+            raise frame
+        return frame
+
+    client.receive_text = AsyncMock(side_effect=type_next_frame)
     logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
     async with backend:
@@ -5683,6 +5700,26 @@ async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(phrase
 
     assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
     assert upstream_frames[-1] == '{"close_socket":true}'
+    assert _error_events_sent_to(client) == []
+
+
+async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_session_open(phrase_guardrail: None) -> None:
+    words: Final = tuple(f"word{index} " for index in range(14))
+    upstream_frames, client = await _relay_dialogue(
+        (
+            '{"type":"session.update","session":{"voice":"one"}}',
+            *(_dialogue_line(word) for word in words),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.05,
+        keepalive_seconds=0.1,
+        max_idle_seconds=0.5,
+    )
+
+    spoken_until_flush: Final = upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert '{"close_socket":true}' not in spoken_until_flush
+    assert '{"keep_alive":true}' in spoken_until_flush
+    assert _spoken_texts(upstream_frames) == ["".join(words)]
     assert _error_events_sent_to(client) == []
 
 

@@ -377,3 +377,19 @@ async def test_client_text_keeps_a_dialogue_open_past_the_idle_limit() -> None:
             await asyncio.sleep(0.02)
 
     assert '{"close_socket":true}' not in upstream.sent
+
+
+async def test_closing_a_dialogue_ends_a_pending_recv_with_a_normal_closure() -> None:
+    upstream: Final = FakeUpstream()
+    backend: Final = ElevenLabsRealtimeBackend(
+        "wss://example.test", HEADERS, connect=RecordingConnect(upstream), on_dialogue_event=lambda _: None
+    )
+    await backend.send('{"voices":["speaker"]}')
+    assert await backend.recv() == '{"voices":["speaker"]}'
+    pending: Final = asyncio.ensure_future(backend.recv())
+    await asyncio.sleep(0)
+
+    await backend.close()
+
+    with pytest.raises(ConnectionClosedOK):
+        await pending

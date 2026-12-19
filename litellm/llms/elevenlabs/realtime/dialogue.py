@@ -30,6 +30,7 @@ from litellm.llms.elevenlabs.realtime.backend import (
     DIALOGUE_FLUSH,
     DIALOGUE_KEEP_ALIVE,
     DIALOGUE_MAX_IDLE_SECONDS,
+    KEEPALIVE_SECONDS,
     OPEN_TIMEOUT_SECONDS,
     ElevenLabsRealtimeBackend,
     RealtimeConnect,
@@ -53,6 +54,8 @@ from litellm.types.llms.openai import (
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 
 _PATH: Final = "/v1/text-to-dialogue/stream-input"
+_GENERATION_MIN_CHARACTERS: Final = 40
+_GENERATION_MIN_WORDS: Final = 8
 _OPENAI_OUTPUT_FORMATS: Final = MappingProxyType(
     {
         "pcm_24000": frozenset({"pcm16", "audio/pcm"}),
@@ -67,6 +70,10 @@ def _voice_id(voice: str) -> str:
     if not name:
         raise ElevenLabsProtocolError("ElevenLabs requires a non-empty voice ID")
     return ElevenLabsTextToSpeechConfig.VOICE_MAPPINGS.get(name.lower(), name)
+
+
+def _starts_generation(text: str) -> bool:
+    return len(text) >= _GENERATION_MIN_CHARACTERS and len(text.split()) >= _GENERATION_MIN_WORDS
 
 
 def _registration(voice: str) -> str:
@@ -154,21 +161,27 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         *,
         connect: RealtimeConnect = open_realtime_websocket,
         drop_params: bool = False,
+        keepalive_seconds: float = KEEPALIVE_SECONDS,
+        max_idle_seconds: float = DIALOGUE_MAX_IDLE_SECONDS,
     ) -> None:
         self._options: Final = options or ElevenLabsDialogueOptions()
         self._connect: Final = connect
         self._drop_params: Final = drop_params
+        self._keepalive_seconds: Final = keepalive_seconds
+        self._max_idle_seconds: Final = max_idle_seconds
         self._voice = _voice_id(self._options.voice)
         self._session_id = ""
         self._registered = False
         self._closing = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
         self._characters = 0
+        self._unflushed_text = ""
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
         self._completed_turn = False
         self._refusal: ElevenLabsException | None = None
+        self._backend: ElevenLabsRealtimeBackend | None = None
 
     @classmethod
     def from_params(cls, params: Mapping[str, object], *, drop_params: bool = False) -> Self:
@@ -209,13 +222,20 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         return f"{url}?{query}"
 
     async def open_backend(self, url: str, headers: Mapping[str, str]) -> RealtimeBackend:
-        return ElevenLabsRealtimeBackend(
+        backend: Final = ElevenLabsRealtimeBackend(
             url,
             headers,
             connect=self._connect,
             on_dialogue_event=self._record_dialogue_event,
-            max_idle_seconds=DIALOGUE_MAX_IDLE_SECONDS,
+            keepalive_seconds=self._keepalive_seconds,
+            max_idle_seconds=self._max_idle_seconds,
         )
+        self._backend = backend
+        return backend
+
+    def note_client_message_held(self) -> None:
+        if self._backend is not None:
+            self._backend.note_client_activity()
 
     def requires_session_configuration(self) -> bool:
         return True
@@ -338,6 +358,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def _reject(self, error: ElevenLabsException) -> None:
         self._closing = True
+        self._unflushed_text = ""
         if self._received_audio:
             if self._flushed:
                 self._characters = self._flushed[0]
@@ -365,13 +386,16 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             if self._characters:
                 self._flushed.append(self._characters)
                 self._characters = 0
+                self._unflushed_text = ""
             return
         inputs: Final = json_object(message).get("inputs")
         if isinstance(inputs, list):
             self._new_turn = False
-            self._characters += sum(
-                len(text) for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
+            typed: Final = "".join(
+                text for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
             )
+            self._characters += len(typed)
+            self._unflushed_text += typed
 
     def session_refusal(self) -> Exception | None:
         return self._refusal
@@ -390,12 +414,15 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         }
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
-        speaking_unflushed: Final = self._received_audio and not self._flushed
+        speaking_unflushed: Final = (self._received_audio and not self._flushed) or _starts_generation(
+            self._unflushed_text
+        )
         remaining: Final = sum(self._flushed) + (self._characters if speaking_unflushed else 0)
         if self._refusal is not None or not remaining:
             return None
         self._flushed.clear()
         self._characters = 0
+        self._unflushed_text = ""
         return self._done(remaining, "incomplete")
 
     def _finish_turn(self, final: bool) -> tuple[OpenAIRealtimeEvents, ...]:
@@ -405,6 +432,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         characters: Final = sum(self._flushed) + self._characters if drain else self._flushed.popleft()
         if drain:
             self._characters = 0
+            self._unflushed_text = ""
             self._flushed.clear()
         audio_done: Final[OpenAIRealtimeResponseAudioDone] = {
             "type": "response.output_audio.done",

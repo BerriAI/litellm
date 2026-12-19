@@ -219,8 +219,11 @@ class ElevenLabsRealtimeBackend:
         self._replies.append(message)
         self._replied.set()
 
-    def _mark_activity(self) -> None:
+    def note_client_activity(self) -> None:
         self._last_activity = asyncio.get_running_loop().time()
+
+    def _mark_activity(self) -> None:
+        self.note_client_activity()
         self._activity.set()
 
     def _idle_too_long(self) -> bool:
@@ -281,6 +284,8 @@ class ElevenLabsRealtimeBackend:
         if not receiving.done():
             return self._replies.popleft()
         self._receiving = None
+        if receiving.cancelled():
+            raise self._closure()
         return receiving.result()
 
     async def close(self) -> None:

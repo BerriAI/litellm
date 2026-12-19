@@ -2793,6 +2793,8 @@ class RealTimeStreaming:
                     guarded_item = realtime_guarded_item(client_event)
                     if not replayed and (spoken_text := self._spoken_text_to_hold(guarded_item)) is not None:
                         self._held_spoken_texts = (*self._held_spoken_texts, *spoken_text)
+                        if self.provider_config is not None:
+                            self.provider_config.note_client_message_held()
                         continue
                     if (
                         self._held_spoken_texts
