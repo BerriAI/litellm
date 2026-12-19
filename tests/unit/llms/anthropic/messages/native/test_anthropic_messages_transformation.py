@@ -1025,3 +1025,99 @@ def test_an_anthropic_base_from_the_environment_keeps_the_anthropic_version_2026
     )
 
     assert request.keys().isdisjoint(_SAMPLING_PARAMS)
+
+
+def _claude_code_tool_block_messages() -> list[dict]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "search_docs"}},
+                {"type": "tool_removal", "tool_name": "old_tool"},
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+                    },
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "tool_reference", "tool_name": "get_weather"},
+                        {"type": "text", "text": "ok"},
+                    ],
+                },
+                {"type": "text", "text": "hi"},
+            ],
+        }
+    ]
+
+
+def test_flatten_claude_code_tool_blocks_for_non_native_anthropic_when_opted_in() -> None:
+    config: Final = AnthropicMessagesConfig()
+    litellm_params: Final = GenericLiteLLMParams(
+        api_base="https://my-backend:8000",
+        flatten_claude_code_tool_blocks=True,
+    )
+    request: Final = config.transform_anthropic_messages_request(
+        model="glm-5.3-flash",
+        messages=_claude_code_tool_block_messages(),
+        anthropic_messages_optional_request_params={"max_tokens": 16},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[tool_reference: get_weather]"},
+                {"type": "text", "text": "[tool_addition: search_docs]"},
+                {"type": "text", "text": "[tool_removal: old_tool]"},
+                {"type": "text", "text": "[tool_search_tool_result: get_weather]"},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "[tool_reference: get_weather]"},
+                        {"type": "text", "text": "ok"},
+                    ],
+                },
+                {"type": "text", "text": "hi"},
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("api_base", "flatten"),
+    [
+        pytest.param("https://my-backend:8000", False, id="non-native-opt-out"),
+        pytest.param("https://my-backend:8000", None, id="non-native-default"),
+        pytest.param(None, True, id="native-anthropic-default"),
+        pytest.param("https://api.anthropic.com", True, id="native-anthropic-explicit"),
+        pytest.param("https://team.services.ai.azure.com/anthropic", True, id="native-foundry"),
+    ],
+)
+def test_claude_code_tool_blocks_preserved_unless_non_native_and_opted_in(
+    api_base: str | None, flatten: bool | None
+) -> None:
+    config: Final = AnthropicMessagesConfig()
+    litellm_params: Final = GenericLiteLLMParams(
+        api_base=api_base,
+        flatten_claude_code_tool_blocks=flatten,
+    )
+    original_messages: Final = _claude_code_tool_block_messages()
+    request: Final = config.transform_anthropic_messages_request(
+        model="claude-sonnet-4-6",
+        messages=original_messages,
+        anthropic_messages_optional_request_params={"max_tokens": 16},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert request["messages"] == original_messages
