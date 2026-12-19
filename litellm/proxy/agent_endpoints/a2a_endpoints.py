@@ -313,9 +313,14 @@ def _jsonrpc_error(
     request_id: object,
     code: int,
     message: str,
-    status_code: int = 400,
+    status_code: int = 200,
 ) -> JSONResponse:
-    """Create a JSON-RPC 2.0 error response."""
+    """Create a JSON-RPC 2.0 error response.
+
+    JSON-RPC errors travel in the body with HTTP 200, like the A2A reference server
+    answers them, so a2a-sdk clients reach the typed error instead of failing on the
+    HTTP status. Server-side failures keep an explicit 5xx.
+    """
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
@@ -324,6 +329,11 @@ def _jsonrpc_error(
         },
         status_code=status_code,
     )
+
+
+def _with_request_id(content: Mapping[str, object], request_id: object) -> Mapping[str, object]:
+    """Echo the caller's id verbatim: ``exclude_none`` dumps drop a null id and the SDK request type has no null."""
+    return {**content, "id": request_id}
 
 
 class _JsonRpcRequestId(BaseModel):
@@ -597,7 +607,7 @@ async def _forward_jsonrpc_sse(
 
 async def _handle_stream_message(
     api_base: str | None,
-    request_id: str | int,
+    request_id: str | int | None,
     params: object,
     litellm_params: dict[str, object] | None = None,
     agent_id: str | None = None,
@@ -662,13 +672,13 @@ async def _handle_stream_message(
     def _sse_chunk(chunk: object) -> str:
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
-            obj = normalize_stream_event(obj, served_version, request_id=request_id)
+            obj = _with_request_id(normalize_stream_event(obj, served_version, request_id=request_id), request_id)
         return _sse_event(obj)
 
     async def stream_response():
         try:
             a2a_request: Final = SendStreamingMessageRequest(
-                id=request_id,
+                id=request_id if request_id is not None else "",
                 params=message_send_params,
             )
             a2a_stream: Final = asend_message_streaming(
@@ -922,7 +932,7 @@ async def invoke_agent_a2a(
                 target_agent_id=agent_id,
                 model=f"a2a_agent/{agent_id}",
             )
-            return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' not found", 404)
+            return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' not found")
 
         served_version: Final = _served_version(agent, request, original_method)
 
@@ -1142,17 +1152,16 @@ async def invoke_agent_a2a(
                 else {}
             )
             return JSONResponse(
-                content=normalize_jsonrpc_response(
-                    response_dict,
-                    served_version,
-                    method="message/send",
+                content=_with_request_id(
+                    normalize_jsonrpc_response(response_dict, served_version, method="message/send"),
+                    request_id,
                 )
             )
 
         elif method == "message/stream":
             return await _handle_stream_message(
                 api_base=agent_url,
-                request_id=request_id if request_id is not None else "",
+                request_id=request_id,
                 params=params,
                 litellm_params=forwarded_litellm_params,
                 agent_id=agent.agent_id,
@@ -1233,7 +1242,9 @@ async def invoke_agent_a2a(
             )
             return JSONResponse(
                 content=(
-                    response.model_dump(mode="json", exclude_none=True) if hasattr(response, "model_dump") else response
+                    _with_request_id(response.model_dump(mode="json", exclude_none=True), request_id)
+                    if hasattr(response, "model_dump")
+                    else response
                 )
             )
 
@@ -1278,7 +1289,7 @@ async def invoke_agent_a2a(
         if isinstance(e, UnappliableRequestRewrite):
             return _jsonrpc_error(body.get("id"), -32000, str(e), 400)
         if isinstance(e, litellm.BadRequestError):
-            return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
+            return _jsonrpc_error(body.get("id"), -32602, e.message)
         if isinstance(e, litellm.AuthenticationError) and caused_by_entra_rejection(e):
             return _jsonrpc_error(body.get("id"), -32000, e.message, 401)
         return _jsonrpc_error(body.get("id"), -32603, f"Internal error: {e}", 500)
