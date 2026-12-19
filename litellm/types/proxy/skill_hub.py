@@ -9,6 +9,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.claude_code_endpoints import PluginAuthor
 
 SkillHostKind: TypeAlias = Literal["github", "gitlab"]
+SkillScope: TypeAlias = Literal["personal", "team", "org"]
 
 SkillSortField: TypeAlias = Literal[
     "name",
@@ -49,6 +50,7 @@ class SkillHubSkill(LiteLLMBaseModel):
     published_by: str | None = None
     security_scan_passed: bool = False
     visibility: Literal["public", "private"]
+    scope: SkillScope | None = None
     source: Mapping[str, str]
     import_source: SkillImportSource | None = None
     download_url: str | None = None
@@ -115,6 +117,8 @@ class ImportSkillRequest(LiteLLMBaseModel):
     )
     version: str | None = Field(None, description="Semantic version, or omit/null to start at 1.0.0")
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
+    scope: SkillScope | None = Field(None, description="Target visibility scope: personal, team, or org")
+    team_id: str | None = Field(None, description="Target team_id when scope is 'team'")
 
 
 class RefreshSkillRequest(LiteLLMBaseModel):

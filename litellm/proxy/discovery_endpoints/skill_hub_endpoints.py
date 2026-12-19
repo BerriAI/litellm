@@ -84,6 +84,7 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     resolve_refresh_sources,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
+from litellm.proxy.discovery_endpoints.skill_scope import read_skill_scope
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.types.proxy.claude_code_endpoints import (
@@ -111,6 +112,7 @@ from litellm.types.proxy.skill_hub import (
     SkillHubVersion,
     SkillHubVersions,
     SkillImportSource,
+    SkillScope,
     SkillSortField,
 )
 from litellm.types.proxy.skill_scanning import SkillScanReport
@@ -170,6 +172,7 @@ def _skill_response(request: Request, plugin: PluginListItem, download_count: in
         published_by=plugin.published_by,
         security_scan_passed=plugin.security_scan_passed,
         visibility="public" if plugin.enabled else "private",
+        scope=plugin.scope,
         source=_portable_source(request, plugin.name) if portable else plugin.source,
         import_source=(
             SkillImportSource.model_validate(plugin.import_source) if portable and plugin.import_source else None
@@ -290,6 +293,7 @@ def skill_metadata_response(request: Request, metadata: PluginArchiveMetadata) -
                 "has_agent_skill_metadata": metadata.has_agent_skill_metadata,
                 "import_source": import_source.model_dump(exclude_none=True) if import_source is not None else None,
                 "enabled": metadata.enabled,
+                "scope": read_skill_scope(manifest, enabled=metadata.enabled),
                 "created_at": metadata.created_at.isoformat() if metadata.created_at is not None else None,
                 "created_by": metadata.created_by,
                 "approved_by": review.approved_by if review else None,
@@ -424,6 +428,8 @@ async def upload_skill(
     file: Annotated[UploadFile, File(description="Agent Skills ZIP with SKILL.md and optional supporting files")],
     version: Annotated[str | None, Form()] = None,
     metadata: Annotated[Json[SkillHubUpload] | None, Form(description="Optional JSON registry metadata")] = None,
+    scope: Annotated[SkillScope | None, Form(description="Visibility scope: personal, team, or org")] = None,
+    team_id: Annotated[str | None, Form(description="Target team_id when scope is 'team'")] = None,
 ) -> SkillHubMutationResponse:
     """Publish a portable skill while retaining Claude marketplace compatibility."""
     store: Final = _require_store(uploads)
@@ -431,9 +437,13 @@ async def upload_skill(
     archive: Final = await asyncio.to_thread(build_agent_skill_archive, content)
     if archive is None:
         if metadata is not None:
-            return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
+            return await _publish_legacy_upload(
+                request, store, submissions, caller, content, metadata, version, scope=scope, team_id=team_id
+            )
         raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
-    return await _publish(request, store, submissions, caller, archive, version, None, metadata)
+    return await _publish(
+        request, store, submissions, caller, archive, version, None, metadata, scope=scope, team_id=team_id
+    )
 
 
 async def read_skill_zip(file: UploadFile) -> bytes:
@@ -459,12 +469,15 @@ async def _publish_legacy_upload(
     content: bytes,
     metadata: SkillHubUpload,
     version: str | None,
+    *,
+    scope: SkillScope | None = None,
+    team_id: str | None = None,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(metadata.name, False, store, caller)
     if isinstance(existing, SkillMutationError):
         raise HTTPException(existing.status, existing.message)
     publication: Final = await _prepare_legacy_upload(request, content, metadata, version, caller.user_id)
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, publication, existing, store, submissions, caller, scope=scope, team_id=team_id)
 
 
 async def _prepare_legacy_upload(
@@ -543,7 +556,17 @@ async def import_skill(
         else canonical
     )
     return await _publish(
-        request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source
+        request,
+        store,
+        submissions,
+        caller,
+        archive,
+        body.version,
+        body.url,
+        body.metadata,
+        import_source,
+        scope=body.scope,
+        team_id=body.team_id,
     )
 
 
@@ -731,6 +754,9 @@ async def _publish(
     origin: str | None,
     metadata: SkillHubUpload | None = None,
     import_source: SkillImportSource | None = None,
+    *,
+    scope: SkillScope | None = None,
+    team_id: str | None = None,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(
         metadata.name if metadata else archive.declared_name or "", False, store, caller
@@ -746,7 +772,7 @@ async def _publish(
         metadata,
         import_source,
     )
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, publication, existing, store, submissions, caller, scope=scope, team_id=team_id)
 
 
 async def _mutate(
@@ -756,13 +782,16 @@ async def _mutate(
     store: PluginUploadStore,
     submissions: SkillSubmissionStore | None,
     caller: UserAPIKeyAuth,
+    *,
+    scope: SkillScope | None = None,
+    team_id: str | None = None,
 ) -> SkillHubMutationResponse:
-    result: Final = await write_skill(publication, existing, store, submissions, caller)
+    result: Final = await write_skill(publication, existing, store, submissions, caller, scope=scope, team_id=team_id)
     if isinstance(result, SkillMutationError):
         raise HTTPException(result.status, result.message)
     if isinstance(result, SkillSubmission):
         return SkillHubPendingSkill(submission_id=result.id, proposal=skill_proposal_response(request, result))
-    return skill_publication_response(request, publication, result)
+    return skill_publication_response(request, publication, result, explicit_scope=scope)
 
 
 def skill_proposal_response(request: Request, submission: SkillSubmission) -> SkillHubProposal:
@@ -802,6 +831,8 @@ async def replace_skill_archive(
     file: Annotated[UploadFile, File(description="Replacement ZIP retaining the registered and declared skill names")],
     version: Annotated[str | None, Form()] = None,
     expected_updated_at: Annotated[datetime | None, Form()] = None,
+    scope: Annotated[SkillScope | None, Form(description="Optional visibility scope: personal, team, or org")] = None,
+    team_id: Annotated[str | None, Form(description="Target team_id when scope is 'team'")] = None,
 ) -> SkillHubMutationResponse:
     """Replace files and refresh their inherited description, retaining registry overrides and other metadata."""
     existing: Final = await write_target(name, True, uploads, caller, expected_updated_at)
@@ -826,6 +857,8 @@ async def replace_skill_archive(
         _require_store(uploads),
         submissions,
         caller,
+        scope=scope,
+        team_id=team_id,
     )
 
 
@@ -910,9 +943,14 @@ async def prepare_skill_replacement(
 
 
 def skill_publication_response(
-    request: Request, publication: PluginPublication, published: PublishedPlugin
+    request: Request,
+    publication: PluginPublication,
+    published: PublishedPlugin,
+    *,
+    explicit_scope: SkillScope | None = None,
 ) -> SkillHubSkill:
     import_source: Final = read_import_source(publication.manifest)
+    resolved_scope: Final = explicit_scope or read_skill_scope(publication.manifest, enabled=published.enabled)
     return _skill_response(
         request,
         PluginListItem.model_validate(
@@ -923,6 +961,7 @@ def skill_publication_response(
                 "description": publication.description,
                 "version": published.version,
                 "enabled": published.enabled,
+                "scope": resolved_scope,
                 "has_agent_skill_metadata": has_agent_skill_metadata(publication.manifest),
                 "import_source": import_source.model_dump(exclude_none=True) if import_source is not None else None,
                 "created_at": published.created_at.isoformat() if published.created_at is not None else None,

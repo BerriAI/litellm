@@ -119,6 +119,20 @@ async def _snapshot(
     )
 
 
+def _enabled_from_manifest(
+    manifest: Mapping[str, object],
+    current_manifest: Mapping[str, object] | None = None,
+) -> bool | None:
+    from litellm.proxy.discovery_endpoints.skill_scope import read_skill_scope_record, scope_enabled_from_manifest
+
+    if current_manifest is not None:
+        current_record: Final = read_skill_scope_record(current_manifest)
+        next_record: Final = read_skill_scope_record(manifest)
+        if current_record is not None and next_record is not None and current_record.scope == next_record.scope:
+            return None
+    return scope_enabled_from_manifest(manifest)
+
+
 async def publish_plugin(
     tx: PluginPublicationTransaction,
     publication: PluginPublication,
@@ -160,17 +174,26 @@ async def publish_plugin(
     if publication.content is not None and verified_archive(publication.content, manifest_json) is None:
         return PluginPublicationError("conflict", "Uploaded archive does not match its published source digest")
     timestamp: Final = datetime.now(timezone.utc)
-    data: Final = {
+    resolved_enabled: Final[bool | None] = (
+        publication.enabled
+        if publication.enabled is not None
+        else _enabled_from_manifest(publication.manifest, current_manifest if current is not None else None)
+    )
+    data: Final[Mapping[str, object]] = {
         "version": version,
         "description": publication.description,
         "manifest_json": manifest_json,
         "files_json": "{}",
         "updated_at": timestamp,
+        **({"enabled": resolved_enabled} if resolved_enabled is not None else {}),
     }
     if current is None:
-        created: Final = await tx.litellm_claudecodeplugintable.create(
-            data={**data, "name": publication.name, "created_by": publication.created_by}
-        )
+        create_data: Final[Mapping[str, object]] = {
+            **data,
+            "name": publication.name,
+            "created_by": publication.created_by,
+        }
+        created: Final = await tx.litellm_claudecodeplugintable.create(data=dict(create_data))
         if publication.content is not None:
             await tx.litellm_claudecodepluginupload.create(
                 data={"plugin_name": publication.name, "content": Base64.encode(publication.content)}

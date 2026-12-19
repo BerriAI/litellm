@@ -231,6 +231,52 @@ async def access_group_skills(user_api_key_dict: UserAPIKeyAuth) -> AccessGroupS
 AccessGroupSkillsLoader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[AccessGroupSkills]]
 
 
+_LLM_API_ONLY_ROUTES: Final = frozenset({"llm_api_routes", "llm_api_routes_without_mcp"})
+_STR_ROUTES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _allows_user_personal_skills(caller: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.auth.auth_exception_handler import DB_UNAVAILABLE_FALLBACK_USER_ID
+
+    if not caller.user_id or caller.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID:
+        return False
+    routes: Final = _STR_ROUTES.validate_python(caller.model_dump(include={"allowed_routes"})["allowed_routes"] or ())
+    # Never expose personal skills to llm_api-restricted keys (such as team-admin member keys).
+    if routes and frozenset(routes).issubset(_LLM_API_ONLY_ROUTES):
+        return False
+    # Team-scoped keys must not inherit another member's personal skills unless the owner minted the key.
+    return not (caller.team_id and caller.team_id != UI_TEAM_ID and caller.created_by != caller.user_id)
+
+
+async def _user_direct_skills(caller: UserAPIKeyAuth) -> frozenset[str]:
+    from litellm.proxy.auth.auth_checks import get_user_object
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if prisma_client is None or not _allows_user_personal_skills(caller):
+        return frozenset()
+    try:
+        user: Final = await get_user_object(
+            user_id=caller.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=caller.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=True,
+        )
+    except Exception:  # noqa: BLE001  # unreadable user identity must not hide key/team grants
+        verbose_proxy_logger.warning("Cannot resolve user's personal skill grants")
+        return frozenset()
+    if user is None:
+        return frozenset()
+    metadata: Final = TypeAdapter(dict[str, object]).validate_python(
+        user.model_dump(include={"metadata"})["metadata"] or {}
+    )
+    if metadata.get("scim_active") is False:
+        return frozenset()
+    return await _ui_user_skills(user, caller)
+
+
 async def resolve_skill_visibility(
     user_api_key_dict: UserAPIKeyAuth | None,
     load_access_group_skills: AccessGroupSkillsLoader = access_group_skills,
@@ -240,4 +286,11 @@ async def resolve_skill_visibility(
         return skill_visibility(user_api_key_dict)
     if is_ui_session_credential(user_api_key_dict):
         return await _ui_skill_visibility(user_api_key_dict)
-    return skill_visibility(user_api_key_dict, await load_access_group_skills(user_api_key_dict))
+    inherited: Final = await load_access_group_skills(user_api_key_dict)
+    visibility: Final = skill_visibility(user_api_key_dict, inherited)
+    if inherited.unresolved or (_skills_of(user_api_key_dict.object_permission) | inherited.key):
+        return visibility
+    user_skills: Final = await _user_direct_skills(user_api_key_dict)
+    if not user_skills:
+        return visibility
+    return SkillVisibility(granted=visibility.granted | user_skills, sees_private=False)
