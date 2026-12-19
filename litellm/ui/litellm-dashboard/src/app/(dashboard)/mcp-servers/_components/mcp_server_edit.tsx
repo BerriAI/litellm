@@ -55,6 +55,8 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
+import { changesToSend, withStoredFlags } from "./editServerChanges";
+import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -74,6 +76,7 @@ import {
   allFieldsValue,
   mountedPaths,
   resetFields,
+  savedMountedValues,
   setFieldsValue,
   singleBranchChange,
   useMountedValues,
@@ -92,6 +95,7 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface MCPServerEditProps {
   mcpServer: MCPServer;
+  editable?: ReadonlySet<EditGroup>;
   accessToken: string | null;
   userID?: string | null;
   onCancel: () => void;
@@ -103,8 +107,9 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
-const MCPServerEdit: React.FC<MCPServerEditProps> = ({
-  mcpServer,
+const ServerEditForm: React.FC<MCPServerEditProps> = ({
+  mcpServer: latest,
+  editable = EVERY_GROUP,
   accessToken,
   userID,
   onCancel,
@@ -114,6 +119,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  // A refetch behind an open form must not turn someone else's change into one of ours.
+  const [mcpServer] = useState(latest);
   const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
@@ -709,6 +716,18 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const handleSave = async (values: EditServerFormValues) => {
     if (!accessToken) return;
+    const savedUiState = {
+      mcpServer,
+      logoUrl: mcpServer.mcp_info?.logo_url || undefined,
+      costConfig: mcpServer.mcp_info?.mcp_server_cost_info ?? {},
+      allowedTools: mcpServer.allowed_tools ?? [],
+      hasExistingToolAllowlist,
+      hasToolAllowlistInteraction: false,
+      toolNameToDisplayName: normalizeToolOverrideMap(mcpServer.tool_name_to_display_name),
+      toolNameToDescription: normalizeToolOverrideMap(mcpServer.tool_name_to_description),
+      removeStoredApp: false,
+      unchecked: true,
+    };
     const isSameSession = captureProxySession();
     const duplicate = findDuplicateMcpServer(
       existingServers,
@@ -727,7 +746,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         mcpServer,
         logoUrl,
         costConfig,
-        allowedTools,
+        // Loading the tool list drops tools the server no longer serves. That alone is not an edit.
+        allowedTools: hasToolAllowlistInteraction ? allowedTools : savedUiState.allowedTools,
         hasExistingToolAllowlist,
         hasToolAllowlistInteraction,
         toolNameToDisplayName,
@@ -739,9 +759,18 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toast.fromError(editPayloadErrorMessage(built, t));
         return;
       }
-      const payload = built.payload;
+      const saved = buildEditServerPayload(savedMountedValues(registry, initialValues), savedUiState);
+      if (saved.kind !== "ok") {
+        toast.fromError(editPayloadErrorMessage(saved, t));
+        return;
+      }
+      // The saved environment is never shown, so typing one is an edit even when it is empty.
+      const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
+      const stored = withStoredFlags(saved.payload, mcpServer);
+      const before = retypesEnv ? { ...stored, env: undefined } : stored;
+      const payload = changesToSend(built.payload, before, editable);
 
-      const updated = await updateMCPServer(accessToken, payload);
+      const updated = payload === null ? mcpServer : await updateMCPServer(accessToken, payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
@@ -783,7 +812,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         }
       }
 
-      toast.success(t("mcpServers.serverEdit.toasts.updated"));
+      if (payload === null && !oauthTokenResponse) toast.info(t("mcpServers.serverEdit.toasts.noChanges"));
+      else toast.success(t("mcpServers.serverEdit.toasts.updated"));
       setAppMayNotMatchUpstream(false);
       onSuccess(updated);
     } catch (error: any) {
@@ -1354,5 +1384,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     </Tabs>
   );
 };
+
+const MCPServerEdit: React.FC<MCPServerEditProps> = (props) => (
+  <ServerEditForm key={props.mcpServer.server_id} {...props} />
+);
 
 export default MCPServerEdit;

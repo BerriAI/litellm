@@ -85,6 +85,7 @@ export interface EditServerUiState {
   readonly toolNameToDisplayName: Readonly<Record<string, string>>;
   readonly toolNameToDescription: Readonly<Record<string, string>>;
   readonly removeStoredApp: boolean;
+  readonly unchecked?: boolean;
 }
 
 export type BuildEditPayloadResult =
@@ -277,12 +278,13 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     toolNameToDisplayName,
     toolNameToDescription,
     removeStoredApp,
+    unchecked = false,
   } = ui;
 
   const invalidDisplayName = Object.entries(toolNameToDisplayName).find(
     ([, displayName]) => displayName && !TOOL_DISPLAY_NAME_PATTERN.test(displayName),
   );
-  if (invalidDisplayName) {
+  if (invalidDisplayName && !unchecked) {
     return { kind: "invalid_tool_display_name", displayName: String(invalidDisplayName[1]) };
   }
 
@@ -314,7 +316,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     rawRestValues.transport === "stdio"
       ? buildStdioFields(rawStdioConfig, rawEnvJson, rawCommand, rawArgs)
       : ({ kind: "ok", fields: {} } as StdioFieldsResult);
-  if (stdio.kind !== "ok") {
+  if (stdio.kind !== "ok" && !unchecked) {
     return stdio;
   }
 
@@ -369,7 +371,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
 
   const payload: EditServerPayload = {
     ...restValues,
-    ...stdio.fields,
+    ...(stdio.kind === "ok" ? stdio.fields : {}),
     // Remove UI-only fields
     stdio_config: undefined,
     env_json: undefined,
