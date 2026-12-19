@@ -191,3 +191,25 @@ def test_new_window_keeps_scheduled_start_once_reset_time_passed(duration: str) 
     now: Final = datetime(2025, 6, 10, 7, 0, tzinfo=timezone.utc)
     fields: Final = get_budget_window_reset_fields(duration, settings=settings, now=now)
     assert datetime.fromisoformat(fields["window_start"]) < now
+
+
+@pytest.mark.parametrize("raw,expected", [(None, 0), ("", 0), ("monday", 0), ("SATURDAY", 5), ("sat", 5), (5, 5), ("5", 5)])
+def test_parse_budget_weekly_reset_day_valid(raw, expected: int) -> None:
+    from litellm.proxy.common_utils.timezone_utils import parse_budget_weekly_reset_day
+
+    assert parse_budget_weekly_reset_day(raw) == expected
+
+
+@pytest.mark.parametrize("bad", ["funday", 7, -1, True, False])
+def test_parse_budget_weekly_reset_day_invalid_raises(bad) -> None:
+    from litellm.proxy.common_utils.timezone_utils import parse_budget_weekly_reset_day
+
+    with pytest.raises(ValueError, match="Invalid budget_weekly_reset_day"):
+        parse_budget_weekly_reset_day(bad)
+
+
+def test_weekly_budget_window_reset_fields_with_saturday_anchor() -> None:
+    settings: Final = BudgetResetSettings(timezone="UTC", reset_time_of_day=time(0, 0), weekly_reset_day=5)
+    fields: Final = get_budget_window_reset_fields("7d", settings=settings, now=datetime(2026, 12, 11, 5, 0, tzinfo=timezone.utc))
+    assert fields["window_start"] == "2026-12-05T00:00:00+00:00"
+    assert fields["reset_at"] == "2026-12-12T00:00:00+00:00"
