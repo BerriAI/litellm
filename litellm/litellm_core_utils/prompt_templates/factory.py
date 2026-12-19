@@ -5524,6 +5524,17 @@ class _AnsweredBedrockToolResult:
     outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
 
 
+def _on_a_new_line(
+    sent: Sequence[BedrockToolResultContentBlock], later: Sequence[BedrockToolResultContentBlock]
+) -> Sequence[BedrockToolResultContentBlock]:
+    """Models read adjacent text parts of one toolResult as one string, so "41" then "7" would arrive as "417"."""
+    match [*sent[-1:], *later[:1]]:
+        case [{"text": _}, {"text": text} as first]:
+            return [{**first, "text": "\n" + text}, *later[1:]]
+        case _:
+            return later
+
+
 def _fold_repeated_bedrock_tool_results(
     tool_content: Sequence[BedrockContentBlock],
     answered: dict[str, _AnsweredBedrockToolResult],  # mutable-ok: records the result answering each ID across calls
@@ -5546,7 +5557,7 @@ def _fold_repeated_bedrock_tool_results(
             tool_result["toolUseId"],
         )
         first.outputs.append(tool_result["content"])
-        first.sent["content"] = [*first.sent["content"], *tool_result["content"]]
+        first.sent["content"] = [*first.sent["content"], *_on_a_new_line(first.sent["content"], tool_result["content"])]
         if "status" in tool_result:
             first.sent["status"] = tool_result["status"]
     return kept

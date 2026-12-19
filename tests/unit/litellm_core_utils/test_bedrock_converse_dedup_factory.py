@@ -308,7 +308,7 @@ async def _converse_messages(messages: list[dict], use_async: bool) -> list[dict
 
 
 USER_CONTINUE = {"role": "user", "content": "Continue"}
-BOTH_OUTPUTS_UNDER_ONE_ID = {"toolResult": {"toolUseId": "a", "content": [{"text": "A"}, {"text": "B"}]}}
+BOTH_OUTPUTS_UNDER_ONE_ID = {"toolResult": {"toolUseId": "a", "content": [{"text": "A"}, {"text": "\nB"}]}}
 
 
 @pytest.mark.asyncio
@@ -345,7 +345,7 @@ async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_a
     result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE, second_output=second_output), use_async)
 
     assert result[-1]["content"] == [
-        {"toolResult": {"toolUseId": "a", "content": [{"text": text} for text in ("A", "A", "B", "A")]}},
+        {"toolResult": {"toolUseId": "a", "content": [{"text": text} for text in ("A", "\nA", "B", "A")]}},
         {"text": "Continue"},
     ]
 
@@ -385,7 +385,7 @@ async def test_bedrock_converse_sends_each_output_once_to_every_tool_use_split_f
     tool_use_ids = [block["toolUse"]["toolUseId"] for block in result[1]["content"]]
     assert len(set(tool_use_ids)) == 2
     assert result[-1]["content"] == [
-        {"toolResult": {"toolUseId": tool_use_id, "content": [{"text": "A"}, {"text": "B"}]}}
+        {"toolResult": {"toolUseId": tool_use_id, "content": [{"text": "A"}, {"text": "\nB"}]}}
         for tool_use_id in tool_use_ids
     ]
 
