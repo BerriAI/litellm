@@ -13,6 +13,7 @@ from litellm.llms.cohere.common_utils import CohereError
 from litellm.llms.base_llm.unparseable_response import (
     UnparseableReplyError,
     parse_failure_reason,
+    relayed_provider_error,
     unparseable_response_message,
     without_reply_content,
 )
@@ -260,7 +261,7 @@ def test_a_2xx_json_reply_holding_a_provider_error_keeps_that_error_in_the_messa
 
     message: Final = unparseable_response_message(_reply(200, content), KeyError("choices"))
 
-    assert json.dumps(error) in message
+    assert relayed_provider_error(message) == error if isinstance(error, dict) else json.dumps(error) in message
     assert _REPLY_TEXT not in message
     assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is reads_as_rate_limit
     assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
@@ -351,6 +352,13 @@ def test_a_text_page_labeled_as_an_event_stream_keeps_the_error_class_its_wordin
             True,
             id="responses-error-event-context-window",
         ),
+        pytest.param(
+            b'data: {"object": "error", "message": "This model\'s maximum context length is 4096 tokens.", '
+            b'"type": "BadRequestError", "param": null, "code": 400}\n\n',
+            False,
+            True,
+            id="vllm-flat-error-line",
+        ),
     ],
 )
 def test_a_2xx_event_stream_holding_a_provider_error_keeps_that_error_in_the_message(
@@ -363,6 +371,39 @@ def test_a_2xx_event_stream_holding_a_provider_error_keeps_that_error_in_the_mes
     assert ExceptionCheckers.is_error_str_rate_limit(message, status_code=200) is reads_as_rate_limit
     assert ExceptionCheckers.is_error_str_context_window_exceeded(message) is reads_as_context_window
     assert _REPLY_TEXT not in message
+
+
+_CONTEXT_LENGTH_ERROR_MESSAGE: Final = "Your input exceeds the context window of this model."
+
+
+@pytest.mark.parametrize("separators", [pytest.param((",", ":"), id="compact"), pytest.param((", ", ": "), id="spaced")])
+@pytest.mark.parametrize(
+    ("document", "content_type", "frame"),
+    [
+        pytest.param(
+            {"error": {"message": _CONTEXT_LENGTH_ERROR_MESSAGE, "param": "input", "code": "context_length_exceeded"}},
+            "application/json",
+            "{}",
+            id="error-object",
+        ),
+        pytest.param(
+            {"type": "error", "code": "context_length_exceeded", "message": _CONTEXT_LENGTH_ERROR_MESSAGE},
+            "text/event-stream",
+            "event: error\ndata: {}\n\n",
+            id="error-event",
+        ),
+    ],
+)
+def test_a_2xx_reply_holding_a_context_length_code_reads_as_an_overflow_exactly_when_its_own_text_does(
+    separators: tuple[str, str], document: dict[str, object], content_type: str, frame: str
+) -> None:
+    content: Final = frame.format(json.dumps(document, separators=separators))
+
+    message: Final = unparseable_response_message(_reply(200, content.encode(), content_type), KeyError("output"))
+
+    assert ExceptionCheckers.is_error_str_context_window_exceeded(
+        message
+    ) is ExceptionCheckers.is_error_str_context_window_exceeded(content)
 
 
 def test_a_2xx_event_stream_carrying_an_overloaded_error_event_is_classified_as_overloaded() -> None:

@@ -12,7 +12,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
@@ -591,6 +591,8 @@ def test_response_that_cannot_become_a_stream_chunk_keeps_the_reply_out_of_the_e
 
 
 class _ChoicesChunk(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     choices: list[object]
 
 

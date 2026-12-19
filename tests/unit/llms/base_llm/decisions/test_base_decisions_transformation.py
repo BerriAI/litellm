@@ -1,4 +1,5 @@
 import json
+import traceback
 from collections.abc import Mapping
 from typing import Final
 
@@ -471,6 +472,31 @@ def test_invalid_provider_response_is_an_api_error(payload: object, provider: st
     with pytest.raises(BaseLLMException, match="unexpected response") as error:
         config.transform_decisions_response("drex-v2.0", provider, httpx.Response(200, json=payload), request)
     assert error.value.status_code == 500
+
+
+_REPLY_CANARY: Final = "CANARY-DECISIONS-REPLY"
+
+
+@pytest.mark.parametrize(
+    ("provider", "payload"),
+    (
+        ("nace", {"answers": {"a": {"type": "score", "score": _REPLY_CANARY}}}),
+        ("openai", {"id": "dec_1", "answers": [{"type": "choice", "note": _REPLY_CANARY}]}),
+    ),
+)
+def test_an_invalid_provider_response_keeps_its_values_out_of_the_error_and_its_traceback(
+    provider: str, payload: object
+) -> None:
+    config: Final = ProviderConfigManager.get_provider_decisions_config("drex-v2.0", LlmProviders(provider))
+    assert config is not None
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {"state": "text", "questions": {"a": {"type": "score", "criteria": ["low", "high"]}}}
+        )
+    )
+    with pytest.raises(BaseLLMException, match="unexpected response") as error:
+        config.transform_decisions_response("drex-v2.0", provider, httpx.Response(200, json=payload), request)
+    assert _REPLY_CANARY not in "".join(traceback.format_exception(error.value))
 
 
 @pytest.mark.parametrize(

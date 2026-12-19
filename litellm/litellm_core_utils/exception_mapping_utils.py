@@ -44,7 +44,7 @@ from litellm.litellm_core_utils.error_wording import (
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
-from litellm.llms.base_llm.unparseable_response import UnparseableReplyError
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, relayed_provider_error
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
@@ -383,7 +383,7 @@ def _relayed_openai_error(original_exception: object) -> Mapping[str, object] | 
     message: Final = attribute_or_none(original_exception, "message")
     if isinstance(attribute_or_none(original_exception, "body"), dict) or not isinstance(message, str):
         return None
-    return _decoded_openai_error(message)
+    return _decoded_openai_error(message) or relayed_provider_error(message)
 
 
 _ERROR_CODE_ATTRIBUTE: Final = "code"

@@ -15,6 +15,8 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
+from litellm.litellm_core_utils.exception_mapping_utils import ExceptionCheckers
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
@@ -5654,3 +5656,55 @@ def test_a_200_responses_reply_holding_an_error_event_keeps_its_error_class(
             )
 
     assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+
+
+_CONTEXT_LENGTH_ERROR: Final = {
+    "message": "Your input exceeds the context window of this model.",
+    "type": "invalid_request_error",
+    "param": "input",
+    "code": "context_length_exceeded",
+}
+_VLLM_CONTEXT_LENGTH_ERROR: Final = {
+    "object": "error",
+    "message": "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",
+    "type": "BadRequestError",
+    "param": None,
+    "code": 400,
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "content", "error"),
+    [
+        pytest.param(
+            "openai/gpt-5.6",
+            json.dumps({"error": _CONTEXT_LENGTH_ERROR}, separators=(",", ":")),
+            _CONTEXT_LENGTH_ERROR,
+            id="compact-error-object",
+        ),
+        pytest.param(
+            "openai/gpt-5.6", json.dumps({"error": _CONTEXT_LENGTH_ERROR}), _CONTEXT_LENGTH_ERROR, id="spaced-error-object"
+        ),
+        pytest.param(
+            "hosted_vllm/qwen", json.dumps(_VLLM_CONTEXT_LENGTH_ERROR), _VLLM_CONTEXT_LENGTH_ERROR, id="vllm-flat-error"
+        ),
+    ],
+)
+def test_a_200_responses_error_object_keeps_its_fields_and_the_class_its_text_implies(
+    model: str, content: str, error: Mapping[str, object]
+) -> None:
+    with respx.mock() as router:
+        router.post("https://example.test/v1/responses").mock(
+            return_value=httpx.Response(200, content=content.encode(), headers={"content-type": "application/json"})
+        )
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.responses(
+                model=model, input="hi", api_key="sk-test", api_base="https://example.test/v1", num_retries=0
+            )
+
+    assert isinstance(
+        exc_info.value, litellm.ContextWindowExceededError
+    ) is ExceptionCheckers.is_error_str_context_window_exceeded(content)
+    assert exc_info.value.param == error["param"]
+    relayed: Final = exc_info.value.body if isinstance(exc_info.value.body, dict) else None
+    assert (relayed or getattr(exc_info.value, PROVIDER_ERROR_BODY_ATTRIBUTE)) == error

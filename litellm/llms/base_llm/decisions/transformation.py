@@ -831,7 +831,7 @@ class BaseDecisionsConfig(ABC):
                 status_code=500,
                 message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: "
                 f"{error.title} {_validation_summary(error)}",
-            ) from error
+            ) from None
         if not self.confidence_optional and any(_lacks_confidence(answer) for answer in response.answers):
             raise DecisionsResponseValidationError(
                 status_code=500,

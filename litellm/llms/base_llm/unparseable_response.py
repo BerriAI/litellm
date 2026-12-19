@@ -3,10 +3,10 @@ import re
 import traceback
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import PurePath
-from typing import Annotated, Final, Literal, Protocol
+from typing import Final, Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import InitErrorDetails
 
 from litellm.litellm_core_utils.error_wording import (
@@ -109,50 +109,50 @@ def _raised_at(error: Exception) -> str:
     return f" in {frames[-1].name} ({PurePath(frames[-1].filename).name})"
 
 
-class _ProviderErrorReply(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    error: Mapping[str, JsonValue] | str
-
-
-class _ProviderErrorEvent(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["error"]
-    code: JsonValue = None
-    message: str
+_JSON_OBJECT: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
+_RELAYED_ERROR_NOTE: Final = "; the reply is the provider's error "
+_CONTEXT_WINDOW_NOTE: Final = "; the provider's error says the input is longer than the model's context length"
 
 
-_PROVIDER_ERROR: Final[TypeAdapter[_ProviderErrorReply | _ProviderErrorEvent]] = TypeAdapter(
-    Annotated[_ProviderErrorReply | _ProviderErrorEvent, Field(union_mode="left_to_right")]
-)
-
-
-def _error_member(document: object) -> Mapping[str, JsonValue] | str | None:
+def _json_object(document: object) -> Mapping[str, JsonValue] | None:
     try:
-        parsed: Final = (
-            _PROVIDER_ERROR.validate_json(document)
+        return (
+            _JSON_OBJECT.validate_json(document)
             if isinstance(document, str)
-            else _PROVIDER_ERROR.validate_python(document)
+            else _JSON_OBJECT.validate_python(document)
         )
     except ValidationError:
         return None
-    match parsed:
-        case _ProviderErrorReply(error=error):
-            return error or None
-        case _ProviderErrorEvent(code=code, message=message):
-            return {"code": code, "message": message}
+
+
+def _openai_error_object(document: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
+    wrapped: Final = document.get("error")
+    error: Final = wrapped if isinstance(wrapped, dict) else document if document.get("object") == "error" else None
+    if error is None or document.get("type") == "error" or not isinstance(error.get("message"), str):
+        return None
+    return error
+
+
+def _error_member(document: object) -> Mapping[str, JsonValue] | str | None:
+    match _json_object(document):
+        case {"error": dict() | str() as error} if error:
+            return error
+        case {"type": "error", "message": str() as message} as event:
+            return {"code": event.get("code"), "message": message}
+        case {"object": "error", "message": str()} as flat:
+            return flat
+        case _:
+            return None
 
 
 def _event_stream_data(reply: str) -> Iterator[str]:
     return (line.removeprefix("data:") for line in reply.splitlines() if line.startswith("data:") and "error" in line)
 
 
-def _provider_error(reply: object) -> Mapping[str, JsonValue] | str | None:
-    if not isinstance(reply, str):
-        return _error_member(reply)
+def _provider_error(reply: object) -> tuple[object, Mapping[str, JsonValue] | str] | None:
+    documents: Final = (reply, *_event_stream_data(reply)) if isinstance(reply, str) else (reply,)
     return next(
-        (error for document in (reply, *_event_stream_data(reply)) if (error := _error_member(document)) is not None),
+        ((document, error) for document in documents if (error := _error_member(document)) is not None),
         None,
     )
 
@@ -172,11 +172,35 @@ def _internal_server_error_note(body: str) -> str:
     return f"; the reply text says {found.group()}" if found else ""
 
 
+def _compact_json(value: Mapping[str, JsonValue] | str) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _context_window_note(document: object) -> str:
+    return _CONTEXT_WINDOW_NOTE if isinstance(document, str) and mentions_context_window_exceeded(document) else ""
+
+
+def _relayed_error_note(body: str) -> str:
+    document: Final = _json_object(body)
+    error: Final = None if document is None else _openai_error_object(document)
+    return "" if error is None else f"{_context_window_note(body)}{_RELAYED_ERROR_NOTE}{_compact_json(error)}"
+
+
+def relayed_provider_error(message: str) -> Mapping[str, JsonValue] | None:
+    _, note, kept = message.partition(_RELAYED_ERROR_NOTE)
+    error: Final = _json_object(kept) if note else None
+    return error if error is not None and isinstance(error.get("message"), str) else None
+
+
 def reply_wording_note(reply: object) -> str:
     body: Final = _as_text(reply)
-    error: Final = _provider_error(body)
-    if error is not None:
-        return f"; the reply holds the provider's error {json.dumps(error, ensure_ascii=False)}"
+    relayed_note: Final = _relayed_error_note(body) if isinstance(body, str) else ""
+    if relayed_note:
+        return relayed_note
+    found: Final = _provider_error(body)
+    if found is not None:
+        document, error = found
+        return f"{_context_window_note(document)}; the reply holds the provider's error {_compact_json(error)}"
     if not isinstance(body, str) or body.lstrip().startswith(("{", "[")) or _EVENT_STREAM_LINE.search(body):
         return ""
     return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(body)) + _internal_server_error_note(body)

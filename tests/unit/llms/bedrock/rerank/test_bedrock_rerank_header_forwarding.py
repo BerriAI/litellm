@@ -576,11 +576,11 @@ def test_bedrock_rerank_reply_holding_a_provider_error_keeps_that_error():
     with pytest.raises(ValueError, match="No results found") as exc_info:
         _rerank_through_transport({"error": PROVIDER_ERROR}, is_async=False)
 
-    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)
+    assert all(value in str(exc_info.value) for value in PROVIDER_ERROR.values())
 
 
 async def test_bedrock_arerank_reply_holding_a_provider_error_keeps_that_error():
     with pytest.raises(ValueError, match="No results found") as exc_info:
         await _rerank_through_transport({"error": PROVIDER_ERROR}, is_async=True)
 
-    assert json.dumps(PROVIDER_ERROR) in str(exc_info.value)
+    assert all(value in str(exc_info.value) for value in PROVIDER_ERROR.values())
