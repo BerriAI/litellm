@@ -141,6 +141,12 @@ _PROVIDERS: Final[tuple[tuple[str, str, str, str], ...]] = (
         "typesafe/jev-1.13",
     ),
     ("empiriolabs", "empiriolabs/aplomb-1", "https://api.empiriolabs.ai/v1/decisions", "aplomb-1"),
+    (
+        "nvidia_nim",
+        "nvidia_nim/perplexity-ai/pplx-decider-v1.3",
+        "https://integrate.api.nvidia.com/v1/systemone",
+        "perplexity-ai/pplx-decider-v1.3",
+    ),
 )
 
 _OPENAI_RESPONSE: Final[Mapping[str, object]] = {
@@ -361,6 +367,23 @@ def test_decisions_uses_the_same_wire_contract_for_sync_calls(respx_mock: respx.
 
     assert route.called
     assert response.model == "jev-1.13"
+
+
+def test_nvidia_nim_decisions_use_the_environment_base_and_key(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("NVIDIA_NIM_API_BASE", "http://nim.internal:8000/v1")
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "env-key")
+    route: Final = respx_mock.post("http://nim.internal:8000/v1/systemone").respond(json=_RESPONSE)
+
+    litellm.systemone(
+        model="nvidia_nim/perplexity-ai/pplx-decider-v1.3",
+        state="review",
+        questions={"is_defect": {"type": "noul", "instructions": "Is this a defect?"}},
+    )
+
+    assert route.called
+    assert respx_mock.calls[0].request.headers["authorization"] == "Bearer env-key"
 
 
 def test_openrouter_response_keeps_provider_fields(respx_mock: respx.MockRouter) -> None:
