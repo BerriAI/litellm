@@ -6390,7 +6390,6 @@ def _agent_db_row(agent_id: str, agent_name: str):
 
     return LiteLLM_AgentsTable(
         agent_id=agent_id,
-        version=0,
         agent_name=agent_name,
         agent_card_params=json.dumps({"name": agent_name, "url": "http://db-agent"}),
         extra_headers=[],
