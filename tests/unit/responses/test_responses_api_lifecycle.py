@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.responses import main as responses_main
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.types.llms.openai import ResponsesAPIResponse
 from tests.unit.proxy.conftest import httpx_transport
@@ -70,11 +71,11 @@ async def _invoke_get_response(sync_mode: bool, call_kwargs: dict[str, object]) 
 )
 def test_unsupported_response_lifecycle_operation_fails_before_http(provider: Provider, operation: Operation) -> None:
     with respx.mock() as mock_router:
-        with pytest.raises(litellm.APIConnectionError) as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             _invoke_unsupported_response_operation(provider, operation)
         calls: Final = tuple(mock_router.calls)
 
-    assert exc_info.value.status_code == 500
+    assert exc_info.value.status_code == 400
     assert f"not supported for {provider}" in str(exc_info.value)
     assert calls == ()
 
@@ -100,7 +101,7 @@ def test_response_operation_by_id_fails_before_http_when_deployment_cannot_serve
     operation: Callable[..., object], provider: str, model: str, provider_kwargs: dict[str, str]
 ) -> None:
     with respx.mock() as mock_router:
-        with pytest.raises(litellm.APIConnectionError) as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             operation(
                 response_id="chatcmpl-bridged",
                 custom_llm_provider=provider,
@@ -110,7 +111,7 @@ def test_response_operation_by_id_fails_before_http_when_deployment_cannot_serve
             )
         calls: Final = tuple(mock_router.calls)
 
-    assert exc_info.value.status_code == 500
+    assert exc_info.value.status_code == 400
     assert f"not supported for {provider}" in str(exc_info.value)
     assert calls == (), f"{provider} {model} cannot serve a stored response, so nothing may be sent upstream"
 
@@ -123,7 +124,7 @@ def test_list_input_items_fails_before_http_on_bedrock_which_has_no_such_route(
     provider: str, model: str | None
 ) -> None:
     with respx.mock() as mock_router:
-        with pytest.raises(litellm.APIConnectionError) as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             litellm.list_input_items(
                 response_id="resp_stored",
                 custom_llm_provider=provider,
@@ -133,7 +134,65 @@ def test_list_input_items_fails_before_http_on_bedrock_which_has_no_such_route(
             )
         calls: Final = tuple(mock_router.calls)
 
+    assert exc_info.value.status_code == 400
     assert f"list_input_items is not supported for {provider}" in str(exc_info.value)
+    assert calls == ()
+
+
+def test_compact_fails_before_http_as_a_bad_request_when_the_provider_has_no_responses_api() -> None:
+    with respx.mock() as mock_router:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.compact_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+                input="hello",
+                model="azure_ai/claude-sonnet-4-6",
+                api_base="https://example-resource.services.ai.azure.com",
+                api_key="test-key",
+            )
+        calls: Final = tuple(mock_router.calls)
+
+    assert exc_info.value.status_code == 400
+    assert "COMPACT responses is not supported for azure_ai" in str(exc_info.value)
+    assert calls == ()
+
+
+_ROUTER_BY_ID_OPERATIONS: Final = ("adelete_responses", "aget_responses", "acancel_responses", "alist_input_items")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", _ROUTER_BY_ID_OPERATIONS)
+async def test_router_does_not_retry_a_by_id_operation_the_deployment_cannot_serve(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    attempts: Final[list[str]] = []
+    original: Final = responses_main._stored_response_provider_config
+
+    def counted(provider: str, model: str | None, api_base: str | None) -> object:
+        attempts.append(provider)
+        return original(provider=provider, model=model, api_base=api_base)
+
+    monkeypatch.setattr(responses_main, "_stored_response_provider_config", counted)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-on-foundry",
+                "litellm_params": {
+                    "model": "azure_ai/claude-sonnet-4-6",
+                    "api_base": "https://example-resource.services.ai.azure.com",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=2,
+    )
+
+    with respx.mock() as mock_router:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            await getattr(router, operation)(response_id="resp_stored", model="claude-on-foundry")
+        calls: Final = tuple(mock_router.calls)
+
+    assert exc_info.value.status_code == 400
+    assert "is not supported for azure_ai" in str(exc_info.value)
+    assert attempts == ["azure_ai"], "a refusal that can never succeed must not be retried"
     assert calls == ()
 
 
