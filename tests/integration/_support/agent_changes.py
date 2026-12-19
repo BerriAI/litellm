@@ -189,6 +189,7 @@ def fleet(shared: Gateway, directory: Path) -> Iterator[Fleet]:
             shared, directory, state.database_url, cache, relay, relayed, peer, alerts, receiver, cleanups
         )
         booted.at("on")
+        booted.at("strict")  # admin saves go here, also while a test holds a request that will not wait for a boot
         yield booted
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 from contextvars import Context
 from typing import TYPE_CHECKING, Final
 
@@ -46,9 +47,8 @@ class ChangeAlerts:
         )
         webhook: Final = (sender.send_webhook_alert(event),) if "webhook" in (sender.alerting or ()) else ()
         # A slow receiver must not hold up later alerts. Slack gets whole batches, so one that is under way may finish.
-        deliveries: Final = (
-            asyncio.wait_for(delivery, timeout=self.ANSWER_SECONDS) for delivery in (asyncio.shield(chat), *webhook)
-        )
-        for result in await asyncio.gather(*deliveries, return_exceptions=True):
+        deliveries: Final[tuple[Awaitable[object], ...]] = (asyncio.shield(chat), *webhook)
+        answers: Final = (asyncio.wait_for(delivery, timeout=self.ANSWER_SECONDS) for delivery in deliveries)
+        for result in await asyncio.gather(*answers, return_exceptions=True):
             if isinstance(result, BaseException):
                 verbose_proxy_logger.warning("Agent change delivery failed: %s", type(result).__name__)
