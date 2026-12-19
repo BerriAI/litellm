@@ -2482,24 +2482,19 @@ async def _execute_mcp_tool(
                 server_name = requested_server.name
                 original_tool_name = resolve_native_tool_name_for_server(name, requested_server, allowed_mcp_servers)
 
-    if (
-        first_call_target is not None
+    unavailable_server: Final = (
+        first_call_target
+        if first_call_target is not None
         and isinstance(first_call_outcome, ServerListFault)
         and list_fault_http_status(first_call_outcome) == 503
-    ):
-        called_server: Final = mcp_server or first_call_target
-        if (
-            called_server.server_id == first_call_target.server_id
-            and global_mcp_tool_registry.get_tool(name) is None
-            and global_mcp_tool_registry.get_tool(original_tool_name) is None
-        ):
-            raise HTTPException(
-                status_code=503,
-                detail=f"MCP server {get_server_prefix(first_call_target)} is temporarily unavailable",
-            )
+        and (mcp_server or first_call_target).server_id == first_call_target.server_id
+        and global_mcp_tool_registry.get_tool(name) is None
+        and global_mcp_tool_registry.get_tool(original_tool_name) is None
+        else None
+    )
 
     # Only enforce server-level permissions when we can resolve a server
-    if server_name:
+    if server_name and unavailable_server is None:
         if not MCPRequestHandler.is_tool_allowed(
             allowed_mcp_servers=[server.name for server in allowed_mcp_servers],
             server_name=server_name,
@@ -2520,6 +2515,12 @@ async def _execute_mcp_tool(
         litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
         litellm_logging_obj.model = f"MCP: {name}"
         litellm_logging_obj.model_call_details["model"] = f"MCP: {name}"
+    if unavailable_server is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MCP server {get_server_prefix(unavailable_server)} is temporarily unavailable",
+        )
+
     # Resolve the MCP server early so BYOK checks and credential injection
     # apply to ALL dispatch paths (local tool registry AND managed MCP server).
     if mcp_server is None:

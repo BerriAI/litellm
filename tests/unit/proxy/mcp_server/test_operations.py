@@ -38,6 +38,7 @@ import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_MCPServerTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -3710,7 +3711,11 @@ def _listing_fault(fault: ServerListFault) -> AsyncMock:
 
 
 async def _call_cold_tool(
-    manager: MCPServerManager, server: MCPServer, tool_name: str, requested_server_id: str | None
+    manager: MCPServerManager,
+    server: MCPServer,
+    tool_name: str,
+    requested_server_id: str | None,
+    logging_obj: Logging | None = None,
 ) -> CallToolResult:
     async with manager.catalog.operation():
         result: Final = await operations.execute_mcp_tool(
@@ -3720,6 +3725,7 @@ async def _call_cold_tool(
             start_time=datetime(2026, 1, 1, tzinfo=UTC),
             user_api_key_auth=UserAPIKeyAuth(api_key=hash_token("test-cold-listing-caller")),
             requested_server_id=requested_server_id,
+            litellm_logging_obj=logging_obj,
         )
     assert isinstance(result, CallToolResult)
     return result
@@ -3758,6 +3764,36 @@ async def test_first_call_answers_503_when_the_listing_is_unavailable(
         503,
         "MCP server payments is temporarily unavailable",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "requested_server_id"),
+    [
+        pytest.param("charge", "billing-id", id="scoped-rest"),
+        pytest.param("billing-charge", None, id="prefixed"),
+    ],
+)
+async def test_a_call_refused_by_an_unavailable_listing_is_logged_under_its_server_and_tool(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, requested_server_id: str | None
+) -> None:
+    manager, server = _cold_rig(monkeypatch, _listing_fault(_INTERNAL_503))
+    logging_obj: Final = Logging(
+        model="",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime(2026, 1, 1, tzinfo=UTC),
+        litellm_call_id="cold-call",
+        function_id="cold-call",
+    )
+
+    with pytest.raises((HTTPException, ValueError)):
+        await _call_cold_tool(manager, server, tool_name, requested_server_id, logging_obj)
+
+    logged: Final = logging_obj.model_call_details
+    assert (logging_obj.model, logged["model"]) == (f"MCP: {tool_name}", f"MCP: {tool_name}")
+    assert logged["mcp_tool_call_metadata"]["namespaced_tool_name"] == "billing/charge"
 
 
 @pytest.mark.asyncio
