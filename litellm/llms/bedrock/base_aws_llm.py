@@ -70,6 +70,8 @@ _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
 
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
 
+_LONG_TERM_ACCESS_KEY_ID_PREFIX: Final = "AKIA"
+
 _AWS_SESSION_TAGS_ADAPTER: Final[TypeAdapter[tuple[AwsSessionTag, ...]]] = TypeAdapter(tuple[AwsSessionTag, ...])
 _AWS_REQUEST_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -330,6 +332,8 @@ class BaseAWSLLM(SignsRequestsWithAWS):
 
     @staticmethod
     def _env_session_token_for_key_pair(aws_access_key_id: str | None, aws_secret_access_key: str | None) -> str | None:
+        if aws_access_key_id and aws_access_key_id.startswith(_LONG_TERM_ACCESS_KEY_ID_PREFIX):
+            return None
         env_access_key_id: Final = os.getenv("AWS_ACCESS_KEY_ID")
         if env_access_key_id and (aws_access_key_id, aws_secret_access_key) != (
             env_access_key_id,

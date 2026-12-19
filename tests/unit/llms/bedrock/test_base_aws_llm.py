@@ -291,6 +291,20 @@ DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
             id="env-holds-a-blank-key-id-and-the-token-of-the-deployment-key-pair",
         ),
         pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="long-term-deployment-key-pair-beside-an-env-token-alone",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY", "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY, "AWS_SESSION_TOKEN": "stray"},
+            {},
+            "AKIAENVIDENTITY",
+            None,
+            id="long-term-env-key-pair-beside-a-stray-token",
+        ),
+        pytest.param(
             ENV_TEMPORARY_CREDENTIALS,
             {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "another-secret"},
             ENV_ACCESS_KEY,

@@ -37,6 +37,7 @@ const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
 /// Container providers such as EKS Pod Identity keep serving the same credentials until shortly
 /// before they expire, so asking on every request in that window only adds load.
 const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
+const LONG_TERM_ACCESS_KEY_ID_PREFIX: &str = "AKIA";
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -1184,6 +1185,9 @@ fn env_session_token_for_key_pair(
     secret_access_key: Option<&SecretValue>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<SecretValue> {
+    if access_key_id.is_some_and(|key| key.expose().starts_with(LONG_TERM_ACCESS_KEY_ID_PREFIX)) {
+        return None;
+    }
     let belongs_to_the_pair = env_lookup(AWS_ACCESS_KEY_ID)
         .filter(|key| !key.is_empty())
         .is_none_or(|env_access_key_id| {
@@ -2988,6 +2992,30 @@ mod tests {
             Some("params-access")
         );
         assert_eq!(config.region_name.as_deref(), Some("eu-central-1"));
+    }
+
+    #[rstest::rstest]
+    #[case::params_keys_beside_an_environment_token_alone(
+        AwsParams { aws_access_key_id: Some("AKIAPARAMS".into()), aws_secret_access_key: Some("params-secret".into()), ..AwsParams::default() },
+        &[(AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAPARAMS".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::environment_keys_beside_a_stray_token(
+        AwsParams::default(),
+        &[(AWS_ACCESS_KEY_ID, "AKIAAMBIENT"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAAMBIENT".into(), secret_access_key: "ambient-secret".into(), session_token: None }
+    )]
+    fn long_term_keys_sign_without_a_session_token(
+        #[case] params: AwsParams,
+        #[case] environment: &'static [(&'static str, &'static str)],
+        #[case] expected: AwsAuthFlow,
+    ) {
+        let (_, flow) = recorded_flow(
+            AwsCredentialSource::from_params(&params, &no_env),
+            environment,
+        );
+
+        assert_eq!(flow, expected);
     }
 
     #[rstest::rstest]
