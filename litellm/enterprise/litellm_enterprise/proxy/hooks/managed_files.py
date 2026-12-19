@@ -2107,22 +2107,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         if is_completion_call:
             messages = data.get("messages")
-            model = data.get("model", "")
             if messages:
                 file_ids = self.get_file_ids_from_messages(messages)
                 if file_ids:
                     # Check user has access to all managed files
                     await self.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
 
-                    # Check if any files are stored in storage backends and need base64 conversion
-                    # This is needed for Vertex AI/Gemini which requires base64 content
-                    is_vertex_ai = model and ("vertex_ai" in model or "gemini" in model.lower())
-                    if is_vertex_ai:
-                        await self._convert_storage_files_to_base64(
-                            messages=messages,
-                            file_ids=file_ids,
-                            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                        )
+                    await self._convert_storage_files_to_base64(
+                        messages=messages,
+                        file_ids=file_ids,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
 
                     model_file_id_mapping = await self.get_model_file_id_mapping(
                         file_ids, user_api_key_dict.parent_otel_span
@@ -3326,7 +3321,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         litellm_parent_otel_span: Optional[Span],
     ) -> None:
         """
-        Convert files stored in storage backends to base64 format for Vertex AI/Gemini.
+        Inline files stored in storage backends as base64, since no provider holds a copy of them.
 
         This method checks if any managed files are stored in storage backends,
         downloads them, and converts them to base64 format in the messages.
