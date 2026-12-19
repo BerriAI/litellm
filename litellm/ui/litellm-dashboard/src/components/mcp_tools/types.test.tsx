@@ -11,6 +11,7 @@ import {
   getOAuthAuthorizationIdentity,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   oauth2FlowToFormValue,
   preservedDeclaredAppCredentials,
   withoutMintedTokenCredentials,
@@ -326,6 +327,13 @@ describe("preservedAdminCredentials vs preservedDeclaredAppCredentials", () => {
   it("preserves upstream_resource even when no OAuth app is declared", () => {
     // A dynamic-client-registration server has no client_id/client_secret but can still pin a resource.
     expect(preservedAdminCredentials({ upstream_resource: "auto" })).toEqual({ upstream_resource: "auto" });
+  });
+
+  it("keeps how the client authenticates in the form, and out of what client-forwarded modes send", () => {
+    const credentials = { token_endpoint_auth_method: "client_secret_basic", access_token: "tok" };
+    expect(preservedFormCredentials(credentials)).toEqual({ token_endpoint_auth_method: "client_secret_basic" });
+    expect(preservedFormCredentials({ access_token: "tok" })).toBeUndefined();
+    expect(preservedAdminCredentials(credentials)).toBeUndefined();
   });
 
   it("strips minted token material", () => {

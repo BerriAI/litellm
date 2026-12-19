@@ -15,7 +15,13 @@ export function catalogServerDraft(server: DiscoverableMCPServer): MountedFormVa
   if (server.transport !== "stdio") {
     draft.url = server.self_hosted ? undefined : server.url;
     draft.auth_type = server.auth_type || null;
-    if (server.upstream_resource) draft.credentials = { upstream_resource: server.upstream_resource };
+    const authMethod = server.oauth_client?.token_endpoint_auth_method;
+    if (server.upstream_resource || authMethod) {
+      draft.credentials = {
+        ...(server.upstream_resource && { upstream_resource: server.upstream_resource }),
+        ...(authMethod && { token_endpoint_auth_method: authMethod }),
+      };
+    }
   }
   if (server.command || server.transport === "stdio") {
     const variables = server.env_vars ?? [];

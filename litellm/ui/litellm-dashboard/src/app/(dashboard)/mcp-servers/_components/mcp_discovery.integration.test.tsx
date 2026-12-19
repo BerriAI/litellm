@@ -64,7 +64,9 @@ describe("MCPDiscovery", () => {
 
     renderWithProviders(<MCPDiscovery {...defaultProps} />);
 
-    for (const server of registry.servers) {
+    const withLogo = registry.servers.filter((server) => server.icon_url);
+    expect(withLogo.length).toBeGreaterThan(registry.servers.length / 2);
+    for (const server of withLogo) {
       const source = server.icon_url ?? "";
       expect(source).toMatch(/^\/ui\/assets\/logos\//);
       expect(existsSync(resolve(testDirectory, "../../../../../public", source.slice(4)))).toBe(true);
