@@ -461,11 +461,11 @@ async def test_registration_needs_the_flag_and_the_setting_and_leaves_the_callba
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
-    monkeypatch.delenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", raising=False)
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
     async with AsyncExitStack() as resources:
         register_prompt_cache_alerts({"prompt_cache_alerts": True}, MagicMock(), resources)
         assert litellm.callbacks == []
-    monkeypatch.setenv("LITELLM_ENABLE_PROMPT_CACHE_ALERTS", "true")
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", "true")
     async with AsyncExitStack() as resources:
         register_prompt_cache_alerts({}, MagicMock(), resources)
         assert litellm.callbacks == []

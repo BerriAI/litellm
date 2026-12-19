@@ -835,6 +835,18 @@ describe("UsagePage", () => {
     vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
   });
 
+  it.each([{ promptCaching: true }, { promptCaching: false }])(
+    "shows the low cache hit banner on Overview only under the prompt cache flag: %j",
+    async ({ promptCaching }) => {
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+      renderWithProviders(<UsagePage {...defaultProps} />);
+
+      expect(await screen.findByText("Top Virtual Keys")).toBeInTheDocument();
+      expect(screen.queryAllByText(/Prompt caching alert: 1 model/)).toHaveLength(promptCaching ? 1 : 0);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+    },
+  );
+
   it("should not request deployment-wide gateway counts for a non-admin", async () => {
     mockUseAuthorized.mockReturnValue(nonAdminSession);
 
