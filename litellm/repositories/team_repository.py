@@ -4,7 +4,7 @@ Team repository for database operations on LiteLLM_TeamTable.
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -319,7 +319,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         archive_data["deleted_by"] = deleted_by
         archive_data["deleted_by_api_key"] = deleted_by_api_key
         archive_data["litellm_changed_by"] = litellm_changed_by
-        archive_data["deleted_at"] = datetime.utcnow()
+        archive_data["deleted_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
 
         async with self._db.tx() as tx:
             await tx.litellm_deletedteamtable.create(data=archive_data)
