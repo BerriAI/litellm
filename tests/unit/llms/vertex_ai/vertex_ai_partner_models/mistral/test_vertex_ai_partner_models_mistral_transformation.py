@@ -420,3 +420,40 @@ def test_mistral_chat_sends_a_list_with_a_non_text_part_the_way_the_mistral_api_
     assert vertex_config.transform_messages(
         messages=copy.deepcopy(messages), model="mistral-medium-3"
     ) == mistral_config.transform_messages(messages=copy.deepcopy(messages), model="mistral-medium-3")
+
+
+DOCUMENT_LINK_MESSAGE: Final = MappingProxyType(
+    {
+        "role": "user",
+        "content": [
+            {"type": "file", "file": {"file_id": "https://docs.example/paper.pdf"}},
+            {"type": "text", "text": "What is the title?"},
+        ],
+    }
+)
+
+
+async def _transform_document_link(is_async: bool) -> None:
+    config: Final = ProviderConfigManager.get_provider_chat_config(
+        model="mistral-small-2503", provider=LlmProviders.VERTEX_AI
+    )
+    assert config is not None
+    request: Final = {
+        "model": "mistral-small-2503",
+        "messages": [copy.deepcopy(dict(DOCUMENT_LINK_MESSAGE))],
+        "optional_params": {},
+        "litellm_params": {},
+        "headers": {},
+    }
+    if is_async:
+        await config.async_transform_request(**request)
+        return
+    config.transform_request(**request)
+
+
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_mistral_chat_rejects_a_document_link_before_sending_it(is_async: bool):
+    with pytest.raises(litellm.BadRequestError, match="does not accept document links") as rejected:
+        await _transform_document_link(is_async)
+
+    assert rejected.value.status_code == 400

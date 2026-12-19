@@ -6,10 +6,11 @@ Transforms OpenAI-format requests to GigaChat format and back.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -27,6 +28,11 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
     require_get,
+)
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    async_inline_pdf_links,
+    convert_pdf_link_to_base64,
+    remote_pdf_file_link,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -65,10 +71,12 @@ class _MessageSlots(_SupportsPop, Protocol):
     def __setitem__(self, key: str, value: object, /) -> None: ...
 
 
-def _file_part_data(part: Mapping[str, object]) -> str | None:
+def _file_part_upload_source(part: Mapping[str, object]) -> str | None:
     match part:
         case {"type": "file", "file": {"file_data": str() as file_data}} if file_data:
             return file_data
+        case {"type": "file"} if (pdf_link := remote_pdf_file_link(part)) is not None:
+            return convert_pdf_link_to_base64(pdf_link)
         case _:
             return None
 
@@ -115,6 +123,7 @@ class GigaChatConfig(BaseConfig):
         max_tokens: int | None = None,
         repetition_penalty: float | None = None,
         profanity_check: bool | None = None,
+        upload_file: Callable[[str, str | None, str | None], object] = upload_file_sync,
     ) -> None:
         config_params: Final[Mapping[str, float | int | bool | None]] = MappingProxyType(
             {
@@ -131,6 +140,7 @@ class GigaChatConfig(BaseConfig):
         # Instance variables for current request context
         self._current_credentials: str | None = None
         self._current_api_base: str | None = None
+        self._upload_file: Final = upload_file
 
     def get_complete_url(
         self,
@@ -327,11 +337,7 @@ class GigaChatConfig(BaseConfig):
             file_id string or None if upload failed
         """
         try:
-            return upload_file_sync(
-                image_url=image_url,
-                credentials=self._current_credentials,
-                api_base=self._current_api_base,
-            )
+            return self._upload_file(image_url, self._current_credentials, self._current_api_base)
         except Exception as e:
             verbose_logger.error("Failed to upload image: %s", e)
             return None
@@ -363,8 +369,8 @@ class GigaChatConfig(BaseConfig):
                         file_id = self._upload_image(upload_url)
                         if file_id:
                             attachments.append(file_id)
-                elif (file_data := _file_part_data(_CONTENT_PART.validate_python(part))) and (
-                    uploaded_file_id := self._upload_image(file_data)
+                elif (upload_source := _file_part_upload_source(_CONTENT_PART.validate_python(part))) and (
+                    uploaded_file_id := self._upload_image(upload_source)
                 ):
                     attachments.append(uploaded_file_id)
         text: Final = "\n".join(texts) if texts else ""
@@ -403,6 +409,27 @@ class GigaChatConfig(BaseConfig):
             request_data["function_call"] = optional_params["function_call"]
 
         return request_data
+
+    @property
+    def uses_async_transform_request(self) -> bool:
+        return True
+
+    async def async_transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: BaseConfig signature
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        headers: dict[str, object],  # mutable-ok: BaseConfig signature
+    ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
+        return await asyncio.to_thread(
+            self.transform_request,
+            model,
+            await async_inline_pdf_links(messages),
+            optional_params,
+            litellm_params,
+            headers,
+        )
 
     def _transform_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[dict[str, object]]:
         """Transform OpenAI messages to GigaChat format."""
