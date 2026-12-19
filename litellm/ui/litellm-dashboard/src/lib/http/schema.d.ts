@@ -43883,6 +43883,11 @@ export interface components {
             /** Supported Reasoning Efforts */
             supported_reasoning_efforts?: string[] | null;
             /**
+             * Supports Audio Input
+             * @default false
+             */
+            supports_audio_input: boolean;
+            /**
              * Supports Background Chat
              * @description Whether cache-backed background Responses runs are enabled for this model group
              * @default false
@@ -43918,6 +43923,11 @@ export interface components {
              * @default false
              */
             supports_url_context: boolean;
+            /**
+             * Supports Video Input
+             * @default false
+             */
+            supports_video_input: boolean;
             /**
              * Supports Vision
              * @default false

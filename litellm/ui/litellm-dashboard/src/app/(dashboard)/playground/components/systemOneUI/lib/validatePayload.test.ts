@@ -374,6 +374,54 @@ describe("blank context", () => {
     expect(validateSystemOnePayload(raw, "/v1/systemone")).toMatchObject({ isValid: true, issues: [] });
   });
 
+  it("accepts /v1/systemone with blank state when media attachments are present", () => {
+    const raw = JSON.stringify({
+      state: "",
+      images: ["https://example.com/photo.png"],
+      questions: { q: question },
+    });
+    expect(validateSystemOnePayload(raw, "/v1/systemone")).toMatchObject({ isValid: true, issues: [] });
+
+    const audioRaw = JSON.stringify({
+      state: "",
+      audio: ["data:audio/wav;base64,UklGRiQAAABXQVZF"],
+      questions: { q: question },
+    });
+    const clefOmni = {
+      model_group: "clef-omni",
+      providers: ["cloudflare"],
+      supports_vision: true,
+      supports_audio_input: true,
+      supports_video_input: true,
+    };
+    expect(validateSystemOnePayload(audioRaw, "/v1/systemone", undefined, clefOmni)).toMatchObject({
+      isValid: true,
+      issues: [],
+    });
+  });
+
+  it("accepts /v1/systemone {content_type, base64} media objects matching the backend contract", () => {
+    const clefOmni = {
+      model_group: "clef-omni",
+      providers: ["cloudflare"],
+      supports_vision: true,
+      supports_audio_input: true,
+      supports_video_input: true,
+    };
+    const payload = {
+      state: "Check attachments",
+      images: [{ content_type: "image/png", base64: "iVBORw0KGgo=" }],
+      audio: [{ content_type: "audio/wav", base64: "UklGRiQAAABXQVZF" }],
+      videos: [{ content_type: "video/mp4", base64: "AAAAIGZ0eXBpc29t" }],
+      questions: { q: question },
+    };
+    const raw = JSON.stringify(payload);
+    expect(validateSystemOnePayload(raw, "/v1/systemone", undefined, clefOmni)).toMatchObject({
+      isValid: true,
+      issues: [],
+    });
+  });
+
   it.each(["", "  ", []])("rejects /v1/decisions with %j input even when the schema passes", (input) => {
     const raw = JSON.stringify({ input, questions: [{ type: "predicate", name: "q", instructions: "Is it?" }] });
     const result = validateOpenAIDecisionsPayload(raw);

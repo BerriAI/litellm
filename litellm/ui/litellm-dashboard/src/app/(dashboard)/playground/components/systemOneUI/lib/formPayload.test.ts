@@ -32,6 +32,12 @@ describe("readForm", () => {
     expect(readForm("{}")).toEqual({});
   });
 
+  it("reads a request whose media fields are explicitly null", () => {
+    const withNullMedia = { ...SYSTEM_ONE_EXAMPLE, images: null, audio: null, videos: null };
+    const raw = JSON.stringify(withNullMedia);
+    expect(readForm(raw)).toEqual(withNullMedia);
+  });
+
   it.each([
     ["broken JSON", "{"],
     ["a non-object", "[1]"],
