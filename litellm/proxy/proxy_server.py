@@ -2190,6 +2190,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         fail_closed_rate_limit_enforcement=fail_closed_rate_limit_enforcement_enabled(general_settings),
         redis_usage_cache=redis_usage_cache,
     )
+    ProxyStartupEvent.warn_fail_closed_budgets_without_redis(
+        fail_closed_budget_enforcement=_fail_closed_budget_enforcement(),
+        redis_usage_cache=redis_usage_cache,
+    )
     await register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
     from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 
@@ -11239,6 +11243,23 @@ class ProxyStartupEvent:
         )
 
     _warn_fail_closed_rate_limits_without_redis = warn_fail_closed_rate_limits_without_redis
+
+    @staticmethod
+    def warn_fail_closed_budgets_without_redis(
+        fail_closed_budget_enforcement: bool, redis_usage_cache: RedisCache | None
+    ) -> None:
+        if redis_usage_cache is not None or not fail_closed_budget_enforcement:
+            return
+
+        verbose_proxy_logger.warning(
+            "general_settings.fail_closed_budget_enforcement is enabled but no Redis is configured, so budget "
+            "checks only see the spend this process has flushed to the database. Spend from other pods or "
+            "workers, including requests still in flight, can be missed and a request admitted past a key, "
+            "team or user budget. Configure general_settings.coordination_redis (or "
+            "REDIS_HOST/REDIS_PORT/REDIS_PASSWORD) to share spend counters across pods."
+        )
+
+    _warn_fail_closed_budgets_without_redis = warn_fail_closed_budgets_without_redis
 
     @classmethod
     def initialize_startup_logging(
