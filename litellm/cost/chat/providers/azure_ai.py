@@ -7,7 +7,7 @@ from typing import Final
 
 from litellm._logging import verbose_logger
 from litellm.cost.shared.model_resolution import is_azure_model_router
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info
 

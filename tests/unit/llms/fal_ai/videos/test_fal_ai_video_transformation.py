@@ -28,7 +28,7 @@ H3_TEXT_MODEL = "minimax/h3/text-to-video"
 H3_REFERENCE_MODEL = "minimax/h3/reference-to-video"
 H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"
 H3_MAX_TURBO_IMAGE_MODEL = "minimax/h3-max-turbo/image-to-video"
-H3_MAX_RECAST_MODEL = "minimax/h3-max/recast"
+H3_MAX_MODEL = "minimax/h3-max/relight"
 
 
 @pytest.mark.asyncio
@@ -66,6 +66,49 @@ async def test_router_video_uses_configured_deployment_price(
         video: Final = await router.avideo_generation(model="configured-video", prompt="clip", seconds="5", size="480p")
     assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)
     assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "billed_seconds"),
+    [
+        ({"duration": 3, "num_samples": 1}, 3),
+        ({"duration": 3, "num_samples": 2}, 6),
+        ({"seconds": "4", "num_samples": 4}, 16),
+        (
+            {"duration": 3},
+            3 * fal_video_module._MIRELO_DEFAULT_NUM_SAMPLES,
+        ),
+    ],
+)
+async def test_mirelo_spend_covers_every_sample(
+    monkeypatch: pytest.MonkeyPatch, request_params: dict[str, object], billed_seconds: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "sound-effects",
+                "litellm_params": {
+                    "model": "fal_ai/mirelo-ai/sfx2.0/video-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 0.5,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post("https://queue.fal.run/mirelo-ai/sfx2.0/video-to-video").mock(
+            return_value=httpx.Response(200, json={"request_id": "sampled-clip"})
+        )
+        video: Final = await router.avideo_generation(model="sound-effects", prompt="clip", **request_params)
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert {"duration", "num_samples"} & sent.keys() == {
+        "duration" if key == "seconds" else key for key in request_params
+    }, sent
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
@@ -247,12 +290,31 @@ class TestFalAIVideoTransformation:
         assert "reference_image_urls" not in mapped
         assert mapped["duration"] == "5"
 
+    def test_map_openai_params_sends_h3_max_turbo_reference_as_image_list(self) -> None:
+        url: Final = "https://example.com/image.png"
+
+        mapped: Final = self.config.map_openai_params(
+            {"seconds": 2, "input_reference": url, "size": "832x480"},
+            "minimax/h3-max-turbo/reference-to-video",
+            False,
+        )
+
+        # https://fal.ai/models/minimax/h3-max-turbo/reference-to-video/api (2026-12-10)
+        assert mapped["reference_image_urls"] == [url]
+        assert "image_url" not in mapped
+        assert mapped["resolution"] == "480P"
+
     @pytest.mark.parametrize(
         ("model", "expected"),
         [
             ("bytedance/seedance-2.5/reference-to-video", {"image_urls": ["https://example.com/image.png"]}),
             ("bytedance/seedance-2.0/fast/reference-to-video", {"image_urls": ["https://example.com/image.png"]}),
             ("bytedance/seedance-2.5/image-to-video", {"image_url": "https://example.com/image.png"}),
+            (
+                "blackforestlabs/flux-3.1/fast/reference-to-video",
+                {"image_urls": ["https://example.com/image.png"]},
+            ),
+            ("blackforestlabs/flux-3.1/fast/image-to-video", {"image_url": "https://example.com/image.png"}),
         ],
     )
     def test_map_openai_params_seedance_input_reference_follows_task(self, model: str, expected: dict[str, object]):
@@ -425,7 +487,7 @@ class TestFalAIVideoTransformation:
         response.json.return_value = {"request_id": "abc"}
 
         video: Final = self.config.transform_video_create_response(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             raw_response=response,
             logging_obj=self.logging_obj,
             custom_llm_provider="fal_ai",
@@ -433,9 +495,9 @@ class TestFalAIVideoTransformation:
         )
 
         assert video.usage == {"duration_seconds": 5.0}
-        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_RECAST_MODEL}"]
+        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_MODEL}"]
         assert default_video_cost_calculator(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             duration_seconds=5.0,
             custom_llm_provider="fal_ai",
             model_info=None,
@@ -931,6 +993,36 @@ class TestFalAIVideoTransformation:
             assert default_video_cost_calculator(model, 5, "fal_ai", video_resolution="9999p") == (
                 5 * row["output_cost_per_second"]
             )
+
+    @pytest.mark.parametrize(("resolution", "tier"), [("1440p", "2k"), ("2160p", "4k"), ("1080p", "1080p")])
+    def test_fal_resolution_names_bill_the_matching_cost_map_tier(self, resolution: str, tier: str) -> None:
+        response: Final = Mock(spec=httpx.Response)
+        response.json.return_value = {"request_id": "abc"}
+        row: Final = {
+            "output_cost_per_second": 1.0,
+            "output_cost_per_second_1080p": 2.0,
+            "output_cost_per_second_2k": 3.0,
+            "output_cost_per_second_4k": 4.0,
+        }
+
+        video: Final = self.config.transform_video_create_response(
+            model=MODEL,
+            raw_response=response,
+            logging_obj=self.logging_obj,
+            custom_llm_provider="fal_ai",
+            request_data={"duration": "5", "resolution": resolution},
+        )
+
+        assert video.size == resolution
+        assert video.usage is not None
+        billed: Final = video_generation_cost(
+            MODEL,
+            5,
+            "fal_ai",
+            model_info=row,
+            video_resolution=video.usage["video_resolution"],
+        )
+        assert billed == 5 * row[f"output_cost_per_second_{tier}"]
 
     def test_video_cost_uses_catalog_clip_cells(self) -> None:
         models: Final = tuple(

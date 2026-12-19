@@ -499,6 +499,9 @@ impl Router {
                 name: &request.model,
                 fallback_depth: 0,
                 retry: 0,
+                excluded_ids: &request.excluded_ids,
+                skipped_ids: &request.retry_skipped_ids,
+                target_order: request.target_order,
             })
             .await?;
         let name = match routed {

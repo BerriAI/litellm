@@ -55,9 +55,18 @@ from litellm.litellm_core_utils.exception_mapping_utils import is_aws_credential
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.litellm_logging import (
+    priced_router_model_id,
+    resolve_mantle_region_for_cost,
+    resolve_vertex_location_for_cost,
+    router_pricing_provider,
+    use_custom_pricing_for_model,
+)
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
@@ -110,7 +119,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
@@ -251,9 +260,18 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             dropped,
         )
     )
+    stamp: Final = current_messages_key_hash_stamp()
+    stamped_params: Final = (
+        {
+            **params,
+            "metadata": {**(as_str_mapping(params.get("metadata")) or {}), "user_id": stamp.key_hash},
+        }
+        if stamp is not None
+        else params
+    )
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
-        return params
-    return _with_deployment_effort(params, request)
+        return stamped_params
+    return _with_deployment_effort(stamped_params, request)
 
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
@@ -1660,11 +1678,12 @@ def _affinity_extra_headers(
     api_base: Final = optional_str(request.get("api_base"))
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
-    if anthropic_header is None and other_header is None:
+    configured: Final = request.get("provider_affinity_header") is not None
+    if not configured and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
     default_header: Final = anthropic_header if provider == "anthropic" else other_header
-    if default_header is None:
+    if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
     extra_headers: Final = as_str_mapping(request.get("extra_headers"))
@@ -1679,7 +1698,14 @@ def _affinity_extra_headers(
             native_anthropic_messages=True,
         ),
     )
-    added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    try:
+        added: Final = add_provider_affinity_header(
+            merged, _handler_params(request), default_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+        )
+    except ValueError as affinity_error:
+        raise litellm.BadRequestError(
+            message=str(affinity_error), model=model, llm_provider=provider or ""
+        ) from affinity_error
     affinity: Final = {name: value for name, value in added.items() if name not in merged}
     if not affinity:
         return None
@@ -1717,22 +1743,24 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id."""
+    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
+    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
         return None
-    if logger.custom_pricing_for(None) or logger.get_router_pricing_provider() is not None:
+    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
     provider: Final = _resolved_provider(request)
-    litellm_params: Final = as_str_mapping(logger.model_call_details.get("litellm_params")) or {}
-    data_residency: Final = litellm_params.get("data_residency")
+    data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
     return PricingIdentity(
-        deployment_id=logger.get_router_model_id(),
-        base_model=get_base_model_from_metadata(model_call_details=logger.model_call_details),
-        region=logger.region_for_cost(provider, model),
+        deployment_id=priced_router_model_id(request),
+        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
+        or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
             custom_llm_provider=provider,
-            litellm_params=litellm_params,
+            litellm_params=request,
             optional_params=request,
             model=model,
         ),

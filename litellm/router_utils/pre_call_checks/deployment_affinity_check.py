@@ -125,7 +125,7 @@ class DeploymentAffinityCheck(CustomLogger):
         | None = None,
     ):
         super().__init__()
-        self.session_pin_admits: Final = session_pin_admits
+        self.session_pin_admits = session_pin_admits
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity

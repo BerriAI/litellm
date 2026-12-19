@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
 )
 from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIERS
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.integrations.prometheus import (
     PrometheusMetricLabels,
     UserAPIKeyLabelNames,
@@ -31,6 +32,7 @@ SERVICE_TIER_METRICS = [
     "litellm_llm_api_time_to_first_token_metric",
     "litellm_request_total_latency_metric",
     "litellm_spend_metric",
+    "litellm_proxy_failed_requests_metric",
 ]
 
 
@@ -255,3 +257,53 @@ def test_allowlist_covers_every_modeled_service_tier():
 
     missing = {tier.value for tier in ServiceTier} - KNOWN_REQUEST_SERVICE_TIERS
     assert not missing, f"ServiceTier values missing from the allowlist: {sorted(missing)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_data, expected_tier",
+    [
+        *[({"model": "gpt-4o", "service_tier": tier}, tier) for tier in sorted(KNOWN_REQUEST_SERVICE_TIERS)],
+        ({"model": "gpt-4o", "service_tier": "FLEX"}, "flex"),
+        ({"model": "gpt-4o", "service_tier": "Priority"}, "priority"),
+        ({"model": "gpt-4o", "service_tier": "attacker-controlled-a1b2c3"}, "None"),
+        ({"model": "gpt-4o", "service_tier": ""}, "None"),
+        ({"model": "gpt-4o", "service_tier": None}, "None"),
+        ({"model": "gpt-4o", "service_tier": 123}, "None"),
+        ({"model": "gpt-4o", "service_tier": ["flex"]}, "None"),
+        ({"model": "gpt-4o"}, "None"),
+        (
+            {
+                "model": "gpt-4o",
+                "standard_logging_object": {"model_parameters": {"service_tier": "flex"}},
+            },
+            "flex",
+        ),
+    ],
+)
+async def test_failed_request_emits_bounded_service_tier(
+    request_data: dict[str, object],
+    expected_tier: str,
+) -> None:
+    import litellm
+
+    _clear_prometheus_registry()
+    try:
+        logger: Final = PrometheusLogger()
+        await logger.async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=litellm.RateLimitError(
+                message="Flex does not have sufficient resources available to fulfill your request.",
+                llm_provider="openai",
+                model="gpt-4o",
+            ),
+            user_api_key_dict=UserAPIKeyAuth(key_alias="flex-caller"),
+        )
+        samples: Final = _collected_samples("litellm_proxy_failed_requests_metric_total")
+        assert len(samples) == 1, f"expected one failed-request sample, got {len(samples)}"
+        assert samples[0].labels.get("exception_status") == "429"
+        assert samples[0].labels.get("service_tier") == expected_tier, (
+            f"expected service_tier={expected_tier!r}, got {samples[0].labels.get('service_tier')!r}"
+        )
+    finally:
+        _clear_prometheus_registry()

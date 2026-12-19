@@ -29,6 +29,12 @@ impl Candidates {
                     format!("{provider}/{model}"),
                 ),
             };
+        let bedrock_arn = match provider {
+            "bedrock" | "bedrock_converse" => {
+                Some(split_model).filter(|split| split.starts_with("arn:"))
+            }
+            _ => None,
+        };
         let split_model = match provider {
             "bedrock" | "bedrock_converse" => {
                 let region_free = split_bedrock_region_path(split_model).1;
@@ -54,7 +60,7 @@ impl Candidates {
         let region_free_combined_model_name = if is_mantle {
             format!("{MANTLE}/{region_free_split}")
         } else {
-            combined_model_name.clone()
+            bedrock_arn.map_or_else(|| combined_model_name.clone(), str::to_owned)
         };
         Self {
             combined_model_name: Some(combined_model_name),
@@ -189,6 +195,22 @@ mod tests {
         &["bedrock/invoke/us.anthropic.claude-opus-5-5", "invoke/us.anthropic.claude-opus-5-5",
           "bedrock/invoke/us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5",
           "bedrock/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock/invoke/us.anthropic.claude-opus-5-5"],
+    )]
+    #[case::bedrock_application_profile_arn(
+        "bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+        "bedrock",
+        &["bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", "x", "bedrock/x", "x",
+          "bedrock/bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x"],
+    )]
+    #[case::bedrock_routed_application_profile_arn(
+        "converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+        "bedrock",
+        &["bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x", "x",
+          "bedrock/x", "x", "bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x"],
     )]
     #[case::mantle_region(
         "us-gov-west-1/anthropic.claude-opus-5-5",

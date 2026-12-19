@@ -146,11 +146,18 @@ _CONTEXT_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 
+def _as_utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
     request_started_at: Final = auth.customer_hierarchy_started_at
+    team_seen_at: Final = max(
+        (_as_utc(seen) for seen in (request_started_at, auth.team_created_at) if seen is not None), default=None
+    )
     creator_context: Final[Mapping[str, object]] = {
         **({"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}),
-        **({"team_auth_started_at": request_started_at.isoformat()} if auth.team_id and request_started_at else {}),
+        **({"team_auth_started_at": team_seen_at.isoformat()} if auth.team_id and team_seen_at else {}),
     }
     if auth.customer_hierarchy is None:
         return creator_context or None
@@ -224,7 +231,7 @@ class ManagedObjectCreatorAttribution:
 
     async def batch_metadata(self, job: ManagedObjectRow, object_id: str) -> Mapping[str, object]:
         rows: Final = await self._rows(job, object_id)
-        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows)}
+        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows), **_end_user_metadata(job)}
 
     async def response_creator(self, job: ManagedObjectRow, object_id: str) -> ResponseCreator:
         try:
@@ -396,12 +403,16 @@ class ManagedObjectCreatorAttribution:
         return team
 
 
-def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
+def _end_user_metadata(job: ManagedObjectRow) -> Mapping[str, object]:
     end_user_id: Final = getattr(job, "end_user_id", None)
+    return {"user_api_key_end_user_id": end_user_id} if end_user_id else {}
+
+
+def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
     return {
         "user_api_key_user_id": _creator_user_id(job.created_by),
         **_shared_metadata(job, rows),
-        **({"user_api_key_end_user_id": end_user_id} if end_user_id else {}),
+        **_end_user_metadata(job),
         **_key_budget_fields(rows.key),
         **_budget_fields(
             rows.team,

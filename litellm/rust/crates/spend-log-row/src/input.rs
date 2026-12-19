@@ -32,10 +32,10 @@ fn flag(value: &Value, key: &str) -> bool {
     matches!(get_or_none(value, key), Value::Bool(true))
 }
 
-/// A scalar read as text: `None` is absent, a string is itself, anything else is `str(value)`.
+/// A scalar read as text: containers and `None` are absent.
 pub(crate) fn text_of(value: &Value) -> Option<String> {
     match value {
-        Value::None => None,
+        Value::None | Value::Tuple(_) | Value::List(_) | Value::Dict(_) | Value::Set(_) => None,
         Value::Str(text) => Some(text.clone()),
         other => Some(to_str(other)),
     }
@@ -172,7 +172,7 @@ pub(crate) struct Kwargs {
     pub(crate) custom_llm_provider: Option<String>,
     /// `kwargs.get("response_cost", 0)`: `None` when the kwarg is `None` or not a number.
     pub(crate) response_cost: Option<f64>,
-    pub(crate) agent_id: Option<String>,
+    pub(crate) agent_id: Value,
     pub(crate) litellm_call_id: Option<String>,
     pub(crate) litellm_trace_id: Option<String>,
     /// Sent only when prompts are stored.
@@ -194,7 +194,7 @@ impl Kwargs {
                 None => Some(0.0),
                 Some(cost) => number_of(cost),
             },
-            agent_id: text_field(value, "agent_id"),
+            agent_id: get_owned(value, "agent_id"),
             litellm_call_id: text_field(value, "litellm_call_id"),
             litellm_trace_id: text_field(value, "litellm_trace_id"),
             realtime_tools: get_owned(value, "realtime_tools"),
@@ -277,7 +277,7 @@ pub(crate) struct RowAuthFacts {
     /// `model_group` and `deployment` when they are strs.
     pub(crate) model_group: Option<String>,
     pub(crate) deployment: Option<String>,
-    /// `str()` of `agent_id` unless it is `None`.
+    /// Scalar `agent_id`, if present.
     pub(crate) agent_id: Option<String>,
     /// `status == "failure"`.
     pub(crate) failed: bool,
@@ -334,7 +334,6 @@ pub struct RowInput {
     /// `SpendLogId.id` in the spend log callback. The cache-hit suffix is added by the builder.
     pub(crate) request_id: Option<String>,
     pub(crate) call_type: Option<String>,
-    pub(crate) ai_tool: Option<String>,
     /// The `cache_hit` kwarg, `None` when it is not a bool.
     pub(crate) cache_hit: Option<bool>,
     pub(crate) served_from_cache: bool,
@@ -397,10 +396,6 @@ impl RowInput {
             },
             call_type: match get_or_none(value, "call_type") {
                 Value::Str(kind) => Some(kind.clone()),
-                _ => None,
-            },
-            ai_tool: match get_or_none(value, "ai_tool") {
-                Value::Str(tool) => Some(tool.clone()),
                 _ => None,
             },
             cache_hit: match get_or_none(value, "cache_hit") {

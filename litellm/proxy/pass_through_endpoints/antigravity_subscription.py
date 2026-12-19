@@ -42,7 +42,7 @@ async def status() -> Response:
 
 
 async def _relay(request: Request, auth: UserAPIKeyAuth, path: str) -> Response:
-    incoming: Final = caller_headers_without_litellm_secrets(request, auth, frozenset())
+    incoming: Final = await caller_headers_without_litellm_secrets(request, auth, frozenset())
     authorization: Final = incoming.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
     if len(request.headers.getlist("authorization")) != 1 or scheme.lower() != "bearer" or not token.strip():

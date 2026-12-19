@@ -2,7 +2,8 @@
 
 LiteLLM's side is ``LiteLLM_DailyUserSpend``, summed over the ``custom_llm_provider`` values that land on the
 provider's bill. The provider's side is its billing API, read with the customer's own billing credential
-(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``; Bedrock: AWS Cost Explorer
+(OpenAI: the organization costs endpoint and an admin key in ``OPENAI_ADMIN_KEY``; Anthropic: the
+Usage and Cost Analytics API and an admin key in ``ANTHROPIC_ADMIN_KEY``; Bedrock: AWS Cost Explorer
 and the proxy's AWS credentials; Azure: Cost Management and the proxy's Azure identity; Vertex AI: the Cloud
 Billing BigQuery export and the proxy's Google credentials).
 """
@@ -26,6 +27,12 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_CHECK_JOB_ID,
     SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS,
     SPEND_CAPTURE_RATE_DOCS_URL,
+)
+from litellm.cost.billing.anthropic import (
+    ANTHROPIC_ADMIN_API_BASE_ENV_VAR,
+    ANTHROPIC_ADMIN_KEY_ENV_VAR,
+    AnthropicCostRequestFailed,
+    fetch_anthropic_daily_costs,
 )
 from litellm.cost.billing.azure import (
     AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR,
@@ -79,6 +86,7 @@ OPENAI_BILLED_LITELLM_PROVIDERS: Final = ("openai", "text-completion-openai")
 BEDROCK_BILLED_LITELLM_PROVIDERS: Final = ("bedrock", "bedrock_mantle")
 AZURE_BILLED_LITELLM_PROVIDERS: Final = ("azure", "azure_text", "azure_ai")
 VERTEX_AI_BILLED_LITELLM_PROVIDERS: Final = ("vertex_ai", "vertex_ai_beta")
+ANTHROPIC_BILLED_LITELLM_PROVIDERS: Final = ("anthropic", "anthropic_text")
 
 CaptureRatePublisher: TypeAlias = Callable[[SpendCaptureProvider, float | None], None]
 
@@ -275,6 +283,7 @@ def _bill_filters(
     provider: SpendCaptureProvider,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
     azure_scope: AzureBillingScope,
     gcp_scope: GcpBillingScope,
@@ -298,6 +307,8 @@ def _bill_filters(
                 gcp_scope.project_ids,
                 _configured(GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR),
             )
+        case "anthropic":
+            return (anthropic_workspace_ids, _configured(ANTHROPIC_ADMIN_API_BASE_ENV_VAR))
         case _:
             assert_never(provider)
 
@@ -306,6 +317,7 @@ def bill_scope(
     provider: SpendCaptureProvider,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
     azure_scope: AzureBillingScope,
     gcp_scope: GcpBillingScope,
@@ -314,6 +326,7 @@ def bill_scope(
     filters: Final = _bill_filters(
         provider,
         openai_project_ids=openai_project_ids,
+        anthropic_workspace_ids=anthropic_workspace_ids,
         bedrock_scope=bedrock_scope,
         azure_scope=azure_scope,
         gcp_scope=gcp_scope,
@@ -327,6 +340,7 @@ async def _provider_bill(
     end_date: date,
     *,
     openai_project_ids: Sequence[str],
+    anthropic_workspace_ids: Sequence[str],
     bedrock_scope: BedrockBillingScope,
     azure_scope: AzureBillingScope,
     gcp_scope: GcpBillingScope,
@@ -399,6 +413,21 @@ async def _provider_bill(
             if isinstance(gcp_bill, GcpBillingExportRequestFailed):
                 return ProviderBillingRequestFailed(provider, gcp_bill.detail)
             return gcp_bill
+        case "anthropic":
+            anthropic_admin_key: Final = get_secret_str(ANTHROPIC_ADMIN_KEY_ENV_VAR)
+            if anthropic_admin_key is None:
+                return ProviderBillingCredentialMissing(provider, ANTHROPIC_ADMIN_KEY_ENV_VAR)
+            anthropic_bill: Final = await fetch_anthropic_daily_costs(
+                start_date,
+                end_date,
+                admin_key=anthropic_admin_key,
+                admin_api_base=get_secret_str(ANTHROPIC_ADMIN_API_BASE_ENV_VAR),
+                workspace_ids=anthropic_workspace_ids,
+                http_get=http_get,
+            )
+            if isinstance(anthropic_bill, AnthropicCostRequestFailed):
+                return ProviderBillingRequestFailed(provider, anthropic_bill.detail)
+            return anthropic_bill
         case _:
             assert_never(provider)
 
@@ -409,6 +438,7 @@ _BILLED_LITELLM_PROVIDERS: Final[Mapping[SpendCaptureProvider, Sequence[str]]] =
         "bedrock": BEDROCK_BILLED_LITELLM_PROVIDERS,
         "azure": AZURE_BILLED_LITELLM_PROVIDERS,
         "vertex_ai": VERTEX_AI_BILLED_LITELLM_PROVIDERS,
+        "anthropic": ANTHROPIC_BILLED_LITELLM_PROVIDERS,
     }
 )
 
@@ -446,6 +476,7 @@ async def capture_rate_report(
     threshold: float,
     upper_threshold: float | None = None,
     openai_project_ids: Sequence[str] = (),
+    anthropic_workspace_ids: Sequence[str] = (),
     bedrock_scope: BedrockBillingScope = _DEFAULT_BEDROCK_SCOPE,
     azure_scope: AzureBillingScope = _DEFAULT_AZURE_SCOPE,
     gcp_scope: GcpBillingScope = _DEFAULT_GCP_SCOPE,
@@ -465,6 +496,7 @@ async def capture_rate_report(
             scope=bill_scope(
                 provider,
                 openai_project_ids=openai_project_ids,
+                anthropic_workspace_ids=anthropic_workspace_ids,
                 bedrock_scope=bedrock_scope,
                 azure_scope=azure_scope,
                 gcp_scope=gcp_scope,
@@ -480,6 +512,7 @@ async def capture_rate_report(
             first,
             last,
             openai_project_ids=openai_project_ids,
+            anthropic_workspace_ids=anthropic_workspace_ids,
             bedrock_scope=bedrock_scope,
             azure_scope=azure_scope,
             gcp_scope=gcp_scope,
@@ -579,6 +612,7 @@ async def _check_every_provider(
                 threshold=settings.threshold,
                 upper_threshold=settings.upper_threshold,
                 openai_project_ids=settings.openai_project_ids,
+                anthropic_workspace_ids=settings.anthropic_workspace_ids,
                 bedrock_scope=bedrock_scope,
                 azure_scope=azure_scope,
                 gcp_scope=gcp_scope,
@@ -598,6 +632,7 @@ async def _check_every_provider(
                 bill_scope(
                     result.provider,
                     openai_project_ids=settings.openai_project_ids,
+                    anthropic_workspace_ids=settings.anthropic_workspace_ids,
                     bedrock_scope=bedrock_scope,
                     azure_scope=azure_scope,
                     gcp_scope=gcp_scope,

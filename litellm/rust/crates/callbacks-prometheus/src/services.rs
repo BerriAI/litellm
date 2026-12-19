@@ -12,7 +12,7 @@
 //! many breakers sit in each phase, the transitions counted by the phase moved to, and the Redis
 //! failures the breaker counts.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use litellm_circuit_breaker::Phase;
 use serde::Deserialize;
@@ -110,7 +110,7 @@ impl Services {
     /// Registers every family `PrometheusServicesLogger` declares in `store`.
     pub fn register(store: Arc<Store>) -> Result<Self, FamiliesError> {
         let table: Table = serde_json::from_str(SERVICE_FAMILIES)?;
-        register(&store, table.families, false)?;
+        register(&store, table.families, false, &BTreeSet::new())?;
         let families = |service: Service| -> Result<Families, FamiliesError> {
             let name: &'static str = service.into();
             let id = |kind: &str| {
