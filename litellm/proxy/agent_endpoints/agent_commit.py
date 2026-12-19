@@ -6,18 +6,23 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.agent_endpoints import agent_history
+from litellm.proxy.agent_endpoints.agent_history import SaveKind, Version
 from litellm.proxy.agent_endpoints.agent_snapshot import (
+    AgentSnapshot,
     HistoryKeyUnavailable,
     UnreadableRevision,
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -49,7 +54,9 @@ _LOCK_KEYS: Final = (
     'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 ORDER BY token COLLATE "C" FOR UPDATE'
 )
 _LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
-_VERSION: Final = TypeAdapter(int)
+_VERSION: Final[TypeAdapter[int]] = TypeAdapter(Version)
+_STORED_JSON: Final[TypeAdapter[object]] = TypeAdapter(object)
+_STORED_JSON_COLUMNS: Final = ("agent_card_params", "litellm_params", "static_headers", "kill_switch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +187,21 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
         return refusal
 
 
+def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
+    columns: Final = row.model_dump() if isinstance(row, BaseModel) else row
+
+    def decoded(name: str) -> object:
+        value: Final = columns.get(name)
+        return _STORED_JSON.validate_json(value) if isinstance(value, str) else value
+
+    try:
+        return AgentSnapshot.from_mapping(
+            {**columns, **{name: decoded(name) for name in _STORED_JSON_COLUMNS}}
+        ).normalized()
+    except (TypeError, ValueError):
+        raise UnreadableRevision("The stored agent configuration has an unexpected shape.") from None
+
+
 async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | None) -> int | Refused:
     """Advance an agent past ``version``, or past whichever it has when that is None. Returns the new version."""
     claimed: Final = await tx.query_first(_CLAIM, agent_id, version)
@@ -187,6 +209,29 @@ async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | No
         return _VERSION.validate_python(claimed["version"])
     current: Final = await tx.query_first(_STATE, agent_id)
     return stale(None if current is None else _VERSION.validate_python(current["version"]))
+
+
+def _skips_history() -> bool:
+    """History is encrypted. A proxy without a key saves agents as it always has, unless change requests are on."""
+    return not get_salt_key() and not change_requests_enabled()
+
+
+async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -> None:
+    """Keep what an agent was before this change, if it is older than history or was saved without a key."""
+    if _skips_history() or await agent_history.is_recorded(tx, agent_id, version):
+        return
+    row: Final = await tx.litellm_agentstable.find_unique(where={"agent_id": agent_id})
+    if row is None:
+        raise UnreadableRevision("The agent disappeared while its version was locked.")
+    actor: Final = row.updated_by if version else row.created_by
+    await agent_history.record(
+        tx,
+        agent_id=agent_id,
+        kind="admin_edit" if version else "baseline",
+        version=version,
+        actor=actor if actor.strip() else agent_history.BASELINE_ACTOR,
+        snapshot=_snapshot_of(row.model_dump()),
+    )
 
 
 async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete) -> int | Refused:
@@ -200,7 +245,14 @@ async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete) -> i
     if isinstance(change, (Replace, Patch)) and change.agent.get("object_permission") is not None:
         await tx.query_raw(_LOCK_PERMISSION, state["object_permission_id"])
     # A deletion builds on nothing it read, so a save that lands first does not stand in its way.
-    return await _claim_version(tx, change.agent_id, None if isinstance(change, Delete) else version)
+    claimed: Final = await _claim_version(tx, change.agent_id, None if isinstance(change, Delete) else version)
+    if isinstance(claimed, Refused):
+        return claimed
+    try:
+        await _record_previous(tx, change.agent_id, claimed - 1)
+    except UnreadableRevision:
+        verbose_proxy_logger.warning("History omits what agent %s was, because it cannot be read", change.agent_id)
+    return claimed
 
 
 async def _create(tx: PrismaTransaction, registry: AgentRegistry, change: Create, actor: str) -> Saved | Refused:
@@ -235,14 +287,16 @@ async def _update(
     return Saved(change.agent_id, version, row, bindings)
 
 
-async def _save(tx: PrismaTransaction, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
+async def _save(
+    tx: PrismaTransaction, registry: AgentRegistry, change: AdminChange, actor: str
+) -> tuple[SaveKind, Saved | Refused]:
     match change:
         case Create():
-            return await _create(tx, registry, change, actor)
+            return "admin_create", await _create(tx, registry, change, actor)
         case Replace() | Patch():
-            return await _update(tx, registry, change, actor)
+            return "admin_edit", await _update(tx, registry, change, actor)
         case Delete():
-            return await _delete(tx, registry, change)
+            return "delete", await _delete(tx, registry, change)
         case _:
             assert_never(change)
 
@@ -254,10 +308,20 @@ def _versioned(saved: Saved) -> Saved:
 
 
 async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
-    """Make an administrator's change as a new version of the agent, and publish it to every cache."""
+    """Make an administrator's change, record the version it produced, and publish it to every cache."""
 
     async def save(tx: PrismaTransaction) -> Saved | Refused:
-        return await _save(tx, registry, change, actor)
+        kind, saved = await _save(tx, registry, change, actor)
+        if isinstance(saved, Saved) and not _skips_history():
+            await agent_history.record(
+                tx,
+                agent_id=saved.agent_id,
+                kind=kind,
+                version=saved.version,
+                actor=actor,
+                snapshot=_snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None,
+            )
+        return saved
 
     first: Final = await transaction(client, save)
     # An administrator's save applies to a newer version just as well, so losing one race is not a conflict.
