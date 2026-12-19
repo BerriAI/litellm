@@ -5579,8 +5579,15 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        config: Mapping[str, object],
+        *,
+        custom_guardrail_classes: tuple[str, ...] = (),
+        config_model_keys: tuple[str | None, ...] = (),
+    ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
+        self.config_model_keys: Final = config_model_keys
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5596,6 +5603,59 @@ class _ConfigWithBaseline(dict[str, object]):
 
 def _local_guardrail_classes(config: object) -> tuple[str, ...]:
     return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
+def _explicit_config_model_id(model: Mapping[str, object]) -> object:
+    return (_str_keyed(model.get("model_info")) or {}).get("id")
+
+
+def _config_model_id(model: object) -> str | None:
+    entry: Final = _str_keyed(model)
+    if entry is None:
+        return None
+    model_name: Final = entry.get("model_name")
+    litellm_params: Final = _str_keyed(entry.get("litellm_params"))
+    if not isinstance(model_name, str) or litellm_params is None:
+        return None
+    return deployment_id(model_group=model_name, litellm_params=litellm_params)
+
+
+def _config_model_key(model: object) -> str | None:
+    entry: Final = _str_keyed(model)
+    if entry is None or _explicit_config_model_id(entry) is not None:
+        return None
+    return _config_model_id(entry)
+
+
+_CONFIG_MODEL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+
+
+def _config_model_entries(model_list: object) -> tuple[object, ...]:
+    return _CONFIG_MODEL_ENTRIES.validate_python(model_list) if isinstance(model_list, list) else ()
+
+
+def _config_model_keys(model_list: object) -> tuple[str | None, ...]:
+    return tuple(map(_config_model_key, _config_model_entries(model_list)))
+
+
+def _aligned_config_model_keys(config: _ConfigWithBaseline) -> tuple[str | None, ...]:
+    entry_count: Final = len(_config_model_entries(config.get("model_list")))
+    return config.config_model_keys if len(config.config_model_keys) == entry_count else (None,) * entry_count
+
+
+def _loaded_config_model_ids(config: _ConfigWithBaseline) -> Mapping[str, str]:
+    model_ids: Final = map(_config_model_id, _config_model_entries(config.get("model_list")))
+    return MappingProxyType(
+        {
+            key: model_id
+            for key, model_id in zip(_aligned_config_model_keys(config), model_ids)
+            if key is not None and model_id is not None
+        }
+    )
+
+
+def _reused_config_model_ids(config: _ConfigWithBaseline, loaded_ids: Mapping[str, str]) -> tuple[str | None, ...]:
+    return tuple(None if key is None else loaded_ids.get(key) for key in _aligned_config_model_keys(config))
 
 
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
@@ -5885,6 +5945,7 @@ class ProxyConfig:
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
+        self._loaded_config_model_ids: Mapping[str, str] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -6617,6 +6678,7 @@ class ProxyConfig:
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
+        config_model_keys: Final = _config_model_keys(config.get("model_list"))
         config = dict(
             keeping_refreshed_redis_passwords(
                 resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
@@ -6626,7 +6688,9 @@ class ProxyConfig:
 
         self.update_config_state(config=config)
 
-        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
+        return _ConfigWithBaseline(
+            config, custom_guardrail_classes=custom_guardrail_classes, config_model_keys=config_model_keys
+        )
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -7665,6 +7729,9 @@ class ProxyConfig:
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
 
+        self._loaded_config_model_ids = (
+            _loaded_config_model_ids(config) if isinstance(config, _ConfigWithBaseline) else MappingProxyType({})
+        )
         _bind_general_settings_store(self.settings)
         return router, router.registry().deployments(), self.settings
 
@@ -7942,8 +8009,17 @@ class ProxyConfig:
             )
             return None
         model_list: Final = config.get("model_list", None)
+        reused_ids: Final = (
+            _reused_config_model_ids(config, self._loaded_config_model_ids)
+            if isinstance(config, _ConfigWithBaseline)
+            else ()
+        )
+        reused_config_ids: Final = frozenset(reused_id for reused_id in reused_ids if reused_id is not None)
+        next_reused_id: Final = iter(reused_ids)
         if model_list:
             for model in model_list:
+                if next(next_reused_id, None) is not None:
+                    continue
                 ### LOAD FROM os.environ/ ###
                 for k, v in model["litellm_params"].items():
                     if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
@@ -7981,10 +8057,11 @@ class ProxyConfig:
                 len(kept_config_ids),
             )
 
+        kept_ids: Final = kept_config_ids | reused_config_ids
         for model_id in router_model_ids:
-            if model_id not in combined_id_list and model_id not in kept_config_ids:
+            if model_id not in combined_id_list and model_id not in kept_ids:
                 llm_router.apply(ChangeSet(delete=[model_id]))
-        return frozenset(combined_id_list) | kept_config_ids
+        return frozenset(combined_id_list) | kept_ids
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
         if not isinstance(value, str):
@@ -10008,6 +10085,8 @@ async def initialize_from_worker_config(
 ) -> None:
     supported: Final = MappingProxyType({k: v for k, v in worker_config.items() if k not in LEGACY_WORKER_CONFIG_KEYS})
     await initialize(**supported, attach_coordination_redis=attach_coordination_redis)
+    if "api_version" in worker_config:
+        os.environ.setdefault("AZURE_API_VERSION", litellm.AZURE_DEFAULT_API_VERSION)
 
 
 async def initialize(

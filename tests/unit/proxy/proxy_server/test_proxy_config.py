@@ -18,7 +18,7 @@ import re
 import ssl
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -207,7 +207,98 @@ async def test_proxy_config_keeps_database_models_and_deletes_stale_models(
     assert router.get_model_ids() == ["kept-deployment"]
 
 
+_AZURE_CONFIG_MODEL: Final = (
+    "  - model_name: azure-chat\n"
+    "    litellm_params:\n"
+    "      model: azure/gpt-chat\n"
+    "      api_base: https://azure.invalid\n"
+    "      api_version: os.environ/AZURE_API_VERSION\n"
+)
+
+
+async def _load_config_onto_the_proxy(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    proxy_config: Final = ProxyConfig()
+    router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+    assert router is not None
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", str(config_file))
+    return proxy_config, router
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_survives_the_db_sync_after_an_env_var_it_reads_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + "  - model_name: dropped-from-config\n    litellm_params:\n      model: openai/gpt-chat\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    azure_ids: Final = tuple(registry.names("azure-chat", kind="ids"))
+    assert len(azure_ids) == 1
+    assert len(registry.names("dropped-from-config", kind="ids")) == 1
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    desired: Final = await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names(kind="ids")) == azure_ids
+    assert desired == frozenset(azure_ids)
+    kept: Final = registry.deployment(azure_ids[0])
+    assert kept is not None
+    assert kept.litellm_params.api_version == "2025-04-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_config_models_sharing_params_under_explicit_ids_all_survive_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + "    model_info: {id: azure-east}\n"
+        + _AZURE_CONFIG_MODEL
+        + "    model_info: {id: azure-west}\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert sorted(router.registry().names(kind="ids")) == ["azure-east", "azure-west"]
+
+
 from tests._master_key import MASTER_KEY
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_model_list_edit_leaves_the_served_config_models_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    served: Final = tuple(router.registry().names(kind="ids"))
+    assert len(served) == 1
+
+    config_file.write_text("model_list:\n  model_name: azure-chat\n")
+    with suppress(TypeError):
+        await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(router.registry().names(kind="ids")) == served
 
 
 @pytest.mark.asyncio

@@ -686,6 +686,51 @@ async def test_initialize_from_worker_config_drops_legacy_telemetry_key():
         await initialize_from_worker_config({"this_is_not_a_real_kwarg": True})
 
 
+@pytest.mark.parametrize(
+    ("flag_version", "expected_version"),
+    [(None, "2025-04-01-preview"), ("2024-10-21", "2024-10-21")],
+    ids=["config-env-survives", "flag-wins-over-config-env"],
+)
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_keeps_azure_api_version_from_config_environment_variables(
+    tmp_path, monkeypatch, flag_version: str | None, expected_version: str
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("environment_variables:\n  AZURE_API_VERSION: 2025-04-01-preview\nmodel_list: []\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    for name, value in (
+        ("prisma_client", None),
+        ("store_model_in_db", False),
+        ("llm_router", None),
+        ("llm_model_list", None),
+        ("general_settings", {}),
+        ("user_config_file_path", None),
+    ):
+        monkeypatch.setattr(ps, name, value)
+
+    await initialize_from_worker_config(
+        {
+            "config": str(config_file),
+            "api_version": flag_version,
+            "request_timeout": None,
+            "drop_params": False,
+            "add_function_to_prompt": False,
+        }
+    )
+
+    assert os.environ["AZURE_API_VERSION"] == expected_version
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_without_api_version_leaves_azure_api_version_unset(monkeypatch):
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+
+    await initialize_from_worker_config({"request_timeout": None, "drop_params": False, "add_function_to_prompt": False})
+
+    assert "AZURE_API_VERSION" not in os.environ
+
+
 # ---------------------------------------------------------------------------
 # load_from_azure_key_vault
 # ---------------------------------------------------------------------------
