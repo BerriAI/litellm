@@ -17299,3 +17299,72 @@ def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
         "usage": {"input_tokens": 1000, "output_tokens": 100},
     }
     assert logger.response_cost_calculator(result=body) == pytest.approx(sum(expected))
+
+
+def test_claude_subscription_preserves_explicit_prices() -> None:
+    model: Final = "claude-sonnet-5-5"
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    response._hidden_params.update({"custom_llm_provider": "anthropic", "anthropic_auth_type": "claude_subscription"})
+    row: Final = ModelInfo(
+        key=model, litellm_provider="anthropic", mode="chat", input_cost_per_token=0.001, output_cost_per_token=0.002
+    )
+    assert completion_cost(completion_response=response) == 0
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    ) == pytest.approx(1.2)
+    assert completion_cost(completion_response=response, requested_model_info_override=row) == pytest.approx(1.2)
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    ) == pytest.approx((1.0, 0.2))
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        requested_model_info_override=row,
+    ) == pytest.approx((1.0, 0.2))
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        response_time_ms=2000,
+        custom_cost_per_second=0.25,
+    ) == pytest.approx((0.0, 0.5))
+
+
+def test_claude_subscription_logger_uses_per_call_prices() -> None:
+    model: Final = "claude-sonnet-5-5"
+    logger: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="subscription-priced",
+        function_id="subscription",
+    )
+    logger.update_environment_variables(
+        model=model,
+        optional_params={},
+        custom_llm_provider="anthropic",
+        litellm_params={
+            "anthropic_auth_type": "claude_subscription",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+        },
+    )
+    logger.custom_cost_per_token = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    assert logger.response_cost_calculator(response) == pytest.approx(1.2)
+    assert logger.response_cost_calculator(response, cache_hit=True) == 0

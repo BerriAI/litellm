@@ -379,12 +379,6 @@ def completion_cost(
     """
     if cache_hit is True:
         return 0.0
-    if custom_llm_provider in (None, "anthropic"):
-        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
-        if claude_subscription_covers_cost(
-            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
-        ):
-            return 0.0
     if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
         return 0.0
 
@@ -397,6 +391,12 @@ def completion_cost(
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
     )
+    if not provider_cost_is_overridden and not custom_pricing and custom_llm_provider in (None, "anthropic"):
+        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
+        if claude_subscription_covers_cost(
+            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
+        ):
+            return 0.0
     if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,

@@ -124,18 +124,6 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
-    if (
-        anthropic_auth_type == "claude_subscription"
-        and custom_llm_provider in (None, "anthropic")
-        and claude_subscription_covers_cost(
-            claude_subscription_usage(
-                {"custom_llm_provider": "anthropic", "litellm_params": {"anthropic_auth_type": anthropic_auth_type}},
-                response,
-            )
-        )
-    ):
-        return 0.0, 0.0
-
     usage: Final = (
         usage_object
         if usage_object is not None
@@ -181,6 +169,18 @@ def cost_per_token(
             deployment_row=deployment_row,
             completion_characters=completion_characters,
         )
+
+    if (
+        anthropic_auth_type == "claude_subscription"
+        and custom_llm_provider in (None, "anthropic")
+        and claude_subscription_covers_cost(
+            claude_subscription_usage(
+                {"custom_llm_provider": "anthropic", "litellm_params": {"anthropic_auth_type": anthropic_auth_type}},
+                response,
+            )
+        )
+    ):
+        return 0.0, 0.0
 
     key: Final = _cost_map_key(model, custom_llm_provider, region_name)
     call: Final = _PricedCall(

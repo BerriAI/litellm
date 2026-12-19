@@ -3347,7 +3347,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if claude_subscription_covers_cost(subscription_usage):
+        if claude_subscription_covers_cost(subscription_usage) and not self.custom_pricing_for(result):
             return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):

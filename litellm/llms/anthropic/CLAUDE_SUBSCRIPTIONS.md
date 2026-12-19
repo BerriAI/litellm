@@ -58,7 +58,7 @@ The Router uses the same retry order and cooldowns for both paths. The local cli
 
 Subscription authentication rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. The HTTP route pins the destination to Anthropic’s HTTPS Messages endpoint. The local client supplies only the selected deployment’s token through `CLAUDE_CODE_OAUTH_TOKEN` to the executable you trust.
 
-LiteLLM reports zero marginal cost for subscription tokens by default. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. The local CLI does not provide billing headers. A zero estimate cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
+LiteLLM reports zero marginal cost for subscription tokens by default. Explicit per-request prices take precedence over this estimate. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. The local CLI does not provide billing headers. A zero estimate cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
 
 ## Add Model
 
