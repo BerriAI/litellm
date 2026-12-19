@@ -60,13 +60,14 @@ class DualCacheTokenCacheBackend:
 
     @with_service_target(MCP_OAUTH_TOKENS_TARGET)
     async def set(self, user_id: str, server_id: str, token: OAuthToken, ttl_seconds: float) -> None:
-        if ttl_seconds <= 0:
-            return
         try:
+            whole_seconds: Final = int(ttl_seconds)
+            if whole_seconds < 1:
+                return
             await self.cache.async_set_cache(
                 self._key(user_id, server_id),
                 self.codec.encode(token),
-                ttl=ttl_seconds,
+                ttl=whole_seconds,
             )
         except Exception as exc:  # noqa: BLE001
             verbose_logger.debug("MCP per-user token cache set failed (ignored): %s", exc)
