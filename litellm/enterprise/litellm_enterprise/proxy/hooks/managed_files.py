@@ -2107,22 +2107,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         if is_completion_call:
             messages = data.get("messages")
-            model = data.get("model", "")
             if messages:
                 file_ids = self.get_file_ids_from_messages(messages)
                 if file_ids:
                     # Check user has access to all managed files
                     await self.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
 
-                    # Check if any files are stored in storage backends and need base64 conversion
-                    # This is needed for Vertex AI/Gemini which requires base64 content
-                    is_vertex_ai = model and ("vertex_ai" in model or "gemini" in model.lower())
-                    if is_vertex_ai:
-                        await self._convert_storage_files_to_base64(
-                            messages=messages,
-                            file_ids=file_ids,
-                            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                        )
+                    await self._convert_storage_files_to_base64(
+                        messages=messages,
+                        file_ids=file_ids,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
 
                     model_file_id_mapping = await self.get_model_file_id_mapping(
                         file_ids, user_api_key_dict.parent_otel_span
@@ -3347,35 +3342,30 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             if not db_file or not db_file.storage_backend or not db_file.storage_url:
                 continue
 
-            # File is stored in a storage backend, download and convert to base64
+            storage_backend_name = db_file.storage_backend
             try:
-                storage_backend_name = db_file.storage_backend
-                storage_url = db_file.storage_url
+                storage_backend = get_storage_backend(storage_backend_name, prisma_client=self.prisma_client)
+            except ValueError as e:
+                verbose_logger.warning(f"Storage backend '{storage_backend_name}' error for file {file_id}: {str(e)}")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"The storage backend '{storage_backend_name}' for file {file_id} is not available: {e}",
+                ) from e
 
-                # Get storage backend (uses same env vars as callback)
-                try:
-                    storage_backend = get_storage_backend(storage_backend_name, prisma_client=self.prisma_client)
-                except ValueError as e:
-                    verbose_logger.warning(
-                        f"Storage backend '{storage_backend_name}' error for file {file_id}: {str(e)}"
-                    )
-                    continue
-
-                file_content = await storage_backend.download_file(storage_url)
-
-                # Determine content type from file object
-                content_type = self._get_content_type_from_file_object(db_file.file_object)
-
-                # Convert to base64
-                base64_data = base64.b64encode(file_content).decode("utf-8")
-                base64_data_uri = f"data:{content_type};base64,{base64_data}"
-
-                # Update messages to use base64 instead of file_id
-                self._update_messages_with_base64_data(messages, file_id, base64_data_uri, content_type)
+            try:
+                file_content = await storage_backend.download_file(db_file.storage_url)
             except Exception as e:
-                verbose_logger.exception(f"Error converting file {file_id} from storage backend to base64: {str(e)}")
-                # Continue with other files even if one fails
-                continue
+                verbose_logger.exception(f"Error reading file {file_id} from storage backend: {str(e)}")
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Could not read file {file_id} from the '{storage_backend_name}' storage backend",
+                ) from e
+
+            content_type = self._get_content_type_from_file_object(db_file.file_object)
+            base64_data = base64.b64encode(file_content).decode("utf-8")
+            self._update_messages_with_base64_data(
+                messages, file_id, f"data:{content_type};base64,{base64_data}", content_type
+            )
 
     def _get_content_type_from_file_object(self, file_object: object) -> str:
         """
@@ -3414,25 +3404,24 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             content_type: The MIME type of the file (e.g., "image/jpeg", "application/pdf")
         """
         for message in messages:
-            if message.get("role") == "user":
-                content = message.get("content")
-                if content and isinstance(content, list):
-                    for element in content:
-                        if element.get("type") == "file":
-                            file_element = cast(ChatCompletionFileObject, element)
-                            file_element_file = file_element.get("file", {})
+            content = message.get("content")
+            if content and isinstance(content, list):
+                for element in content:
+                    if element.get("type") == "file":
+                        file_element = cast(ChatCompletionFileObject, element)
+                        file_element_file = file_element.get("file", {})
 
-                            if file_element_file.get("file_id") == file_id:
-                                # Replace file_id with base64 data
-                                file_element_file["file_data"] = base64_data_uri
-                                # Set format to help Gemini determine mime type
-                                file_element_file["format"] = content_type
-                                # Remove file_id to ensure only file_data is used
-                                file_element_file.pop("file_id", None)
+                        if file_element_file.get("file_id") == file_id:
+                            # Replace file_id with base64 data
+                            file_element_file["file_data"] = base64_data_uri
+                            # Set format to help Gemini determine mime type
+                            file_element_file["format"] = content_type
+                            # Remove file_id to ensure only file_data is used
+                            file_element_file.pop("file_id", None)
 
-                                verbose_logger.debug(
-                                    f"Converted file {file_id} from storage backend to base64 with format {content_type}"
-                                )
+                            verbose_logger.debug(
+                                f"Converted file {file_id} from storage backend to base64 with format {content_type}"
+                            )
 
 
 PROXY_LiteLLMManagedFiles = _PROXY_LiteLLMManagedFiles
