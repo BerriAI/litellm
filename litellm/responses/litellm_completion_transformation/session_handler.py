@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.thinking_text_layout import replay_messages
 from litellm.litellm_core_utils.tool_fields import (
     SentToolNames,
     chat_member_name,
@@ -747,6 +748,9 @@ class ResponsesSessionHandler:
         stored_turns: StoredTurns | None = None,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -793,6 +797,9 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            replays_runs_in_order,
+            keeps_assistant_block_order,
+            replays_claude_code_runs,
             custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
@@ -803,6 +810,9 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            replays_runs_in_order,
+            keeps_assistant_block_order,
+            replays_claude_code_runs,
             custom_tool_names=custom_names_by_turn[: start.index],
         )
         chat_completion_message_history: Final = (
@@ -878,6 +888,9 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
         *,
         custom_tool_names: Sequence[frozenset[str]],
     ) -> list["SessionMessage"]:
@@ -891,6 +904,9 @@ class ResponsesSessionHandler:
                 empty_user_turn_text=empty_user_turn_text,
                 tool_names=turn[2],
                 keep_tool_references=keep_tool_references,
+                replays_runs_in_order=replays_runs_in_order,
+                keeps_assistant_block_order=keeps_assistant_block_order,
+                replays_claude_code_runs=replays_claude_code_runs,
                 custom_tool_names=turn[3],
             ),
             zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
@@ -914,6 +930,9 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         *,
         tool_names: SentToolNames = _NO_TOOL_NAMES,
+        replays_runs_in_order: bool = False,
+        keeps_assistant_block_order: bool = False,
+        replays_claude_code_runs: bool = False,
         custom_tool_names: frozenset[str] | None = None,
     ):
         """
@@ -949,6 +968,9 @@ class ResponsesSessionHandler:
             declared_tool_names,
             item_cache_control,
             tool_call_provider_fields,
+            replays_runs_in_order,
+            keeps_assistant_block_order,
+            replays_claude_code_runs,
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
@@ -962,8 +984,10 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
+                replay_claude_code_runs=replays_claude_code_runs,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
+                keeps_assistant_block_order=keeps_assistant_block_order,
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -993,6 +1017,9 @@ class ResponsesSessionHandler:
         declared_tool_names: frozenset[str],
         item_cache_control: bool,
         tool_call_provider_fields: bool,
+        replays_runs_in_order: bool,
+        keeps_assistant_block_order: bool,
+        replays_claude_code_runs: bool,
         custom_tool_names: frozenset[str] = frozenset(),
     ) -> Sequence[
         AllMessageValues
@@ -1014,7 +1041,9 @@ class ResponsesSessionHandler:
                 tool_call_provider_fields=tool_call_provider_fields,
                 only_since_compaction=True,
                 replay_tool_search=True,
+                replay_claude_code_runs=replays_claude_code_runs,
                 tool_names=tool_names,
+                keeps_assistant_block_order=keeps_assistant_block_order,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1023,7 +1052,11 @@ class ResponsesSessionHandler:
             declared_tool_names,
         )
         chat_completion_messages: Final = tuple(
-            choice.message for choice in model_response.choices if hasattr(choice, "message")
+            chain.from_iterable(
+                replay_messages(choice.message) if replays_runs_in_order else (choice.message,)
+                for choice in model_response.choices
+                if hasattr(choice, "message")
+            )
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
