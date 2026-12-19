@@ -202,6 +202,18 @@ def test_pattern_to_regex():
     )
 
 
+def test_route_does_not_drop_a_suffix_after_the_pattern():
+    router = PatternMatchRouter()
+    router.add_pattern(
+        "openai/*-mini",
+        {"model_name": "openai/*-mini", "litellm_params": {"model": "azure/*-mini"}},
+    )
+
+    assert _matched_models(router.route("openai/gpt-4o-mini")) == ["azure/gpt-4o-mini"]
+    assert router.route("openai/gpt-4o-mini-preview") is None
+    assert router.get_models_by_pattern("openai/gpt-4o-mini-preview") == frozenset()
+
+
 def test_route_with_none():
     """
     Tests that the router returns None when the request is None
