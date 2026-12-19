@@ -352,6 +352,21 @@ async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_sends_each_output_once_to_every_tool_use_split_from_one_call(use_async: bool):
+    messages = _one_call_two_outputs()
+    messages[1]["tool_calls"][0]["function"]["arguments"] = '{"path": "/a"}{"path": "/b"}'
+    result = await _converse_messages(messages, use_async)
+
+    tool_use_ids = [block["toolUse"]["toolUseId"] for block in result[1]["content"]]
+    assert len(set(tool_use_ids)) == 2
+    assert result[-1]["content"] == [
+        {"toolResult": {"toolUseId": tool_use_id, "content": [{"text": "A"}, {"text": "B"}]}}
+        for tool_use_id in tool_use_ids
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 async def test_bedrock_converse_keeps_results_separate_when_a_later_turn_reuses_the_id(use_async):
     first_turn = _one_call_two_outputs()[:3]
     result = await _converse_messages([*first_turn, *first_turn[1:2], {**first_turn[2], "content": "B"}], use_async)

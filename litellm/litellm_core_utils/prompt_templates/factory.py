@@ -5536,7 +5536,7 @@ def _fold_repeated_bedrock_tool_results(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
             tool_result["toolUseId"],
         )
-        first["content"].extend(tool_result["content"])
+        first["content"] = [*first["content"], *tool_result["content"]]
         if "status" in tool_result:
             first["status"] = tool_result["status"]
     return kept
