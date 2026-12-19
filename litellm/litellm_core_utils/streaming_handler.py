@@ -345,6 +345,22 @@ def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
 
+def _later_upstream_choice_carries_payload_its_finish_does_not_relay(upstream_chunk: object) -> bool:
+    finish_chunk_yields_to_first_choice_fields: Final = bool(
+        _non_null_upstream_choice_fields(upstream_chunk, STREAM_CHUNK_CHOICE_FIELDS)
+    ) and not attribute_or_none(_upstream_first_choice(upstream_chunk), "finish_reason")
+    return any(
+        (
+            finish_chunk_yields_to_first_choice_fields
+            or not attribute_or_none(choice, "finish_reason")
+            or attribute_or_none(choice, "index") == _CLOSING_CHOICE_INDEX
+        )
+        and isinstance(delta := attribute_or_none(choice, "delta"), BaseModel)
+        and any(delta.model_dump(exclude_none=True, exclude={"role"}).values())
+        for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
+    )
+
+
 def _delta_choice_index(completion_fields: Mapping[str, object], response_fields: Mapping[str, object]) -> object:
     return completion_fields.get("index", response_fields.get("choice_index"))
 
@@ -1496,6 +1512,7 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
+            or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
         ):
             return True
         else:
@@ -1766,6 +1783,7 @@ class CustomStreamWrapper:
                     model_response, response_obj, chunk_choice_fields
                 )
                 if another_choice_fields_chunk is not None:
+                    self._finish_batched_sibling_choices(another_choice_fields_chunk, response_obj)
                     return another_choice_fields_chunk
             if self.sent_last_chunk is True:
                 # Bedrock returns the guardrail trace in the last chunk - we want to return this here
@@ -3524,12 +3542,32 @@ class CustomStreamWrapper:
             raise mapped from error
 
     def _map_stream_exception(self, original_exception: Exception) -> Exception:
-        return exception_type(
-            model=self.model,
-            custom_llm_provider=self.custom_llm_provider,
-            original_exception=original_exception,
-            extra_kwargs=with_deployment_api_base(self.logging_obj.model_call_details.get("litellm_params")),
+        if isinstance(original_exception, Timeout):
+            explanation: Final = self._stalled_stream_explanation(original_exception, original_exception.__cause__)
+            original_exception.message += explanation  # rebind-ok: an inner stream already mapped this timeout
+        try:
+            return exception_type(
+                model=self.model,
+                custom_llm_provider=self.custom_llm_provider,
+                original_exception=original_exception,
+                extra_kwargs=with_deployment_api_base(self.logging_obj.model_call_details.get("litellm_params")),
+            )
+        except Timeout as stalled:
+            stalled.message += self._stalled_stream_explanation(stalled, original_exception)
+            raise
+
+    def _stalled_stream_explanation(self, stalled: Timeout, transport_error: BaseException | None) -> str:
+        if not isinstance(transport_error, httpx.ReadTimeout):
+            return ""
+        applied: Final = self.logging_obj.applied_timeout
+        read: Final = applied.read if isinstance(applied, httpx.Timeout) else applied
+        silence: Final = f" for {read:g}s" if isinstance(read, int | float) else ""
+        deployment: Final = "/".join(part for part in (stalled.llm_provider, stalled.model) if part)
+        explanation: Final = (
+            f". The stream from {deployment} sent no data{silence}, the longest silence this request allows. "
+            "Raise `stream_timeout` on the model to allow longer pauses between chunks."
         )
+        return "" if stalled.message.endswith(explanation) else explanation
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """

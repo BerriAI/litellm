@@ -1288,7 +1288,7 @@ class TestBedrockClaude35SonnetContextWindow:
 
 
 PROVIDER_LABELS_WITHOUT_A_MODEL_SET: Final = frozenset({"sagemaker", "bedrock_converse"})
-MODES_SERVED_OUTSIDE_THE_LLM_PROVIDER_REGISTRY: Final = frozenset({"search", "decisions", "evaluation"})
+MODES_SERVED_OUTSIDE_THE_LLM_PROVIDER_REGISTRY: Final = frozenset({"search", "decisions"})
 
 
 def is_registered_provider(label: str, model_names: tuple[str, ...]) -> bool:
@@ -1619,7 +1619,7 @@ def test_drex_max_metadata_supports_decisions_and_input_billing(local_model_cost
     served: Final = litellm.model_cost["nace/drex-max-v1.1"]
     assert served["input_cost_per_token"] > 0
     assert served["output_cost_per_token"] == 0
-    assert (served["litellm_provider"], served["mode"]) == ("nace", "evaluation")
+    assert (served["litellm_provider"], served["mode"]) == ("nace", "decisions")
     assert served["max_input_tokens"] > 0
     assert litellm.supports_vision("nace/drex-max-v1.1") is True
 

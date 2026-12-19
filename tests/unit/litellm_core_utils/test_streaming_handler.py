@@ -2736,6 +2736,103 @@ async def test_async_streaming_read_timeout_after_first_chunk_surfaces_timeout(
     assert excinfo.value.original_exception.status_code == 408
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("applied_timeout", "silence"),
+    [(35, " for 35s"), (httpx.Timeout(600, read=2.5), " for 2.5s"), (None, "")],
+    ids=["seconds", "httpx_timeout", "not_recorded"],
+)
+async def test_a_stalled_stream_timeout_names_the_deployment_and_the_silence_it_allowed(
+    logging_obj: Logging, applied_timeout: float | httpx.Timeout | None, silence: str
+):
+    async def _one_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    if applied_timeout is not None:
+        logging_obj.record_applied_timeout(applied_timeout)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_one_chunk_then_stall(),
+        model="z-ai/glm-5.3-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="nvidia_nim",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        f"The stream from nvidia_nim/z-ai/glm-5.3-flash sent no data{silence}, the longest silence this request "
+        "allows. Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport_error", "explanation"),
+    [
+        (
+            httpx.ReadTimeout("Timeout on reading data from socket"),
+            ". The stream from openai/gpt-5 sent no data for 35s, the longest silence this request allows. "
+            "Raise `stream_timeout` on the model to allow longer pauses between chunks.",
+        ),
+        (httpx.ConnectTimeout("Timeout connecting to the provider"), ""),
+    ],
+    ids=["read_timeout", "connect_timeout"],
+)
+async def test_a_timeout_an_inner_stream_already_mapped_is_explained_only_when_the_stream_stalled(
+    logging_obj: Logging, transport_error: httpx.TimeoutException, explanation: str
+):
+    async def _stall_mapped_by_an_inner_stream() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+        raise litellm.Timeout(
+            message="APITimeoutError - Request timed out", model="gpt-5", llm_provider="openai"
+        ) from transport_error
+
+    logging_obj.record_applied_timeout(35)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_stall_mapped_by_an_inner_stream(),
+        model="gpt-5",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        f"litellm.Timeout: APITimeoutError - Request timed out{explanation}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_stalls_while_it_opens_is_explained_once(logging_obj: Logging):
+    async def _stall_while_opening(client: object) -> NoReturn:
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    logging_obj.record_applied_timeout(35)
+    response: Final = CustomStreamWrapper(
+        completion_stream=None,
+        model="gemini-2.5-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="gemini",
+        make_call=_stall_while_opening,
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        "The stream from gemini/gemini-2.5-flash sent no data for 35s, the longest silence this request allows. "
+        "Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
 def _stall_before_the_answer(request: httpx.Request) -> NoReturn:
     raise httpx.ReadTimeout("no answer in time", request=request)
 
@@ -12555,6 +12652,283 @@ def test_openai_stream_finishes_a_later_choice_packed_behind_a_silent_choice_onc
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.index == 2
     ) == "Hi?", emitted
+
+
+@pytest.mark.parametrize(
+    "first_listed_choice",
+    [
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {"content": ""}, "finish_reason": None}, id="behind-an-empty-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": None}, id="behind-a-silent-later-choice"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": "stop"}, id="behind-a-later-choice-finishing"),
+    ],
+)
+def test_openai_stream_keeps_the_text_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [first_listed_choice, {"index": 2, "delta": {"content": " there"}, "finish_reason": None}]
+            ),
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}])
+                for index in (0, 1, 2)
+                if (index, "stop") != (first_listed_choice["index"], first_listed_choice["finish_reason"])
+            ),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == index)
+        for index in (0, 1, 2)
+    } == {0: "Hi", 1: "Hi", 2: "Hi there"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "stop"),
+    ], emitted
+
+
+@pytest.mark.parametrize(
+    "first_listed_choice",
+    [
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_in_the_chunk_that_packs_its_last_text_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [first_listed_choice, {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"}]
+            ),
+            *(
+                (_openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),)
+                if first_listed_choice["finish_reason"] is None
+                else ()
+            ),
+        ),
+    )
+
+    assert [
+        [(choice.index, choice.delta.content, choice.finish_reason) for choice in chunk.choices] for chunk in emitted
+    ] == [
+        [(0, "Hi", None)],
+        [(1, "Hi", None)],
+        *(
+            [[(1, " there", "length")], [(0, None, "stop")]]
+            if first_listed_choice["finish_reason"] is None
+            else [[(0, None, "stop"), (1, " there", "length")]]
+        ),
+    ], emitted
+
+
+def test_openai_stream_keeps_the_text_of_a_finishing_later_choice_packed_behind_a_choice_with_only_token_ids(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [1, 2]},
+                    {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == 1) == "Hi there", emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+
+
+@pytest.mark.parametrize("last_text", ["t2b", ""])
+def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_token_ids(
+    logging_obj: Logging, last_text: str
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop"},
+                    {"index": 2, "delta": {"content": "t2a "}, "finish_reason": None},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": None, "token_ids": [12, 13]}]),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None},
+                    {"index": 2, "delta": {"content": last_text}, "finish_reason": "length"},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {"content": "x"}, "finish_reason": None}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in (0, 1, 2)
+    } == {0: "t0", 1: "t1x", 2: f"t2t2a {last_text}"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "length"),
+    ], emitted
+    assert [(choice.index, ids) for choice in choices if (ids := choice.model_dump().get("token_ids"))] == [
+        (1, [12, 13])
+    ]
+
+
+def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [1, 2]},
+                    {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"},
+                ]
+            ),
+        ),
+    )
+
+    assert [
+        (choice.index, choice.delta.content, choice.finish_reason) for choice in emitted[-1].choices
+    ] == [(0, None, "stop"), (1, " there", "length")], emitted
+
+
+def test_openai_stream_keeps_the_last_text_of_choice_0_packed_behind_a_choice_without_text(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": "length"},
+                    {"index": 0, "delta": {"content": " there"}, "finish_reason": "stop"},
+                ]
+            ),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == index)
+        for index in (0, 1)
+    } == {0: "Hi there", 1: "Hi"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+
+
+def test_openai_stream_keeps_the_tool_call_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city"'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {"content": "Hi"}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ': "Paris"}'}}]},
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "tool_calls"}]),
+        ),
+    )
+
+    later_choice_deltas: Final = tuple(
+        choice.delta for choice in chain.from_iterable(chunk.choices for chunk in emitted) if choice.index == 1
+    )
+    later_choice_tool_calls: Final = tuple(chain.from_iterable(delta.tool_calls or () for delta in later_choice_deltas))
+    assert [tool_call.function.name for tool_call in later_choice_tool_calls if tool_call.function.name] == [
+        "get_weather"
+    ], emitted
+    assert (
+        "".join(tool_call.function.arguments or "" for tool_call in later_choice_tool_calls) == '{"city": "Paris"}'
+    ), emitted
 
 
 def test_openai_stream_keeps_the_first_choices_own_reason_when_it_finishes_behind_another_choice(

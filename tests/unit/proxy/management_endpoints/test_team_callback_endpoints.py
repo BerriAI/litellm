@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     LitellmTableNames,
     LitellmUserRoles,
@@ -1907,7 +1908,9 @@ def test_add_team_callback_rejects_a_non_string_arize_project_name(value: object
     assert f"arize_project_name must be a string, got {type(value).__name__}" in str(exc.value)
 
 
-def test_add_team_callback_keeps_a_null_arize_project_name_as_unset() -> None:
-    callback_vars: Final = cast("dict[str, str]", {"arize_project_name": None})
-    saved: Final = AddTeamCallback(callback_name="arize", callback_type="success", callback_vars=callback_vars)
-    assert saved.callback_vars == {"arize_project_name": "None"}
+def test_a_stored_null_arize_project_name_keeps_its_entry_as_unset() -> None:
+    stored: Final = AddTeamCallback.model_validate(
+        {"callback_name": "arize", "callback_type": "success", "callback_vars": {"arize_project_name": None}},
+        context={STORED_CALLBACK_ENTRY: True},
+    )
+    assert stored.callback_vars == {"arize_project_name": "None"}

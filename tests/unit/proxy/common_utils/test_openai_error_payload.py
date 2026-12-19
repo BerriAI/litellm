@@ -12,8 +12,8 @@ from prisma._async_http import Response
 from prisma.engine.utils import handle_response_errors
 
 import litellm
+from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
@@ -26,7 +26,8 @@ from litellm.proxy.common_utils.openai_error_payload import (
     under_caller_headers,
     with_litellm_call_id,
 )
-from litellm.types.router import RouterErrors
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.types.router import RouterErrors, RouterRateLimitError
 
 
 @pytest.mark.parametrize(
@@ -602,6 +603,70 @@ def test_ordered_failover_diagnostics_do_not_override_the_upstream_status() -> N
     wrapped: Final = route_failure_proxy_exception(upstream, message, default_status_code=500)
 
     assert (wrapped.code, wrapped.type, wrapped.message) == ("400", "invalid_request_error", message)
+
+
+_COOLED_BACKUP: Final = str(
+    RouterRateLimitError(model="backup", cooldown_time=5, enable_pre_call_checks=False, cooldown_list=["backup-1"])
+)
+_BACKUP_ORDER_FAILOVER: Final = (
+    f"{_COOLED_BACKUP}\n\nLiteLLM: model group 'backup' failed with the error above. "
+    "Deployment at order 2 in model group 'backup' also failed: Invalid request at the backup upstream"
+)
+_BACKUP_OVER_TPM: Final = str(
+    litellm.RateLimitError(
+        message=f"{RouterErrors.no_deployments_available.value}. Passed model=backup. Deployments={{}}",
+        llm_provider="",
+        model="backup",
+    )
+)
+_BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT: Final = str(
+    litellm.BadRequestError(
+        message="OpenAIException - No deployments available for the first upstream", llm_provider="openai", model="m"
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback_failure", "expected_status"),
+    [
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _COOLED_BACKUP,
+            "429",
+        ),
+        (litellm.BadRequestError(message="primary rejected", llm_provider="openai", model="m"), _COOLED_BACKUP, "429"),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_ORDER_FAILOVER,
+            "500",
+        ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_OVER_TPM,
+            "429",
+        ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT,
+            "500",
+        ),
+    ],
+    ids=[
+        "primary-500-backup-cooled",
+        "primary-400-backup-cooled",
+        "backup-reached-a-deployment",
+        "backup-over-tpm",
+        "backup-upstream-text-names-no-deployment",
+    ],
+)
+def test_a_fallback_group_with_no_deployment_left_answers_429(
+    primary: litellm.InternalServerError | litellm.BadRequestError, fallback_failure: str, expected_status: str
+) -> None:
+    message: Final = f"{primary.message}{format_fallback_outcome_message('primary', ['backup'], fallback_failure)}"
+
+    wrapped: Final = route_failure_proxy_exception(primary, message, default_status_code=500)
+
+    assert (wrapped.code, wrapped.message) == (expected_status, message)
 
 
 @pytest.mark.parametrize(

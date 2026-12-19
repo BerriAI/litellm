@@ -210,6 +210,7 @@ def test_additional_drop_params_keep_only_string_paths(configured: object, expec
 
 def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_fields() -> None:
     from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
     with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
         body: Final = messages_host.body_params(
             {
@@ -1202,14 +1203,18 @@ def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
 
 
 @pytest.mark.parametrize(
-    "target", [{"provider_affinity_header": "x-session-affinity"}, {"api_base": _OPENCODE}], ids=["configured", "default"]
+    "target",
+    [{"provider_affinity_header": "x-session-affinity"}, {"api_base": _OPENCODE}],
+    ids=["configured", "default"],
 )
 @pytest.mark.parametrize(
     "control", ["\r\nx-injected: 1", "\nx-injected: 1", "\0", "\u00e9"], ids=["crlf", "lf", "nul", "non_ascii"]
 )
 def test_settings_reject_a_session_id_the_affinity_header_cannot_carry(target: dict[str, object], control: str) -> None:
     with pytest.raises(litellm.BadRequestError, match=r"session_id (cannot contain HTTP header control|must be ASCII)"):
-        messages_host.settings({}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target})
+        messages_host.settings(
+            {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target}
+        )
 
 
 @pytest.mark.parametrize("header", ["anthropic-version", "Anthropic-Beta"])
@@ -4172,8 +4177,8 @@ async def test_anthropic_messages_refuses_diagnostics_a_provider_rejects_without
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "drop",
-    ({"drop_params": True}, {"additional_drop_params": ["diagnostics"]}),
-    ids=("drop_params", "additional_drop_params"),
+    ({"drop_params": True}, {"best_effort": True}, {"additional_drop_params": ["diagnostics"]}),
+    ids=("drop_params", "best_effort", "additional_drop_params"),
 )
 async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_asked(
     recording_upstream: tuple[str, list[dict[str, object]]],
