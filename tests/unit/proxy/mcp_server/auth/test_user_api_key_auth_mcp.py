@@ -1270,13 +1270,10 @@ class TestMCPRequestHandler:
             ),
         ):
             entitled = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
-            capped, restricts = await MCPRequestHandler._apply_user_server_ceiling(
-                ["server-a", "server-b"], user_api_key_auth
-            )
+            limit = await MCPRequestHandler._user_server_limit(user_api_key_auth)
 
         assert list(entitled) == ["server-a"]
-        assert capped == ("server-a",)
-        assert restricts is True
+        assert limit == {"server-a"}
 
     async def test_team_declared_toolset_resolving_empty_denies_tools(self):
         """A team toolset whose ids resolve to nothing (deleted/unknown) is a KNOWN restriction

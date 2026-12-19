@@ -530,8 +530,8 @@ async def test_managed_agent_mcp_access_is_capped_at_the_invoking_callers_grants
     )
     monkeypatch.setattr(
         MCPRequestHandler,
-        "_apply_user_server_ceiling",
-        AsyncMock(side_effect=lambda servers, _auth: (tuple(servers), False)),
+        "_user_server_limit",
+        AsyncMock(return_value=frozenset()),
     )
 
     monkeypatch.setattr(
