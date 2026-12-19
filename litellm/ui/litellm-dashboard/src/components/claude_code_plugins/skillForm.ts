@@ -197,7 +197,7 @@ function validateSkillUrl(values: SkillFormValues, issue: SkillFormIssue) {
     return;
   }
   const source = preview.parsed;
-  if (requiresBrowserRefConfirmation(preview, values.ref)) {
+  if (values.mode !== "import" && requiresBrowserRefConfirmation(preview, values.ref)) {
     issue("ref", "errors.browserRefRequired");
   }
   if (values.mode !== "import" && source.source === "archive" && !isValidSha256(values.sha256)) {

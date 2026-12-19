@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderWithProviders } from "@/../tests/test-utils";
 import AddPluginForm from "./add_plugin_form";
 import { importSkillHubSkill, scanDraftSkill, uploadSkillHubSkill } from "@/components/networking";
+import { toast } from "@/lib/toast";
 
 vi.mock("@/components/networking", () => ({
   importSkillHubSkill: vi.fn().mockResolvedValue({ id: "skill" }),
@@ -21,9 +22,6 @@ const openImport = (url = "https://github.com/example/skills") => {
   renderWithProviders(<AddPluginForm {...props} />);
   fireEvent.click(screen.getByRole("radio", { name: "Add from URL" }));
   change("Source URL", url);
-  if (!url.startsWith("https://skills.sh/")) {
-    fireEvent.click(screen.getByRole("radio", { name: "Store a copy in LiteLLM" }));
-  }
 };
 
 describe("AddPluginForm", () => {
@@ -61,19 +59,22 @@ describe("AddPluginForm", () => {
     );
   });
 
-  it("offers ZIP or URL, with managed copies available for supported URL hosts", () => {
+  it("offers ZIP or URL, defaulting supported Git URLs to stored copies in LiteLLM", () => {
     renderWithProviders(<AddPluginForm {...props} />);
     expect(screen.getByRole("radio", { name: "Upload ZIP" })).toBeChecked();
     expect(screen.getByText(/frontmatter supplies the skill name and description/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: "Add from URL" }));
     expect(screen.getByLabelText("Source URL")).toBeInTheDocument();
     expect(screen.getByLabelText("Path (optional)")).toBeEnabled();
-    expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
-    expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Use the external source" })).not.toHaveAttribute("aria-disabled", "true");
     change("Source URL", "  HTTPS://www.GitHub.com/example/skills  ");
-    fireEvent.click(screen.getByRole("radio", { name: "Store a copy in LiteLLM" }));
+    expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toBeChecked();
     expect(screen.getByLabelText("Registry name (optional)")).toHaveValue("");
     expect(screen.getByRole("radio", { name: "Add from URL" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "Use the external source" }));
+    expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "Store a copy in LiteLLM" }));
     change("Skill selector (optional)", "previous-draft");
     change("Source URL", " www.Skills.sh/example/skills/review ");
     expect(screen.getByLabelText("Skill selector (optional)")).toBeDisabled();
@@ -83,6 +84,7 @@ describe("AddPluginForm", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Add from URL" }));
     expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toBeChecked();
     change("Source URL", "GitHub.com/example/skills");
+    expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toBeChecked();
     expect(screen.getByLabelText("Skill selector (optional)")).toBeEnabled();
     expect(screen.getByLabelText("Skill selector (optional)")).toHaveValue("previous-draft");
   });
@@ -131,6 +133,10 @@ describe("AddPluginForm", () => {
     expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
     expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.queryByLabelText("Skill selector (optional)")).not.toBeInTheDocument();
+    change("Source URL", "https://github.com/example/skills");
+    expect(screen.getByRole("radio", { name: "Store a copy in LiteLLM" })).toBeChecked();
+    change("Source URL", repository);
+    expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
     change("Path (optional)", "plugins/review");
     change("Source URL", archive);
     expect(screen.getByLabelText("Path (optional)")).toBeDisabled();
@@ -167,6 +173,7 @@ describe("AddPluginForm", () => {
   it("shows the GitLab browser directory and sends its clone URL, full ref and path", async () => {
     renderWithProviders(<AddPluginForm {...props} />);
     fireEvent.click(screen.getByRole("radio", { name: "Add from URL" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Use the external source" }));
     change("Registry name", "review");
     change("Source URL", "https://gitlab.com/team/repo");
     change("Path (optional)", "previous-draft");
@@ -243,9 +250,9 @@ describe("AddPluginForm", () => {
     renderWithProviders(<AddPluginForm {...props} />);
     chooseFile();
     fireEvent.click(screen.getByRole("radio", { name: "Add from URL" }));
-    change("Registry name", "review");
+    change("Registry name (optional)", "review");
     submit();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Please enter a valid repository or zip archive URL");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Please enter a repository or zip archive URL");
     fireEvent.click(screen.getByRole("radio", { name: "Upload ZIP" }));
     submit();
     expect(await screen.findByRole("alert")).toHaveTextContent("Please choose a .zip file");
@@ -253,6 +260,19 @@ describe("AddPluginForm", () => {
     submit();
     await waitFor(() =>
       expect(uploadSkill).toHaveBeenCalledWith("sk-test", file, "", { skill: undefined, metadata: { name: "review" } }),
+    );
+  });
+
+  it("imports a GitHub browser URL in one step without requiring manual Git ref input", async () => {
+    const browserUrl = "https://github.com/anthropics/skills/tree/main/skills/brand-guidelines";
+    importSkill.mockResolvedValueOnce({ id: "skill-2", name: "brand-guidelines" });
+    openImport(browserUrl);
+    expect(screen.getByRole("img", { name: "GitHub" })).toBeInTheDocument();
+    expect(screen.getByText(/Detected:.*anthropics\/skills.*skills\/brand-guidelines/)).toBeInTheDocument();
+    submit();
+    await waitFor(() => expect(importSkill).toHaveBeenCalledWith("sk-test", { url: browserUrl }));
+    expect(toast.success).toHaveBeenCalledWith(
+      "Loaded brand-guidelines into LiteLLM. Teammates can install it without GitHub access.",
     );
   });
 

@@ -315,9 +315,10 @@ export const requiresBrowserRefConfirmation = (preview: SkillSourcePreview | nul
   );
 
 export const availableSkillUrlModes = (rawUrl: string) => {
+  if (!rawUrl.trim()) return ["import", "register"] as const;
   const url = parseSkillImportUrl(rawUrl);
   if (url?.host === "skills.sh") return ["import"] as const;
-  return url ? (["register", "import"] as const) : (["register"] as const);
+  return url ? (["import", "register"] as const) : (["register"] as const);
 };
 
 interface SkillImportSource {
@@ -366,15 +367,17 @@ const parseGitImportPreview = (
 const buildImportSelection = (
   url: URL,
   preview: SkillSourcePreview,
-  options: { skill?: string; gitHost?: "github" | "gitlab" },
+  options: { skill?: string; gitHost?: "github" | "gitlab"; explicitRef?: string },
 ): SkillImportSource["selection"] => {
   const source = preview.parsed;
   const revision = source.sha ?? source.ref;
-  const targetUrl = source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href;
+  const useBrowserUrl = Boolean(preview.pathFromUrl && !options.explicitRef?.trim());
+  const repoUrl = source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href;
+  const targetUrl = useBrowserUrl ? url.href : repoUrl;
   const selection: SkillImportSource["selection"] = { url: targetUrl };
   if (options.skill?.trim()) selection.skill = options.skill.trim();
-  if (revision) selection.ref = revision;
-  if (source.path || preview.fileFromUrl) selection.path = source.path ?? "";
+  if (!useBrowserUrl && revision) selection.ref = revision;
+  if (!useBrowserUrl && (source.path || preview.fileFromUrl)) selection.path = source.path ?? "";
   if (options.gitHost) selection.git_host = options.gitHost;
   return selection;
 };
@@ -398,6 +401,7 @@ export const parseSkillImportSource = (
     selection: buildImportSelection(url, preview, {
       skill,
       gitHost: customHost && gitHost ? gitHost : undefined,
+      explicitRef: ref,
     }),
     preview,
   };
