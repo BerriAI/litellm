@@ -23,6 +23,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.responses.litellm_completion_transformation.custom_tools import serialize_tool_call_arguments
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -31,6 +32,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import claude_code_execution_code
+from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
 CLAUDE_CODE_EXECUTION_TOOL_TYPE: Final = "code_execution_20260521"
@@ -176,24 +178,77 @@ def requests_openai_computer_use(tools: object) -> bool:
     return any(message_field(tool, "type") == "computer_use_preview" for tool in parts_of(tools))
 
 
-def declares_computer_function(tools: object) -> bool:
-    return any(
-        message_field(tool, "type") == "function" and message_field(tool, "name") == COMPUTER_TOOLSET_NAME
-        for tool in parts_of(tools)
-    )
-
-
-def is_computer_member_call(tool_call: object, computer_is_a_declared_function: bool) -> bool:
+def is_computer_member_call(tool_call: object) -> bool:
     match (
         message_field(tool_call, "provider_specific_fields"),
         message_field(message_field(tool_call, "function"), "name"),
     ):
-        case ({"toolset_name": "computer"}, _):
+        case ({"toolset_name": "computer"}, _) | (_, "computer"):
             return True
-        case (_, "computer"):
-            return not computer_is_a_declared_function
         case _:
             return False
+
+
+def openai_computer_call_for(
+    tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, computer_use_requested: bool
+) -> ResponseComputerToolCall | None:
+    if (
+        not computer_use_requested
+        or not isinstance(tool_call, ChatCompletionMessageToolCall)
+        or not is_computer_member_call(tool_call)
+    ):
+        return None
+    return openai_computer_call(
+        tool_call.id or "",
+        tool_call.function.name or "",
+        serialize_tool_call_arguments(tool_call.function.get("arguments")),
+        "completed",
+    )
+
+
+def stored_claude_reply_for_other_models(message: Message, computer_use_requested: bool) -> Message | None:
+    tool_calls: Final = message.tool_calls or []
+    if not tool_calls:
+        return message
+    kept: Final = [
+        kept_call
+        for tool_call in tool_calls
+        if (kept_call := _tool_call_for_other_models(tool_call, computer_use_requested)) is not None
+    ]
+    if not kept and not message.content:
+        return None
+    return message.model_copy(update={"tool_calls": kept or None})
+
+
+def _tool_call_for_other_models(
+    tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, computer_use_requested: bool
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall | None:
+    if not isinstance(tool_call, ChatCompletionMessageToolCall):
+        return tool_call
+    if openai_computer_call_for(tool_call, computer_use_requested) is not None:
+        return None
+    if message_field(tool_call, "caller") is None:
+        return tool_call
+    return ChatCompletionMessageToolCall(
+        function=tool_call.function,
+        id=tool_call.id,
+        type=tool_call.type,
+        **(as_str_mapping(tool_call.model_dump(exclude={"caller", "function", "id", "type"})) or {}),
+    )
+
+
+def runs_claude_code_execution(tools: object) -> bool:
+    return any(message_field(tool, "type") == CLAUDE_CODE_EXECUTION_TOOL_TYPE for tool in parts_of(tools))
+
+
+def latest_claude_container(messages: Sequence[object]) -> str | None:
+    return next(filter(None, map(_claude_container_id, reversed(messages))), None)
+
+
+def _claude_container_id(message: object) -> str | None:
+    container: Final = message_field(message_field(message, "provider_specific_fields"), "container")
+    container_id: Final = message_field(container, "id")
+    return container_id if isinstance(container_id, str) and container_id else None
 
 
 def is_claude_code_execution_use(call_id: str, tool_name: str) -> bool:

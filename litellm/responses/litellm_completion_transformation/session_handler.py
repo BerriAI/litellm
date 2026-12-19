@@ -36,6 +36,10 @@ from litellm.litellm_core_utils.tool_fields import (
     with_tool_calls_named_as_declared,
 )
 from litellm.responses.additional_tools import with_additional_tools_hoisted
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    requests_openai_computer_use,
+    stored_claude_reply_for_other_models,
+)
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
     bridged_client_tool_search_input,
@@ -959,6 +963,7 @@ class ResponsesSessionHandler:
             if custom_tool_names is None
             else custom_tool_names,
             replay_claude_hosted_tools,
+            requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -1003,6 +1008,7 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         custom_tool_names: frozenset[str] = frozenset(),
         replay_claude_hosted_tools: bool = False,
+        computer_use_requested: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1037,7 +1043,13 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return chat_completion_messages
+        if replay_claude_hosted_tools:
+            return chat_completion_messages
+        return tuple(
+            kept
+            for message in chat_completion_messages
+            if (kept := stored_claude_reply_for_other_models(message, computer_use_requested)) is not None
+        )
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(

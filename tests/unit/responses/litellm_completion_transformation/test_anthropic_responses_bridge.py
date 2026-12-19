@@ -403,24 +403,34 @@ async def _follow_up_messages(
     return await _follow_up_messages_after(_search_turn(tool_calls), model, custom_llm_provider)
 
 
+async def _follow_up_request_after(
+    spend_log: Mapping[str, object],
+    model: str,
+    custom_llm_provider: str,
+    tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
+    messages: Sequence[Mapping[str, object]] = ({"role": "user", "content": "And in Osaka?"},),
+) -> Mapping[str, object]:
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
+        return await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="chatcmpl-search-turn",
+            litellm_completion_request={
+                "model": model,
+                "custom_llm_provider": custom_llm_provider,
+                "messages": [dict(message) for message in messages],
+                **({"tools": [dict(tool) for tool in tools]} if tools else {}),
+            },
+            instructions=None,
+        )
+
+
 async def _follow_up_messages_after(
     spend_log: Mapping[str, object],
     model: str,
     custom_llm_provider: str,
     tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
 ) -> Sequence[object]:
-    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
-        request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
-            previous_response_id="chatcmpl-search-turn",
-            litellm_completion_request={
-                "model": model,
-                "custom_llm_provider": custom_llm_provider,
-                "messages": [{"role": "user", "content": "And in Osaka?"}],
-                **({"tools": [dict(tool) for tool in tools]} if tools else {}),
-            },
-            instructions=None,
-        )
-    return request["messages"]
+    request: Final = await _follow_up_request_after(spend_log, model, custom_llm_provider, tools)
+    return cast(Sequence[object], request["messages"])
 
 
 def _replayed_tool_call_ids(messages: Sequence[object]) -> list[str]:
@@ -1542,54 +1552,6 @@ def test_streamed_native_computer_tool_use_is_one_computer_call_item(respx_mock:
     assert ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA not in {event.type for event in events}
 
 
-_DECLARED_COMPUTER_FUNCTION: Final = {
-    "type": "function",
-    "name": "computer",
-    "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
-}
-_DECLARED_COMPUTER_FUNCTION_CALL: Final = {
-    "type": "tool_use",
-    "id": "toolu_fn",
-    "name": "computer",
-    "input": {"action": "screenshot"},
-}
-
-
-def test_a_call_to_a_declared_function_named_computer_stays_a_function_call(respx_mock: respx.MockRouter) -> None:
-    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(_DECLARED_COMPUTER_FUNCTION_CALL))
-
-    response: Final = litellm.responses(
-        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
-        input="Take a screenshot.",
-        tools=[_COMPUTER_USE_PREVIEW, _DECLARED_COMPUTER_FUNCTION],
-        api_key="mock_api_key",
-    )
-
-    assert [(item.type, item.call_id) for item in response.output] == [("function_call", "toolu_fn")]
-
-
-def test_a_streamed_call_to_a_declared_function_named_computer_stays_a_function_call(
-    respx_mock: respx.MockRouter,
-) -> None:
-    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
-        return_value=_anthropic_tool_use_stream(_DECLARED_COMPUTER_FUNCTION_CALL)
-    )
-
-    events: Final = tuple(
-        litellm.responses(
-            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
-            input="Take a screenshot.",
-            tools=[_COMPUTER_USE_PREVIEW, _DECLARED_COMPUTER_FUNCTION],
-            stream=True,
-            api_key="mock_api_key",
-        )
-    )
-
-    completed: Final = events[-1]
-    assert completed.type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
-    assert [(item.type, item.call_id) for item in completed.response.output] == [("function_call", "toolu_fn")]
-
-
 _LOOKUP_TOOL: Final = {
     "type": "function",
     "name": "lookup",
@@ -1600,7 +1562,7 @@ _LOOKUP_TOOL: Final = {
 @pytest.mark.parametrize(
     "tool_use",
     [
-        {**_CTRL_CLICK_MEMBER_CALL, "input": {"text": "ctrl"}},
+        {**_CTRL_CLICK_MEMBER_CALL, "id": "toolu_hold", "input": {"text": "ctrl"}},
         {"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": {"query": "weather"}},
     ],
     ids=["member_call_without_an_openai_action", "declared_function"],
@@ -2100,6 +2062,123 @@ def test_code_execution_with_no_result_yet_is_an_incomplete_code_interpreter_cal
     assert [(item.type, item.status, item.code) for item in output] == [
         ("code_interpreter_call", "incomplete", _CODE_EXECUTION_USE["input"]["command"])
     ]
+
+
+_CALLED_DIRECTLY: Final = {"caller": {"type": "direct"}}
+_LOOKUP_USE: Final = {"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": {"query": "weather"}}
+_CLAUDE_CODE_EXECUTION_TOOL: Final = {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}
+_ANSWERS_AFTER_CLAUDE_TURN: Final = (
+    {"role": "tool", "tool_call_id": "toolu_lookup", "content": "sunny"},
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,c2hvdA=="}}]},
+    {"role": "user", "content": "What did you find?"},
+)
+
+
+_CLAUDE_TURN_CONTENT: Final = (
+    _CODE_EXECUTION_USE,
+    _CODE_EXECUTION_RESULT,
+    {**_CTRL_CLICK_MEMBER_CALL, **_CALLED_DIRECTLY},
+    {**_LOOKUP_USE, **_CALLED_DIRECTLY},
+)
+
+
+def _stored_claude_turn(
+    respx_mock: respx.MockRouter,
+    tools: Sequence[Mapping[str, object]],
+    content: Sequence[Mapping[str, object]] = _CLAUDE_TURN_CONTENT,
+) -> Mapping[str, object]:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(False, *content))
+    reply: Final = litellm.completion(
+        model=_MODEL, messages=[{"role": "user", "content": "Click the search box."}], api_key="mock_api_key"
+    )
+    return {
+        "request_id": "chatcmpl-search-turn",
+        "call_type": "aresponses",
+        "session_id": "session-search",
+        "proxy_server_request": {"model": _MODEL, "input": "Click the search box.", "tools": list(tools)},
+        "response": cast(ModelResponse, reply).model_dump(),
+    }
+
+
+def _as_sent(messages: object) -> str:
+    return json.dumps(
+        [message.model_dump() if isinstance(message, Message) else message for message in cast(list[object], messages)]
+    )
+
+
+@pytest.mark.asyncio
+@_HOSTED_TOOL_ROUTES
+async def test_previous_response_id_sends_claude_computer_calls_only_to_claude(
+    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+) -> None:
+    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn, model, custom_llm_provider, tools=(), messages=_ANSWERS_AFTER_CLAUDE_TURN
+    )
+
+    called, _ = _history_tool_ids(cast(Sequence[object], request["messages"]))
+    assert called == (["toolu_click", "toolu_lookup"] if replays_steps else ["toolu_lookup"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-3.8-flash", "gemini"), ("mistral/mistral-large-latest", "mistral")],
+)
+async def test_previous_response_id_keeps_claude_only_caller_off_other_models(
+    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str
+) -> None:
+    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn, model, custom_llm_provider, tools=(), messages=_ANSWERS_AFTER_CLAUDE_TURN
+    )
+
+    assert "toolu_lookup" in _as_sent(request["messages"])
+    assert "caller" not in _as_sent(request["messages"])
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_keeps_a_call_to_a_client_function_named_computer_for_other_models(
+    respx_mock: respx.MockRouter,
+) -> None:
+    computer_function: Final = {
+        "type": "function",
+        "name": "computer",
+        "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
+    }
+    function_call: Final = {"type": "tool_use", "id": "toolu_fn", "name": "computer", "input": {"action": "screenshot"}}
+    claude_turn: Final = _stored_claude_turn(respx_mock, [computer_function], [function_call])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn,
+        "mistral/mistral-large-latest",
+        "mistral",
+        tools=(),
+        messages=({"role": "tool", "tool_call_id": "toolu_fn", "content": "done"},),
+    )
+
+    called, _ = _history_tool_ids(cast(Sequence[object], request["messages"]))
+    assert called == ["toolu_fn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "container"),
+    [((_CLAUDE_CODE_EXECUTION_TOOL,), _CODE_EXECUTION_CONTAINER["id"]), ((), None)],
+    ids=["code_execution", "no_code_execution"],
+)
+async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_container(
+    respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], container: str | None
+) -> None:
+    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn, _MODEL, "anthropic", tools=tools, messages=_ANSWERS_AFTER_CLAUDE_TURN
+    )
+
+    assert request.get("container") == container
 
 
 _OPENAI_SDK_BASE_URL: Final = "http://openai-sdk.test/v1"

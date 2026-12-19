@@ -40,7 +40,6 @@ from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_asy
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     claude_code_execution_step_code,
-    declares_computer_function,
     is_claude_code_execution_use,
     is_computer_member_call,
     openai_computer_call,
@@ -334,7 +333,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
         self._computer_use_requested: bool = requests_openai_computer_use(request_tools)
-        self._computer_is_a_declared_function: bool = declares_computer_function(request_tools)
         self._computer_call_ids: frozenset[str] = frozenset()
         self._code_interpreter_calls_added: frozenset[str] = frozenset()
         self._code_interpreter_calls_coded: frozenset[str] = frozenset()
@@ -371,9 +369,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _is_computer_call(self, call_id: str, tool_call: object) -> bool:
         if call_id in self._computer_call_ids:
             return True
-        if not self._computer_use_requested or not is_computer_member_call(
-            tool_call, self._computer_is_a_declared_function
-        ):
+        if not self._computer_use_requested or not is_computer_member_call(tool_call):
             return False
         self._computer_call_ids = self._computer_call_ids | {call_id}
         return True
