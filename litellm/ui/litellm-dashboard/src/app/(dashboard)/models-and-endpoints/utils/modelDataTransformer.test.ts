@@ -148,6 +148,29 @@ describe("transformModelData", () => {
     expect(transformModelData(rawData, mockGetProviderFromModel).data[0].output_cost_per_second).toBe(0.5);
   });
 
+  it("keeps input per-second pricing for duration-billed models with no token costs", () => {
+    const rawData = {
+      data: [
+        {
+          model_name: "gpt-transcribe",
+          litellm_params: { model: "azure/gpt-transcribe", input_cost_per_second: 0.000075 },
+          model_info: {},
+        },
+        {
+          model_name: "gpt-4",
+          litellm_params: { model: "gpt-4" },
+          model_info: { input_cost_per_second: 0.001 },
+        },
+      ],
+    };
+
+    const result = transformModelData(rawData, mockGetProviderFromModel);
+
+    expect(result.data[0].input_cost).toBeNull();
+    expect(result.data[0].input_cost_per_second).toBe(0.000075);
+    expect(result.data[1].input_cost_per_second).toBe(0.001);
+  });
+
   it("should handle missing model_info", () => {
     const rawData = {
       data: [
