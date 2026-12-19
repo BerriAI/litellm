@@ -57,9 +57,26 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     parsed_endpoint: Final = _parse(endpoint)
     parsed_url: Final = _parse(api_base)
 
+    if "://" in endpoint and "://" in api_base and parsed_endpoint.scheme.lower() != parsed_url.scheme.lower():
+        return False
+
     endpoint_host: Final = (parsed_endpoint.hostname or "").lower()
     url_host: Final = (parsed_url.hostname or "").lower()
     if not endpoint_host or endpoint_host != url_host:
+        return False
+
+    try:
+        endpoint_raw_port: Final = parsed_endpoint.port
+        url_raw_port: Final = parsed_url.port
+    except ValueError:
+        return False
+    endpoint_scheme: Final = parsed_endpoint.scheme.lower()
+    url_scheme: Final = parsed_url.scheme.lower()
+    endpoint_default_port: Final = 443 if endpoint_scheme == "https" else 80 if endpoint_scheme == "http" else None
+    url_default_port: Final = 443 if url_scheme == "https" else 80 if url_scheme == "http" else None
+    endpoint_port: Final = endpoint_raw_port if endpoint_raw_port is not None else endpoint_default_port
+    url_port: Final = url_raw_port if url_raw_port is not None else url_default_port
+    if endpoint_port != url_port:
         return False
 
     endpoint_path: Final = parsed_endpoint.path.rstrip("/")

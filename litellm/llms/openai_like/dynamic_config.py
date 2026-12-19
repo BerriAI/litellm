@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, overload
+from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -202,6 +203,40 @@ class MapsAllowedResponsesParams(ABC):
         return params
 
 
+def _normalize_origin_and_path(url: str) -> tuple[str, str, int | None, str] | None:
+    parsed: Final = urlparse(url if "://" in url else f"https://{url}")
+    scheme: Final = parsed.scheme.lower()
+    host: Final = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    try:
+        raw_port: Final = parsed.port
+    except ValueError:
+        return None
+    default_port: Final = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port: Final = raw_port if raw_port is not None else default_port
+    return scheme, host, port, parsed.path.rstrip("/")
+
+
+def _api_base_matches_trusted(api_base: str, trusted_bases: Sequence[str | None]) -> bool:
+    candidate: Final = _normalize_origin_and_path(api_base)
+    if candidate is None:
+        return False
+    cand_scheme, cand_host, cand_port, cand_path = candidate
+    for trusted in trusted_bases:
+        if not trusted:
+            continue
+        ref = _normalize_origin_and_path(trusted)
+        if ref is None:
+            continue
+        ref_scheme, ref_host, ref_port, ref_path = ref
+        if (cand_scheme, cand_host, cand_port) != (ref_scheme, ref_host, ref_port):
+            continue
+        if not ref_path or cand_path == ref_path or cand_path.startswith(ref_path + "/"):
+            return True
+    return False
+
+
 def create_config_class(provider: SimpleProviderConfig):
     """Generate config class dynamically from JSON configuration"""
 
@@ -289,12 +324,18 @@ def create_config_class(provider: SimpleProviderConfig):
         def get_model_provider_info(
             self, model: str | None, api_base: str | None, api_key: str | None
         ) -> tuple[str | None, str | None]:
-            resolved_base: Final = (
-                api_base
-                or (get_secret_str(provider.api_base_env) if provider.api_base_env else None)
-                or provider.default_base_url(model)
+            configured_base: Final = get_secret_str(provider.api_base_env) if provider.api_base_env else None
+            default_base: Final = provider.default_base_url(model)
+            resolved_base: Final = api_base or configured_base or default_base
+            resolved_key: Final = (
+                api_key
+                if api_key
+                else (
+                    provider.api_key_from(get_secret_str)
+                    if api_base is None or _api_base_matches_trusted(api_base, (configured_base, default_base))
+                    else None
+                )
             )
-            resolved_key: Final = api_key or provider.api_key_from(get_secret_str)
             return resolved_base, resolved_key
 
         def get_complete_url(
@@ -477,7 +518,17 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
             litellm_params: GenericLiteLLMParams | None,
         ) -> dict[str, object]:
             litellm_params = litellm_params or GenericLiteLLMParams()
-            api_key: Final = litellm_params.api_key or provider.api_key_from(get_secret_str)
+            configured_base: Final = get_secret_str(provider.api_base_env) if provider.api_base_env else None
+            default_base: Final = provider.default_base_url(model)
+            explicit_base: Final = litellm_params.api_base
+            is_trusted_base: Final = explicit_base is None or _api_base_matches_trusted(
+                explicit_base, (configured_base, default_base)
+            )
+            api_key: Final = (
+                litellm_params.api_key
+                if litellm_params.api_key
+                else (provider.api_key_from(get_secret_str) if is_trusted_base else None)
+            )
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             return headers
