@@ -887,13 +887,51 @@ async def test_qdrant_async_embedding_forwards_full_metadata(monkeypatch):
 
     await cache._get_async_embedding(
         "hello",
-        metadata={"user_api_key": "sk-x", "user_api_key_team_id": "team-1"},
+        {"metadata": {"user_api_key": "sk-x", "user_api_key_team_id": "team-1"}},
     )
 
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"
     assert md["semantic-cache-embedding"] is True
+
+
+@pytest.mark.asyncio
+async def test_qdrant_async_set_cache_charges_the_embedding_to_the_proxy_stamped_key_on_v1_messages(monkeypatch):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
+    cache.embedding_model = "sem-embed"
+    cache.qdrant_api_base = "http://test.qdrant.local"
+    cache.collection_name = "test_collection"
+    cache.headers = {"Content-Type": "application/json", "api-key": "test_key"}
+    cache.async_client = AsyncMock()
+
+    router = route_entry_points_to_stubs(MagicMock())
+    router.get_configured_token_limits.return_value = (None, None)
+    router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2]}]})
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", _router_proxy_module(router, "sem-embed"))
+
+    await cache.async_set_cache(
+        key="test_key",
+        value={"content": "Paris"},
+        messages=[{"role": "user", "content": "What is the capital of France?"}],
+        metadata={"user_api_key": "hashed-key-b", "user_id": "caller-label"},
+        litellm_metadata={
+            "user_api_key": "hashed-key-a",
+            "user_api_key_hash": "hashed-key-a",
+            "user_api_key_team_id": "team-a",
+            "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key-a", team_id="team-a"),
+        },
+    )
+
+    md = router.aembedding.call_args.kwargs["metadata"]
+    assert md["user_api_key_hash"] == "hashed-key-a"
+    assert md["user_api_key"] == "hashed-key-a"
+    assert md["user_api_key_team_id"] == "team-a"
+    assert "hashed-key-b" not in md.values()
+    cache.async_client.put.assert_awaited_once()
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))

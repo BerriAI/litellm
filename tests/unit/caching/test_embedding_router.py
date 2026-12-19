@@ -1,5 +1,10 @@
+import copy
+from collections.abc import Mapping
+from typing import Final
 from unittest.mock import MagicMock
 
+import pytest
+from fastapi import Request
 
 import litellm
 from litellm.caching._embedding_router import (
@@ -8,6 +13,61 @@ from litellm.caching._embedding_router import (
     resolve_embedding_router,
     truncate_embedding_input,
 )
+from litellm.constants import RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY
+from litellm.litellm_core_utils.core_helpers import budget_reservation_from_metadata
+from litellm.litellm_core_utils.internal_call_metadata import (
+    IO_TOKEN_RESERVATION_KEYS,
+    SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
+    SOCKET_TURN_TPM_RESERVATION_ID_KEY,
+)
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.parallel_request_limiter_v3 import socket_turn_reservation_id
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+AUTHENTICATED_KEY: Final = "hashed-key-a"
+FORGED_KEY: Final = "hashed-key-b"
+FORGED_METADATA: Final = {"user_api_key": FORGED_KEY, "user_api_key_hash": FORGED_KEY, "user_api_key_team_id": "team-b"}
+HTTP_ROUTE_BODIES: Final = (
+    ("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+    ("/v1/messages", {"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}),
+    ("/v1/responses", {"model": "m", "input": "hi"}),
+)
+HTTP_ROUTE_IDS: Final = [path for path, _ in HTTP_ROUTE_BODIES]
+
+
+def _proxy_request(path: str) -> MagicMock:
+    request = MagicMock(spec=Request)
+    request.url = MagicMock()
+    request.url.path = path
+    request.url.__str__.return_value = f"http://localhost{path}"
+    request.method = "POST"
+    request.query_params = {}
+    request.headers = {"Content-Type": "application/json"}
+    request.client = MagicMock()
+    request.client.host = "127.0.0.1"
+    return request
+
+
+async def _proxied_request_kwargs(
+    path: str, body: Mapping[str, object], budget_reservation: dict[str, object] | None = None
+) -> dict[str, object]:
+    return await add_litellm_data_to_request(
+        data=copy.deepcopy(dict(body)),
+        request=_proxy_request(path),
+        user_api_key_dict=UserAPIKeyAuth(api_key=AUTHENTICATED_KEY, team_id="team-a", budget_reservation=budget_reservation),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+
+def _assert_charged_to_authenticated_key(embedding_metadata: Mapping[str, object]) -> None:
+    assert embedding_metadata["user_api_key"] == AUTHENTICATED_KEY
+    assert embedding_metadata["user_api_key_hash"] == AUTHENTICATED_KEY
+    assert embedding_metadata["user_api_key_team_id"] == "team-a"
+    assert FORGED_KEY not in embedding_metadata.values()
+    assert embedding_metadata["semantic-cache-embedding"] is True
 
 
 def test_resolve_returns_router_when_model_is_a_deployment():
@@ -47,24 +107,87 @@ def test_resolve_skips_entries_missing_model_name():
     assert resolve_embedding_router("other", router, [{"litellm_params": {}}]) is None
 
 
-def test_build_metadata_preserves_request_fields_and_adds_flag():
-    md = build_router_embedding_metadata(
-        {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
-    )
+def test_build_metadata_forwards_sdk_metadata_without_a_proxy_stamp():
+    metadata = {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
+    md = build_router_embedding_metadata({"model": "m", "metadata": metadata})
     assert md == {
         "user_api_key": "sk-x",
         "user_api_key_team_id": "team-1",
         "trace_id": "t-1",
         "semantic-cache-embedding": True,
     }
+    assert metadata == {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
+    assert build_router_embedding_metadata({"model": "m"}) == {"semantic-cache-embedding": True}
 
 
-def test_build_metadata_handles_none_and_does_not_mutate_input():
-    original = {"user_api_key": "sk-x"}
-    md = build_router_embedding_metadata(original)
-    assert md == {"user_api_key": "sk-x", "semantic-cache-embedding": True}
-    assert original == {"user_api_key": "sk-x"}
-    assert build_router_embedding_metadata(None) == {"semantic-cache-embedding": True}
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_charges_the_authenticated_key_whatever_the_caller_metadata_says(
+    path: str, body: Mapping[str, object]
+):
+    request_kwargs = await _proxied_request_kwargs(
+        path, {**body, "metadata": dict(FORGED_METADATA), "litellm_metadata": dict(FORGED_METADATA)}
+    )
+
+    _assert_charged_to_authenticated_key(build_router_embedding_metadata(request_kwargs))
+
+
+@pytest.mark.asyncio
+async def test_build_metadata_charges_the_connection_key_on_a_responses_websocket_turn():
+    connection_kwargs = await _proxied_request_kwargs("/v1/responses", {"model": "m", "input": "hi"})
+    frame = {"type": "response.create", "response": {"model": "m", "input": "hi", "metadata": dict(FORGED_METADATA)}}
+    turn_kwargs = {
+        **ManagedResponsesWebSocketHandler._build_base_call_kwargs(frame),
+        "litellm_metadata": {
+            **connection_kwargs["litellm_metadata"],
+            SOCKET_TURN_TPM_RESERVATION_ID_KEY: "tpm-turn",
+            SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: "capacity-turn",
+            RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: "ws-connection-call",
+        },
+    }
+
+    md = build_router_embedding_metadata(turn_kwargs)
+
+    assert turn_kwargs["metadata"] == FORGED_METADATA
+    _assert_charged_to_authenticated_key(md)
+    embedding_call = {"litellm_params": {"metadata": md}}
+    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_TPM_RESERVATION_ID_KEY) is None
+    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_build_metadata_ignores_an_unstamped_litellm_metadata_on_a_chat_request():
+    request_kwargs = await _proxied_request_kwargs(*HTTP_ROUTE_BODIES[0])
+    planted = {**request_kwargs, "litellm_metadata": dict(FORGED_METADATA)}
+
+    _assert_charged_to_authenticated_key(build_router_embedding_metadata(planted))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_leaves_the_parent_call_reservations_to_the_parent(path: str, body: Mapping[str, object]):
+    reservation = {"reserved_cost": 1.0}
+    request_kwargs = await _proxied_request_kwargs(path, body, budget_reservation=dict(reservation))
+    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    request_kwargs[stamped_bucket] = {
+        **request_kwargs[stamped_bucket],
+        **{key: f"parent-{key}" for key in IO_TOKEN_RESERVATION_KEYS},
+        SOCKET_TURN_TPM_RESERVATION_ID_KEY: "tpm-turn",
+        SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: "capacity-turn",
+    }
+    before = copy.deepcopy(request_kwargs)
+
+    md = build_router_embedding_metadata(request_kwargs)
+
+    _assert_charged_to_authenticated_key(md)
+    assert md["user_api_key_auth"].team_id == "team-a"
+    assert budget_reservation_from_metadata(md) is None
+    assert not md.keys() & IO_TOKEN_RESERVATION_KEYS
+    embedding_call = {"litellm_params": {"metadata": md}}
+    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_TPM_RESERVATION_ID_KEY) is None
+    assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY) is None
+    assert request_kwargs == before
+    assert budget_reservation_from_metadata(request_kwargs[stamped_bucket]) == reservation
 
 
 def test_resolve_max_input_tokens_prefers_configured_over_deployment():

@@ -1080,7 +1080,7 @@ def test_redis_get_embedding_routes_through_router(monkeypatch):
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
 
     with patch("litellm.embedding") as direct_embed:
-        vec = cache._get_embedding("hello", metadata={"user_api_key": "sk-x"})
+        vec = cache._get_embedding("hello", {"metadata": {"user_api_key": "sk-x"}})
 
     assert vec == [0.5, 0.6]
     router.embedding.assert_called_once()
@@ -1324,13 +1324,77 @@ async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
 
     await cache._get_async_embedding(
         "hello",
-        metadata={"user_api_key": "sk-x", "user_api_key_team_id": "team-1"},
+        {"metadata": {"user_api_key": "sk-x", "user_api_key_team_id": "team-1"}},
     )
 
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
-    assert md["user_api_key_team_id"] == "team-1"  # FAILS today: team_id is dropped
+    assert md["user_api_key_team_id"] == "team-1"
     assert md["semantic-cache-embedding"] is True
+
+
+def _proxy_stamp(budget_reservation: dict[str, object] | None = None) -> dict[str, object]:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return {
+        "user_api_key": "hashed-key-a",
+        "user_api_key_hash": "hashed-key-a",
+        "user_api_key_team_id": "team-a",
+        **({} if budget_reservation is None else {"user_api_key_budget_reservation": budget_reservation}),
+        "user_api_key_auth": UserAPIKeyAuth(
+            api_key="hashed-key-a", team_id="team-a", budget_reservation=budget_reservation
+        ),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {
+                "input": "What is the capital of France?",
+                "metadata": {"user_api_key": "hashed-key-b", "user_api_key_team_id": "team-b"},
+                "litellm_metadata": _proxy_stamp(),
+            },
+            id="v1_responses",
+        ),
+        pytest.param(
+            {
+                "messages": [{"role": "user", "content": "What is the capital of France?"}],
+                "metadata": _proxy_stamp(budget_reservation={"reserved_cost": 1.0}),
+            },
+            id="v1_chat_completions",
+        ),
+    ],
+)
+async def test_redis_async_get_cache_charges_the_embedding_to_the_proxy_stamped_key_only(
+    monkeypatch, request_kwargs: dict[str, object]
+):
+    from litellm.litellm_core_utils.core_helpers import budget_reservation_from_metadata
+
+    with _fake_redisvl_modules(MagicMock(), MagicMock()):
+        from litellm.caching.redis_semantic_cache import RedisSemanticCache
+
+        cache = RedisSemanticCache(
+            redis_url="redis://localhost:6379", similarity_threshold=0.8, embedding_model="sem-embed"
+        )
+        cache.llmcache.acheck = AsyncMock(return_value=[])
+
+        router = route_entry_points_to_stubs(MagicMock())
+        router.get_configured_token_limits.return_value = (None, None)
+        router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2]}]})
+        _proxy_with_router(monkeypatch, router, "sem-embed")
+
+        with patch.object(cache, "_get_cache_key_filter_expression", return_value="cache-key-filter"):
+            assert await cache.async_get_cache(key="test_key", **request_kwargs) is None
+
+    md = router.aembedding.call_args.kwargs["metadata"]
+    assert md["user_api_key_hash"] == "hashed-key-a"
+    assert md["user_api_key"] == "hashed-key-a"
+    assert md["user_api_key_team_id"] == "team-a"
+    assert "hashed-key-b" not in md.values()
+    assert budget_reservation_from_metadata(md) is None
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))

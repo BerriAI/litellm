@@ -17,9 +17,21 @@ from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.constants import SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.internal_call_metadata import (
+    IO_TOKEN_RESERVATION_KEYS,
+    SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
+    SOCKET_TURN_TPM_RESERVATION_ID_KEY,
+    without_budget_reservation,
+)
 
 if TYPE_CHECKING:
     from litellm.router import Router
+
+_PARENT_CALL_RESERVATION_KEYS: Final = IO_TOKEN_RESERVATION_KEYS | {
+    SOCKET_TURN_TPM_RESERVATION_ID_KEY,
+    SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
+}
 
 
 def resolve_embedding_router(
@@ -38,13 +50,22 @@ def resolve_embedding_router(
     return None
 
 
-def build_router_embedding_metadata(
-    request_metadata: Mapping[str, object] | None,
-) -> Mapping[str, object]:
-    """Forward the caller's full metadata, flagged as a semantic-cache embedding."""
-    metadata: Final = dict(request_metadata or {})
-    metadata["semantic-cache-embedding"] = True
-    return metadata
+def _proxy_stamped_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_metadata: Final = as_str_mapping(request_kwargs.get("litellm_metadata"))
+    if litellm_metadata is not None and "user_api_key_auth" in litellm_metadata:
+        return litellm_metadata
+    return as_str_mapping(request_kwargs.get("metadata")) or {}
+
+
+def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """The proxy-stamped request metadata minus the parent call's reservations, flagged as a cache embedding.
+
+    ``/v1/messages`` and ``/v1/responses`` stamp ``litellm_metadata`` and leave ``metadata`` to the caller.
+    """
+    forwarded: Final = without_budget_reservation(_proxy_stamped_metadata(request_kwargs))
+    return {k: v for k, v in forwarded.items() if k not in _PARENT_CALL_RESERVATION_KEYS} | {
+        "semantic-cache-embedding": True
+    }
 
 
 def resolve_embedding_max_input_tokens(
