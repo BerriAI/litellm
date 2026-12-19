@@ -184,6 +184,25 @@ async def test_concurrent_comments_at_the_limit_cannot_exceed_the_cap(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_resolving_a_comment_deleted_concurrently_returns_comment_not_found():
+    prisma = fake_prisma()
+    artifact_id = await _published(prisma)
+    thread = await _comment(prisma, OWNER, artifact_id)
+
+    original_update = prisma.db.litellm_artifactcommenttable.update
+
+    async def delete_then_update(*args, **kwargs):
+        prisma.db.litellm_artifactcommenttable.rows.pop(thread.comment_id, None)
+        return await original_update(*args, **kwargs)
+
+    prisma.db.litellm_artifactcommenttable.update = delete_then_update
+
+    refused = await comments.set_resolved(prisma, db_settings(), OWNER, artifact_id, thread.comment_id, True)
+
+    assert refused == comments.COMMENT_NOT_FOUND
+
+
+@pytest.mark.asyncio
 async def test_a_key_without_a_gateway_user_cannot_comment():
     prisma = fake_prisma()
     artifact_id = await _published(prisma, visibility="everyone")

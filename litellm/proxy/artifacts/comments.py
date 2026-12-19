@@ -216,14 +216,19 @@ async def set_resolved(
         return COMMENT_NOT_FOUND
     if existing.parent_id is not None:
         return REPLY_TO_THREAD
-    row: Final = await _table(prisma_client).update(
-        where={"comment_id": comment_id},
-        data={
-            "resolved_at": datetime.now(timezone.utc) if resolved else None,
-            "resolved_by": viewer.user_id if resolved else None,
-        },
-        include=_WITH_AUTHOR,
-    )
+    from prisma.errors import RecordNotFoundError
+
+    try:
+        row: Final = await _table(prisma_client).update(
+            where={"comment_id": comment_id},
+            data={
+                "resolved_at": datetime.now(timezone.utc) if resolved else None,
+                "resolved_by": viewer.user_id if resolved else None,
+            },
+            include=_WITH_AUTHOR,
+        )
+    except RecordNotFoundError:
+        return COMMENT_NOT_FOUND
     return _as_comment(row, artifact, viewer) if row is not None else COMMENT_NOT_FOUND
 
 

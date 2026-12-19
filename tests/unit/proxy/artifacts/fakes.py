@@ -291,10 +291,12 @@ class FakeComments:
 
     async def update(
         self, where: Mapping[str, str], data: Mapping[str, object], include: Mapping[str, object] | None = None
-    ) -> SimpleNamespace | None:
+    ) -> SimpleNamespace:
+        from prisma.errors import RecordNotFoundError
+
         current = self.rows.get(where["comment_id"])
         if current is None:
-            return None
+            raise RecordNotFoundError({"user_facing_error": {"message": "comment", "meta": {}}})
         self.rows[current.comment_id] = SimpleNamespace(**{**vars(current), **data})
         return self._read(self.rows[current.comment_id], include)
 

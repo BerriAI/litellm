@@ -487,4 +487,19 @@ describe("Artifact viewer page", () => {
     await waitFor(() => expect(within(panel).getByRole("button", { name: "Comment" })).toBeEnabled());
     expect(input).toHaveValue("Keep this draft");
   });
+
+  it("shows a load error instead of an empty state when the initial comments request fails", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["GET /artifact/art-1/comments"] = { status: 500, body: { detail: "Backend unavailable" } };
+    const user = userEvent.setup();
+
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Comment" }));
+
+    const panel = screen.getByRole("complementary", { name: "Comments" });
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Could not load comments. Retrying automatically.",
+    );
+    expect(within(panel).queryByText(/No open comments/)).not.toBeInTheDocument();
+  });
 });

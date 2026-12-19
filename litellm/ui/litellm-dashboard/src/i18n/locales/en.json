@@ -2387,6 +2387,7 @@
       "coachDismiss": "Got it",
       "tooLong": "Comments can be at most {{max}} characters ({{count}} / {{max}}).",
       "quoteTooLong": "Selected text can be at most {{max}} characters.",
+      "loadFailed": "Could not load comments. Retrying automatically.",
       "failed": "Could not save the comment: {{error}}"
     }
   },

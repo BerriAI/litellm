@@ -57,6 +57,7 @@ function CommentsPanel({
       scope={scope}
       fingerprint={artifact.content_hash}
       comments={state.comments}
+      loadError={state.loadError}
       draftAnchor={state.draftAnchor}
       canAnchor={artifact.source.format === "markdown"}
       className={className}

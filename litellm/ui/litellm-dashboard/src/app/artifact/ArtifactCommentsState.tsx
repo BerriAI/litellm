@@ -55,6 +55,7 @@ export function useArtifactComments(artifact: OpenedArtifact, signedIn: boolean,
   const coachable = signedIn && !dismissed && !commented;
   return {
     comments,
+    loadError: query.isError && !query.data,
     open,
     draftAnchor,
     highlights,

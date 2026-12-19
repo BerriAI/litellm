@@ -2,7 +2,7 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -53,6 +53,7 @@ function Composer({
   placeholder,
   submitLabel,
   autoFocus,
+  focusKey,
   pending,
   quoteTooLong = false,
   onSubmit,
@@ -61,6 +62,7 @@ function Composer({
   placeholder: string;
   submitLabel: string;
   autoFocus?: boolean;
+  focusKey?: string;
   pending: boolean;
   quoteTooLong?: boolean;
   onSubmit: (body: string) => Promise<unknown>;
@@ -68,6 +70,10 @@ function Composer({
 }) {
   const { t } = useTranslation();
   const [body, setBody] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (focusKey) textareaRef.current?.focus();
+  }, [focusKey]);
   const trimmedLength = unicodeLength(body.trim());
   const bodyTooLong = trimmedLength > MAX_COMMENT_CHARACTERS;
   const invalid = bodyTooLong || quoteTooLong;
@@ -85,6 +91,7 @@ function Composer({
   return (
     <form className="flex flex-col gap-2" onSubmit={(event) => void submit(event)}>
       <Textarea
+        ref={textareaRef}
         value={body}
         autoFocus={autoFocus}
         placeholder={placeholder}
@@ -238,6 +245,7 @@ export function ArtifactComments({
   scope,
   fingerprint,
   comments,
+  loadError = false,
   draftAnchor,
   canAnchor,
   className,
@@ -249,6 +257,7 @@ export function ArtifactComments({
   scope: string;
   fingerprint: string;
   comments: ArtifactComment[];
+  loadError?: boolean;
   draftAnchor?: CommentAnchor;
   canAnchor: boolean;
   className?: string;
@@ -322,8 +331,7 @@ export function ArtifactComments({
           </div>
         )}
         <Composer
-          key={draftAnchor ? `${draftAnchor.start}-${draftAnchor.end}` : "page"}
-          autoFocus={!!draftAnchor}
+          focusKey={draftAnchor ? `${draftAnchor.start}-${draftAnchor.end}` : undefined}
           pending={add.isPending}
           quoteTooLong={quoteTooLong}
           placeholder={draftAnchor ? t("artifacts.comments.placeholderQuote") : t("artifacts.comments.placeholder")}
@@ -335,7 +343,12 @@ export function ArtifactComments({
         />
       </div>
       <ul className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-        {threads.length === 0 && (
+        {loadError && threads.length === 0 && (
+          <li role="alert" className="px-2 py-6 text-center text-sm text-destructive">
+            {t("artifacts.comments.loadFailed")}
+          </li>
+        )}
+        {!loadError && threads.length === 0 && (
           <li className="px-2 py-6 text-center text-sm text-muted-foreground">
             {canAnchor ? t("artifacts.comments.empty") : t("artifacts.comments.emptyPage")}
           </li>
