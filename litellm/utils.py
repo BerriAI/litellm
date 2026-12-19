@@ -3464,7 +3464,9 @@ def uses_anthropic_tokenizer(model: str) -> bool:
 HuggingFaceTokenizerKind = Literal["cohere", "anthropic", "deepseek", "llama2", "llama3"]
 
 _DEEPSEEK_TOKENIZER_MODEL: Final = re.compile(
-    r"deepseek[-_.](?:(?:chat[-_.])?v[34]|r1(?:-0528)?(?:-(?:turbo|basic|maas|671b|v1:0)|:(?:671b|free)|/community)?$)"
+    r"deepseek[-_.](?:(?:chat[-_.])?v[34]|r1(?:-0528)?(?:-(?:turbo|basic|maas|671b|v1:0)|:(?:671b|free)|/community)$"
+    r"|r1-0528$)"
+    r"|(?<!ollama)(?<!ollama_chat)/deepseek[-_.]r1$"
     r"|(?:^|/)deepseek-(?:chat|reasoner|flash)(?::free)?$",
     re.IGNORECASE,
 )

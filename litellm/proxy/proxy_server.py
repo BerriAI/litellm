@@ -15593,6 +15593,13 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
+def _tokenizer_choice_model(deployment: _TokenCountDeployment, model_to_use: str) -> str:
+    qualified: Final = _non_empty_str(deployment.get("litellm_params", {}).get("model"))
+    if qualified is None or litellm.utils.huggingface_tokenizer_kind(qualified) != "deepseek":
+        return model_to_use
+    return qualified
+
+
 def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     base_model: Final = _deployment_base_model(deployment)
@@ -16723,7 +16730,10 @@ async def _count_request_tokens(
             count_source="local_estimate",
         )
     estimate: Final = await _local_token_estimate(
-        model=openai_model or await _tokenizer_model(model_to_use, _tokenizer_base_model(deployment_view)),
+        model=openai_model
+        or await _tokenizer_model(
+            _tokenizer_choice_model(deployment_view, model_to_use), _tokenizer_base_model(deployment_view)
+        ),
         template_model=template_model,
         prompt=prompt if counted_messages is None else None,
         messages=counted_messages,

@@ -1662,6 +1662,10 @@ def test_token_counter_counts_deepseek_v3_v4_and_r1_with_the_packaged_deepseek_t
         "llamagate/deepseek-r1-8b",
         "llamagate/deepseek-r1-7b-qwen",
         "ollama/deepseek-r1:8b",
+        "ollama/deepseek-r1",
+        "ollama_chat/deepseek-r1",
+        "ollama/deepseek-r1:latest",
+        "deepseek-r1",
         "cloudflare/@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
     ],
 )
