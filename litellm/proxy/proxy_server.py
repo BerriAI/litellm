@@ -6791,6 +6791,8 @@ class ProxyConfig:
             config_passthrough_endpoints
 
         config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        logging_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings")
+        configure_logging_facilities(logging_settings)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7179,7 +7181,7 @@ class ProxyConfig:
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
 
-        configure_logging_facilities(_GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings"))
+        configure_logging_facilities(logging_settings)
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(

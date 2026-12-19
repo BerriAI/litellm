@@ -182,3 +182,25 @@ def test_a_reload_without_a_lowered_facility_gives_the_shared_handler_its_own_le
     manager.getLogger("LiteLLM Router").info("router info")
 
     assert handler.messages == ["LiteLLM Proxy:INFO:while configured", "LiteLLM Router:INFO:router info"]
+
+
+@pytest.mark.parametrize("raw", [None, {}, {"facilities": {"access": "INFO", "proxy": "WARNING"}}])
+def test_database_records_keep_the_proxy_name_until_the_database_facility_has_a_level(raw: object):
+    manager, handler = _isolated_loggers()
+
+    configure_logging_facilities(raw, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy.database").warning("db warning")
+
+    assert handler.messages == ["LiteLLM Proxy:WARNING:db warning"]
+
+
+@pytest.mark.parametrize("raw", [{"facilities": {"database": "WARNING"}}, {"level": "WARNING"}])
+def test_a_database_level_gives_database_records_their_own_name_until_a_reload_drops_it(raw: Mapping[str, object]):
+    manager, handler = _isolated_loggers()
+
+    configure_logging_facilities(raw, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy.database").warning("configured")
+    configure_logging_facilities({"facilities": {"router": "WARNING"}}, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy.database").warning("after the reload")
+
+    assert handler.messages == ["LiteLLM Proxy.database:WARNING:configured", "LiteLLM Proxy:WARNING:after the reload"]

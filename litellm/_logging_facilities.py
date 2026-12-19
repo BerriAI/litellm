@@ -174,6 +174,30 @@ def apply_facility_levels(
         _set_handler_floor(handler, _lowest_configured_level(handler, reached), levels)
 
 
+class _ShownAs(logging.Filter):
+    def __init__(self, logger_name: str) -> None:
+        super().__init__()
+        self.logger_name: Final = logger_name
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.name = self.logger_name  # rebind-ok: the Filter interface mutates the record
+        return True
+
+
+def show_database_records_as_proxy(database_logger: logging.Logger, *, shown: bool) -> None:
+    """Database records keep the proxy logger's name, as before the database facility existed, until
+    ``logging_settings`` gives that facility a level."""
+    installed: Final = next((f for f in database_logger.filters if isinstance(f, _ShownAs)), None)
+    if installed is not None:
+        database_logger.removeFilter(installed)
+    if shown:
+        database_logger.addFilter(_ShownAs(PROXY_LOGGER_NAME))
+
+
+def database_facility_configured(get_logger: Callable[[str], logging.Logger] = logging.getLogger) -> bool:
+    return not any(isinstance(f, _ShownAs) for f in get_logger(DATABASE_LOGGER_NAME).filters)
+
+
 ACCESS_LOG_OFF: Final = logging.CRITICAL + 1
 
 
@@ -189,6 +213,7 @@ def configure_logging_facilities(
     settings: Final = LoggingSettings.model_validate(raw_settings if raw_settings is not None else {})
     levels: Final = resolve_facility_levels(settings)
     apply_facility_levels(levels, get_logger)
+    show_database_records_as_proxy(get_logger(DATABASE_LOGGER_NAME), shown=LogFacility.DATABASE not in levels)
     if LogFacility.ACCESS in levels:
         get_logger(SERVER_ACCESS_LOGGER_NAME).disabled = True
     else:

@@ -10417,7 +10417,7 @@ class ProxyUpdateSpend:
             logs_to_process = await dequeue_spend_logs(prisma_client, MAX_LOGS_PER_INTERVAL)
             popped_batch = True
         if len(logs_to_process) > 0:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "Spend tracking - processing %d spend logs for DB write",
                 len(logs_to_process),
             )
@@ -10443,7 +10443,7 @@ class ProxyUpdateSpend:
                     ):
                         if not base_url.endswith("/"):
                             base_url += "/"
-                        verbose_proxy_logger.debug("base_url: %s", base_url)
+                        verbose_db_logger.debug("base_url: %s", base_url)
                         json_data = json.dumps(_spend_log_export_rows(rows_to_write))
                         response = await db_writer_client.post(
                             url=base_url + "spend/update",
@@ -10470,14 +10470,14 @@ class ProxyUpdateSpend:
                                         statement_rows,
                                         isolation_budget,
                                     )
-                            verbose_proxy_logger.debug("Flushed %s logs to the DB.", len(batch))
+                            verbose_db_logger.debug("Flushed %s logs to the DB.", len(batch))
                             # Explicitly clear batch memory
                             del batch, batch_with_dates
 
                         # Items already removed from queue at start of function
                         async with prisma_client._spend_log_transactions_lock:
                             remaining_count = len(prisma_client.spend_log_transactions)
-                        verbose_proxy_logger.debug(
+                        verbose_db_logger.debug(
                             "%s logs processed. Remaining in queue: %s", len(logs_to_process), remaining_count
                         )
                     break
@@ -10485,13 +10485,13 @@ class ProxyUpdateSpend:
                     if not _is_transient_spend_log_write_error(e):
                         if PrismaDBExceptionHandler.is_prisma_error(e):
                             await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
-                            verbose_proxy_logger.warning(
+                            verbose_db_logger.warning(
                                 "Spend tracking - DB error writing spend logs, requeued %d rows for the next flush. error=%s",
                                 len(logs_to_process),
                                 str(e),
                             )
                         raise
-                    verbose_proxy_logger.warning(
+                    verbose_db_logger.warning(
                         "Spend tracking - transient DB error writing spend logs, retry %d/%d. logs_count=%d, error=%s",
                         i + 1,
                         n_retry_times,
@@ -10586,7 +10586,7 @@ async def update_spend(
     await recover_parked_spend_logs(prisma_client, proxy_logging_obj)
     # Check queue size with lock protection
     queue_size: Final = await _total_queued_spend_transactions(prisma_client)
-    verbose_proxy_logger.debug("Spend Logs transactions: %s", queue_size)
+    verbose_db_logger.debug("Spend Logs transactions: %s", queue_size)
 
     # Process spend log transactions when called directly.
     # This keeps backwards compatibility with the old behavior.
@@ -10715,7 +10715,7 @@ async def update_daily_tag_spend(
         # the active exception's traceback whenever the suppression env var
         # is unset, which would be a regression for operators who never saw
         # one here before.
-        verbose_proxy_logger.error("Error updating daily tag spend: %s", e)
+        verbose_db_logger.error("Error updating daily tag spend: %s", e)
 
 
 def _rollup_batch_never_applied(e: Exception) -> bool:
@@ -10777,7 +10777,7 @@ async def _write_spend_logs_in_python(
         )
     except asyncio.CancelledError:
         await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - spend log write cancelled, requeued %d rows for the next flush",
             len(logs_to_process),
         )
@@ -10794,7 +10794,7 @@ async def _write_spend_logs_in_python(
             logs_to_process=logs_to_process,
         )
     except Exception as guardrail_tracking_err:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - guardrail usage tracking failed (non-fatal): %s",
             guardrail_tracking_err,
         )

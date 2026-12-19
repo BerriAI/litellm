@@ -24,7 +24,12 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._logging_facilities import ACCESS_LOGGER_NAME, DATABASE_LOGGER_NAME, facility_of
+from litellm._logging_facilities import (
+    ACCESS_LOGGER_NAME,
+    DATABASE_LOGGER_NAME,
+    facility_of,
+    show_database_records_as_proxy,
+)
 from litellm.constants import (
     CREDENTIAL_FIELD_NAME_FRAGMENTS,
     CREDENTIAL_FIELD_NAME_WORDS,
@@ -1140,6 +1145,7 @@ verbose_router_logger.addFilter(_diagnostic_filter)
 verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
 verbose_db_logger.addFilter(_diagnostic_filter)
+show_database_records_as_proxy(verbose_db_logger, shown=True)
 verbose_access_logger.addFilter(_diagnostic_filter)
 verbose_logger.addFilter(_diagnostic_filter)
 
