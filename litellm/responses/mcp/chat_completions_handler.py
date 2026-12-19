@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict, Unpack
 
 from litellm._internal_context import internal_sub_call
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_kept_on_follow_up,
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
@@ -106,6 +107,31 @@ def _add_mcp_metadata_to_response(
             setattr(message, "provider_specific_fields", provider_fields)
 
 
+def _apply_top_level_require_approval(
+    tools: list | None,
+    require_approval: object,
+    model: str,
+) -> list | None:
+    """Propagate a valid top-level ``require_approval`` default onto MCP tools."""
+    if require_approval is None:
+        return tools
+    if not isinstance(require_approval, str) or require_approval not in ("never", "always"):
+        raise BadRequestError(
+            message="require_approval must be 'never' or 'always' when set at the top level.",
+            model=model,
+            llm_provider=None,
+        )
+    if tools is None:
+        return None
+    updated_tools: list = []
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "mcp" and tool.get("require_approval") is None:
+            updated_tools.append({**tool, "require_approval": require_approval})
+        else:
+            updated_tools.append(tool)
+    return updated_tools
+
+
 async def acompletion_with_mcp(
     model: str,
     messages: list,
@@ -127,6 +153,8 @@ async def acompletion_with_mcp(
     """
     from litellm import acompletion as litellm_acompletion
 
+    tools = _apply_top_level_require_approval(tools, kwargs.get("require_approval"), model)
+
     # Parse MCP tools and separate from other tools
     (
         mcp_tools_with_litellm_proxy,
@@ -135,12 +163,13 @@ async def acompletion_with_mcp(
 
     if not mcp_tools_with_litellm_proxy:
         # No MCP tools, proceed with regular completion
+        passthrough_kwargs: Final = {k: v for k, v in kwargs.items() if k != "require_approval"}
         return await litellm_acompletion(
             model=model,
             messages=messages,
             tools=tools,
             _skip_mcp_handler=True,
-            **kwargs,
+            **passthrough_kwargs,
         )
     raise_if_mcp_tool_choice_forces_a_gateway_server(kwargs.get("tool_choice"), mcp_tools_with_litellm_proxy, model)
 
@@ -186,7 +215,7 @@ async def acompletion_with_mcp(
 
     # Prepare call parameters
     # Remove keys that shouldn't be passed to acompletion
-    clean_kwargs: Final = {k: v for k, v in kwargs.items() if k not in ["acompletion"]}
+    clean_kwargs: Final = {k: v for k, v in kwargs.items() if k not in ["acompletion", "require_approval"]}
 
     base_call_args: Final[dict[str, object]] = {
         "model": model,
