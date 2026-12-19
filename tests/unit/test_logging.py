@@ -224,7 +224,7 @@ def test_json_formatter_plain_message_unchanged():
 )
 def test_json_formatter_never_lifts_fields_out_of_a_dict_inside_message_text(message: str) -> None:
     obj: Final = json.loads(JsonFormatter().format(_make_record(logging.ERROR, message)))
-    assert set(obj) == {"message", "level", "timestamp", "component", "logger"}
+    assert set(obj) == {"message", "level", "severity", "timestamp", "component", "logger"}
     assert obj["message"] == message
     assert obj["component"] == "LiteLLM Router"
 
@@ -648,6 +648,23 @@ def test_logged_http_exception_detail_reaches_the_json_line_redacted(monkeypatch
     assert line["logger"] == ":0"
     assert "HTTPException" in str(line["stacktrace"])
     assert "litellm_call_id" not in line
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_logged_http_exception_detail_is_redacted_before_the_stdout_cut(monkeypatch, native):
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    credential: Final = "Zt9wQ4mXr7Lp2Vb8Nc5Hd3Kf6Jg1Ys0Ue4Wa"
+    exception: Final = HTTPException(status_code=401, detail={"error": f"{'upstream refused the call. ' * 120}api_key={credential}"})
+
+    def logged_line(limit: int) -> str:
+        monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", str(limit))
+        record: Final = _make_record(logging.ERROR, "auth failed", (), (HTTPException, exception, None))
+        assert DiagnosticProcessingFilter().filter(record) is True
+        return JsonFormatter().format(record)
+
+    leaking_limits: Final = tuple(limit for limit in range(100, 500) if credential[-12:] in logged_line(limit))
+    assert leaking_limits == ()
 
 
 def test_trace_id_and_session_id_are_redacted_when_credential_shaped(monkeypatch):

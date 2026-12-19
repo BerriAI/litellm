@@ -824,26 +824,32 @@ _RESERVED_JSON_LOG_KEYS: Final = (
 )
 
 
+_OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
+
+
 def _object_mapping(source: object) -> Mapping[object, object]:
-    return source if isinstance(source, Mapping) else MappingProxyType({})
+    return _OBJECT_MAPPING.validate_python(source) if isinstance(source, Mapping) else MappingProxyType({})
 
 
-def _stdout_sized_text(text: str) -> str:
+def _stdout_sized_text(key: str | None, text: str) -> str:
     base64_limit: Final = _get_max_base64_length_stdout_log()
     text_limit: Final = _get_max_string_length_stdout_log()
     collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
-    return _truncate_for_stdout_log(collapsed, text_limit) if 0 < text_limit < len(collapsed) else collapsed
+    scrubbed: Final = redact_structured_value(key, collapsed) if _ENABLE_SECRET_REDACTION else collapsed
+    return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
 
 
-def _stdout_sized(value: object) -> object:
+def _stdout_sized(key: str, value: object) -> object:
     prepared: Final = safe_json_structure(value)
-    return _replace_string_leaves(prepared, (_stdout_sized_text(text) for _, text in _string_leaves(None, prepared)))
+    return _replace_string_leaves(
+        prepared, (_stdout_sized_text(leaf_key, text) for leaf_key, text in _string_leaves(key, prepared))
+    )
 
 
 def json_log_fields(source: object) -> Mapping[str, object]:
     return MappingProxyType(
         {
-            key: _stdout_sized(value)
+            key: _stdout_sized(key, value)
             for key, value in _object_mapping(source).items()
             if isinstance(key, str) and "\x00" not in key and key not in _RESERVED_JSON_LOG_KEYS
         }
