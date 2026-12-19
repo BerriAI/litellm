@@ -46,8 +46,10 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     LookupServerReachability,
     MintedProxyCredential,
     ProxyCredentialMintFailure,
+    ReloadUserFailure,
     SubjectIdentity,
     SubjectTokenRefusal,
+    VendorCredentialState,
     _claim_refusal,
     _ConnectFlow,
     _GatewayAuthCode,
@@ -4473,3 +4475,324 @@ async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() ->
         )
         assert response.status_code == 400
         assert json.loads(response.body)["error"] == "invalid_grant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource", [None, "https://llm.example.com/analytics/mcp", "https://llm.example.com/mcp"])
+async def test_scoped_refresh_rejects_missing_vendor_credential_without_burning_the_refresh_token(
+    resource: str | None,
+) -> None:
+    keys, now, _ = _introspection_fixtures()
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    analytics: Final = _scoped_mcp_server(name="analytics")
+    servers_by_id: Final = {analytics.server_id: analytics}
+    servers_by_name: Final = {analytics.name: analytics}
+    minted: Final = mint_session_refresh_token(
+        SessionPrincipal(user_id="u1", client_id=client_id, resource_server_ids=(analytics.server_id,)),
+        keys,
+        now,
+    )
+    refresh_token: Final = minted.token.get_secret_value()
+    cache: Final = DualCache()
+
+    async def refresh(state: str) -> tuple[Response, _VendorCredential]:
+        vendor: Final = _VendorCredential(state)
+        result: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="refresh_token",
+            code=None,
+            redirect_uri=None,
+            client_id=client_id,
+            code_verifier=None,
+            refresh_token=refresh_token,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=cache,
+            resource=resource,
+            lookup_vendor_credential=vendor,
+            lookup_server_by_id=servers_by_id.get,
+            lookup_server_by_identifier=servers_by_name.get,
+        )
+        return result, vendor
+
+    absent_response, absent_vendor = await refresh("absent")
+    assert (absent_response.status_code, json.loads(absent_response.body)) == (
+        400,
+        {
+            "error": "invalid_grant",
+            "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
+        },
+    )
+    assert absent_vendor.calls == [("u1", analytics.server_id)]
+
+    unavailable_response, _ = await refresh("unavailable")
+    assert (unavailable_response.status_code, json.loads(unavailable_response.body)) == (
+        503,
+        {
+            "error": "temporarily_unavailable",
+            "error_description": "the gateway database is unavailable; retry",
+        },
+    )
+
+    reconnected_response, reconnected_vendor = await refresh("present")
+    assert reconnected_response.status_code == 200
+    rotated: Final = json.loads(reconnected_response.body)
+    assert rotated["refresh_token"] != refresh_token
+    assert _opened_principal(rotated).resource_server_ids == (analytics.server_id,)
+    assert reconnected_vendor.calls == [("u1", analytics.server_id)]
+
+
+@pytest.mark.asyncio
+async def test_unscoped_refresh_checks_vendor_credential_only_when_resource_targets_a_server() -> None:
+    keys, now, _ = _introspection_fixtures()
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    analytics: Final = _scoped_mcp_server(name="analytics")
+    servers_by_id: Final = {analytics.server_id: analytics}
+    servers_by_name: Final = {analytics.name: analytics}
+    minted: Final = mint_session_refresh_token(SessionPrincipal(user_id="u1", client_id=client_id), keys, now)
+    refresh_token: Final = minted.token.get_secret_value()
+    cache: Final = DualCache()
+
+    targeted_vendor: Final = _VendorCredential("absent")
+    targeted: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=refresh_token,
+        master_key=MASTER_KEY,
+        reload_user=_reload_user_active,
+        cache=cache,
+        resource="https://llm.example.com/analytics/mcp",
+        lookup_vendor_credential=targeted_vendor,
+        lookup_server_by_id=servers_by_id.get,
+        lookup_server_by_identifier=servers_by_name.get,
+    )
+    assert (targeted.status_code, json.loads(targeted.body)) == (
+        400,
+        {
+            "error": "invalid_grant",
+            "error_description": "the upstream OAuth credential for this MCP server is missing or expired",
+        },
+    )
+    assert targeted_vendor.calls == [("u1", analytics.server_id)]
+
+    for unscoped_resource in (None, "https://llm.example.com/mcp"):
+        current_minted: Final = mint_session_refresh_token(
+            SessionPrincipal(user_id="u1", client_id=client_id), keys, now
+        )
+        unscoped_vendor: Final = _VendorCredential("absent")
+        unscoped: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="refresh_token",
+            code=None,
+            redirect_uri=None,
+            client_id=client_id,
+            code_verifier=None,
+            refresh_token=current_minted.token.get_secret_value(),
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+            resource=unscoped_resource,
+            lookup_vendor_credential=unscoped_vendor,
+            lookup_server_by_id=servers_by_id.get,
+            lookup_server_by_identifier=servers_by_name.get,
+        )
+        assert unscoped.status_code == 200
+        assert unscoped_vendor.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server", "extra_server_ids"),
+    [
+        (_scoped_mcp_server(name="open", auth_type="none"), ()),
+        (_scoped_mcp_server(name="keyed", auth_type="api_key"), ()),
+        (_scoped_mcp_server(name="static", auth_type="bearer_token"), ()),
+        (_scoped_mcp_server(name="basic", auth_type="basic"), ()),
+        (_scoped_mcp_server(name="m2m", auth_type="oauth2", oauth2_flow="client_credentials"), ()),
+        (
+            _scoped_mcp_server(
+                name="legacy-m2m",
+                auth_type="oauth2",
+                token_url="https://idp.example.com/token",
+                client_id="client-1",
+                client_secret="<CLIENT_SECRET>",
+            ),
+            (),
+        ),
+        (_scoped_mcp_server(name="delegated", auth_type="oauth2", delegate_auth_to_upstream=True), ()),
+        (_scoped_mcp_server(name="oauth-delegate", auth_type="oauth_delegate"), ()),
+        (_scoped_mcp_server(name="passthrough", auth_type="true_passthrough"), ()),
+        (_scoped_mcp_server(name="byok", auth_type="oauth2", is_byok=True), ()),
+        (_scoped_mcp_server(name="analytics", auth_type="oauth2"), ("catalog-id",)),
+    ],
+    ids=[
+        "none",
+        "api_key",
+        "bearer_token",
+        "basic",
+        "client_credentials",
+        "legacy_m2m_shape",
+        "delegate_auth_to_upstream",
+        "oauth_delegate",
+        "true_passthrough",
+        "byok",
+        "multi_server_scope",
+    ],
+)
+async def test_refresh_skips_vendor_credential_check_for_non_per_user_oauth_modes(
+    server: MCPServer,
+    extra_server_ids: tuple[str, ...],
+) -> None:
+    keys, now, _ = _introspection_fixtures()
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    catalog: Final = _scoped_mcp_server(name="catalog", auth_type="api_key")
+    servers_by_id: Final = {server.server_id: server, catalog.server_id: catalog}
+    servers_by_name: Final = {server.name: server, catalog.name: catalog}
+    minted: Final = mint_session_refresh_token(
+        SessionPrincipal(
+            user_id="u1",
+            client_id=client_id,
+            resource_server_ids=(server.server_id, *extra_server_ids),
+        ),
+        keys,
+        now,
+    )
+    vendor: Final = _VendorCredential("absent")
+    response: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=minted.token.get_secret_value(),
+        master_key=MASTER_KEY,
+        reload_user=_reload_user_active,
+        cache=DualCache(),
+        lookup_vendor_credential=vendor,
+        lookup_server_by_id=servers_by_id.get,
+        lookup_server_by_identifier=servers_by_name.get,
+    )
+    assert response.status_code == 200
+    assert vendor.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vendor_state", ["absent", "unavailable"])
+async def test_scoped_refresh_rejects_revoked_family_without_reading_vendor_credential(
+    vendor_state: VendorCredentialState,
+) -> None:
+    keys, now, _ = _introspection_fixtures()
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    analytics: Final = _scoped_mcp_server(name="analytics")
+    servers_by_id: Final = {analytics.server_id: analytics}
+    servers_by_name: Final = {analytics.name: analytics}
+    minted: Final = mint_session_refresh_token(
+        SessionPrincipal(user_id="u1", client_id=client_id, resource_server_ids=(analytics.server_id,)),
+        keys,
+        now,
+    )
+    refresh_token: Final = minted.token.get_secret_value()
+    cache: Final = DualCache()
+
+    revoked: Final = await revoke_refresh_token(
+        token=refresh_token,
+        client_id=client_id,
+        master_key=MASTER_KEY,
+        cache=cache,
+    )
+    assert revoked.status_code == 200
+
+    vendor: Final = _VendorCredential(vendor_state)
+    response: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=refresh_token,
+        master_key=MASTER_KEY,
+        reload_user=_reload_user_active,
+        cache=cache,
+        lookup_vendor_credential=vendor,
+        lookup_server_by_id=servers_by_id.get,
+        lookup_server_by_identifier=servers_by_name.get,
+    )
+    assert (response.status_code, json.loads(response.body)) == (
+        400,
+        {
+            "error": "invalid_grant",
+            "error_description": "the refresh token was revoked",
+        },
+    )
+    assert vendor.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reload_failure", "vendor_state", "expected_status", "expected_error", "expected_description"),
+    [
+        ("no_active_key", "absent", 400, "invalid_grant", "the user for this grant is no longer active"),
+        ("no_active_key", "present", 400, "invalid_grant", "the user for this grant is no longer active"),
+        ("no_active_key", "unavailable", 400, "invalid_grant", "the user for this grant is no longer active"),
+        (
+            "faulted",
+            "absent",
+            503,
+            "temporarily_unavailable",
+            "the gateway database reported a fault that is not a transient outage; "
+            "retrying will not help until the gateway deployment is repaired",
+        ),
+        ("unresolvable", "absent", 500, "server_error", "the gateway is not configured to resolve users"),
+    ],
+)
+async def test_scoped_refresh_rejects_inactive_or_unresolvable_user_without_reading_vendor_credential(
+    reload_failure: ReloadUserFailure,
+    vendor_state: VendorCredentialState,
+    expected_status: int,
+    expected_error: str,
+    expected_description: str,
+) -> None:
+    keys, now, _ = _introspection_fixtures()
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    analytics: Final = _scoped_mcp_server(name="analytics")
+    servers_by_id: Final = {analytics.server_id: analytics}
+    servers_by_name: Final = {analytics.name: analytics}
+    minted: Final = mint_session_refresh_token(
+        SessionPrincipal(user_id="u1", client_id=client_id, resource_server_ids=(analytics.server_id,)),
+        keys,
+        now,
+    )
+
+    async def reload_failing(_user_id: str) -> ReloadUserFailure:
+        return reload_failure
+
+    vendor: Final = _VendorCredential(vendor_state)
+    response: Final = await aggregate_token(
+        request=_request("/token", method="POST"),
+        grant_type="refresh_token",
+        code=None,
+        redirect_uri=None,
+        client_id=client_id,
+        code_verifier=None,
+        refresh_token=minted.token.get_secret_value(),
+        master_key=MASTER_KEY,
+        reload_user=reload_failing,
+        cache=DualCache(),
+        lookup_vendor_credential=vendor,
+        lookup_server_by_id=servers_by_id.get,
+        lookup_server_by_identifier=servers_by_name.get,
+    )
+    assert (response.status_code, json.loads(response.body)) == (
+        expected_status,
+        {
+            "error": expected_error,
+            "error_description": expected_description,
+        },
+    )
+    assert vendor.calls == []
