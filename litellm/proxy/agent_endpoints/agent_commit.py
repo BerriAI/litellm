@@ -60,7 +60,9 @@ _LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE o
 _VERSION: Final[TypeAdapter[int]] = TypeAdapter(Version)
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _STORED_JSON: Final[TypeAdapter[object]] = TypeAdapter(object)
-_STORED_JSON_COLUMNS: Final = ("agent_card_params", "litellm_params", "static_headers", "kill_switch")
+_STORED_JSON_COLUMNS: Final = frozenset(
+    ("agent_card_params", "litellm_params", "static_headers", "kill_switch", "object_permission", "identity")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,11 +215,11 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
 def with_decoded_json(row: Mapping[str, object]) -> Mapping[str, object]:
     """``row`` with the agent's JSON columns as values, since a raw query may return them as text."""
 
-    def decoded(name: str) -> object:
-        value: Final = row.get(name)
-        return _STORED_JSON.validate_json(value) if isinstance(value, str) else value
+    def decoded(name: str, value: object) -> object:
+        is_text: Final = name in _STORED_JSON_COLUMNS and isinstance(value, str)
+        return _STORED_JSON.validate_json(value) if is_text else value
 
-    return {**row, **{name: decoded(name) for name in _STORED_JSON_COLUMNS}}
+    return {name: decoded(name, value) for name, value in row.items()}
 
 
 def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:

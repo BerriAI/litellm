@@ -367,6 +367,18 @@ describe("agent change requests", () => {
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeEnabled();
   });
 
+  it("keeps a new agent's draft while the list of agents is tried again", async () => {
+    const user = userEvent.setup();
+    asMember();
+    server.agents = null;
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    fireEvent.change(await screen.findByLabelText("Description"), { target: { value: "my draft" } });
+    server.agents = [agent];
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("option", { name: /v3/ })).toBeInTheDocument();
+    expect(screen.getByLabelText("Description")).toHaveValue("my draft");
+  });
+
   it("keeps the member's draft when their teams fail to refresh", async () => {
     const user = userEvent.setup();
     asMember();

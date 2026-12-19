@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from itertools import chain
 from types import MappingProxyType
@@ -177,6 +177,13 @@ def _survives_restore(path: Path) -> bool:
     return not is_public(path) or path[1] in ADMIN_PARAMS or path[-1] in _HALF_CREDENTIALS
 
 
+def _credential_sections(paths: Iterable[Path]) -> frozenset[Path]:
+    """Sections that hold a credential. Its other settings are no use without it, so they come from one version."""
+    return frozenset(
+        path[:2] for path in paths if path[0] == "litellm_params" and len(path) > 2 and _survives_restore(path)
+    )
+
+
 def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refused:
     """The agent with its earlier card and parameters, its current credentials, and everything else as it is now."""
 
@@ -186,14 +193,15 @@ def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refu
         }
 
     current, earlier = restorable(live), restorable(source)
-    # A credential is no use without the rest of its section, so one the earlier version lacks stays whole.
-    whole: Final = {path[:2] for path in current if len(path) > 2 and _survives_restore(path)} - {
-        path[:2] for path in earlier if len(path) > 2
-    }
+    one_sided: Final = _credential_sections(current) ^ _credential_sections(earlier)
+
+    def live_only(path: Path) -> bool:
+        return _survives_restore(path) or path[:2] in one_sided
+
     chosen: Final = _nested(
         {
-            **{path: leaf.value for path, leaf in earlier.items() if not _survives_restore(path)},
-            **{path: leaf.value for path, leaf in current.items() if _survives_restore(path) or path[:2] in whole},
+            **{path: leaf.value for path, leaf in earlier.items() if not live_only(path)},
+            **{path: leaf.value for path, leaf in current.items() if live_only(path)},
         }
     )
     card, params = chosen.get("agent_card_params", {}), chosen.get("litellm_params", {})

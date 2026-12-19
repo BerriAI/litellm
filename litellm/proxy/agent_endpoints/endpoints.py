@@ -165,11 +165,12 @@ def _with_public_flag(agent: AgentResponse) -> AgentResponse:
 def _managed_agent(row: Mapping[str, object]) -> AgentResponse | None:
     from prisma.models import LiteLLM_ObjectPermissionTable
 
-    stored: Final = row["object_permission"]
     # Prisma's own model keeps the response shape that the A2A registry serves. It decodes JSON columns from text.
     try:
+        decoded: Final = with_decoded_json(row)
+        stored: Final = decoded["object_permission"]
         permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
-        return AgentResponse.model_validate({**with_decoded_json(row), "object_permission": permission})
+        return AgentResponse.model_validate({**decoded, "object_permission": permission})
     except ValidationError:
         verbose_proxy_logger.warning("Agent %s has a row that cannot be read", row["agent_id"])
         return None
@@ -190,20 +191,21 @@ _AGENT_ROWS: Final = """SELECT a.agent_id, a.version, a.agent_name, a.litellm_pa
             WHERE a.agent_id=ANY($1::text[])"""
 
 
-async def _agent_rows(client: PrismaClient, agent_ids: tuple[str, ...]) -> Sequence[Mapping[str, object]]:
-    # An editor sends the version back with their change, so a replica that lags behind would make it stale.
-    try:
-        return await client.writer_db.query_raw(_AGENT_ROWS, list(agent_ids))
-    except Exception as exc:
-        if client.db is client.writer_db or not is_outage(exc):
-            raise
-        return await client.db.query_raw(_AGENT_ROWS, list(agent_ids))
+def _by_id(rows: Sequence[Mapping[str, object]]) -> Mapping[str, AgentResponse | None]:
+    return {str(row["agent_id"]): _managed_agent(row) for row in rows}
 
 
 async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse | None]:
-    """Each agent the database has, with None for one whose row this version of the proxy cannot read."""
-    rows: Final = await _agent_rows(client, agent_ids)
-    return {str(row["agent_id"]): _managed_agent(row) for row in rows}
+    """Each agent the database has, with None for one that may exist but could not be read."""
+    # An editor sends the version back with their change, so a replica that lags behind would make it stale.
+    try:
+        return _by_id(await client.writer_db.query_raw(_AGENT_ROWS, list(agent_ids)))
+    except Exception as exc:
+        if client.db is client.writer_db or not is_outage(exc):
+            raise
+        # A replica may not have an agent yet, so one it lacks is not known to be deleted.
+        replica: Final = _by_id(await client.db.query_raw(_AGENT_ROWS, list(agent_ids)))
+        return {**dict.fromkeys(agent_ids), **replica}
 
 
 async def _current_agents(

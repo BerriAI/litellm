@@ -39,7 +39,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
       </div>
     );
   }
-  if (!available || list.isPending) return <p role="status">{t("loading")}</p>;
+  if (!available || !list.isFetched) return <p role="status">{t("loading")}</p>;
   if (!available.length) return <p role="alert">{t("noTeams")}</p>;
   return (
     <div className="grid min-w-0 grid-cols-1 gap-4">

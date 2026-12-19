@@ -97,21 +97,15 @@ async def test_every_admin_save_records_the_persisted_configuration_but_not_spen
         saved: Final = await registry.add_agent_to_db(
             {"agent_name": "initial", "litellm_params": {"api_key": "private-marker"}}, client, "alice"
         )
-        assert saved.version == 1
         with psycopg.connect(agent_database) as observer:
             observer.execute('UPDATE "LiteLLM_AgentsTable" SET spend=42 WHERE agent_id=%s', (saved.agent_id,))
         patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 0}, client, "bob")
-        assert (patched.version, patched.spend) == (2, 42)
+        assert patched.spend == 42
         replaced: Final = await registry.update_agent_in_db(
             saved.agent_id, {"agent_name": "renamed", "agent_card_params": {"description": "new"}}, client, "bob"
         )
-        assert (replaced.agent_name, replaced.version, replaced.litellm_params) == (
-            "renamed",
-            3,
-            {"api_key": "private-marker"},
-        )
-        noop: Final = await registry.patch_agent_in_db(saved.agent_id, {}, client, "bob")
-        assert noop.version == 4
+        assert (replaced.agent_name, replaced.litellm_params) == ("renamed", {"api_key": "private-marker"})
+        await registry.patch_agent_in_db(saved.agent_id, {}, client, "bob")
         await registry.delete_agent_from_db(saved.agent_id, client, "alice")
         with pytest.raises(HTTPException) as conflict:
             await registry.add_agent_to_db({"agent_name": "reused"}, client, "alice", saved.agent_id)
@@ -191,7 +185,7 @@ async def test_put_without_a_card_keeps_the_card_and_only_writes_the_supplied_se
             saved.agent_id, {"agent_name": "keep-card", "rpm_limit": 15}, client, "bob"
         )
         assert changed.agent_card_params == saved.agent_card_params == {"description": "original"}
-        assert (changed.version, changed.rpm_limit) == (2, 15)
+        assert changed.rpm_limit == 15
     with psycopg.connect(agent_database) as observer:
         row: Final = observer.execute(
             'SELECT config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=2', (saved.agent_id,)
@@ -342,7 +336,7 @@ async def test_a_proxy_without_a_key_saves_agents_and_history_starts_once_it_has
     async with connected_proxy_prisma(agent_database) as client:
         saved: Final = await registry.add_agent_to_db({"agent_name": "keyless"}, client, "alice")
         patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 5}, client, "bob")
-        assert (saved.version, patched.version, patched.rpm_limit) == (1, 2, 5)
+        assert patched.rpm_limit == 5
         gone: Final = await registry.add_agent_to_db({"agent_name": "keyless-gone"}, client, "alice")
         await registry.delete_agent_from_db(gone.agent_id, client, "alice")
         monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")

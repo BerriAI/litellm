@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -238,12 +239,20 @@ def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
     }
 
 
-def test_a_restore_keeps_the_whole_section_of_a_credential_the_earlier_version_lacks() -> None:
-    oauth: Final = {"client_id": "id", "client_secret": "s", "workspace_url": "https://dbc.example.com"}
-    live: Final = agent(litellm_params={"model": "new", "databricks_oauth": oauth})
-    result: Final = restored(live, agent(litellm_params={"model": "old"}))
+_OAUTH: Final[Mapping[str, object]] = {
+    "databricks_oauth": {"client_id": "id", "client_secret": "s", "workspace_url": "https://dbc.example.com"}
+}
+
+
+@pytest.mark.parametrize(("now", "then"), [(_OAUTH, {}), ({}, _OAUTH)])
+def test_a_restore_takes_a_section_only_one_version_signs_in_with_whole_from_the_live_agent(
+    now: Mapping[str, object], then: Mapping[str, object]
+) -> None:
+    result: Final = restored(
+        agent(litellm_params={"model": "new", **now}), agent(litellm_params={"model": "old", **then})
+    )
     assert isinstance(result, AgentSnapshot)
-    assert json.loads(canonical_json_bytes(result))["litellm_params"] == {"model": "old", "databricks_oauth": oauth}
+    assert json.loads(canonical_json_bytes(result))["litellm_params"] == {"model": "old", **now}
 
 
 @pytest.mark.parametrize(
