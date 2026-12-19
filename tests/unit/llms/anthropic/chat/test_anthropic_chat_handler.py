@@ -4,11 +4,12 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from openai.lib.streaming.chat import ChatCompletionStreamState
@@ -17,6 +18,7 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -24,6 +26,8 @@ from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope
 from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.litellm_core_utils.exception_mapping_utils import provider_origin_status
+from litellm.router import RetryPolicy
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -5085,3 +5089,236 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+_STREAM_OPENING: Final = (
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_frame",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [],
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        },
+    },
+    {"type": "ping"},
+)
+_PARTIAL_ANSWER: Final = (
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial answer"}},
+)
+
+
+def _sse_answer(*events: Mapping[str, object]) -> httpx.Response:
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+
+_REFUSAL: Final = "the upstream refused this request"
+
+
+def _anthropic_error(error_type: str) -> dict[str, object]:
+    return {"type": "error", "error": {"type": error_type, "message": _REFUSAL}}
+
+
+def _upstream(answers: tuple[httpx.Response, ...], requests: list[httpx.Request]) -> AsyncHTTPHandler:
+    remaining: Final[Iterator[httpx.Response]] = iter(answers)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return next(remaining)
+
+    return AsyncHTTPHandler(transport=httpx.MockTransport(answer))
+
+
+async def _drain_anthropic_stream(answer: httpx.Response) -> None:
+    stream: Final = await litellm.acompletion(
+        model="anthropic/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="test-key",
+        client=_upstream((answer,), []),
+    )
+    async for _ in stream:
+        pass
+
+
+async def _drain_anthropic_responses_stream(answer: httpx.Response) -> None:
+    stream: Final = await litellm.aresponses(
+        model="anthropic/claude-sonnet-5-5",
+        input="hi",
+        stream=True,
+        api_key="test-key",
+        client=_upstream((answer,), []),
+    )
+    async for _ in stream:
+        pass
+
+
+async def _provider_error(
+    answer: httpx.Response, drain: Callable[[httpx.Response], Awaitable[None]] = _drain_anthropic_stream
+) -> Exception:
+    with pytest.raises(openai.APIError) as raised:
+        await drain(answer)
+    error: Final = raised.value
+    if isinstance(error, MidStreamFallbackError) and error.original_exception is not None:
+        return error.original_exception
+    return error
+
+
+# Each type's status is the one https://platform.claude.com/docs/en/api/errors gives it (read 2026-12-18). A type the
+# page does not list is an internal error.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "answered_status", "expected_class"),
+    [
+        ("rate_limit_error", 429, litellm.RateLimitError),
+        ("overloaded_error", 529, litellm.InternalServerError),
+        ("billing_error", 402, litellm.PaymentRequiredError),
+        ("request_too_large", 413, litellm.BadRequestError),
+        ("an_undocumented_error", 500, litellm.InternalServerError),
+    ],
+)
+async def test_a_stream_error_frame_raises_what_the_same_error_raises_as_an_http_answer(
+    error_type: str, answered_status: int, expected_class: type[Exception]
+) -> None:
+    frame_error: Final = await _provider_error(_sse_answer(*_STREAM_OPENING, _anthropic_error(error_type)))
+    answer_error: Final = await _provider_error(httpx.Response(answered_status, json=_anthropic_error(error_type)))
+
+    assert type(frame_error) is type(answer_error) is expected_class
+    assert (getattr(frame_error, "status_code", None), getattr(frame_error, "provider_status_code", None)) == (
+        getattr(answer_error, "status_code", None),
+        getattr(answer_error, "provider_status_code", None),
+    )
+    assert provider_origin_status(frame_error) == provider_origin_status(answer_error) == answered_status
+    assert _REFUSAL in str(frame_error)
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_frame_stays_an_internal_server_error_the_router_can_retry() -> None:
+    error: Final = await _provider_error(_sse_answer(*_STREAM_OPENING, _anthropic_error("conflict_error")))
+
+    assert type(error) is litellm.InternalServerError
+    assert provider_origin_status(error) == 500
+
+
+@pytest.mark.asyncio
+async def test_a_stream_error_frame_is_mapped_from_the_same_text_as_the_http_answer() -> None:
+    body: Final = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": _REFUSAL,
+            "details": "Output blocked by content filtering policy",
+        },
+    }
+
+    frame_error: Final = await _provider_error(_sse_answer(*_STREAM_OPENING, body))
+    answer_error: Final = await _provider_error(httpx.Response(400, json=body))
+
+    assert type(frame_error) is type(answer_error) is litellm.ContentPolicyViolationError
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_frame_reaches_a_responses_stream_as_a_rate_limit_error() -> None:
+    error: Final = await _provider_error(
+        _sse_answer(*_STREAM_OPENING, _anthropic_error("rate_limit_error")), _drain_anthropic_responses_stream
+    )
+
+    assert type(error) is litellm.RateLimitError
+    assert getattr(error, "status_code", None) == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pytest.param({"type": "error", "error": _REFUSAL}, id="error_is_text"),
+        pytest.param({"type": "error"}, id="no_error"),
+        pytest.param(
+            {"type": "error", "error": {"type": ["rate_limit_error"], "message": _REFUSAL}}, id="type_is_a_list"
+        ),
+        pytest.param({"type": "error", "error": {"type": 429, "message": _REFUSAL}}, id="type_is_a_number"),
+    ],
+)
+async def test_a_stream_error_frame_without_a_type_name_raises_an_internal_server_error(
+    frame: dict[str, object],
+) -> None:
+    error: Final = await _provider_error(_sse_answer(*_STREAM_OPENING, frame))
+
+    assert type(error) is litellm.InternalServerError
+    assert getattr(error, "status_code", None) == 500
+
+
+def _router_that_retries_only_rate_limits() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "k"}}
+        ],
+        retry_policy=RetryPolicy(RateLimitErrorRetries=1, InternalServerErrorRetries=0),
+        retry_after=0,
+    )
+
+
+async def _read_routed_stream(client: AsyncHTTPHandler, received: list[str]) -> None:
+    stream: Final = await _router_that_retries_only_rate_limits().acompletion(
+        model="claude", messages=[{"role": "user", "content": "hi"}], stream=True, client=client
+    )
+    async for chunk in stream:
+        received.append(chunk.choices[0].delta.content or "")
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_frame_before_any_content_is_retried_under_the_rate_limit_budget() -> None:
+    requests: Final[list[httpx.Request]] = []
+    received: Final[list[str]] = []
+    client: Final = _upstream(
+        (
+            _sse_answer(*_STREAM_OPENING, _anthropic_error("rate_limit_error")),
+            httpx.Response(200, content=_done_stream()),
+        ),
+        requests,
+    )
+
+    await _read_routed_stream(client, received)
+
+    assert received[0] == "done"
+    assert "".join(received) == "done"
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_frame_is_retried_no_more_often_than_the_budget_allows() -> None:
+    requests: Final[list[httpx.Request]] = []
+    rate_limited: Final = _sse_answer(*_STREAM_OPENING, _anthropic_error("rate_limit_error"))
+    client: Final = _upstream(
+        (rate_limited, _sse_answer(*_STREAM_OPENING, _anthropic_error("rate_limit_error")), _sse_answer()),
+        requests,
+    )
+
+    with pytest.raises(litellm.RateLimitError, match=_REFUSAL):
+        await _read_routed_stream(client, [])
+
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_frame_after_content_raises_a_rate_limit_error_without_a_retry() -> None:
+    requests: Final[list[httpx.Request]] = []
+    received: Final[list[str]] = []
+    client: Final = _upstream(
+        (
+            _sse_answer(*_STREAM_OPENING, *_PARTIAL_ANSWER, _anthropic_error("rate_limit_error")),
+            httpx.Response(200, content=_done_stream()),
+        ),
+        requests,
+    )
+
+    with pytest.raises(litellm.RateLimitError, match=_REFUSAL):
+        await _read_routed_stream(client, received)
+
+    assert received[0] == "partial answer"
+    assert "".join(received) == "partial answer"
+    assert len(requests) == 1

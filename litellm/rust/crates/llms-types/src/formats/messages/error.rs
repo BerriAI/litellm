@@ -34,24 +34,26 @@ pub enum MessagesErrorType {
 impl MessagesErrorType {
     /// The status Anthropic answers a request with when it fails with this error, which an
     /// `error` event of this type in a stream stands for. `timeout_error` is the 504 of
-    /// `ANTHROPIC_ERROR_STATUS_CODE_MAP` in `litellm/llms/anthropic/common_utils.py`, and a type
-    /// the page gives no status of its own is a 500.
+    /// `ANTHROPIC_ERROR_STATUS_CODE_MAP` in `litellm/llms/anthropic/common_utils.py`, `conflict_error`
+    /// stays a 500 as it does there, so a conflict event stays retryable, and a type the page does
+    /// not list is a 500.
     pub fn status(&self) -> u16 {
         match self {
             Self::InvalidRequestError => 400,
             Self::AuthenticationError => 401,
+            Self::BillingError => 402,
             Self::PermissionError => 403,
             Self::NotFoundError => 404,
             Self::RequestTooLarge => 413,
             Self::RateLimitError => 429,
             Self::TimeoutError => 504,
             Self::OverloadedError => 529,
-            Self::BillingError | Self::ConflictError | Self::ApiError | Self::Other(_) => 500,
+            Self::ConflictError | Self::ApiError | Self::Other(_) => 500,
         }
     }
 
-    /// The error type Anthropic answers `status` with, `api_error` for a status it names no
-    /// type for.
+    /// The error type LiteLLM answers `status` with, as Python's `ANTHROPIC_ERROR_TYPE_MAP` names
+    /// it, `api_error` for a status that table names no type for.
     pub fn for_status(status: u16) -> Self {
         match status {
             400 => Self::InvalidRequestError,
@@ -91,10 +93,12 @@ mod tests {
     }
 
     /// The statuses are the ones on https://platform.claude.com/docs/en/api/errors as of
-    /// 2026-11-18. An overloaded provider has to stay apart from a plain server error, since the
+    /// 2026-12-18. An overloaded provider has to stay apart from a plain server error, since the
     /// router retries and cools down by status.
     #[rstest]
     #[case::overloaded(MessagesErrorType::OverloadedError, 529)]
+    #[case::billing(MessagesErrorType::BillingError, 402)]
+    #[case::conflict_stays_retryable(MessagesErrorType::ConflictError, 500)]
     #[case::a_type_a_host_adds(MessagesErrorType::Other("future_error".into()), 500)]
     fn an_error_type_stands_for_the_status_its_request_is_answered_with(
         #[case] error_type: MessagesErrorType,
@@ -103,8 +107,7 @@ mod tests {
         assert_eq!(error_type.status(), status);
     }
 
-    /// An error event stands for the status its type is answered with before a stream, so a
-    /// status and the type it is answered as have to agree both ways.
+    /// Every status `for_status` names a type for is the status that type stands for.
     #[rstest]
     fn a_status_is_answered_as_the_type_that_stands_for_it(
         #[values(400, 401, 403, 404, 413, 429, 529)] status: u16,
