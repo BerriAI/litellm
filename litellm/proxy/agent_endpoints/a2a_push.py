@@ -85,12 +85,13 @@ _PUSH_NOTIFICATION_BODY: Final = inline_request_body(
 
 def validate_push_notification_url(url: str) -> tuple[str, str]:
     """The URL to connect to and its Host header, or a 400 when the URL is not a public HTTPS endpoint."""
-    if urlparse(url).scheme != "https":
-        raise HTTPException(status_code=400, detail="Push notification URL must use HTTPS")
     try:
-        return validate_url(url)
+        if urlparse(url).scheme != "https":
+            raise HTTPException(status_code=400, detail="Push notification URL must use HTTPS")
+        validated: Final = validate_url(url)
     except (SSRFError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    return validated
 
 
 def _authorization(config: "PushNotificationConfig") -> str | None:

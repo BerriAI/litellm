@@ -262,6 +262,7 @@ async def test_webhook_that_now_resolves_to_a_private_address_is_not_called(resp
     [
         ("http://1.1.1.1/hook", "HTTPS"),
         ("https://192.168.1.100/hook", "blocked address"),
+        ("https://[not-an-ip/hook", "Invalid IPv6 URL"),
     ],
 )
 @pytest.mark.asyncio
@@ -418,6 +419,41 @@ async def test_inline_push_config_on_message_send_reaches_the_agent_as_the_proxy
             "pushNotificationConfig",
         )
     )
+
+
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+@pytest.mark.parametrize(
+    ("url", "proxy_base_url_set"),
+    [
+        pytest.param("http://1.1.1.1/hook", True, id="not-https"),
+        pytest.param("https://[not-an-ip/hook", True, id="malformed"),
+        pytest.param(_CLIENT_HOOK, False, id="no-proxy-base-url"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_refused_inline_push_config_answers_invalid_params(
+    method: str, url: str, proxy_base_url_set: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    if not proxy_base_url_set:
+        monkeypatch.delenv("PROXY_BASE_URL")
+    upstream: Final = respx_mock.post(_AGENT_URL).mock(return_value=httpx.Response(200, json={}))
+
+    response: Final = await _invoke(
+        method,
+        {
+            "message": {
+                "messageId": "m-1",
+                "role": "user",
+                "kind": "message",
+                "parts": [{"kind": "text", "text": "hi"}],
+            },
+            "configuration": {"pushNotificationConfig": {**_CLIENT_CONFIG, "url": url}},
+        },
+    )
+
+    answer: Final = response.text.removeprefix("data: ") if method == "message/stream" else response.text
+    assert _field(_JSON_OBJECT.validate_json(answer), "error", "code") == -32602, response.text
+    assert not upstream.called
 
 
 @pytest.mark.asyncio

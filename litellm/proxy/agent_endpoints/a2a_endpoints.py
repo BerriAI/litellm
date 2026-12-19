@@ -211,9 +211,11 @@ async def _with_sealed_push_config(
     configuration: Final = params.configuration
     if seal is None or configuration is None or configuration.push_notification_config is None:
         return params
-    sealed: Final = configuration.model_copy(
-        update={"push_notification_config": await seal(configuration.push_notification_config)}
-    )
+    try:
+        sealed_config: Final = await seal(configuration.push_notification_config)
+    except HTTPException as refused:
+        raise ValueError(refused.detail) from refused  # answered as -32602 Invalid params, like other bad params
+    sealed: Final = configuration.model_copy(update={"push_notification_config": sealed_config})
     return params.model_copy(update={"configuration": sealed})
 
 
