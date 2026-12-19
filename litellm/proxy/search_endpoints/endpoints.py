@@ -12,6 +12,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.litellm_pre_call_utils import holds_metadata_object, normalized_metadata_slot
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
@@ -178,19 +179,9 @@ async def search(
                 if search_provider:
                     data["custom_llm_provider"] = search_provider
 
-                if "metadata" not in data:
-                    data["metadata"] = {}
-                data["metadata"]["model_group"] = search_tool_name_value
-
-    # Ensure team context is available to search router credential resolution.
-    # add_litellm_data_to_request() also injects these values, but this keeps
-    # search endpoint behavior explicit and resilient for direct router paths.
-    if "metadata" not in data or not isinstance(data.get("metadata"), dict):
-        data["metadata"] = {}
-    if getattr(user_api_key_dict, "team_metadata", None) is not None:
-        data["metadata"]["user_api_key_team_metadata"] = user_api_key_dict.team_metadata
-    if getattr(user_api_key_dict, "team_id", None) is not None:
-        data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
+                if holds_metadata_object(data.get("metadata")):  # pyright: ignore[reportUnknownArgumentType]  # meteorjson.loads returns an untyped dict
+                    metadata: Final = normalized_metadata_slot(data, "metadata")  # pyright: ignore[reportUnknownArgumentType]  # meteorjson.loads returns an untyped dict
+                    metadata["model_group"] = search_tool_name_value
 
     # Process request using ProxyBaseLLMRequestProcessing
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
