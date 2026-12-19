@@ -25,6 +25,8 @@ describe("bundled discovery presets", () => {
       if (server.oauth_client) expect(draft.credentials ?? {}).not.toHaveProperty("scopes");
       if (server.upstream_resource)
         expect(draft.credentials).toMatchObject({ upstream_resource: server.upstream_resource });
+      const authMethod = server.oauth_client?.token_endpoint_auth_method;
+      if (authMethod) expect(draft.credentials).toMatchObject({ token_endpoint_auth_method: authMethod });
     },
   );
 
