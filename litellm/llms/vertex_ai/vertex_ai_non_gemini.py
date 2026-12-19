@@ -8,6 +8,10 @@ import httpx
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.exception_mapping_utils import (
+    google_not_found_error,
+    private_endpoint_not_found_error,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
 from litellm.llms.custom_httpx.http_handler import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
@@ -60,6 +64,12 @@ class TextStreamer:
             return result
         else:
             raise StopAsyncIteration  # once we run out of data to stream, we raise this error
+
+
+def _raise_if_vertex_not_found(error: Exception, model: str) -> None:
+    not_found: Final = google_not_found_error(error, model, "vertex_ai")
+    if not_found is not None:
+        raise not_found from error
 
 
 def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: object) -> str:
@@ -376,7 +386,13 @@ def completion(
                 },
             )
             request_str += f"llm_model.predict(instances={instances})\n"
-            response = llm_model.predict(instances=instances).predictions
+            try:
+                response = llm_model.predict(instances=instances).predictions
+            except RuntimeError as e:
+                private_not_found: Final = private_endpoint_not_found_error(e, f"{model}")
+                if private_not_found is None:
+                    raise
+                raise private_not_found from e
 
             completion_response = response[0]
             if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
@@ -428,8 +444,9 @@ def completion(
             return ModelResponseIterator(model_response)
         return model_response
     except Exception as e:
-        if isinstance(e, VertexAIError):
+        if isinstance(e, (VertexAIError, litellm.NotFoundError)):
             raise e
+        _raise_if_vertex_not_found(e, f"{model}")
         raise litellm.APIConnectionError(message=str(e), llm_provider="vertex_ai", model=model)
 
 
@@ -572,6 +589,7 @@ async def async_completion(
         setattr(model_response, "usage", usage)
         return model_response
     except Exception as e:
+        _raise_if_vertex_not_found(e, model)
         raise VertexAIError(status_code=500, message=str(e))
 
 
@@ -650,10 +668,11 @@ async def async_streaming(
         request_str += f"llm_model = aiplatform.gapic.PredictionServiceAsyncClient(client_options={client_options}, credentials=...)\n"
         endpoint_path: Final = llm_model.endpoint_path(project=vertex_project, location=vertex_location, endpoint=model)
         request_str += f"client.predict(endpoint={endpoint_path}, instances={instances})\n"
-        response_obj = await llm_model.predict(
-            endpoint=endpoint_path,
-            instances=instances,
-        )
+        try:
+            response_obj = await llm_model.predict(endpoint=endpoint_path, instances=instances)
+        except Exception as e:
+            _raise_if_vertex_not_found(e, model)
+            raise
 
         response = response_obj.predictions
         completion_response = response[0]
@@ -668,9 +687,11 @@ async def async_streaming(
         stream = optional_params.pop("stream", None)
         _ = instances[0].pop("stream", None)
         request_str += f"llm_model.predict_async(instances={instances})\n"
-        response_obj = await llm_model.predict_async(
-            instances=instances,
-        )
+        try:
+            response_obj = await llm_model.predict_async(instances=instances)
+        except Exception as e:
+            _raise_if_vertex_not_found(e, model)
+            raise
         response = response_obj.predictions
         completion_response = response[0]
         if isinstance(completion_response, str) and "\nOutput:\n" in completion_response:
