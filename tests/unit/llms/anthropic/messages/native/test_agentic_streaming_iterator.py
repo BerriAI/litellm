@@ -1165,7 +1165,8 @@ class TestAgenticStreamingIteratorHoldBack:
         follow_up = _follow_up_stream()
         follow_up[1:4] = [
             *thinking_block(0, "Follow-up thinking."),
-            *(_compact_sse_event(event, {**data, "index": 1}) for event, data in _wire_events(follow_up[1:4])),
+            *thinking_block(1, "More follow-up thinking."),
+            *(_compact_sse_event(event, {**data, "index": 2}) for event, data in _wire_events(follow_up[1:4])),
         ]
         iterator = _build_hold_back_iterator(MockAsyncStream(live), _hooks_returning(MockAsyncStream(follow_up)))
 
@@ -1176,6 +1177,9 @@ class TestAgenticStreamingIteratorHoldBack:
             data["delta"]["thinking"] for event, data in events if data.get("delta", {}).get("type") == "thinking_delta"
         ]
         assert thinking == ["Live thinking."]
+        assert sorted({data["index"] for event, data in events if "index" in data}) == [0, 1]
+        assert [data["index"] for event, data in events if data.get("delta", {}).get("type") == "text_delta"] == [1]
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
 
     @pytest.mark.asyncio
     async def test_a_follow_up_after_a_leading_tool_use_passes_through_unchanged_without_its_message_start(self):
