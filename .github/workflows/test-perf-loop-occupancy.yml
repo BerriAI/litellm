@@ -1,0 +1,107 @@
+name: Streaming loop occupancy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    branches:
+      - main
+      - "litellm_**"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit or ref the head is compared against, blank for the merge base with main
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+
+jobs:
+  loop-occupancy:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf-tests')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+
+      - name: Configure the Rust build environment
+        run: bash .github/scripts/setup_rust_environment.sh
+
+      - uses: ./.github/actions/cache-cargo-build
+        with:
+          profile: release
+
+      - name: Install the proxy's system libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsndfile1
+
+      - name: Resolve the base commit
+        id: base
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+        run: |
+          if [ -n "${INPUT_BASE}" ]; then
+            base=$(git rev-parse "${INPUT_BASE}")
+          else
+            base=$(git merge-base "${PR_BASE:-origin/main}" HEAD)
+          fi
+          test -n "${base}"
+          echo "sha=${base}" >> "$GITHUB_OUTPUT"
+          echo "Comparing $(git rev-parse HEAD) against ${base}"
+
+      - name: Build the head and base wheels
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          uv build --wheel --out-dir "${RUNNER_TEMP}/wheels/head"
+          git worktree add "${RUNNER_TEMP}/base" "${BASE_SHA}"
+          (cd "${RUNNER_TEMP}/base" && CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/litellm/rust/target" uv build --wheel --out-dir "${RUNNER_TEMP}/wheels/base")
+
+      - name: Create one proxy environment per build and a harness environment
+        run: |
+          for leg in head base; do
+            src=$([ "${leg}" = head ] && echo "${GITHUB_WORKSPACE}" || echo "${RUNNER_TEMP}/base")
+            uv venv -q --python 3.12 "${RUNNER_TEMP}/venv-${leg}"
+            (cd "${src}" && uv export -q --frozen --extra proxy --no-emit-project --no-hashes --no-editable -o "${RUNNER_TEMP}/req-${leg}.txt")
+            (cd "${src}" && uv pip install -q --python "${RUNNER_TEMP}/venv-${leg}/bin/python" -r "${RUNNER_TEMP}/req-${leg}.txt")
+            uv pip install -q --python "${RUNNER_TEMP}/venv-${leg}/bin/python" --no-deps "${RUNNER_TEMP}"/wheels/${leg}/*.whl
+          done
+          uv venv -q --python 3.12 "${RUNNER_TEMP}/venv-tools"
+          uv pip install -q --python "${RUNNER_TEMP}/venv-tools/bin/python" \
+            httpx==0.28.1 psutil==7.2.2 pydantic==2.13.4 starlette==1.3.1 uvicorn==0.52.4
+
+      - name: Compare event loop cost per streamed event
+        run: >
+          "${RUNNER_TEMP}/venv-tools/bin/python" tests/e2e/perf/loop_occupancy/bench.py
+          --leg "base=${RUNNER_TEMP}/venv-base"
+          --leg "head=${RUNNER_TEMP}/venv-head"
+          --compare base:head
+          --results "${RUNNER_TEMP}/loop-occupancy-results"
+
+      - name: Upload the readings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: loop-occupancy-results
+          path: ${{ runner.temp }}/loop-occupancy-results
+          retention-days: 14
