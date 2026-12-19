@@ -1169,8 +1169,15 @@ async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_re
 
 
 @pytest.mark.asyncio
-async def test_a_frame_checked_while_another_turn_settles_never_sees_room_that_turn_has_not_freed(
-    backend: int | None,
+@pytest.mark.parametrize(
+    ("held", "used", "frames_already_admitted", "admitted_while_settling"),
+    [
+        pytest.param(30, 30, 2, False, id="never-sees-room-the-turn-has-not-freed"),
+        pytest.param(60, 30, 0, True, id="never-refused-for-the-turn-counted-twice"),
+    ],
+)
+async def test_a_frame_checked_while_another_turn_settles_sees_that_turn_counted_once(
+    backend: int | None, held: int, used: int, frames_already_admitted: int, admitted_while_settling: bool
 ) -> None:
     side: Final = _side(_clock(backend), port=backend)
     models: Final = tuple(f"gpt-4o-{attempt}" for attempt in range(20))
@@ -1184,13 +1191,13 @@ async def test_a_frame_checked_while_another_turn_settles_never_sees_room_that_t
         return True
 
     async def admitted_while_a_turn_settles(model: str) -> bool:
-        settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, 30, 0)
+        settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, held, 0)
         assert settle is not None
-        assert (await frame_admitted(model), await frame_admitted(model)) == (True, True)
-        _, admitted = await asyncio.gather(settle(30, 0), frame_admitted(model))
+        assert [await frame_admitted(model) for _ in range(frames_already_admitted)] == [True] * frames_already_admitted
+        _, admitted = await asyncio.gather(settle(used, 0), frame_admitted(model))
         return admitted
 
-    assert [await admitted_while_a_turn_settles(model) for model in models] == [False] * len(models)
+    assert [await admitted_while_a_turn_settles(model) for model in models] == [admitted_while_settling] * len(models)
 
 
 @pytest.mark.asyncio

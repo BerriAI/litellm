@@ -3995,6 +3995,28 @@ class TestWebSocketTurnAdmission:
         )
 
     @pytest.mark.asyncio
+    async def test_native_relay_leaves_cached_input_out_of_a_turns_project_input_charge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+        provider: Final = _ProviderResponsesSocket(lambda: _turn_completed(input_tokens=5, cached_tokens=4))
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                {"model_itpm_limit": {"codex-model": 12}},
+                client,
+                json.dumps({"type": "response.create", "input": "one"}),
+            )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == 4
+        assert _errors(client) == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("relay", ["native", "managed"])
     async def test_relay_gives_back_the_project_hold_of_a_frame_a_guardrail_blocks(
         self, monkeypatch: pytest.MonkeyPatch, relay: str
