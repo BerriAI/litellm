@@ -23,7 +23,7 @@ from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
-    write_request_hosted_web_call_arguments,
+    write_request_hosted_call_arguments,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import part_with_speech_style, speech_style
 from litellm.responses.litellm_completion_transformation.compaction_items import (
@@ -503,7 +503,7 @@ def walk_user_text(
         if is_str_keyed_dict(provider_fields):
             _rewrite_call_arguments(provider_fields.get("server_tool_calls"))
     for message, original in zip(messages, server_tool_calls_before, strict=True):
-        write_request_hosted_web_call_arguments(
+        write_request_hosted_call_arguments(
             message, changed_server_tool_call_arguments(original, anthropic_server_tool_call_params(message))
         )
 

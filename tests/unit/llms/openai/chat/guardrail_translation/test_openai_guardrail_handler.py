@@ -6,6 +6,7 @@ with guardrail transformations, including tool calls.
 """
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Final, Literal, Optional
 
@@ -22,7 +23,11 @@ from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
 from litellm.types.llms.openai import ChatCompletionToolCallChunk
-from litellm.types.responses.main import build_web_search_call
+from litellm.types.responses.main import (
+    OutputCodeInterpreterCall,
+    OutputCodeInterpreterCallLog,
+    build_web_search_call,
+)
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     ChoiceLogprobs,
@@ -234,6 +239,77 @@ class QueryRedactingGuardrail(CustomGuardrail):
             texts=inputs.get("texts", []),
             tool_calls=[redacted(tool_call) for tool_call in inputs.get("tool_calls", [])],
         )
+
+
+_EMAIL: Final = re.compile(r"[\w.]+@[\w.]+")
+_EMAIL_COMMAND: Final = "echo jane@example.com"
+
+
+class EmailMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[LiteLLMLoggingObj] = None,
+    ) -> GenericGuardrailAPIInputs:
+        def masked(tool_call: ChatCompletionToolCallChunk) -> ChatCompletionToolCallChunk:
+            arguments: Final = _EMAIL.sub("[EMAIL]", tool_call["function"]["arguments"])
+            return {**tool_call, "function": {**tool_call["function"], "arguments": arguments}}
+
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []),
+            tool_calls=[masked(tool_call) for tool_call in inputs.get("tool_calls", [])],
+        )
+
+
+class EmailArgumentsRedactingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[LiteLLMLoggingObj] = None,
+    ) -> GenericGuardrailAPIInputs:
+        def redacted(tool_call: ChatCompletionToolCallChunk) -> ChatCompletionToolCallChunk:
+            if _EMAIL.search(tool_call["function"]["arguments"]) is None:
+                return tool_call
+            return {**tool_call, "function": {**tool_call["function"], "arguments": "[REDACTED]"}}
+
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []),
+            tool_calls=[redacted(tool_call) for tool_call in inputs.get("tool_calls", [])],
+        )
+
+
+def _bash_server_calls() -> list[dict[str, object]]:
+    return [
+        _server_tool_call("srvtoolu_01Email", "bash_code_execution", {"command": _EMAIL_COMMAND}),
+        _server_tool_call("srvtoolu_01Ls", "bash_code_execution", {"command": "ls"}),
+    ]
+
+
+def _code_execution_results() -> list[OutputCodeInterpreterCall]:
+    return [
+        OutputCodeInterpreterCall(
+            type="code_interpreter_call",
+            id=call_id,
+            code=command,
+            container_id="container_01",
+            status="completed",
+            outputs=[OutputCodeInterpreterCallLog(type="logs", logs=logs)],
+        )
+        for call_id, command, logs in (
+            ("srvtoolu_01Email", _EMAIL_COMMAND, "jane@example.com\n"),
+            ("srvtoolu_01Ls", "ls", "notes.txt\n"),
+        )
+    ]
+
+
+def _code_interpreter_codes(results: Iterable[object]) -> list[tuple[str, Optional[str]]]:
+    return [
+        (call.id, call.code) for call in (OutputCodeInterpreterCall.model_validate(result) for result in results)
+    ]
 
 
 class TestOpenAIChatCompletionsHandlerToolsInput:
@@ -1059,6 +1135,30 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
         ]
 
     @pytest.mark.asyncio
+    async def test_input_guardrail_mask_of_a_replayed_server_bash_call_reaches_its_code_interpreter_copy(self):
+        replayed: Final = [result.model_dump() for result in _code_execution_results()]
+        data: Final = {
+            "messages": [
+                {"role": "user", "content": "run it"},
+                {
+                    "role": "assistant",
+                    "content": "Ran it.",
+                    "provider_specific_fields": {
+                        "server_tool_calls": _bash_server_calls(),
+                        "code_interpreter_results": replayed,
+                    },
+                },
+            ]
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data, EmailMaskingGuardrail(guardrail_name="mask"))
+
+        assert data["messages"][1]["provider_specific_fields"]["code_interpreter_results"] == [
+            {**replayed[0], "code": "echo [EMAIL]"},
+            replayed[1],
+        ]
+
+    @pytest.mark.asyncio
     async def test_output_guardrail_sees_a_response_that_only_carries_server_tool_calls(self):
         handler: Final = OpenAIChatCompletionsHandler()
         guardrail: Final = TestOpenAIChatCompletionsHandlerStreamingOutput._recording_guardrail()
@@ -1183,6 +1283,38 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
             ("ws_srvtoolu_01Search", "completed", "[REDACTED]"),
             ("ws_srvtoolu_01Fetch", "in_progress", "[REDACTED]"),
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_class", "masked_code"),
+        [(EmailMaskingGuardrail, "echo [EMAIL]"), (EmailArgumentsRedactingGuardrail, "")],
+    )
+    async def test_output_guardrail_mask_of_a_server_bash_call_reaches_its_code_interpreter_copy(
+        self, guardrail_class: type[CustomGuardrail], masked_code: str
+    ):
+        response: Final = ModelResponse(
+            model="claude-sonnet-4-5",
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(
+                        content="Ran it.",
+                        role="assistant",
+                        provider_specific_fields={
+                            "server_tool_calls": _bash_server_calls(),
+                            "code_interpreter_results": _code_execution_results(),
+                        },
+                    ),
+                )
+            ],
+        )
+
+        await OpenAIChatCompletionsHandler().process_output_response(response, guardrail_class(guardrail_name="mask"))
+
+        results: Final = response.choices[0].message.provider_specific_fields["code_interpreter_results"]
+        assert _code_interpreter_codes(results) == [("srvtoolu_01Email", masked_code), ("srvtoolu_01Ls", "ls")]
+        assert [result.outputs for result in results] == [result.outputs for result in _code_execution_results()]
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -1888,6 +2020,51 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
             [("ws_srvtoolu_01Fetch", "in_progress", "[REDACTED]")],
             [("ws_srvtoolu_01Fetch", "in_progress", "[REDACTED]")],
             [("ws_srvtoolu_01Fetch", "completed", "[REDACTED]")],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_reach_every_code_interpreter_copy_of_a_server_bash_call(self):
+        def chunk(
+            provider_specific_fields: dict[str, object], finish_reason: Optional[str] = None
+        ) -> ModelResponseStream:
+            return ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="claude-sonnet-4-5",
+                object="chat.completion.chunk",
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content=None, provider_specific_fields=provider_specific_fields),
+                        finish_reason=finish_reason,
+                    )
+                ],
+            )
+
+        email_call, ls_call = _bash_server_calls()
+        email_result, ls_result = _code_execution_results()
+        chunks: Final = [
+            chunk({"server_tool_calls": [{**email_call, "index": 0}]}),
+            chunk({"code_interpreter_results": [email_result]}),
+            chunk({"server_tool_calls": [{**email_call, "index": 0}, {**ls_call, "index": 1}]}),
+            chunk({"code_interpreter_results": [email_result, ls_result]}),
+            chunk({"code_interpreter_results": [email_result, ls_result]}, finish_reason="stop"),
+        ]
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [
+            _code_interpreter_codes(chunk.choices[0].delta.provider_specific_fields["code_interpreter_results"])
+            for chunk in (chunks[1], chunks[3], chunks[4])
+        ] == [
+            [("srvtoolu_01Email", "echo [EMAIL]")],
+            [("srvtoolu_01Email", "echo [EMAIL]"), ("srvtoolu_01Ls", "ls")],
+            [("srvtoolu_01Email", "echo [EMAIL]"), ("srvtoolu_01Ls", "ls")],
         ]
 
     @pytest.mark.asyncio

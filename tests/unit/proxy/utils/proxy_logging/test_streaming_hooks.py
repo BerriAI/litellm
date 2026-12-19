@@ -24,14 +24,20 @@ from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
-from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import Usage
+from litellm.types.guardrails import ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+from litellm.types.responses.main import OutputCodeInterpreterCall, OutputCodeInterpreterCallLog
+from litellm.types.utils import Delta, StreamingChoices, Usage
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
@@ -1113,3 +1119,196 @@ async def test_stream_provider_failure_is_not_attributed_to_any_guardrail(
     with pytest.raises(RuntimeError, match="provider connection dropped"):
         await _drain_stream_chain(proxy_logging, make_user_api_key_auth(), _failing_provider_stream(), request_data)
     assert request_data["metadata"] == {}
+
+
+_STREAMED_AWS_KEY: Final = "AKIAIOSFODNN7EXAMPLE"
+_STREAMED_BASH_COMMANDS: Final = (
+    ("srvtoolu_01Key", f"V={_STREAMED_AWS_KEY}; echo ${{#V}}", "20\n"),
+    ("srvtoolu_01Hello", "echo hello", "hello\n"),
+)
+
+
+def _streamed_bash_chunks() -> list[litellm.ModelResponseStream]:
+    calls: Final = [
+        {
+            "id": call_id,
+            "type": "function",
+            "index": index,
+            "function": {"name": "bash_code_execution", "arguments": json.dumps({"command": command})},
+        }
+        for index, (call_id, command, _) in enumerate(_STREAMED_BASH_COMMANDS)
+    ]
+    copies: Final = [
+        OutputCodeInterpreterCall(
+            type="code_interpreter_call",
+            id=call_id,
+            code=command,
+            container_id="container_01",
+            status="completed",
+            outputs=[OutputCodeInterpreterCallLog(type="logs", logs=stdout)],
+        )
+        for call_id, command, stdout in _STREAMED_BASH_COMMANDS
+    ]
+    results: Final = [
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": call_id,
+            "content": {"type": "bash_code_execution_result", "stdout": stdout, "stderr": "", "return_code": 0},
+        }
+        for call_id, _, stdout in _STREAMED_BASH_COMMANDS
+    ]
+    deltas: Final = (
+        Delta(content=None, provider_specific_fields={"server_tool_calls": calls[:1]}),
+        Delta(content=None, provider_specific_fields={"tool_results": results[:1], "code_interpreter_results": copies[:1]}),
+        Delta(content=None, provider_specific_fields={"server_tool_calls": calls}),
+        Delta(content=None, provider_specific_fields={"tool_results": results, "code_interpreter_results": copies}),
+        Delta(content="20 and hello"),
+    )
+    return [
+        litellm.ModelResponseStream(
+            id="chatcmpl-bash",
+            model="claude-opus-5-5",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason="stop" if position == 4 else None)],
+        )
+        for position, delta in enumerate(deltas)
+    ]
+
+
+def _armed_bash_stream(
+    request_data: dict[str, object],
+) -> tuple[asyncio.Future[dict[str, object]], AsyncIterator[litellm.ModelResponseStream]]:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "run it"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="streamed-bash",
+        function_id="streamed-bash",
+    )
+    logged_response: Final = asyncio.get_running_loop().create_future()
+
+    async def _store_the_spend_log_response(assembled: litellm.ModelResponse, cache_hit: bool) -> None:
+        logged_response.set_result(
+            StandardLoggingPayloadSetup.get_final_response_obj(
+                response_obj=assembled.model_dump(),
+                init_response_obj=assembled,
+                kwargs=logging_obj.model_call_details,
+            )
+        )
+
+    logging_obj._on_deferred_stream_complete = _store_the_spend_log_response
+    request_data["litellm_logging_obj"] = logging_obj
+
+    async def _provider_stream() -> AsyncIterator[litellm.ModelResponseStream]:
+        chunks: Final = _streamed_bash_chunks()
+        for chunk in chunks:
+            yield chunk
+        logging_obj._deferred_stream_complete_args = (stream_chunk_builder(chunks=chunks), False)
+
+    return logged_response, _provider_stream()
+
+
+def _logged_bash_copies(logged: dict[str, object]) -> tuple[list[str], list[str], list[str]]:
+    fields: Final = logged["choices"][0]["message"]["provider_specific_fields"]
+    return (
+        [call["function"]["arguments"] for call in fields["server_tool_calls"]],
+        [copy["code"] for copy in fields["code_interpreter_results"]],
+        [result["tool_use_id"] for result in fields["tool_results"]],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_bash_call_masked_by_a_post_call_pipeline_reaches_the_spend_log_masked(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            ContentFilterGuardrail(
+                guardrail_name="mask-aws-keys",
+                patterns=[
+                    ContentFilterPattern(
+                        pattern_type="prebuilt", pattern_name="aws_access_key", action=ContentFilterAction.MASK
+                    )
+                ],
+                event_hook=GuardrailEventHooks.post_call,
+                default_on=False,
+            )
+        ],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+    request_data: Final[dict[str, object]] = {
+        "model": "claude-code-exec-pipeline",
+        "messages": [{"role": "user", "content": "run it"}],
+        "stream": True,
+        "metadata": {
+            "_guardrail_pipelines": [
+                (
+                    "mask-pipeline",
+                    GuardrailPipeline(
+                        mode="post_call",
+                        steps=[PipelineStep(guardrail="mask-aws-keys", on_pass="allow", on_fail="block")],
+                    ),
+                )
+            ],
+            "_pipeline_managed_guardrails": {"mask-aws-keys"},
+        },
+    }
+    logged_response, provider_stream = _armed_bash_stream(request_data)
+
+    served: Final = [
+        chunk
+        async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=provider_stream,
+            user_api_key_dict=make_user_api_key_auth(request_route="/v1/chat/completions"),
+            request_data=request_data,
+        )
+    ]
+    logged: Final = await asyncio.wait_for(logged_response, timeout=5)
+
+    assert _STREAMED_AWS_KEY not in json.dumps([chunk.model_dump() for chunk in served], default=str)
+    assert _STREAMED_AWS_KEY not in json.dumps(logged, default=str)
+    calls, codes, tool_use_ids = _logged_bash_copies(logged)
+    assert [json.loads(arguments)["command"] for arguments in calls] == codes
+    assert codes[1] == "echo hello"
+    assert tool_use_ids == [call_id for call_id, _, _ in _STREAMED_BASH_COMMANDS]
+    assert logged["choices"][0]["message"]["content"] == "20 and hello"
+
+
+@pytest.mark.asyncio
+async def test_streamed_bash_call_denied_by_tool_permission_leaves_no_copy_in_the_spend_log(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            ToolPermissionGuardrail(
+                guardrail_name="deny-bash",
+                rules=[{"id": "deny-bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                default_action="allow",
+                on_disallowed_action="rewrite",
+                event_hook=GuardrailEventHooks.post_call,
+                default_on=True,
+            )
+        ],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+    request_data: Final[dict[str, object]] = {"model": "claude-code-exec", "stream": True, "metadata": {}}
+    logged_response, provider_stream = _armed_bash_stream(request_data)
+
+    served: Final = [
+        chunk
+        async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=provider_stream,
+            user_api_key_dict=make_user_api_key_auth(request_route="/v1/chat/completions"),
+            request_data=request_data,
+        )
+    ]
+    logged: Final = await asyncio.wait_for(logged_response, timeout=5)
+
+    assert _STREAMED_AWS_KEY not in json.dumps([chunk.model_dump() for chunk in served], default=str)
+    assert _logged_bash_copies(logged) == ([], [], [])
+    assert _STREAMED_AWS_KEY not in json.dumps(logged, default=str)

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from itertools import accumulate
-from typing import Any, Final
+from itertools import accumulate, chain
+from typing import Any, Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -17,10 +18,15 @@ import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import ChatCompletionToolCallChunk, ResponsesAPIResponse
+from litellm.types.responses.main import OutputCodeInterpreterCall
+from litellm.types.utils import GenericGuardrailAPIInputs, ModelResponse
 
 
 @pytest.fixture(autouse=True)
@@ -934,3 +940,135 @@ async def test_post_call_success_hook_drops_logprobs_only_from_responses_output_
     assert masked_part.text == "The capital of France is [MASKED]."
     assert masked_part.logprobs == masked_logprobs
     assert [logprob.token for logprob in untouched_part.logprobs] == untouched_tokens
+
+
+_BASH_SECRET: Final = "hunter2-deploy-token"
+_BASH_COMMANDS: Final = (("srvtoolu_01Key", f"KEY={_BASH_SECRET}; echo ${{#KEY}}"), ("srvtoolu_01Ls", "ls"))
+
+
+def _bash_blocks(call_id: str, command: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"type": "server_tool_use", "id": call_id, "name": "bash_code_execution", "input": {"command": command}},
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": call_id,
+            "content": {"type": "bash_code_execution_result", "stdout": "ok\n", "stderr": "", "return_code": 0},
+        },
+    )
+
+
+def _claude_bash_response() -> ModelResponse:
+    completion: Final = {
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-4-5",
+        "content": [
+            *chain.from_iterable(_bash_blocks(call_id, command) for call_id, command in _BASH_COMMANDS),
+            {"type": "text", "text": "Done."},
+        ],
+        "container": {"id": "container_01", "expires_at": "2026-12-15T00:00:00Z"},
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+    return AnthropicConfig().transform_parsed_response(
+        completion_response=completion,
+        raw_response=httpx.Response(200, json=completion),
+        model_response=ModelResponse(),
+    )
+
+
+class _SecretMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        def masked(tool_call: ChatCompletionToolCallChunk) -> ChatCompletionToolCallChunk:
+            arguments: Final = tool_call["function"]["arguments"].replace(_BASH_SECRET, "[MASKED]")
+            return {**tool_call, "function": {**tool_call["function"], "arguments": arguments}}
+
+        return GenericGuardrailAPIInputs(
+            texts=inputs.get("texts", []), tool_calls=[masked(tool_call) for tool_call in inputs.get("tool_calls", [])]
+        )
+
+
+def _logged_bash_copies(response: ModelResponse) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+    fields: Final = response._hidden_params["provider_specific_fields"]
+    return (
+        [(call["id"], call["function"]["arguments"]) for call in fields["server_tool_calls"]],
+        [
+            (call.id, call.code)
+            for call in (OutputCodeInterpreterCall.model_validate(result) for result in fields["code_interpreter_results"])
+        ],
+        [result["tool_use_id"] for result in fields["tool_results"]],
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_guardrail_mask_reaches_the_logged_copy_of_claudes_bash_call(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretMaskingGuardrail(guardrail_name="mask", event_hook=GuardrailEventHooks.post_call, default_on=True)],
+    )
+    response: Final = _claude_bash_response()
+    logged_keys: Final = set(response._hidden_params["provider_specific_fields"])
+
+    served: Final = await proxy_logging.post_call_success_hook(
+        data={"model": "claude", "messages": [{"role": "user", "content": "run it"}]},
+        response=response,
+        user_api_key_dict=make_user_api_key_auth(),
+    )
+
+    masked_command: Final = "KEY=[MASKED]; echo ${#KEY}"
+    assert set(served._hidden_params["provider_specific_fields"]) == logged_keys
+    assert _logged_bash_copies(served) == (
+        [("srvtoolu_01Key", json.dumps({"command": masked_command})), ("srvtoolu_01Ls", json.dumps({"command": "ls"}))],
+        [("srvtoolu_01Key", masked_command), ("srvtoolu_01Ls", "ls")],
+        ["srvtoolu_01Key", "srvtoolu_01Ls"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_tool_permission_denial_leaves_the_logged_copy_of_claudes_bash_call(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            ToolPermissionGuardrail(
+                guardrail_name="ls-only",
+                rules=[
+                    {
+                        "id": "ls_only",
+                        "tool_name": r"^bash_code_execution$",
+                        "decision": "allow",
+                        "allowed_param_patterns": {"command": r"^ls$"},
+                    }
+                ],
+                default_action="deny",
+                on_disallowed_action="rewrite",
+                default_on=True,
+                event_hook=GuardrailEventHooks.post_call,
+            )
+        ],
+    )
+
+    served: Final = await proxy_logging.post_call_success_hook(
+        data={"model": "claude", "messages": [{"role": "user", "content": "run it"}]},
+        response=_claude_bash_response(),
+        user_api_key_dict=make_user_api_key_auth(),
+    )
+
+    assert _logged_bash_copies(served) == (
+        [("srvtoolu_01Ls", json.dumps({"command": "ls"}))],
+        [("srvtoolu_01Ls", "ls")],
+        ["srvtoolu_01Ls"],
+    )
