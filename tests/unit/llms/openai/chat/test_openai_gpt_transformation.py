@@ -6,7 +6,7 @@ import base64
 import copy
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
@@ -455,47 +455,49 @@ class TestOpenAIChatCompletionStreamingHandler:
         assert result.choices[0].delta.content == "Hello"
         assert not hasattr(result, "usage") or result.usage is None
 
-    def test_chunk_parser_maps_reasoning_to_reasoning_content(self):
-        """
-        Test that chunk_parser maps 'reasoning' field to 'reasoning_content'.
+    @pytest.mark.parametrize(
+        ("reasoning_fields", "expected_reasoning_fields"),
+        [
+            ({"reasoning_content": "Step 1", "reasoning": None}, {"reasoning_content": "Step 1"}),
+            ({"reasoning_content": "Step 1", "reasoning": ""}, {"reasoning_content": "Step 1"}),
+            ({"reasoning_content": "Step 1", "reasoning": "alt"}, {"reasoning_content": "Step 1"}),
+            ({"reasoning_content": None, "reasoning": "Step 1"}, {"reasoning_content": "Step 1"}),
+            ({"reasoning_content": "", "reasoning": "Step 1"}, {"reasoning_content": "Step 1"}),
+            ({"reasoning": "Step 1"}, {"reasoning_content": "Step 1"}),
+            ({"reasoning": None}, {}),
+            ({"reasoning": ""}, {"reasoning_content": ""}),
+        ],
+    )
+    def test_chunk_parser_maps_reasoning_to_reasoning_content(
+        self, reasoning_fields: Mapping[str, str | None], expected_reasoning_fields: Mapping[str, str]
+    ) -> None:
+        handler: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+        chunk: Final = {"choices": [{"delta": {"content": "Answer", **reasoning_fields}}]}
 
-        Some OpenAI-compatible providers (e.g., GLM-5, hosted_vllm) return
-        delta.reasoning, but LiteLLM expects delta.reasoning_content.
+        parsed: Final = handler.chunk_parser(chunk)
 
-        Regression test for: Streaming responses with delta.reasoning field
-        coming back empty when using openai/ or hosted_vllm/ providers.
-        """
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
-
-        # Simulate a chunk with reasoning field (as returned by GLM-5)
-        chunk = {
-            "id": "chatcmpl-8e3d624de9b12528",
-            "object": "chat.completion.chunk",
-            "created": 1771411455,
-            "model": "glm-5",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "reasoning": "The capital of France",
-                        "role": None,
-                    },
-                    "finish_reason": None,
-                }
-            ],
+        assert parsed.choices[0].delta.model_dump(include={"content", "reasoning_content", "reasoning"}) == {
+            "content": "Answer",
+            **expected_reasoning_fields,
         }
 
-        # Parse the chunk
-        parsed_chunk = handler.chunk_parser(chunk)
+    def test_chunk_parser_preserves_finish_reason_with_null_delta(self) -> None:
+        handler: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+        chunk: Final = {"choices": [{"delta": None, "finish_reason": "stop"}]}
 
-        # Verify that reasoning was mapped to reasoning_content
-        assert (
-            parsed_chunk.choices[0].delta.reasoning_content == "The capital of France"
-        )
-        # Verify that the original 'reasoning' field was removed
-        assert not hasattr(parsed_chunk.choices[0].delta, "reasoning")
+        parsed: Final = handler.chunk_parser(chunk)
+
+        assert parsed.choices[0].finish_reason == "stop"
+        assert parsed.choices[0].delta.content is None
+        assert "reasoning_content" not in parsed.choices[0].delta
+
+    def test_chunk_parser_skips_non_dict_choices(self) -> None:
+        handler: Final = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+        chunk: Final = {"choices": [None, {"index": 1, "delta": {"content": "Answer"}}, "unexpected"]}
+
+        parsed: Final = handler.chunk_parser(chunk)
+
+        assert [(choice.index, choice.delta.content) for choice in parsed.choices] == [(1, "Answer")]
 
     def test_chunk_parser_reasoning_field_not_present(self):
         """
