@@ -7,6 +7,7 @@ Tests that invoke_agent_a2a properly integrates with add_litellm_data_to_request
 import asyncio
 import importlib.util
 import json
+import secrets
 import socket
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -30,6 +31,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
+from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
@@ -3769,20 +3771,17 @@ _A2A_POST_PATHS: Final = (
 )
 
 
-_MASTER_KEY: Final = "sk-a2a-test-master"
-
-
 def _a2a_app_with_master_key(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from fastapi import FastAPI
 
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.a2a_endpoints import router
 
-    monkeypatch.setattr(proxy_server, "master_key", _MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     app: Final = FastAPI()
     app.include_router(router)
-    return TestClient(app, headers={"Authorization": f"Bearer {_MASTER_KEY}"})
+    return TestClient(app, headers={"Authorization": f"Bearer {MASTER_KEY}"})
 
 
 @pytest.mark.parametrize("path", _A2A_POST_PATHS)
@@ -3811,17 +3810,23 @@ def test_a2a_unparsable_body_answers_with_the_jsonrpc_parse_or_invalid_request_e
 
 
 def test_a2a_empty_body_rejection_reaches_the_failure_hook(monkeypatch: pytest.MonkeyPatch):
+    from litellm.caching.caching import DualCache
     from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
 
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+    recorder: Final = _RejectionRecorder()
+    for name in ("callbacks", "failure_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [recorder])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
 
     response: Final = _a2a_app_with_master_key(monkeypatch).post("/a2a/agent-1", content=b"")
 
-    assert response.json()["error"]["code"] == -32700
-    logged: Final = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
-    assert (logged["original_exception"].status_code, logged["request_data"]["agent_id"]) == (400, "agent-1")
+    assert (response.status_code, response.json()["error"]["code"]) == (400, -32700)
+    assert len(recorder.hook_calls) == 1
+    hook_data, hook_exception = recorder.hook_calls[0]
+    assert isinstance(hook_exception, HTTPException)
+    assert (hook_exception.status_code, hook_data["agent_id"]) == (400, "agent-1")
+    assert [payload["status"] for payload in recorder.failure_payloads] == ["failure"]
 
 
 @pytest.mark.parametrize("path", _A2A_POST_PATHS)
@@ -3842,7 +3847,7 @@ def test_a2a_blocked_key_gets_a_jsonrpc_401_on_every_route(monkeypatch: pytest.M
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.utils import hash_token
 
-    blocked_key: Final = "sk-a2a-blocked"
+    blocked_key: Final = "sk-" + secrets.token_hex(16)
     cache: Final = UserApiKeyCache()
     asyncio.run(
         cache_key_object(
