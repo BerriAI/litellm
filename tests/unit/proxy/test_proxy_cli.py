@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import gc
 import importlib
 import inspect
@@ -10,6 +11,7 @@ import re
 import runpy
 import sys
 import threading
+import time
 import types
 import urllib.parse as urlparse
 from collections.abc import Iterator, Sequence
@@ -45,6 +47,7 @@ from litellm.proxy.control_plane.main import serve as serve_control_plane
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
+from litellm.proxy.granian_respawn import report_worker_started
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
@@ -227,6 +230,47 @@ def _rejecting_proxy(request_lines: "queue.SimpleQueue[tuple[str, str]]") -> Thr
 
 
 @pytest.mark.xdist_group("proxy_cli")
+class _GranianServerStub:
+    def __init__(self, respawn_turned_on: threading.Event, workers: int, **_: object) -> None:
+        self.workers: int = workers
+        self.respawn_failed_workers: bool = False
+        self._respawn_turned_on: Final = respawn_turned_on
+
+    def serve(self) -> None:
+        for _ in range(self.workers):
+            report_worker_started()
+        for _ in range(100):
+            if self.respawn_failed_workers:
+                self._respawn_turned_on.set()
+                return
+            time.sleep(0.05)
+
+
+class _ThreadWorkersServer:
+    pass
+
+
+def _serve_granian_stub(num_workers: int, process_workers: bool) -> tuple[threading.Event, MagicMock]:
+    turned_on: Final = threading.Event()
+    with (
+        patch("granian.Granian", functools.partial(_GranianServerStub, turned_on)),
+        patch("granian.server.MPServer", _GranianServerStub if process_workers else _ThreadWorkersServer),
+        patch("granian.constants.Interfaces", SimpleNamespace(ASGI="asgi")),
+        patch("litellm.proxy.proxy_cli.start_query_engine_reaper") as reaper,
+    ):
+        ProxyInitializationHelpers._init_granian_server(
+            host="127.0.0.1",
+            port=4000,
+            num_workers=num_workers,
+            ssl_certfile_path=None,
+            ssl_keyfile_path=None,
+            max_requests_before_restart=None,
+            ciphers=None,
+            granian_runtime_threads=None,
+        )
+    return turned_on, reaper
+
+
 class TestProxyInitializationHelpers:
     @patch("importlib.metadata.version")
     @patch("click.echo")
@@ -929,6 +973,11 @@ class TestProxyInitializationHelpers:
                     granian_runtime_threads=None,
                 )
         mock_granian_cls.assert_not_called()
+
+    def test_init_granian_server_replaces_dead_workers_once_every_worker_started(self):
+        pytest.importorskip("granian")
+        turned_on, _ = _serve_granian_stub(num_workers=3, process_workers=True)
+        assert turned_on.is_set()
 
     @patch("subprocess.Popen")
     def test_run_ollama_serve(self, mock_popen):
@@ -2819,6 +2868,12 @@ class TestQueryEngineReaperWiring:
             )
 
         mock_start_reaper.assert_called_once()
+
+    @pytest.mark.parametrize(("process_workers", "reaper_started"), [(True, True), (False, False)])
+    def test_granian_starts_reaper_only_for_process_workers(self, process_workers: bool, reaper_started: bool):
+        pytest.importorskip("granian")
+        _, reaper = _serve_granian_stub(num_workers=2, process_workers=process_workers)
+        assert reaper.called is reaper_started
 
 
 class TestRunServerDbSetup:
