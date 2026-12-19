@@ -409,3 +409,54 @@ def seed_daily_user_page_fixture(connection: psycopg.Connection, *, schema: str)
             rows,
         )
     connection.commit()
+
+
+_MODEL_GROUP_ROWS: Final = (
+    ("2026-06-01", "user-1", "key-1", "gpt-x", "chat", 1.0),
+    ("2026-06-01", "user-1", "key-5", "gpt-x-mini", "chat", 32.0),
+    ("2026-06-01", "user-2", "key-2", "gpt-x-mini", "chat", 2.0),
+    ("2026-06-01", "user-1", "key-3", "gpt-x-mini", "fast", 4.0),
+    ("2026-06-01", "user-2", "key-4", "embed-x", "", 8.0),
+    ("2026-06-02", "user-1", "key-1", "gpt-x", "chat", 16.0),
+)
+
+
+def seed_daily_model_group_fixture(connection: psycopg.Connection, *, schema: str) -> None:
+    daily_user_table: Final = sql.Identifier(schema, "LiteLLM_DailyUserSpend")
+    rows: Final = tuple(
+        (
+            f"model-group-{index}",
+            user_id,
+            date,
+            api_key,
+            model,
+            model_group,
+            "provider-a",
+            None,
+            "/v1/chat/completions",
+            10,
+            5,
+            0,
+            0,
+            spend,
+            1,
+            1,
+            0,
+            f"{date} 12:00:00",
+        )
+        for index, (date, user_id, api_key, model, model_group, spend) in enumerate(_MODEL_GROUP_ROWS)
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(sql.SQL("DELETE FROM {}").format(daily_user_table))
+        cursor.executemany(
+            sql.SQL("""
+            INSERT INTO {}
+                (id, user_id, date, api_key, model, model_group, custom_llm_provider,
+                 mcp_namespaced_tool_name, endpoint, prompt_tokens, completion_tokens,
+                 cache_read_input_tokens, cache_creation_input_tokens, spend, api_requests,
+                 successful_requests, failed_requests, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """).format(daily_user_table),
+            rows,
+        )
+    connection.commit()

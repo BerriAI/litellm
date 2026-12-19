@@ -638,6 +638,7 @@ def build_export_sql(
             {output_key} AS api_key,
             {user_fields},
             {_MODEL_EXPR if export_type is ExportType.DAILY_WITH_MODELS else "NULL::text"} AS model,
+            {_MODEL_GROUP_EXPR if export_type is ExportType.DAILY_WITH_MODEL_GROUPS else "NULL::text"} AS model_group,
             COALESCE(SUM(scoped.spend), 0)::float AS spend,
             {flat_cost} AS flat_cost,
             COALESCE(SUM(scoped.prompt_tokens), 0)::bigint AS prompt_tokens,
@@ -728,6 +729,13 @@ def _export_grouping(
     if export_type is ExportType.DAILY_WITH_MODELS:
         return (
             _MODEL_EXPR,
+            "NULL::text",
+            "NULL::text AS key_alias, NULL::text AS user_id, NULL::text AS user_email" + _EMPTY_METADATA_FIELDS,
+            (),
+        )
+    if export_type is ExportType.DAILY_WITH_MODEL_GROUPS:
+        return (
+            _MODEL_GROUP_EXPR,
             "NULL::text",
             "NULL::text AS key_alias, NULL::text AS user_id, NULL::text AS user_email" + _EMPTY_METADATA_FIELDS,
             (),

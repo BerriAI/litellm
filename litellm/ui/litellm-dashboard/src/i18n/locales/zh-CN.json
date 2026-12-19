@@ -17052,6 +17052,7 @@
           "date": "日期",
           "key": "密钥",
           "model": "模型",
+          "modelGroup": "模型组",
           "user": "用户",
           "spend": "费用",
           "requests": "请求数",
@@ -17086,6 +17087,10 @@
         "dailyWithModels": {
           "title": "按{{entityType}}和模型逐日统计",
           "description": "按模型细分每日指标"
+        },
+        "dailyWithModelGroups": {
+          "title": "按{{entityType}}和模型组逐日统计",
+          "description": "按模型组细分每日指标"
         },
         "dailyWithUsers": {
           "title": "按{{entityType}}和用户的逐日明细",
