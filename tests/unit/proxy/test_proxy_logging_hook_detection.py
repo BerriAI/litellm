@@ -1224,6 +1224,71 @@ async def test_post_call_stream_guardrail_serves_no_choice_left_empty_by_the_tok
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_content", ["Hi", None], ids=["choice_0_with_text", "every_choice_token_ids_only"])
+async def test_per_chunk_stream_guardrail_serves_no_later_choice_left_empty_by_the_token_id_drop(
+    monkeypatch: pytest.MonkeyPatch, first_content: str | None
+) -> None:
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    class ChecksEachChunk(CustomGuardrail):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            return None
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [ChecksEachChunk(guardrail_name="per-chunk", event_hook="post_call", default_on=True)],
+    )
+
+    def choice(index: int, content: str | None, token_ids: list[int]) -> StreamingChoices:
+        streamed: Final = StreamingChoices(index=index, delta=Delta(content=content))
+        setattr(streamed, "token_ids", token_ids)
+        return streamed
+
+    served: Final = await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+        data={"model": "gpt-4o-mini", "metadata": {}},
+        response=ModelResponseStream(choices=[choice(0, first_content, [1]), choice(1, None, [2])]),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/chat/completions"),
+    )
+
+    assert isinstance(served, ModelResponseStream)
+    assert [(served_choice.index, served_choice.delta.content) for served_choice in served.choices] == [
+        (0, first_content)
+    ]
+    assert [getattr(served_choice, "token_ids", None) for served_choice in served.choices] == [None]
+
+
+@pytest.mark.asyncio
+async def test_post_call_guardrail_without_a_chunk_check_keeps_every_streamed_choice_and_its_token_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="final-response-only", event_hook="post_call", default_on=True)],
+    )
+
+    def choice(index: int, content: str | None, token_ids: list[int]) -> StreamingChoices:
+        streamed: Final = StreamingChoices(index=index, delta=Delta(content=content))
+        setattr(streamed, "token_ids", token_ids)
+        return streamed
+
+    served: Final = await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+        data={"model": "gpt-4o-mini", "metadata": {}},
+        response=ModelResponseStream(choices=[choice(0, "Hi", [1]), choice(1, None, [2])]),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/chat/completions"),
+    )
+
+    assert isinstance(served, ModelResponseStream)
+    assert [(served_choice.index, getattr(served_choice, "token_ids", None)) for served_choice in served.choices] == [
+        (0, [1]),
+        (1, [2]),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeypatch):
     from litellm.caching.caching import DualCache
     from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText

@@ -2677,7 +2677,7 @@ class CustomStreamWrapper:
         }
         emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
         model_response.choices.extend(
-            self._sibling_choice(upstream_chunk, index)
+            self._sibling_choice(upstream_chunk, index, index in sibling_finish_reasons)
             for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
             if index not in emitted_indices
         )
@@ -2693,7 +2693,7 @@ class CustomStreamWrapper:
             if index != _CLOSING_CHOICE_INDEX
         }
         sibling_choices: Final = [
-            self._sibling_choice(upstream_chunk, index)
+            self._sibling_choice(upstream_chunk, index, index in sibling_finish_reasons)
             for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
         ]
         for choice in sibling_choices:
@@ -2720,7 +2720,7 @@ class CustomStreamWrapper:
             and finishing_index in self.received_finish_choice_fields
         )
 
-    def _sibling_choice(self, upstream_chunk: object, index: int) -> StreamingChoices:
+    def _sibling_choice(self, upstream_chunk: object, index: int, finishing: bool) -> StreamingChoices:
         sibling: Final = _sibling_choice_from_upstream(
             upstream_chunk,
             index,
@@ -2728,7 +2728,8 @@ class CustomStreamWrapper:
                 index, _non_null_fields(_upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
             ),
         )
-        set_extra_attribute(sibling.delta, "role", "assistant" if self._claim_role_for_choice(index) else None)
+        gets_role: Final = (finishing or not self.is_delta_empty(sibling.delta)) and self._claim_role_for_choice(index)
+        set_extra_attribute(sibling.delta, "role", "assistant" if gets_role else None)
         return sibling
 
     def _take_carried_chunk_choice_fields(
