@@ -1,8 +1,10 @@
 import copy
 import re
 import ssl
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import reduce
 from itertools import chain
 from threading import Event
 from types import MappingProxyType
@@ -99,6 +101,18 @@ def _unescape(value: str) -> str:
     return re.sub(r"\\([0-9a-fA-F]{2})", lambda escape: chr(int(escape[1], 16)), value)
 
 
+def _server_form(value: str) -> str:
+    """How OpenLDAP 2.4.57 compares caseIgnore values: NFKC, each character lowercased on its own, and spaces trimmed
+    and collapsed, so ß stays apart from ss, a final sigma from a medial one and a tab from a space, while ſ matches s
+    and a no-break space matches a space. Measured on 2026-12-18 by adding entries whose cn differs by one such
+    character to osixia/openldap:1.5.0 and seeing which adds it refused as already existing."""
+    return "".join(char.lower() for char in _exact_form(value))
+
+
+def _exact_form(value: str) -> str:
+    return " ".join(part for part in unicodedata.normalize("NFKC", value).split(" ") if part)
+
+
 def _project(item: Entry, attributes: Sequence[str]) -> Entry:
     if "attributes" not in item:
         return item
@@ -132,33 +146,36 @@ def _schema(directory: Sequence[Entry]) -> frozenset[str]:
     return frozenset(name.casefold() for name in classes)
 
 
-def _children(text: str, schema: frozenset[str]) -> tuple[tuple[Predicate, ...], str]:
+def _children(text: str, schema: frozenset[str], exact: frozenset[str]) -> tuple[tuple[Predicate, ...], str]:
     if text[0] == ")":
         return (), text[1:]
-    child, rest = _parse(text, schema)
-    siblings, remaining = _children(rest, schema)
+    child, rest = _parse(text, schema, exact)
+    siblings, remaining = _children(rest, schema, exact)
     return (child, *siblings), remaining
 
 
-def _parse(text: str, schema: frozenset[str]) -> tuple[Predicate, str]:
+def _parse(text: str, schema: frozenset[str], exact: frozenset[str] = frozenset()) -> tuple[Predicate, str]:
     """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence, evaluated with
-    RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None)."""
+    RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None). Attributes in
+    `exact` compare case-sensitively, as caseExactMatch does. Equality assertion values are stripped with str.strip()
+    before sending, as ldap3 2.9.1 does in operation/search.py."""
     if text[1] in "&|":
-        children, rest = _children(text[2:], schema)
+        children, rest = _children(text[2:], schema, exact)
         combine: Final = _every if text[1] == "&" else _some
         return (lambda attributes: combine(child(attributes) for child in children)), rest
     if text[1] == "!":
-        negated, rest = _parse(text[2:], schema)
+        negated, rest = _parse(text[2:], schema, exact)
         return (lambda attributes: _negated(negated(attributes))), rest[1:]
     end: Final = text.index(")")
     name, _, value = text[1:end].partition("=")
     if value == "*":
         return (lambda attributes: bool(_values(attributes, name))), text[end + 1 :]
-    expected: Final = _unescape(value).casefold()
+    form: Final = _exact_form if name.lower() in exact else _server_form
+    expected: Final = form(_unescape(value.strip()))
     if name.lower() == "objectclass" and expected not in schema:
         return (lambda _: None), text[end + 1 :]
     return (
-        lambda attributes: expected in {held.casefold() for held in _values(attributes, name)},
+        lambda attributes: expected in {form(held) for held in _values(attributes, name)},
         text[end + 1 :],
     )
 
@@ -167,7 +184,8 @@ class Connection:
     """An in-process directory: the group search returns `selected`, other searches evaluate their filter over
     `directory` (whose schema holds only the object classes its entries carry) and end with a continuation reference
     for each of `references`, BASE reads of `member;range=...` answer from `ranges`, and entries carry only
-    requested attributes."""
+    requested attributes. An attribute named by one of its `aliases` is filtered and returned under its primary name,
+    and attributes in `case_exact` compare case-sensitively."""
 
     def __init__(
         self,
@@ -180,9 +198,13 @@ class Connection:
         failing: Mapping[str, Answer] = MappingProxyType({}),
         ranges: Mapping[tuple[str, str], Answer] = MappingProxyType({}),
         references: Sequence[str] = (),
+        aliases: Mapping[str, str] = MappingProxyType({}),
+        case_exact: frozenset[str] = frozenset(),
     ) -> None:
         self.selected = selected
         self.references = references
+        self.aliases = aliases
+        self.case_exact = case_exact
         self.directory = directory
         self.schema = _schema(directory)
         self.failing = failing
@@ -265,11 +287,17 @@ class Connection:
         injected: Final = next((answer for marker, answer in self.failing.items() if marker in search_filter), None)
         if injected is not None:
             return self._answer(injected)
-        matches: Final = _parse(search_filter, self.schema)[0]
+        primary_filter: Final = reduce(
+            lambda text, alias: re.sub(rf"\({alias[0]}=", f"({alias[1]}=", text, flags=re.IGNORECASE),
+            self.aliases.items(),
+            search_filter,
+        )
+        returned: Final = tuple(self.aliases.get(name.lower(), name) for name in attributes)
+        matches: Final = _parse(primary_filter, self.schema, self.case_exact)[0]
         found: Final = tuple(
-            _project(item, attributes)
+            _project(item, returned)
             for item in self.directory
-            if str(item["dn"]).casefold().endswith(search_base.casefold())
+            if _server_form(str(item["dn"])).endswith(_server_form(search_base))
             and matches(_ATTRIBUTES.validate_python(item["attributes"])) is True
         )
         return self._answer((*found, *({"type": "searchResRef", "uri": [uri]} for uri in self.references)))
@@ -726,6 +754,87 @@ def test_escaped_member_dns_are_unescaped_into_safe_search_filter_values():
     assert r"(cn=Smith, John \28\2a\29+1)" in member_searches(connection)[0]
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("Max Weiss", "Max Wei\u00df"),
+        ("\u0391\u03bb\u03ad\u03be\u03b7\u03c2", "\u0391\u03bb\u03ad\u03be\u03b7\u03c3"),
+        ("\u039d\u0399\u039a\u039f\u03a3", "\u039d\u03b9\u03ba\u03bf\u03c2"),
+        ("Max Weiss", "Max\tWeiss"),
+    ],
+    ids=["sharp_s", "final_and_medial_sigma", "capital_sigma_and_final_sigma", "space_and_tab"],
+)
+def test_member_dns_the_server_keeps_apart_resolve_to_separate_users(names: tuple[str, str]):
+    first, second = (f"cn={name},{PEOPLE}" for name in names)
+    connection: Final = Connection(
+        [group(member=[first, second])],
+        [
+            entry(first, cn=[names[0]], mail=["first@example.org"], objectClass=["person"]),
+            entry(second, cn=[names[1]], mail=["second@example.org"], objectClass=["person"]),
+        ],
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryGroup(
+            "project-a",
+            "project-a",
+            (DirectoryUser("first@example.org", first), DirectoryUser("second@example.org", second)),
+            group_dn("project-a"),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("member_name", "entry_name"),
+    [
+        ("\u017fam", "Sam"),
+        ("\u00b5x", "\u03bcx"),
+        ("Jose\u0301", "Jos\u00e9"),
+        ("Max\u00a0Weiss", "Max Weiss"),
+    ],
+    ids=["long_s", "micro_sign", "decomposed_accent", "no_break_space"],
+)
+def test_member_dn_in_a_form_the_server_folds_to_its_entry_still_matches(member_name: str, entry_name: str):
+    stored: Final = f"cn={entry_name},{PEOPLE}"
+    connection: Final = Connection(
+        [group(member=[f"cn={member_name},{PEOPLE}"])],
+        [entry(stored, cn=[entry_name], mail=["one@example.org"], objectClass=["person"])],
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryGroup("project-a", "project-a", (DirectoryUser("one@example.org", stored),), group_dn("project-a")),
+    )
+
+
+def test_two_entries_returned_for_one_member_dn_fail_the_group_instead_of_merging():
+    upper: Final = f"cn=Bob,{PEOPLE}"
+    lower: Final = f"cn=bob,{PEOPLE}"
+    connection: Final = Connection(
+        [group("project-a", member=[upper, lower]), group("project-b", member=[ALICE])],
+        [
+            entry(upper, cn=["Bob"], mail=["bob-upper@example.org"], objectClass=["person"]),
+            entry(lower, cn=["bob"], mail=["bob-lower@example.org"], objectClass=["person"]),
+            person("alice"),
+        ],
+        case_exact=frozenset({"cn"}),
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a")),
+        team("project-b", "alice"),
+    )
+
+
+def test_user_search_base_spelled_with_doubled_inner_spaces_still_covers_its_members():
+    staff: Final = "ou=Staff People,dc=example,dc=org"
+    frank: Final = f"uid=frank,{staff}"
+    settings: Final = SETTINGS.model_copy(update={"user_search_base": "ou=Staff  People,dc=example,dc=org"})
+    connection: Final = Connection(
+        [group(member=[frank])],
+        [entry(frank, uid=["frank"], mail=["frank@example.org"], objectClass=["person"])],
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", (DirectoryUser("frank@example.org", frank),), group_dn("project-a")),
+    )
+
+
 def test_same_named_entry_elsewhere_under_the_base_is_not_a_member():
     connection: Final = Connection(
         [group(member=[ALICE])],
@@ -827,6 +936,31 @@ def test_member_uid_lookup_escapes_filter_values():
     )
     assert read_directory(settings, connection) == (team("project-a", "x"),)
     assert r"(uid=alice\2a\29\28uid=\2a)" in member_searches(connection)[0]
+
+
+@pytest.mark.parametrize(
+    ("names", "uids"),
+    [
+        (["alice ", " bob", "carol"], ("alice", "bob", "carol")),
+        (["alice\t", "\u00a0bob"], ("alice", "bob")),
+        (["weiss", "wei\u00df"], ("weiss", "wei\u00df")),
+    ],
+    ids=["stray_whitespace", "tab_and_no_break_padding", "sharp_s_twin"],
+)
+def test_member_uid_names_resolve_to_the_entries_the_server_matched(names: list[str], uids: tuple[str, ...]):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=names)], [person(uid) for uid in uids])
+    assert read_directory(settings, connection) == (team("project-a", *uids),)
+
+
+def test_member_uid_lookup_attribute_the_server_returns_under_its_primary_name_still_resolves_members():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid", "member_lookup_attribute": "userid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob", "ghost"])],
+        [person("alice"), person("bob"), person("carol")],
+        aliases=MappingProxyType({"userid": "uid"}),
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob", ignored=("ghost",)),)
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,6 @@
 import asyncio
 import threading
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
@@ -52,6 +53,7 @@ PAGED_RESULTS: Final = "1.2.840.113556.1.4.319"
 SCOPES: Final = MappingProxyType({0: "base", 1: "one", 2: "subtree"})
 FILTER_DEPTH: Final = 8
 NO_DELAYS: Final[Mapping[str, float]] = MappingProxyType({})
+NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
 
 NormalizedDN: TypeAlias = tuple[tuple[str, str], ...]
 Key = TypeVar("Key")
@@ -103,10 +105,14 @@ class LDAPRequest:
         return text.casefold() in self.base.casefold() or text.casefold() in self.filter.casefold()
 
 
+def _folded(value: str) -> str:
+    return "".join(char.lower() for char in unicodedata.normalize("NFKC", value))
+
+
 def normalized_dn(dn: str) -> NormalizedDN:
     if not dn.strip():
         return ()
-    return tuple((kind.strip().lower(), value.strip().casefold()) for kind, value, _ in parse_dn(dn))
+    return tuple((kind.strip().lower(), _folded(value.strip())) for kind, value, _ in parse_dn(dn))
 
 
 def _grouped(pairs: Iterable[tuple[Key, int]]) -> Mapping[Key, frozenset[int]]:
@@ -134,7 +140,7 @@ def _ancestors(names: tuple[NormalizedDN, ...]) -> Iterable[tuple[NormalizedDN, 
 def _assertions(entries: tuple[DirectoryEntry, ...]) -> Iterable[tuple[tuple[str, str], int]]:
     for position, entry in enumerate(entries):
         for name, values in entry.attributes.items():
-            yield from (((name.lower(), value.casefold()), position) for value in values)
+            yield from (((name.lower(), _folded(value)), position) for value in values)
 
 
 def _presence(entries: tuple[DirectoryEntry, ...]) -> Iterable[tuple[str, int]]:
@@ -154,10 +160,10 @@ def _index(entries: tuple[DirectoryEntry, ...]) -> _Index:
     )
 
 
-def _matching(index: _Index, condition: object) -> frozenset[int] | None:
+def _matching(index: _Index, condition: object, aliases: Mapping[str, str]) -> frozenset[int] | None:
     match condition.getName():
         case "and" | "or" as kind:
-            parts: Final = tuple(_matching(index, part) for part in condition[kind])
+            parts: Final = tuple(_matching(index, part, aliases) for part in condition[kind])
             known: Final = tuple(part for part in parts if part is not None)
             if len(known) != len(parts):
                 return None
@@ -165,14 +171,12 @@ def _matching(index: _Index, condition: object) -> frozenset[int] | None:
                 return reduce(frozenset.intersection, known, index.everything)
             return frozenset().union(*known)
         case "notFilter":
-            inner: Final = _matching(index, condition["notFilter"]["innerNotFilter"])
+            inner: Final = _matching(index, condition["notFilter"]["innerNotFilter"], aliases)
             return None if inner is None else index.everything - inner
         case "equalityMatch":
             assertion: Final = condition["equalityMatch"]
-            key: Final = (
-                str(assertion["attributeDesc"]).lower(),
-                bytes(assertion["assertionValue"]).decode().casefold(),
-            )
+            named: Final = str(assertion["attributeDesc"]).lower()
+            key: Final = (aliases.get(named, named), _folded(bytes(assertion["assertionValue"]).decode()))
             return index.equality.get(key, frozenset())
         case "present":
             return index.present.get(str(condition["present"]).lower(), frozenset())
@@ -284,7 +288,9 @@ async def _read_message(reader: asyncio.StreamReader) -> bytes | None:
 class LDAPPeer:
     """An LDAPS server over an in-memory directory that answers like Active Directory: simple paged results,
     and incremental retrieval (`member;range=low-high`) for any attribute with more values than `range_size`.
-    `slow_bases` delays every answer to a search of that base by the given seconds, on top of `latency_seconds`."""
+    `slow_bases` delays every answer to a search of that base by the given seconds, on top of `latency_seconds`.
+    DNs and values compare like OpenLDAP's caseIgnoreMatch, one character lowercased at a time, so ß stays apart
+    from ss. An attribute named by one of its `attribute_aliases` is matched and returned under its primary name."""
 
     def __init__(
         self,
@@ -298,6 +304,7 @@ class LDAPPeer:
         failing_range_reads: Iterable[str] = (),
         gate_base: str | None = None,
         slow_bases: Mapping[str, float] = NO_DELAYS,
+        attribute_aliases: Mapping[str, str] = NO_ALIASES,
     ) -> None:
         self.ca_cert_path, key_path = write_self_signed_cert(directory, ("localhost", "127.0.0.1"))
         self.port: Final = allocate_port()
@@ -309,6 +316,7 @@ class LDAPPeer:
         self._failing_range_reads: Final = frozenset(normalized_dn(dn) for dn in failing_range_reads)
         self._gate_base: Final = None if gate_base is None else normalized_dn(gate_base)
         self._slow_bases: Final = MappingProxyType({normalized_dn(dn): delay for dn, delay in slow_bases.items()})
+        self._aliases: Final = MappingProxyType({alias.lower(): name for alias, name in attribute_aliases.items()})
         self._gate_reached: Final = threading.Event()
         self._gate_open: Final = asyncio.Event()
         self._gated = False
@@ -394,18 +402,19 @@ class LDAPPeer:
         scoped: Final = _scoped(self._index, base, request["scope"])
         if isinstance(scoped, int):
             return _done(message_id, scoped)
-        matched: Final = _matching(self._index, component["filter"])
+        matched: Final = _matching(self._index, component["filter"], self._aliases)
         if matched is None:
             return _done(message_id, RESULT_UNWILLING_TO_PERFORM)
         positions: Final = sorted(scoped & matched)
         paging: Final = _paging(controls)
         first: Final = 0 if paging is None else paging[1]
         last: Final = len(positions) if paging is None else min(len(positions), first + paging[0])
+        returned: Final = tuple(self._aliases.get(selector.lower(), selector) for selector in attributes)
         entries: Final = b"".join(
             _entry_message(
                 message_id,
                 self._index.entries[position].dn,
-                _selected(self._index.entries[position], attributes, self._range_size),
+                _selected(self._index.entries[position], returned, self._range_size),
             )
             for position in positions[first:last]
         )

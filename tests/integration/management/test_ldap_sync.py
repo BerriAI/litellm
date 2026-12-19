@@ -4,7 +4,8 @@ One sync run per proxy. Proxy A uses only the original `ldap_sync` keys and cove
 cycle, a group reached by two paths, and a nested group outside the group base), member lists served in 1,500-value
 ranges, and a ranged group whose second range fails. Proxy B turns on provisioning for members with no LiteLLM user.
 Proxy C runs at the shortest interval, where a ranged group that takes minutes to read must not hold back the other
-groups and still syncs once its read finishes.
+groups and still syncs once its read finishes. Proxy D syncs `memberUid` groups through a lookup attribute alias that
+the server answers under its primary name, including names stored with stray whitespace.
 """
 
 import os
@@ -42,7 +43,9 @@ SELECTED: Final = (
     "ldap-cycle-a",
     "ldap-diamond",
     "ldap-with-foreign",
+    "ldap-twins",
 )
+TWINS: Final = MappingProxyType({"max-weiss": "Max Weiss", "max-weisz": "Max Wei\u00df"})
 SYNC_SECONDS: Final = 240
 SETTLE_SECONDS: Final = 15
 GATE_SECONDS: Final = 120
@@ -91,6 +94,20 @@ def _person(uid: str, *extra: tuple[str, str]) -> DirectoryEntry:
     )
 
 
+def _named_person(uid: str, cn: str) -> DirectoryEntry:
+    return DirectoryEntry(
+        f"CN={cn},{PEOPLE}",
+        MappingProxyType(
+            {
+                "objectClass": ("top", "person", "organizationalPerson", "user"),
+                "cn": (cn,),
+                "uid": (uid,),
+                "mail": (f"{uid}@example.test",),
+            }
+        ),
+    )
+
+
 def _not_an_account(uid: str, classes: tuple[str, ...]) -> DirectoryEntry:
     return DirectoryEntry(
         _person_dn(uid),
@@ -102,6 +119,13 @@ def _group(name: str, members: tuple[str, ...], container: str = GROUPS) -> Dire
     return DirectoryEntry(
         _group_dn(name, container),
         MappingProxyType({"objectClass": ("top", "group"), "cn": (name,), "member": members}),
+    )
+
+
+def _posix_group(name: str, member_uids: tuple[str, ...]) -> DirectoryEntry:
+    return DirectoryEntry(
+        _group_dn(name),
+        MappingProxyType({"objectClass": ("top", "posixGroup"), "cn": (name,), "memberUid": member_uids}),
     )
 
 
@@ -135,6 +159,8 @@ NESTED_DIRECTORY: Final = (
     _group("ldap-with-foreign", (_person_dn("alice"), _group_dn("ldap-foreign", ELSEWHERE))),
     _group("ldap-foreign", (_person_dn("bob"),), ELSEWHERE),
     _group("ldap-outsider", (_person_dn("alice"), _person_dn("bob"))),
+    *(_named_person(uid, cn) for uid, cn in TWINS.items()),
+    _group("ldap-twins", tuple(f"CN={cn},{PEOPLE}" for cn in TWINS.values())),
 )
 PROVISIONING_DIRECTORY: Final = (
     *CONTAINERS,
@@ -152,6 +178,15 @@ MIXED_DIRECTORY: Final = (
     _person("gina"),
     *(_not_an_account(uid, classes) for uid, classes in NOT_ACCOUNTS.items()),
     _group(MIXED, tuple(_person_dn(uid) for uid in ("gina", *NOT_ACCOUNTS))),
+)
+POSIX_ALIAS: Final = "ldap-posix-alias"
+POSIX_SPACES: Final = "ldap-posix-spaces"
+POSIX_USERS: Final = ("pat", "quinn", "rae", "sam", "tess")
+POSIX_DIRECTORY: Final = (
+    *CONTAINERS,
+    *(_person(uid) for uid in POSIX_USERS),
+    _posix_group(POSIX_ALIAS, ("pat", "quinn")),
+    _posix_group(POSIX_SPACES, ("rae ", " sam", "tess")),
 )
 SLOW_DIRECTORY: Final = (
     *CONTAINERS,
@@ -191,6 +226,14 @@ MIXED_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
         "group_filter": f"(cn={MIXED})",
         "user_email_attribute": "mail",
         "provision_users": True,
+    }
+)
+POSIX_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {
+        **SHARED_SETTINGS,
+        "group_filter": f"(|(cn={POSIX_ALIAS})(cn={POSIX_SPACES}))",
+        "member_attribute": "memberUid",
+        "member_lookup_attribute": "userid",
     }
 )
 SLOW_SETTINGS: Final[Mapping[str, JsonValue]] = MappingProxyType(
@@ -390,7 +433,7 @@ def synced(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -
             state=OwnedState.PRIVATE,
         ) as proxy,
     ):
-        _seed_users(proxy, ("alice", "bob", *BULK_USERS))
+        _seed_users(proxy, ("alice", "bob", *TWINS, *BULK_USERS))
         proxy.post(
             "/team/new",
             {"team_id": BROKEN, "team_alias": BROKEN, "members_with_roles": [{"role": "user", "user_id": "alice"}]},
@@ -467,6 +510,32 @@ def mixed(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
         yield proxy
 
 
+@pytest.fixture(scope="module")
+def posix(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("ldap-sync-posix")
+    with (
+        LDAPPeer(
+            directory,
+            POSIX_DIRECTORY,
+            bind_dn=BIND_DN,
+            bind_password=BIND_PASSWORD,
+            gate_base=GROUPS,
+            attribute_aliases=MappingProxyType({"userid": "uid"}),
+        ) as peer,
+        owned_proxy(
+            session_gateway,
+            directory,
+            {},
+            config=_config(directory, peer, POSIX_SETTINGS),
+            state=OwnedState.PRIVATE,
+        ) as proxy,
+    ):
+        _seed_users(proxy, POSIX_USERS)
+        peer.wait_for_gate(GATE_SECONDS)
+        peer.open_gate()
+        yield proxy
+
+
 def _booted(provisioning: Booted | BootFailed) -> Gateway:
     match provisioning:
         case Booted(proxy=proxy):
@@ -525,6 +594,18 @@ def test_unselected_group_is_never_read(synced: SyncedDirectory) -> None:
     requests: Final = synced.peer.requests()
     assert _searches(requests, "ldap-direct"), requests
     assert _searches(requests, "ldap-outsider") == ()
+
+
+def test_member_dns_the_directory_keeps_apart_join_the_team_as_separate_users(synced: SyncedDirectory) -> None:
+    _assert_team(synced.proxy, "ldap-twins", frozenset(TWINS))
+
+
+def test_member_uid_lookup_attribute_the_server_returns_under_its_primary_name_resolves_members(posix: Gateway) -> None:
+    _assert_team(posix, POSIX_ALIAS, frozenset({"pat", "quinn"}), seconds=SYNC_SECONDS)
+
+
+def test_member_uid_values_stored_with_stray_whitespace_join_the_team(posix: Gateway) -> None:
+    _assert_team(posix, POSIX_SPACES, frozenset({"rae", "sam", "tess"}), seconds=SYNC_SECONDS)
 
 
 def test_provisioning_creates_a_member_with_no_user_and_adds_them_to_the_team(
