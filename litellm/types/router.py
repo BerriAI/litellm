@@ -448,7 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
-    workspace_id: str | None = None
+    workspace_id: str | None = Field(default=None, coerce_numbers_to_str=True)
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
