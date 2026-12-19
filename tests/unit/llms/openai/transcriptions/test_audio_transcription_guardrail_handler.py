@@ -5139,8 +5139,8 @@ class TestPIIMaskingScenario:
                 ("王小明",),
             ),
             (
-                f"Dana said {'um ' * 20000}ok.",
-                ("Dana", "said", *("um" for _ in range(20000)), "ok."),
+                f"Dana said {'um ' * 40000}ok.",
+                ("Dana", "said", *("um" for _ in range(40000)), "ok."),
                 "[PERSON] said ok.",
                 "[PERSON]",
                 ("Dana",),
