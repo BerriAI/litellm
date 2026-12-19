@@ -8,10 +8,11 @@ secrets from strings without depending on the logging-configuration module.
 
 import re
 import sys
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Final
 
-from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
+from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH, TRUNCATED_BASE64_MARKER
 from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
@@ -96,9 +97,189 @@ def _build_secret_patterns() -> "re.Pattern[str]":
 
 _SECRET_RE: Final = _build_secret_patterns()
 
+_MAX_REDACT_STRING_CHARS: Final = 32_768
+_REDACT_BOUNDARY_CHARS: Final = 16_384
+_REDACT_SCAN_MARGIN: Final = 16_384
+_MAX_BASE64_PREPASS_CHARS: Final = 32 * 1024 * 1024
+_STRUCTURED_KEY_PROBE_CHARS: Final = 256
+
+# Match contiguous base64 payloads inside data URIs before scanning with _SECRET_RE so
+# echoed attachments (PDFs, images) shrink to bounded summaries without hiding adjacent
+# error text or credentials elsewhere in the message.
+_DATA_URI_BASE64_RE: Final = re.compile(r"(data:[^;,\s]{1,255};base64,)([A-Za-z0-9+/=]{4097,})")
+
+# Boundary guards when slicing oversized plain text: if a multiline secret block starts
+# in the kept head and its closing delimiter was truncated (or vice versa in the tail),
+# _SECRET_RE cannot see both ends, so scrub from/to the unmatched boundary token.
+_UNCLOSED_PEM_HEADER_RE: Final = re.compile(r"-----BEGIN[A-Z \-]*PRIVATE KEY-----")
+_UNCLOSED_PEM_FOOTER_RE: Final = re.compile(r"-----END[A-Z \-]*PRIVATE KEY-----")
+_UNCLOSED_SERVICE_ACCOUNT_RE: Final = re.compile(r'\{[^{}]*"type"\s*:\s*"service_account"')
+
+
+def _collapse_data_uri_match(match: re.Match[str]) -> str:
+    prefix: Final = match.group(1)
+    encoded_len: Final = len(match.group(2))
+    return f"{prefix}{TRUNCATED_BASE64_MARKER}{encoded_len} chars]"
+
+
+def _collapse_oversized_data_uris(value: str) -> str:
+    if len(value) <= _MAX_REDACT_STRING_CHARS or len(value) > _MAX_BASE64_PREPASS_CHARS:
+        return value
+    if ";base64," not in value:
+        return value
+    return _DATA_URI_BASE64_RE.sub(_collapse_data_uri_match, value)
+
+
+def _join_head_spans(window: str, keep_limit: int, spans: tuple[tuple[int, int], ...]) -> str:
+    if not spans:
+        return window[:keep_limit]
+    prev_ends: Final[tuple[int, ...]] = (0, *(end for _, end in spans[:-1]))
+    head_parts: Final = "".join(
+        f"{window[prev_end:start]}{REDACTED}" for prev_end, (start, _) in zip(prev_ends, spans, strict=True)
+    )
+    last_end: Final = spans[-1][1]
+    return head_parts if last_end >= keep_limit else f"{head_parts}{window[last_end:keep_limit]}"
+
+
+def _is_match_covered(pos: int, matches: tuple[re.Match[str], ...]) -> bool:
+    return any(sm.start() <= pos < sm.end() for sm in matches)
+
+
+def _find_unclosed_head_cutoff(window: str, keep_limit: int, all_matches: tuple[re.Match[str], ...]) -> int | None:
+    pem_starts: Final = tuple(
+        match.start()
+        for match in _UNCLOSED_PEM_HEADER_RE.finditer(window)
+        if match.start() < keep_limit and not _is_match_covered(match.start(), all_matches)
+    )
+    sa_starts: Final = tuple(
+        match.start()
+        for match in _UNCLOSED_SERVICE_ACCOUNT_RE.finditer(window)
+        if match.start() < keep_limit and not _is_match_covered(match.start(), all_matches)
+    )
+    return min((*pem_starts, *sa_starts), default=None)
+
+
+def _redact_head_with_pattern(window: str, keep_limit: int, pattern: re.Pattern[str]) -> str:
+    all_matches: Final[tuple[re.Match[str], ...]] = tuple(pattern.finditer(window))
+    cutoff: Final = _find_unclosed_head_cutoff(window, keep_limit, all_matches)
+    if cutoff is not None:
+        prefix_spans: Final[tuple[tuple[int, int], ...]] = tuple(
+            (match.start(), match.end()) for match in all_matches if match.start() < cutoff
+        )
+        return f"{_join_head_spans(window, cutoff, prefix_spans)}{REDACTED}"
+
+    head_spans: Final[tuple[tuple[int, int], ...]] = tuple(
+        (match.start(), match.end()) for match in all_matches if match.start() < keep_limit
+    )
+    return _join_head_spans(window, keep_limit, head_spans)
+
+
+def _redact_tail_with_pattern(window: str, keep_offset: int, pattern: re.Pattern[str]) -> str:
+    all_matches: Final[tuple[re.Match[str], ...]] = tuple(pattern.finditer(window))
+    unclosed_footer_ends: Final[tuple[int, ...]] = tuple(
+        match.end()
+        for match in _UNCLOSED_PEM_FOOTER_RE.finditer(window)
+        if match.end() > keep_offset and not _is_match_covered(match.start(), all_matches)
+    )
+    effective_offset: Final = max(unclosed_footer_ends, default=keep_offset)
+    leading_redaction: Final = REDACTED if unclosed_footer_ends else ""
+
+    tail_spans: Final[tuple[tuple[int, int], ...]] = tuple(
+        (max(effective_offset, match.start()), match.end()) for match in all_matches if match.end() > effective_offset
+    )
+    if not tail_spans:
+        return f"{leading_redaction}{window[effective_offset:]}"
+    prev_ends: Final[tuple[int, ...]] = (effective_offset, *(end for _, end in tail_spans[:-1]))
+    tail_parts: Final = "".join(
+        f"{window[prev_end:start]}{REDACTED}" for prev_end, (start, _) in zip(prev_ends, tail_spans, strict=True)
+    )
+    last_end: Final = tail_spans[-1][1]
+    return f"{leading_redaction}{tail_parts}{window[last_end:]}"
+
+
+def _safe_head_slice(scrubbed: str, limit: int) -> str:
+    if len(scrubbed) <= limit:
+        return scrubbed
+    redacted_len: Final = len(REDACTED)
+    search_start: Final = max(0, limit - redacted_len + 1)
+    search_end: Final = min(len(scrubbed), limit + redacted_len - 1)
+    overlap: Final = scrubbed.find(REDACTED, search_start, search_end)
+    cut_at: Final = overlap + redacted_len if overlap != -1 and overlap < limit else limit
+    return scrubbed[:cut_at]
+
+
+def _safe_tail_slice(scrubbed: str, limit: int) -> str:
+    if len(scrubbed) <= limit:
+        return scrubbed
+    redacted_len: Final = len(REDACTED)
+    start: Final = len(scrubbed) - limit
+    search_start: Final = max(0, start - redacted_len + 1)
+    search_end: Final = min(len(scrubbed), start + redacted_len - 1)
+    overlap: Final = scrubbed.find(REDACTED, search_start, search_end)
+    cut_at: Final = overlap if overlap != -1 and overlap < start else start
+    return scrubbed[cut_at:]
+
+
+def _guard_head_boundary(head_out: str) -> str:
+    pem_match: Final = _UNCLOSED_PEM_HEADER_RE.search(head_out)
+    sa_match: Final = _UNCLOSED_SERVICE_ACCOUNT_RE.search(head_out)
+    if pem_match is not None and (sa_match is None or pem_match.start() <= sa_match.start()):
+        return f"{head_out[: pem_match.start()]}{REDACTED}"
+    if sa_match is not None:
+        return f"{head_out[: sa_match.start()]}{REDACTED}"
+    return head_out
+
+
+def _guard_tail_boundary(tail_out: str) -> str:
+    pem_end: Final = _UNCLOSED_PEM_FOOTER_RE.search(tail_out)
+    if pem_end is None:
+        return tail_out
+    return f"{REDACTED}{tail_out[pem_end.end() :]}"
+
+
+def _scrub_prepared_text(
+    prepared: str,
+    scrub_fn: Callable[[str], str],
+    *,
+    use_secret_re: bool,
+) -> tuple[str, bool]:
+    if len(prepared) <= _MAX_REDACT_STRING_CHARS:
+        scrubbed: Final = scrub_fn(prepared)
+        return scrubbed, scrubbed != prepared
+
+    head_end: Final = _REDACT_BOUNDARY_CHARS
+    tail_start: Final = len(prepared) - _REDACT_BOUNDARY_CHARS
+    omitted_chars: Final = tail_start - head_end
+    head_window: Final = prepared[: min(len(prepared), head_end + _REDACT_SCAN_MARGIN)]
+    tail_scan_start: Final = max(0, tail_start - _REDACT_SCAN_MARGIN)
+    tail_window: Final = prepared[tail_scan_start:]
+
+    use_pattern_scan: Final = use_secret_re and hasattr(_SECRET_RE, "finditer")
+    raw_head: Final = (
+        _redact_head_with_pattern(head_window, head_end, _SECRET_RE)
+        if use_pattern_scan
+        else _safe_head_slice(_guard_head_boundary(scrub_fn(head_window)), head_end)
+    )
+    raw_tail: Final = (
+        _redact_tail_with_pattern(tail_window, tail_start - tail_scan_start, _SECRET_RE)
+        if use_pattern_scan
+        else _safe_tail_slice(_guard_tail_boundary(scrub_fn(tail_window)), _REDACT_BOUNDARY_CHARS)
+    )
+
+    head_out: Final = _guard_head_boundary(raw_head)
+    tail_out: Final = _guard_tail_boundary(raw_tail)
+    changed: Final = head_out != prepared[:head_end] or tail_out != prepared[tail_start:]
+    return f"{head_out}...[truncated {omitted_chars} chars]...{tail_out}", changed
+
+
+def _python_scrub_secret(chunk: str) -> str:
+    return _SECRET_RE.sub(REDACTED, chunk)
+
 
 def python_redact_string(value: str) -> str:
-    return _SECRET_RE.sub(REDACTED, value)
+    prepared: Final = _collapse_oversized_data_uris(value)
+    scrubbed, _ = _scrub_prepared_text(prepared, _python_scrub_secret, use_secret_re=True)
+    return scrubbed
 
 
 _python_redact_string = python_redact_string
@@ -106,7 +287,11 @@ _python_redact_string = python_redact_string
 
 def redact_string(value: str) -> str:
     """Scrub known secret/credential patterns from *value* and return the result."""
-    return diagnostics.run(lambda native: native.redact_text(value), lambda: python_redact_string(value))
+    prepared: Final = _collapse_oversized_data_uris(value)
+    return diagnostics.run(
+        lambda native: _scrub_prepared_text(prepared, native.redact_text, use_secret_re=False)[0],
+        lambda: _scrub_prepared_text(prepared, _python_scrub_secret, use_secret_re=True)[0],
+    )
 
 
 _TOKEN_SHAPES: Final = (
@@ -187,18 +372,42 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
 
 
+def _strip_traceback(value: str) -> str:
+    marker_index: Final = value.find(_TRACEBACK_MARKER)
+    return value[:marker_index].rstrip() if marker_index != -1 else value
+
+
+def _python_scrub_internal(chunk: str) -> str:
+    return _INTERNAL_DETAIL_RE.sub(REDACTED, _python_scrub_secret(chunk))
+
+
 def _python_redact_internal_details(value: str) -> str:
     """Drop an embedded traceback and scrub filesystem paths and internal hostnames,
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
-    marker_index: Final = value.find(_TRACEBACK_MARKER)
-    without_traceback: Final = value[:marker_index].rstrip() if marker_index != -1 else value
-    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
+    without_traceback: Final = _strip_traceback(value)
+    prepared: Final = _collapse_oversized_data_uris(without_traceback)
+    scrubbed, _ = _scrub_prepared_text(prepared, _python_scrub_internal, use_secret_re=False)
+    return scrubbed
 
 
 def redact_internal_details(value: str) -> str:
+    if len(value) <= _MAX_REDACT_STRING_CHARS:
+        return diagnostics.run(
+            lambda native: native.redact_client_message(value), lambda: _python_redact_internal_details(value)
+        )
+    without_traceback: Final = _strip_traceback(value)
+    prepared: Final = _collapse_oversized_data_uris(without_traceback)
     return diagnostics.run(
-        lambda native: native.redact_client_message(value), lambda: _python_redact_internal_details(value)
+        lambda native: _scrub_prepared_text(prepared, native.redact_client_message, use_secret_re=False)[0],
+        lambda: _scrub_prepared_text(prepared, _python_scrub_internal, use_secret_re=False)[0],
     )
+
+
+def _python_structured_key_matches(key: str | None, value_sample: str) -> bool:
+    if key is None:
+        return False
+    rendered: Final = f"'{key}': '{value_sample}'"
+    return _python_scrub_secret(rendered) != rendered
 
 
 def python_redact_structured_value(key: str | None, value: str) -> str:
@@ -210,18 +419,49 @@ def python_redact_structured_value(key: str | None, value: str) -> str:
     repr would, so the key-name patterns still fire, but collapses only the value
     so the caller's structure survives.
     """
-    scrubbed: Final = python_redact_string(value)
-    if scrubbed != value or key is None:
+    if len(value) <= _MAX_REDACT_STRING_CHARS:
+        scrubbed_fast: Final = _python_scrub_secret(value)
+        if scrubbed_fast != value or key is None:
+            return scrubbed_fast
+        return REDACTED if _python_structured_key_matches(key, value) else value
+
+    prepared: Final = _collapse_oversized_data_uris(value)
+    scrubbed, changed = _scrub_prepared_text(prepared, _python_scrub_secret, use_secret_re=True)
+    if changed or key is None:
         return scrubbed
-    rendered: Final = f"'{key}': '{value}'"
-    return REDACTED if python_redact_string(rendered) != rendered else value
+    return REDACTED if _python_structured_key_matches(key, prepared[:_STRUCTURED_KEY_PROBE_CHARS]) else scrubbed
 
 
 _python_redact_structured_value = python_redact_structured_value
 
 
+def _redact_native_structured_oversized(
+    key: str | None,
+    prepared: str,
+    redact_text_fn: Callable[[str], str],
+    redact_struct_fn: Callable[[str | None, str], str],
+) -> str:
+    scrubbed, changed = _scrub_prepared_text(prepared, redact_text_fn, use_secret_re=False)
+    if changed or key is None:
+        return scrubbed
+    return REDACTED if redact_struct_fn(key, prepared[:_STRUCTURED_KEY_PROBE_CHARS]) == REDACTED else scrubbed
+
+
 def redact_structured_value(key: str | None, value: str) -> str:
+    if len(value) <= _MAX_REDACT_STRING_CHARS:
+        return diagnostics.run(
+            lambda native: native.redact_structured_text(key, value),
+            lambda: python_redact_structured_value(key, value),
+        )
+    prepared: Final = _collapse_oversized_data_uris(value)
+    if len(prepared) <= _MAX_REDACT_STRING_CHARS:
+        return diagnostics.run(
+            lambda native: native.redact_structured_text(key, prepared),
+            lambda: python_redact_structured_value(key, prepared),
+        )
     return diagnostics.run(
-        lambda native: native.redact_structured_text(key, value),
+        lambda native: _redact_native_structured_oversized(
+            key, prepared, native.redact_text, native.redact_structured_text
+        ),
         lambda: python_redact_structured_value(key, value),
     )
