@@ -343,6 +343,26 @@ def test_claim_reading_maps_each_configured_claim() -> None:
     assert reading.is_allowed_domain("dev@elsewhere.com") is False
 
 
+@pytest.mark.parametrize(
+    ("allowed_domain", "email", "expected"),
+    [
+        pytest.param(["example.com", "example.com.br"], "dev@example.com", True, id="list_first_domain"),
+        pytest.param(["example.com", "example.com.br"], "dev@example.com.br", True, id="list_second_domain"),
+        pytest.param(["example.com", "example.com.br"], "dev@elsewhere.example", False, id="list_rejected_domain"),
+        pytest.param(["example.com", "example.com.br"], "dev@EXAMPLE.COM", False, id="list_case_sensitive"),
+        pytest.param("example.com,example.com.br", "dev@example.com", False, id="single_string_not_comma_split"),
+        pytest.param([], "dev@example.com", False, id="empty_list_rejects_all"),
+        pytest.param(None, "dev@elsewhere.example", True, id="unset_allows_all"),
+    ],
+)
+def test_claim_reading_allowed_email_domain_accepts_string_or_list(
+    allowed_domain: str | list[str] | None, email: str, expected: bool
+) -> None:
+    reading: Final = proxy_jwt.ClaimReading(LiteLLM_JWTAuth(user_allowed_email_domain=allowed_domain))
+
+    assert reading.is_allowed_domain(email) is expected
+
+
 def test_a_token_presents_the_claims_it_carries_and_no_others() -> None:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     claims: Final[dict[str, object]] = {"sub": "user-1", "exp": 4102444800}
@@ -467,3 +487,46 @@ async def test_litellm_jwtauth_public_key_url_and_audience_refuse_any_other_toke
 
     with pytest.raises(Exception, match="Validation fails"):
         _ = await proxy_jwt.verify(config_jwt_settings, token)
+
+
+@pytest.mark.parametrize(
+    ("allowed_domain", "expected_message"),
+    [
+        pytest.param(
+            "example.com",
+            "Email domain not allowed. User email: dev@other.example. Allowed domain: example.com",
+            id="single_string",
+        ),
+        pytest.param(
+            ["example.com", "example.com.br"],
+            'Email domain not allowed. User email: dev@other.example. Allowed domain: ["example.com","example.com.br"]',
+            id="domain_list",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_authorize_rejects_disallowed_email_domain_with_403(
+    monkeypatch: pytest.MonkeyPatch, allowed_domain: str | list[str], expected_message: str
+) -> None:
+    from litellm.proxy._types import ProxyException
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", _JWKS_URL)
+    monkeypatch.setenv("JWT_ISSUER", _ISSUER)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _Jwks())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    jwt_config: Final = LiteLLM_JWTAuth(
+        user_id_jwt_field="sub",
+        user_email_jwt_field="email",
+        user_allowed_email_domain=allowed_domain,
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True}, jwt_config, core.HostFacts(master_key=None, premium=True, has_db=False)
+    )
+    token: Final = _signed({"sub": "user-1", "email": "dev@other.example"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        _ = await proxy_jwt.authorize(settings, token, "/chat/completions", "POST", provisioning=False)
+
+    assert exc_info.value.code == "403"
+    assert exc_info.value.message == expected_message
