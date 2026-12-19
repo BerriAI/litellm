@@ -1136,6 +1136,52 @@ class TestAgenticStreamingIteratorHoldBack:
         assert b"tool_use" not in b"".join(received)
 
     @pytest.mark.asyncio
+    async def test_a_follow_up_never_joins_thinking_from_two_responses_into_one_message(self):
+        """Anthropic rejects the next request when its last assistant message mixes thinking from two responses."""
+
+        def thinking_block(index: int, thinking: str) -> List[bytes]:
+            return [
+                _compact_sse_event(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": {"type": "thinking", "thinking": ""},
+                    },
+                ),
+                _compact_sse_event(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": thinking},
+                    },
+                ),
+                _compact_sse_event("content_block_stop", {"type": "content_block_stop", "index": index}),
+            ]
+
+        live = _text_then_tool_use_stream()
+        live[1:4] = thinking_block(0, "Live thinking.")
+        follow_up = _follow_up_stream()
+        follow_up[1:4] = [
+            *thinking_block(0, "Follow-up thinking."),
+            *thinking_block(1, "More follow-up thinking."),
+            *(_compact_sse_event(event, {**data, "index": 2}) for event, data in _wire_events(follow_up[1:4])),
+        ]
+        iterator = _build_hold_back_iterator(MockAsyncStream(live), _hooks_returning(MockAsyncStream(follow_up)))
+
+        events = _wire_events(await _drain_without_pings(iterator))
+
+        assert _block_starts(events) == [(0, "thinking"), (1, "text")]
+        thinking = [
+            data["delta"]["thinking"] for event, data in events if data.get("delta", {}).get("type") == "thinking_delta"
+        ]
+        assert thinking == ["Live thinking."]
+        assert sorted({data["index"] for event, data in events if "index" in data}) == [0, 1]
+        assert [data["index"] for event, data in events if data.get("delta", {}).get("type") == "text_delta"] == [1]
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
+
+    @pytest.mark.asyncio
     async def test_a_follow_up_after_a_leading_tool_use_passes_through_unchanged_without_its_message_start(self):
         tool_use_first = _text_then_tool_use_stream()
         upstream = [tool_use_first[0], *tool_use_first[LIVE_TEXT_FRAMES:]]
