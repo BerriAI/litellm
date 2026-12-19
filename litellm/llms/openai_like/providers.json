@@ -386,6 +386,14 @@
     "api_key_env": "HUAWEI_MAAS_API_KEY",
     "api_base_env": "HUAWEI_MAAS_API_BASE"
   },
+  "nodehelix": {
+    "base_url": "https://nodehelix.io/api/v1",
+    "api_key_env": "NODEHELIX_API_KEY",
+    "api_base_env": "NODEHELIX_API_BASE",
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    }
+  },
   "wally": {
     "base_url": "https://inference.runanywhere.ai/v1",
     "api_key_env": "WALLY_API_KEY",
