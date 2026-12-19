@@ -59,6 +59,7 @@ LITELLM_CODE_EXECUTION_TOOL_NAME: Final = "litellm_code_execution"
 _INTERCEPTION_ACTIVE_KEY: Final = "_code_interpreter_interception_active"
 _SANDBOX_KEY: Final = "_code_interpreter_interception_sandbox_key"
 _SESSION_SCOPED_KEY: Final = "_code_interpreter_interception_session_scoped"
+_SESSION_IDENTITY_KEY: Final = "_code_interpreter_interception_session_identity"
 _CONVERTED_STREAM_KEY: Final = "_code_interpreter_interception_converted_stream"
 _LITELLM_METADATA_KEY: Final = "litellm_metadata"
 _CACHE_TTL_SECONDS: Final = 15 * 60
@@ -236,11 +237,10 @@ def _extract_identity(kwargs: Mapping[str, object]) -> str:
     return key_hash if isinstance(key_hash, str) else ""
 
 
-def _session_sandbox_key(kwargs: Mapping[str, object]) -> str | None:
+def _session_sandbox_key(kwargs: Mapping[str, object], identity: str) -> str | None:
     session_id: Final = _extract_session_id(kwargs)
     if not session_id:
         return None
-    identity: Final = _extract_identity(kwargs)
     if identity:
         return f"{identity}:{session_id}"
     if "proxy_server_request" in kwargs:
@@ -351,12 +351,15 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
             return None
 
         kwargs[_INTERCEPTION_ACTIVE_KEY] = True
-        session_sandbox_key: Final = _session_sandbox_key(kwargs)
-        if session_sandbox_key is not None:
-            kwargs[_SANDBOX_KEY] = session_sandbox_key
-            kwargs[_SESSION_SCOPED_KEY] = True
-        else:
-            kwargs[_SANDBOX_KEY] = uuid.uuid4().hex
+        identity: Final = _extract_identity(kwargs)
+        session_sandbox_key: Final = _session_sandbox_key(kwargs, identity)
+        kwargs.pop(_SESSION_SCOPED_KEY, None)
+        kwargs.pop(_SESSION_IDENTITY_KEY, None)
+        kwargs.update(
+            {_SANDBOX_KEY: session_sandbox_key, _SESSION_SCOPED_KEY: True, _SESSION_IDENTITY_KEY: identity}
+            if session_sandbox_key is not None
+            else {_SANDBOX_KEY: uuid.uuid4().hex}
+        )
         if kwargs.get("stream"):
             kwargs.update(as_converted_stream(kwargs, CODE_INTERPRETER_INTERCEPTION_PREFIX))
             kwargs.pop("stream_options", None)
@@ -394,7 +397,13 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
     def _write_interception_metadata(kwargs: dict[str, object]) -> None:
         existing: Final = kwargs.get(_LITELLM_METADATA_KEY)
         metadata: Final[dict[str, object]] = dict(existing) if isinstance(existing, dict) else {}
-        for key in (_INTERCEPTION_ACTIVE_KEY, _SANDBOX_KEY, _SESSION_SCOPED_KEY, _CONVERTED_STREAM_KEY):
+        for key in (
+            _INTERCEPTION_ACTIVE_KEY,
+            _SANDBOX_KEY,
+            _SESSION_SCOPED_KEY,
+            _SESSION_IDENTITY_KEY,
+            _CONVERTED_STREAM_KEY,
+        ):
             if key in kwargs:
                 metadata[key] = kwargs[key]
         kwargs[_LITELLM_METADATA_KEY] = metadata
@@ -524,7 +533,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         tool_calls: Final = self._agentic_tool_calls(tools)
         sandbox_key: Final = self._extract_sandbox_key(kwargs)
         is_session: Final = bool(kwargs.get(_SESSION_SCOPED_KEY))
-        identity: Final = _extract_identity(kwargs) if is_session else None
+        identity: Final = self._extract_session_identity(kwargs) if is_session else None
         sandbox: Final = await self._acquire_sandbox(cache_key=sandbox_key, identity=identity)
 
         try:
@@ -601,7 +610,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         tool_calls: Final = self._agentic_tool_calls(tools)
         sandbox_key: Final = self._extract_sandbox_key(kwargs)
         is_session: Final = bool(kwargs.get(_SESSION_SCOPED_KEY))
-        identity: Final = _extract_identity(kwargs) if is_session else None
+        identity: Final = self._extract_session_identity(kwargs) if is_session else None
         sandbox: Final = await self._acquire_sandbox(cache_key=sandbox_key, identity=identity)
 
         try:
@@ -666,6 +675,11 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
     def _extract_sandbox_key(kwargs: dict[str, object]) -> str | None:
         sandbox_key: Final = kwargs.get(_SANDBOX_KEY)
         return sandbox_key if isinstance(sandbox_key, str) else None
+
+    @staticmethod
+    def _extract_session_identity(kwargs: dict[str, object]) -> str:
+        identity: Final = kwargs.get(_SESSION_IDENTITY_KEY)
+        return identity if isinstance(identity, str) else ""
 
     async def _build_chat_completion_tool_result(
         self,

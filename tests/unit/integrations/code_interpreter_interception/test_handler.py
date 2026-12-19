@@ -1591,20 +1591,20 @@ def _plan_container_id(plan: AgenticLoopPlan) -> object:
 
 
 @pytest.mark.asyncio
-async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox():
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_another_keys_session_churn_does_not_evict_a_keys_session_sandbox(route, body, call_type):
     from litellm.integrations.code_interpreter_interception.handler import _SESSION_SCOPED_PER_IDENTITY_CAP
 
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=_NumberedSandbox())
+    loop_surface: Final = (
+        {"_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE} if call_type == CallTypes.acompletion else {}
+    )
 
     async def session_container(key_hash: str, session_id: str) -> object:
         kwargs: Final = await _proxy_hooked_kwargs(
-            logger,
-            "/v1/responses",
-            {"input": "run it", "metadata": {"session_id": session_id}},
-            CallTypes.aresponses,
-            key_hash=key_hash,
+            logger, route, {**body, "metadata": {"session_id": session_id}}, call_type, key_hash=key_hash
         )
-        return _plan_container_id(await _build_plan_from_kwargs(logger, kwargs))
+        return _plan_container_id(await _build_plan_from_kwargs(logger, {**kwargs, **loop_surface}))
 
     first: Final = await session_container("hash-key-a", "a-session")
     for index in range(_SESSION_SCOPED_PER_IDENTITY_CAP):
