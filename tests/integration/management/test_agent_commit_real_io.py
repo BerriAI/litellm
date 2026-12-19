@@ -362,7 +362,7 @@ async def test_an_agent_history_cannot_hold_can_still_be_saved_and_is_recorded_o
             {"agent_name": "deep", "litellm_params": too_deep}, client, "alice"
         )
         patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 5}, client, "bob")
-        assert (patched.version, patched.rpm_limit, patched.litellm_params) == (2, 5, too_deep)
+        assert (patched.version, patched.rpm_limit, patched.litellm_params) == (2, 5, saved.litellm_params)
         repaired: Final = await registry.patch_agent_in_db(saved.agent_id, {"litellm_params": {}}, client, "bob")
         assert (repaired.version, repaired.rpm_limit) == (3, 5)
     with psycopg.connect(agent_database) as observer:
@@ -404,11 +404,10 @@ async def test_a_reviewed_configuration_is_saved_exactly_or_not_at_all(
                 return await agent_history.record(
                     tx,
                     agent_id=saved.agent_id,
-                    kind="rollback",
+                    kind="admin_edit",
                     version=version,
                     actor="reviewer",
                     snapshot=snapshot,
-                    restored_from=1,
                 )
 
             reviewed: Final = Reviewed(saved.agent_id, made_from, snapshot)
@@ -429,4 +428,4 @@ async def test_a_reviewed_configuration_is_saved_exactly_or_not_at_all(
                FROM "LiteLLM_AgentsTable" WHERE agent_id=%s""",
             (saved.agent_id,),
         ).fetchall() == [(2, {"description": "new"}, {"api_key": "marker"}, 9, "reviewer")]
-        assert observer.execute(_HISTORY, (saved.agent_id,)).fetchall() == [(1, "admin_create"), (2, "rollback")]
+        assert observer.execute(_HISTORY, (saved.agent_id,)).fetchall() == [(1, "admin_create"), (2, "admin_edit")]

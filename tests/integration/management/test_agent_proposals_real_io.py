@@ -129,7 +129,7 @@ async def test_each_person_sees_the_part_of_a_change_that_is_theirs_to_see(datab
 @pytest.mark.asyncio
 async def test_proposing_stores_a_change_and_leaves_the_live_agent_alone(database: str) -> None:
     registry: Final = AgentRegistry()
-    registry.load_agents_from_config([{"agent_name": "from-file", "agent_card_params": {}}])
+    registry.load_agents_from_config([{"agent_name": "from-file", "agent_card_params": {"name": "File agent"}}])
     (configured,) = registry.get_agent_list()
     async with connected_proxy_prisma(database) as client:
         live: Final = await registry.add_agent_to_db(
