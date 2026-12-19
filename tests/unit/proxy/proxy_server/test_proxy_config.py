@@ -3118,8 +3118,18 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         {"litellm_settings": {"responses": {"background_mode": {"ttl": "an hour"}}}},
         {"router_settings": {"num_retries": "three"}},
         {"general_settings": {"request_tag_mappings": "luna"}},
+        {"general_settings": ["enforce_user_param"]},
+        {"litellm_settings": "drop_params"},
+        {"router_settings": ["num_retries"]},
     ],
-    ids=["responses-ttl", "router-num-retries", "general-request-tag-mappings"],
+    ids=[
+        "responses-ttl",
+        "router-num-retries",
+        "general-request-tag-mappings",
+        "general-settings-not-a-mapping",
+        "litellm-settings-not-a-mapping",
+        "router-settings-not-a-mapping",
+    ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_setting: Mapping[str, object]

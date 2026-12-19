@@ -9503,6 +9503,20 @@ class ProxyConfig:
                 location,
             )
             return None
+        not_mappings: Final = sorted(
+            section
+            for section in self._settings_stores
+            if content.get(section) is not None and not isinstance(content.get(section), Mapping)
+        )
+        if not_mappings:
+            self._log_refused_bucket_config_once(
+                content,
+                logging.WARNING,
+                "Bucket config reload: %s has %s that is not a mapping, keeping the last good config",
+                location,
+                ", ".join(not_mappings),
+            )
+            return None
         try:
             self._reload_bucket_environment(content)
         except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
