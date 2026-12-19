@@ -45,6 +45,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
@@ -94,6 +95,8 @@ def cost_per_token(
     api_base: str | None = None,
     api_key: str | None = None,
     deployment_row: ModelInfo | None = None,
+    *,
+    anthropic_auth_type: str | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -136,6 +139,14 @@ def cost_per_token(
     caller_priced: Final = _caller_priced_cost(
         model=model,
         custom_llm_provider=custom_llm_provider,
+        subscription_chat_usage=(
+            custom_cost_per_token is not None
+            and custom_llm_provider in (None, "anthropic")
+            and (
+                anthropic_auth_type == "claude_subscription"
+                or claude_subscription_usage({"custom_llm_provider": "anthropic"}, response) is not None
+            )
+        ),
         usage_object=usage_object,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -166,6 +177,18 @@ def cost_per_token(
             deployment_row=deployment_row,
             completion_characters=completion_characters,
         )
+
+    if (
+        anthropic_auth_type == "claude_subscription"
+        and custom_llm_provider in (None, "anthropic")
+        and claude_subscription_covers_cost(
+            claude_subscription_usage(
+                {"custom_llm_provider": "anthropic", "litellm_params": {"anthropic_auth_type": anthropic_auth_type}},
+                response,
+            )
+        )
+    ):
+        return 0.0, 0.0
 
     key: Final = _cost_map_key(model, custom_llm_provider, region_name)
     call: Final = _PricedCall(
@@ -244,6 +267,7 @@ def _caller_priced_cost(
     *,
     model: object,
     custom_llm_provider: str | None,
+    subscription_chat_usage: bool,
     usage_object: Usage | None,
     prompt_tokens: int,
     completion_tokens: int,
@@ -275,12 +299,15 @@ def _caller_priced_cost(
         or (not usage_read and bool(cache_read_input_tokens))
         or (not usage_creation and bool(cache_creation_input_tokens))
     )
-    copilot_chat_usage: Final = usage_object is not None and (
-        custom_llm_provider == "github_copilot"
+    # Both clients include cache reads and writes in prompt_tokens even when they also
+    # expose Anthropic's top-level counters. Raw counters without a Usage object stay additive.
+    prompt_includes_cache: Final = usage_object is not None and (
+        subscription_chat_usage
+        or custom_llm_provider == "github_copilot"
         or (custom_llm_provider is None and isinstance(model, str) and model.startswith("github_copilot/"))
     )
     cache_tokens_outside_prompt: Final = (
-        cache_read_tokens + cache_creation_tokens if anthropic_style and not copilot_chat_usage else 0
+        cache_read_tokens + cache_creation_tokens if anthropic_style and not prompt_includes_cache else 0
     )
 
     priced: Final = _cost_per_token_custom_pricing_helper(

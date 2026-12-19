@@ -18370,6 +18370,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "guard_name": {
               "anyOf": [
                 {
@@ -20829,6 +20841,18 @@
               "default": false,
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
+            },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
             },
             "gateway_name": {
               "anyOf": [
@@ -45848,219 +45872,6 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
-        "HostedConnector": {
-          "properties": {
-            "description": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Description"
-            },
-            "id": {
-              "title": "Id",
-              "type": "string"
-            },
-            "name": {
-              "title": "Name",
-              "type": "string"
-            },
-            "state": {
-              "enum": [
-                "connected",
-                "connect",
-                "external",
-                "unavailable"
-              ],
-              "title": "State",
-              "type": "string"
-            },
-            "transport": {
-              "title": "Transport",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "name",
-            "description",
-            "transport",
-            "state"
-          ],
-          "title": "HostedConnector",
-          "type": "object"
-        },
-        "HostedConnectorCatalog": {
-          "properties": {
-            "action": {
-              "enum": [
-                "configure",
-                "request",
-                "none"
-              ],
-              "title": "Action",
-              "type": "string"
-            },
-            "mcps": {
-              "items": {
-                "$ref": "#/components/schemas/HostedConnector"
-              },
-              "title": "Mcps",
-              "type": "array"
-            },
-            "pending": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Pending",
-              "type": "array"
-            },
-            "teams": {
-              "items": {
-                "$ref": "#/components/schemas/HostedConnectorTeam"
-              },
-              "title": "Teams",
-              "type": "array"
-            }
-          },
-          "required": [
-            "action",
-            "teams",
-            "pending",
-            "mcps"
-          ],
-          "title": "HostedConnectorCatalog",
-          "type": "object"
-        },
-        "HostedConnectorReceipt": {
-          "properties": {
-            "id": {
-              "title": "Id",
-              "type": "string"
-            },
-            "status": {
-              "enum": [
-                "created",
-                "pending",
-                "sharing_failed"
-              ],
-              "title": "Status",
-              "type": "string"
-            }
-          },
-          "required": [
-            "status",
-            "id"
-          ],
-          "title": "HostedConnectorReceipt",
-          "type": "object"
-        },
-        "HostedConnectorSetup": {
-          "additionalProperties": false,
-          "properties": {
-            "action": {
-              "enum": [
-                "configure",
-                "request"
-              ],
-              "title": "Action",
-              "type": "string"
-            },
-            "audience": {
-              "default": "personal",
-              "enum": [
-                "personal",
-                "teams",
-                "organization"
-              ],
-              "title": "Audience",
-              "type": "string"
-            },
-            "provider": {
-              "enum": [
-                "pylon",
-                "linear"
-              ],
-              "title": "Provider",
-              "type": "string"
-            },
-            "read_only": {
-              "default": true,
-              "title": "Read Only",
-              "type": "boolean"
-            },
-            "region": {
-              "default": "us",
-              "enum": [
-                "us",
-                "eu"
-              ],
-              "title": "Region",
-              "type": "string"
-            },
-            "request_id": {
-              "description": "Use a fresh UUID for each shared account and reuse it for retries.",
-              "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
-              "title": "Request Id",
-              "type": "string"
-            },
-            "teams": {
-              "default": [],
-              "items": {
-                "type": "string"
-              },
-              "maxItems": 500,
-              "title": "Teams",
-              "type": "array"
-            },
-            "token": {
-              "anyOf": [
-                {
-                  "format": "password",
-                  "type": "string",
-                  "writeOnly": true
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Token"
-            }
-          },
-          "required": [
-            "provider",
-            "action"
-          ],
-          "title": "HostedConnectorSetup",
-          "type": "object"
-        },
-        "HostedConnectorTeam": {
-          "properties": {
-            "id": {
-              "title": "Id",
-              "type": "string"
-            },
-            "in_organization": {
-              "title": "In Organization",
-              "type": "boolean"
-            },
-            "name": {
-              "title": "Name",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "name",
-            "in_organization"
-          ],
-          "title": "HostedConnectorTeam",
-          "type": "object"
-        },
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -49248,80 +49059,6 @@
           "tags": [
             "mcp_management"
           ]
-        }
-      },
-      "/v1/mcp/connectors": {
-        "get": {
-          "description": "List the connectors, pending submissions and setup permissions for the signed-in hosted app user.",
-          "operationId": "hosted_connector_catalog_v1_mcp_connectors_get",
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HostedConnectorCatalog"
-                  }
-                }
-              },
-              "description": "Successful Response"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Hosted Connector Catalog",
-          "tags": [
-            "mcp_management"
-          ],
-          "x-litellm-route-category": "user_credentials"
-        },
-        "post": {
-          "description": "Submit a new connector for approval or configure a personal or shared connector as an administrator.",
-          "operationId": "setup_hosted_connector_v1_mcp_connectors_post",
-          "requestBody": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HostedConnectorSetup"
-                }
-              }
-            },
-            "required": true
-          },
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HostedConnectorReceipt"
-                  }
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Setup Hosted Connector",
-          "tags": [
-            "mcp_management"
-          ],
-          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/discover": {
