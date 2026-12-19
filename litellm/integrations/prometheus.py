@@ -13,7 +13,7 @@ from datetime import datetime
 from functools import partial
 from itertools import accumulate
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast, get_args
 
 import openai
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -111,6 +111,7 @@ from litellm.types.proxy.carried_budget_state import (
 )
 from litellm.types.utils import (
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
+    CallerCredentialField,
     CallTypes,
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
@@ -624,9 +625,7 @@ _CALLER_ENDPOINT_FIELDS: Final = frozenset(
 )
 
 
-_CALLER_TRANSPORT_FIELDS: Final = frozenset(
-    {"api_key", "extra_headers", "headers", "organization", "provider_specific_header"}
-)
+_CALLER_TRANSPORT_FIELDS: Final[frozenset[str]] = frozenset(get_args(CallerCredentialField))
 
 
 def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object]) -> bool:
