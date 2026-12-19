@@ -674,34 +674,42 @@ def _anthropic_rejection(status: int, error_type: str, message: str) -> Reply:
 
 
 _REJECTIONS_SAYING_OVERLOADED: Final = {
-    "400-tool-name": _anthropic_rejection(
-        400, "invalid_request_error", "tools.0.name: 'Overloaded' is not a valid tool name"
+    "400-tool-name": (
+        400,
+        "invalid_request_error",
+        "BadRequestError",
+        "400_INVALID_REQUEST",
+        "tools.0.name: 'Overloaded' is not a valid tool name",
     ),
-    "404-model": _anthropic_rejection(404, "not_found_error", "model: claude-Overloaded"),
+    "404-model": (404, "not_found_error", "NotFoundError", "404_RESOURCE_NOT_FOUND", "model: claude-Overloaded"),
 }
 
 
 @pytest.mark.parametrize("shape", ("non-stream", "stream"))
 @pytest.mark.parametrize("rejection", _REJECTIONS_SAYING_OVERLOADED.keys())
-def test_messages_4xx_whose_text_says_overloaded_is_not_answered_as_an_overload(
+def test_messages_4xx_whose_text_says_overloaded_keeps_its_own_status_and_type(
     gateway: Gateway, rejection: str, shape: Shape
 ) -> None:
-    with wire_server(_always(_REJECTIONS_SAYING_OVERLOADED[rejection])) as wire, gateway.scenario() as scenario:
+    status, error_type, error_class, normalized_error, message = _REJECTIONS_SAYING_OVERLOADED[rejection]
+    with (
+        wire_server(_always(_anthropic_rejection(status, error_type, message))) as wire,
+        gateway.scenario() as scenario,
+    ):
         model: Final = scenario.model(model=f"anthropic/{_MODEL}", api_base=wire.url, api_key=_API_KEY)
         response: Final = gateway.request(
             "POST", "/v1/messages", _messages_body(model, _prompt(), stream=shape == "stream")
         )
-        assert response.status_code == 500, response.text
+        assert response.status_code == status, response.text
         error: Final = _anthropic_error(response)
-        assert error["type"] == "api_error", response.text
+        assert error["type"] == error_type, response.text
         assert "Overloaded" in string_value(error["message"]), response.text
         _one_post(wire, "/v1/messages")
         assert _spend_rows(model, 1) == [
             {
                 "status": "failure",
-                "code": "500",
-                "error_class": "InternalServerError",
-                "normalized_error": _OVERLOAD_CLASS,
+                "code": str(status),
+                "error_class": error_class,
+                "normalized_error": normalized_error,
             }
         ]
 
