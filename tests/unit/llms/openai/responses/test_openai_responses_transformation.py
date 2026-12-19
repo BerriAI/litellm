@@ -5708,3 +5708,78 @@ def test_a_200_responses_error_object_keeps_its_fields_and_the_class_its_text_im
     assert exc_info.value.param == error["param"]
     relayed: Final = exc_info.value.body if isinstance(exc_info.value.body, dict) else None
     assert (relayed or getattr(exc_info.value, PROVIDER_ERROR_BODY_ATTRIBUTE)) == error
+
+
+_CYBER_POLICY_ERROR: Final = {
+    "message": "This request has been flagged for potentially high-risk cyber activity.",
+    "type": "invalid_request_error",
+    "param": None,
+    "code": "cyber_policy",
+}
+_CYBER_POLICY_REPLIES: Final = (
+    pytest.param(json.dumps({"error": _CYBER_POLICY_ERROR, "trace": "CANARY-REPLY-TEXT"}), id="error-object"),
+    pytest.param(
+        json.dumps({**_CYBER_POLICY_ERROR, "type": "error", "sequence_number": 1, "trace": "CANARY-REPLY-TEXT"}),
+        id="error-event",
+    ),
+)
+_COMPLETED_RESPONSE: Final = {
+    "id": "resp_backup",
+    "object": "response",
+    "created_at": 1741476542,
+    "status": "completed",
+    "model": "gpt-5.6",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_backup",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "answered by the backup", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7},
+}
+
+
+@pytest.mark.parametrize("content", _CYBER_POLICY_REPLIES)
+def test_a_200_responses_reply_holding_a_cyber_policy_error_is_a_content_policy_violation(content: str) -> None:
+    with respx.mock() as router:
+        router.post("https://example.test/v1/responses").mock(
+            return_value=httpx.Response(200, content=content.encode(), headers={"content-type": "application/json"})
+        )
+        with pytest.raises(litellm.ContentPolicyViolationError) as exc_info:
+            litellm.responses(
+                model="openai/gpt-5.6", input="hi", api_key="sk-test", api_base="https://example.test/v1", num_retries=0
+            )
+
+    assert exc_info.value.code == "cyber_policy"
+    assert _CYBER_POLICY_ERROR["message"] in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize("content", _CYBER_POLICY_REPLIES)
+def test_a_200_cyber_policy_reply_takes_the_content_policy_fallback(content: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-test", "api_base": "https://primary.test/v1"},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-test", "api_base": "https://backup.test/v1"},
+            },
+        ],
+        content_policy_fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    with respx.mock() as upstream:
+        upstream.post("https://primary.test/v1/responses").mock(
+            return_value=httpx.Response(200, content=content.encode(), headers={"content-type": "application/json"})
+        )
+        upstream.post("https://backup.test/v1/responses").mock(return_value=httpx.Response(200, json=_COMPLETED_RESPONSE))
+        response: Final = router.responses(model="primary", input="hi")
+
+    assert response.output[0].content[0].text == "answered by the backup"

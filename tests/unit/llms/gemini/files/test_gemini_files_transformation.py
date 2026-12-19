@@ -13,7 +13,8 @@ import httpx
 import pytest
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.gemini.files.transformation import GoogleAIStudioFilesHandler
 from litellm.types.llms.openai import OpenAIFileObject
 
@@ -477,3 +478,5 @@ def test_file_response_that_fails_validation_keeps_the_reply_out_of_the_error(
     assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
     assert {record.getMessage() for record in caplog.records} == {str(raised.value)}
     assert _REPLY_TEXT not in caplog.text
+    assert StandardLoggingPayloadSetup.get_error_information(raised.value)["error_class"] == "ValueError"
+    assert PrometheusLogger._get_exception_class_name(raised.value) == "ValueError"

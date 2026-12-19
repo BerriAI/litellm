@@ -44,7 +44,11 @@ from litellm.litellm_core_utils.error_wording import (
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
-from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, relayed_provider_error
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    kept_provider_error,
+    relayed_provider_error,
+)
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
@@ -295,9 +299,14 @@ def _reply_error_object(response: object) -> Mapping[str, object] | None:
         return None
 
 
+def _kept_reply_error(original_exception: object) -> Mapping[str, object] | None:
+    message: Final = attribute_or_none(original_exception, "message")
+    return kept_provider_error(message) if isinstance(message, str) else None
+
+
 def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
-    error: Final = _openai_error_object(original_exception)
-    return error if error is not None and error.get("code") == "cyber_policy" else None
+    errors: Final = (_openai_error_object(original_exception), _kept_reply_error(original_exception))
+    return next((error for error in errors if error is not None and error.get("code") == "cyber_policy"), None)
 
 
 _OPENAI_IMAGE_CALL_TYPES: Final = frozenset(

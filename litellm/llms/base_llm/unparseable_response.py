@@ -31,6 +31,9 @@ _TEXT_PAGE_NOTES: Final = (
 
 
 class UnparseableReplyError(ValueError):
+    logged_error_class: Final = "ValueError"
+    prometheus_exception_class_name: Final = "ValueError"
+
     def __init__(self, message: str, provider_status_code: int | None = None) -> None:
         super().__init__(message)
         self.provider_status_code: Final = provider_status_code
@@ -111,6 +114,7 @@ def _raised_at(error: Exception) -> str:
 
 _JSON_OBJECT: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _RELAYED_ERROR_NOTE: Final = "; the reply is the provider's error "
+_KEPT_ERROR_NOTE: Final = "; the reply holds the provider's error "
 _CONTEXT_WINDOW_NOTE: Final = "; the provider's error says the input is longer than the model's context length"
 
 
@@ -186,10 +190,18 @@ def _relayed_error_note(body: str) -> str:
     return "" if error is None else f"{_context_window_note(body)}{_RELAYED_ERROR_NOTE}{_compact_json(error)}"
 
 
-def relayed_provider_error(message: str) -> Mapping[str, JsonValue] | None:
-    _, note, kept = message.partition(_RELAYED_ERROR_NOTE)
-    error: Final = _json_object(kept) if note else None
+def _error_after(note: str, message: str) -> Mapping[str, JsonValue] | None:
+    _, found, kept = message.partition(note)
+    error: Final = _json_object(kept) if found else None
     return error if error is not None and isinstance(error.get("message"), str) else None
+
+
+def relayed_provider_error(message: str) -> Mapping[str, JsonValue] | None:
+    return _error_after(_RELAYED_ERROR_NOTE, message)
+
+
+def kept_provider_error(message: str) -> Mapping[str, JsonValue] | None:
+    return relayed_provider_error(message) or _error_after(_KEPT_ERROR_NOTE, message)
 
 
 def reply_wording_note(reply: object) -> str:
@@ -200,7 +212,7 @@ def reply_wording_note(reply: object) -> str:
     found: Final = _provider_error(body)
     if found is not None:
         document, error = found
-        return f"{_context_window_note(document)}; the reply holds the provider's error {_compact_json(error)}"
+        return f"{_context_window_note(document)}{_KEPT_ERROR_NOTE}{_compact_json(error)}"
     if not isinstance(body, str) or body.lstrip().startswith(("{", "[")) or _EVENT_STREAM_LINE.search(body):
         return ""
     return "".join(note for mentions, note in _TEXT_PAGE_NOTES if mentions(body)) + _internal_server_error_note(body)
