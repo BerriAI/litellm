@@ -383,12 +383,20 @@ export interface ProviderCredentialFieldMetadata {
 }
 
 export interface ProviderCreateInfo {
+  logo?: string | null;
   provider: string;
   provider_display_name: string;
   litellm_provider: string;
   default_model_placeholder?: string | null;
   credential_fields: ProviderCredentialFieldMetadata[];
 }
+
+export interface PluginProviderInfo extends ProviderCreateInfo {
+  models: string[];
+}
+
+export const getProviderPlugins = (accessToken: string) =>
+  gatewayApiClient.get<PluginProviderInfo[]>("/model/provider_plugins", { accessToken });
 
 export interface AgentCredentialFieldMetadata {
   key: string;
