@@ -7,7 +7,9 @@ use fancy_regex::{Captures, Regex as FancyRegex};
 use litellm_python_compat::{Value, json, repr};
 use regex::Regex;
 
-use crate::privacy::{REDACTED, TRUNCATED_FIELD, TRUNCATION_NOTE};
+use crate::privacy::{
+    PROMPT_BEARING_PROVIDER_ERROR_KEYS, REDACTED, TRUNCATED_FIELD, TRUNCATION_NOTE,
+};
 use crate::py::{char_len, slice};
 
 pub(crate) const UNKNOWN_MODEL: &str = "unknown-model";
@@ -17,6 +19,15 @@ const MAX_IP_ADDRESS_LENGTH: usize = 45;
 static PROMPT_LEAK_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:['"](?:input|messages|prompt)['"]\s*:\s*|\b(?:input_value)\s*=\s*)"#)
         .expect("prompt leak pattern compiles")
+});
+static PROVIDER_ERROR_PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    let mut keys = PROMPT_BEARING_PROVIDER_ERROR_KEYS.to_vec();
+    keys.sort_unstable();
+    Regex::new(&format!(
+        r#"(?i)(?:['"](?:{})['"]\s*:\s*|\b(?:input_value)\s*=\s*)"#,
+        keys.join("|")
+    ))
+    .expect("provider error prompt key pattern compiles")
 });
 static TRUNCATION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -93,6 +104,16 @@ fn scan_balanced_value_end(text: &str, start: usize) -> Option<usize> {
 }
 
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
+    redact_values_after_keys(text, &PROMPT_LEAK_KEY)
+}
+
+/// `redact_prompt_keys_in_provider_error_text(text)`: a string inside a provider error's fields,
+/// such as a raw upstream body, with the value after every prompt-bearing key redacted in place.
+pub(crate) fn redact_prompt_keys_in_provider_error_text(text: &str) -> String {
+    redact_values_after_keys(text, &PROVIDER_ERROR_PROMPT_KEY)
+}
+
+fn redact_values_after_keys(text: &str, key_pattern: &Regex) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -100,7 +121,7 @@ pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
     let mut out = String::new();
     let mut position = 0;
     while position < text.len() {
-        let Some(found) = PROMPT_LEAK_KEY.find_at(text, position) else {
+        let Some(found) = key_pattern.find_at(text, position) else {
             out.push_str(&text[position..]);
             break;
         };

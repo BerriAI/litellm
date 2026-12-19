@@ -13,7 +13,9 @@ use crate::consts::{
 };
 use crate::input::RowInput;
 use crate::py::{Dict, as_str, char_len, entries, get_or_none, has, lookup, slice, text, truthy};
-use crate::text::{masked_ip_text, redact_prompt_leaks_in_error_string};
+use crate::text::{
+    masked_ip_text, redact_prompt_keys_in_provider_error_text, redact_prompt_leaks_in_error_string,
+};
 
 pub(crate) const REDACTED: &str = "REDACTED_BY_LITELM";
 /// The single key of the wrapper `rust_spend_log_rows._request_body` puts around a request body
@@ -205,7 +207,7 @@ impl SpendLogRowBuilder {
                 let redacted = map_nested_error_strings(
                     provider_fields,
                     PROMPT_BEARING_PROVIDER_ERROR_KEYS,
-                    &redact_prompt_leaks_in_error_string,
+                    &redact_prompt_keys_in_provider_error_text,
                 );
                 sanitized.set("provider_specific_fields", redacted);
             }
@@ -614,6 +616,23 @@ mod tests {
                     text("private user prompt"),
                 )])]),
             ),
+            (
+                text("request"),
+                text(r#"{"instructions": "secret system instruction", "meta": {"note": "kept"}}"#),
+            ),
+            (text("raw"), text(r#"{"note": "no prompt here"}"#)),
+            (
+                text("upstream"),
+                text(
+                    r#"{"detail":[{"type":"union_tag_invalid","Input":{"role":"narrator","content":"secret"}}]}"#,
+                ),
+            ),
+            (
+                text("message"),
+                text(
+                    "Provider returned error - {'messages': [{'role': 'narrator', 'content': 'secret'}], 'model': 'm'}",
+                ),
+            ),
         ]);
         let error_information = Value::Dict(vec![
             (text("error_code"), text("400")),
@@ -628,6 +647,28 @@ mod tests {
         let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
 
         assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        assert_eq!(
+            lookup(stored_entries, "request"),
+            Some(&text(&format!(
+                r#"{{"instructions": "{REDACTED}", "meta": {{"note": "kept"}}}}"#
+            )))
+        );
+        assert_eq!(
+            lookup(stored_entries, "raw"),
+            Some(&text(r#"{"note": "no prompt here"}"#))
+        );
+        assert_eq!(
+            lookup(stored_entries, "upstream"),
+            Some(&text(&format!(
+                r#"{{"detail":[{{"type":"union_tag_invalid","Input":"{REDACTED}"}}]}}"#
+            )))
+        );
+        assert_eq!(
+            lookup(stored_entries, "message"),
+            Some(&text(&format!(
+                r#"Provider returned error - {{'messages': "{REDACTED}", 'model': 'm'}}"#
+            )))
+        );
         let inner = lookup(stored_entries, "innererror")
             .and_then(entries)
             .expect("innererror preserved");

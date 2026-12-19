@@ -4721,3 +4721,68 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         slo_in_place: Final = details["standard_logging_object"]
         assert isinstance(slo_in_place, Mapping)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
+
+
+def test_redact_standard_logging_payload_redacts_echoed_prompt_in_error_fields_in_place() -> None:
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    echoed: Final = "Provider returned error - {'messages': [{'role': 'user', 'content': 'secret prompt'}], 'model': 'm'}"
+    kept: Final = "Provider returned error - {'messages': \"redacted-by-litellm\", 'model': 'm'}"
+    payload: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_str": echoed,
+        "error_information": {
+            "error_code": "400",
+            "error_class": "BadRequestError",
+            "error_message": echoed,
+            "traceback": f"Traceback (most recent call last):\nBadRequestError: {echoed}",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+                "request": '{"Messages":[{"role":"user","content":"secret prompt"}],"model":"m"}',
+                "metadata": {"raw": echoed, "note": '{"system": "secret prompt"}'},
+            },
+        },
+    }
+    redacted: Final = redacted_standard_logging_payload(payload)
+    assert "secret prompt" not in json.dumps(redacted)
+    assert redacted["error_str"] == kept
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["error_code"] == "400"
+    assert error_info["error_message"] == kept
+    assert error_info["traceback"] == f"Traceback (most recent call last):\nBadRequestError: {kept}"
+    assert error_info["provider_specific_fields"] == {
+        "innererror": {"code": "ContentFiltered"},
+        "input": "redacted-by-litellm",
+        "request": '{"Messages":"redacted-by-litellm","model":"m"}',
+        "metadata": {"raw": kept, "note": '{"system": "redacted-by-litellm"}'},
+    }
+
+
+@pytest.mark.parametrize(
+    ("echoed", "kept"),
+    [
+        (
+            'Provider returned error {"messages": [{"role": "user", "content": "secret prompt"}',
+            'Provider returned error {"messages": "redacted-by-litellm"',
+        ),
+        ('Provider returned error {"input": ', 'Provider returned error {"input": '),
+    ],
+    ids=["unterminated_value", "key_at_end"],
+)
+def test_redaction_handles_a_provider_error_cut_off_inside_the_echoed_prompt(echoed: str, kept: str) -> None:
+    payload: Final[dict[str, object]] = {
+        "error_str": echoed,
+        "error_information": {
+            "error_message": echoed,
+            "provider_specific_fields": {"errors": [echoed, "rate limited"]},
+        },
+    }
+    redacted: Final = redacted_standard_logging_payload(payload)
+    assert "secret prompt" not in json.dumps(redacted)
+    assert redacted["error_str"] == kept
+    assert redacted["error_information"] == {
+        "error_message": kept,
+        "provider_specific_fields": {"errors": [kept, "rate limited"]},
+    }

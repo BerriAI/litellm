@@ -210,6 +210,8 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    error_information_without_prompt_leaks,
+    error_text_without_prompt_leaks,
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -10224,10 +10226,19 @@ def get_standard_logging_object_payload(
             custom_model_info=logging_obj.custom_model_info if custom_pricing else None,
         )
 
-        error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
+        raw_error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(
             metadata=metadata,
             original_exception=original_exception,
             error_str=error_str,
+        )
+        redacts_message_logging: Final = should_redact_message_logging(kwargs)
+        error_information: Final = (
+            error_information_without_prompt_leaks(raw_error_information)
+            if redacts_message_logging
+            else raw_error_information
+        )
+        logged_error_str: Final = (
+            error_text_without_prompt_leaks(error_str) if redacts_message_logging and error_str else error_str
         )
 
         ## get final response object ##
@@ -10389,7 +10400,7 @@ def get_standard_logging_object_payload(
             },
             hidden_params=clean_hidden_params,
             model_map_information=model_cost_information,
-            error_str=error_str,
+            error_str=logged_error_str,
             error_information=error_information,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
