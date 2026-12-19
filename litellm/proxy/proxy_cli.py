@@ -39,6 +39,7 @@ from litellm.proxy.db.pgbouncer import (
     start_in_container_pgbouncer,
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
+from litellm.proxy.granian_respawn import respawn_after_startup
 from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -787,7 +788,13 @@ class ProxyInitializationHelpers:
         elif ssl_certfile_path is not None or ssl_keyfile_path is not None:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
-        Granian(**kwargs).serve()
+        server: Final = Granian(**kwargs)  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
+
+        def replace_workers_that_exit() -> None:
+            server.respawn_failed_workers = True
+
+        with respawn_after_startup(replace_workers_that_exit, workers=max(1, num_workers)):
+            server.serve()
 
     _init_granian_server = init_granian_server
 
@@ -2295,6 +2302,7 @@ def run_server(
                 ciphers=ciphers,
             )
         elif run_granian is True:
+            start_query_engine_reaper()
             ProxyInitializationHelpers.init_granian_server(
                 host=host,
                 port=port,
