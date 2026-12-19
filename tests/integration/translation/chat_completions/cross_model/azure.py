@@ -13,6 +13,7 @@ from integration.translation.chat_completions.bases.azure import (
     GPT_5_6_SOL_TEST_CASE,
     GPT_5_6_TERRA_TEST_CASE,
     GPT_6_1_SOL_TEST_CASE,
+    GPT_6_1_TERRA_TEST_CASE,
     GPT_6_ASTRA_TEST_CASE,
     GPT_6_LUNA_TEST_CASE,
 )
@@ -4167,5 +4168,980 @@ GPT_6_1_SOL_AGENT_STREAMING_TEST_CASE: Final = StreamingTranslationTestCase(
         "total_tokens": 501,
         "prompt_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0},
         "completion_tokens_details": {"reasoning_tokens": 0},
+    },
+)
+
+
+GPT_6_1_TERRA_AGENT_TEST_CASE: Final = replace(
+    GPT_6_1_TERRA_TEST_CASE,
+    scenario="agent_tools",
+    litellm_request={**CODING_AGENT_REQUEST, "model": "azure/gpt-6.1-terra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={**OPENAI_RESPONSES_AGENT_REQUEST, "model": "gpt-6.1-terra"},
+    mock_provider_response={
+        **OPENAI_RESPONSES_AGENT_RESPONSE,
+        "id": "resp_039fb7a8e8cb5054006b1eb369753087d1b1bf17ae4d916e6b",
+        "created_at": 1797174121,
+        "status": "completed",
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "completed_at": 1797174122,
+        "content_filters": [
+            {
+                "blocked": False,
+                "source_type": "prompt",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "jailbreak": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 972,
+                    "check_offset": 0,
+                },
+            },
+            {
+                "blocked": False,
+                "source_type": "completion",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "protected_material_code": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "protected_material_text": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 186,
+                    "check_offset": 0,
+                },
+            },
+        ],
+        "instructions": None,
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "id": "fc_039fb7a8e8cb5054006b1eb36a6a8c87d18e83796d6385f65d",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"query":"retries_remaining"}',
+                "call_id": "call_7r2IG9S1j4jhGGch0Xzja7Vt",
+                "name": "search_code",
+            },
+            {
+                "id": "fc_039fb7a8e8cb5054006b1eb36a6aac87d1ad967b02affee468",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"tests/test_retry.py"}',
+                "call_id": "call_0YDKo335idN2P3ElgE02abvL",
+                "name": "run_tests",
+            },
+        ],
+        "prompt_cache_retention": "24h",
+        "reasoning": {
+            "context": "all_turns",
+            "effort": "low",
+            "mode": "standard",
+            "summary": None,
+        },
+        "service_tier": "default",
+        "usage": {
+            "input_tokens": 448,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+            },
+            "output_tokens": 53,
+            "output_tokens_details": {
+                "reasoning_tokens": 0,
+            },
+            "total_tokens": 501,
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        "model": "azure/gpt-6.1-terra",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {
+                                "arguments": '{"query":"retries_remaining"}',
+                                "name": "search_code",
+                            },
+                            "id": "call_7r2IG9S1j4jhGGch0Xzja7Vt",
+                            "type": "function",
+                        },
+                        {
+                            "index": 1,
+                            "function": {
+                                "arguments": '{"path":"tests/test_retry.py"}',
+                                "name": "run_tests",
+                            },
+                            "id": "call_0YDKo335idN2P3ElgE02abvL",
+                            "type": "function",
+                        },
+                    ],
+                    "provider_specific_fields": {
+                        "openai_responses_replay": ANY,
+                    },
+                    "content": None,
+                },
+            },
+        ],
+        "usage": {
+            "completion_tokens": 53,
+            "prompt_tokens": 448,
+            "total_tokens": 501,
+            "completion_tokens_details": {
+                "reasoning_tokens": 0,
+            },
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_creation_tokens": 0,
+            },
+        },
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "content_filters": [
+            {
+                "blocked": False,
+                "source_type": "prompt",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "jailbreak": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 972,
+                    "check_offset": 0,
+                },
+            },
+            {
+                "blocked": False,
+                "source_type": "completion",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "protected_material_code": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "protected_material_text": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 186,
+                    "check_offset": 0,
+                },
+            },
+        ],
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {
+                    "image_tokens": 0,
+                    "text_tokens": 0,
+                },
+                "output_tokens": 0,
+                "output_tokens_details": {
+                    "image_tokens": 0,
+                    "text_tokens": 0,
+                },
+                "total_tokens": 0,
+            },
+            "web_search": {
+                "num_requests": 0,
+            },
+        },
+        "id": "resp_039fb7a8e8cb5054006b1eb369753087d1b1bf17ae4d916e6b",
+    },
+)
+
+GPT_6_1_TERRA_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
+    GPT_6_1_TERRA_AGENT_TEST_CASE,
+    scenario="agent_followup",
+    litellm_request=followup_request(
+        GPT_6_1_TERRA_AGENT_TEST_CASE.litellm_request,
+        without_replay_record(GPT_6_1_TERRA_AGENT_TEST_CASE.expected_litellm_response),
+    ),
+    expected_provider_request={
+        **OPENAI_RESPONSES_AGENT_REQUEST,
+        "model": "gpt-6.1-terra",
+        "input": [
+            *list_value(OPENAI_RESPONSES_AGENT_REQUEST["input"]),
+            *[
+                {
+                    "type": "function_call",
+                    "call_id": "call_7r2IG9S1j4jhGGch0Xzja7Vt",
+                    "name": "search_code",
+                    "arguments": '{"query":"retries_remaining"}',
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_0YDKo335idN2P3ElgE02abvL",
+                    "name": "run_tests",
+                    "arguments": '{"path":"tests/test_retry.py"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_7r2IG9S1j4jhGGch0Xzja7Vt",
+                    "output": '{"matches": [{"path": "src/worker.py", "line": 12, "text": "remaining = retries_remaining(3, attempts)"}]}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_0YDKo335idN2P3ElgE02abvL",
+                    "output": '{"exit_code": 1, "output": "FAILED tests/test_retry.py::test_retries_remaining - assert 4 == 2"}',
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Stop after these diagnostics. Do not call more tools or change files. Summarize the bug, the caller found and the failed test in two short sentences.",
+                        },
+                    ],
+                },
+            ],
+        ],
+    },
+    mock_provider_response={
+        **OPENAI_RESPONSES_AGENT_RESPONSE,
+        "id": "resp_0aa8face62e4223c006b1eb36b6f7087d185f1559210a7db1f",
+        "created_at": 1797174123,
+        "status": "completed",
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "completed_at": 1797174125,
+        "content_filters": [
+            {
+                "blocked": False,
+                "source_type": "prompt",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "jailbreak": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 1440,
+                    "check_offset": 0,
+                },
+            },
+            {
+                "blocked": False,
+                "source_type": "completion",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "protected_material_code": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "protected_material_text": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 229,
+                    "check_offset": 0,
+                },
+            },
+        ],
+        "instructions": None,
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "id": "msg_0aa8face62e4223c006b1eb36c1d4887d18ab323a6553a07da",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "`retries_remaining` adds attempts to the limit instead of subtracting them and clamping the result to zero; a caller was found in `src/worker.py`. The test failed because it returned 4 instead of 2 for a limit of 3 and 1 attempt.",
+                    },
+                ],
+                "phase": "final_answer",
+                "role": "assistant",
+            },
+        ],
+        "prompt_cache_retention": "24h",
+        "reasoning": {
+            "context": "all_turns",
+            "effort": "low",
+            "mode": "standard",
+            "summary": None,
+        },
+        "service_tier": "default",
+        "usage": {
+            "input_tokens": 619,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+            },
+            "output_tokens": 61,
+            "output_tokens_details": {
+                "reasoning_tokens": 0,
+            },
+            "total_tokens": 680,
+        },
+    },
+    expected_litellm_response={
+        **CODING_AGENT_RESPONSE,
+        "model": "azure/gpt-6.1-terra",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "content": "`retries_remaining` adds attempts to the limit instead of subtracting them and clamping the result to zero; a caller was found in `src/worker.py`. The test failed because it returned 4 instead of 2 for a limit of 3 and 1 attempt.",
+                    "role": "assistant",
+                    "provider_specific_fields": {
+                        "phase": "final_answer",
+                        "openai_responses_replay": ANY,
+                    },
+                },
+            },
+        ],
+        "usage": {
+            "completion_tokens": 61,
+            "prompt_tokens": 619,
+            "total_tokens": 680,
+            "completion_tokens_details": {
+                "reasoning_tokens": 0,
+            },
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_creation_tokens": 0,
+            },
+        },
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "content_filters": [
+            {
+                "blocked": False,
+                "source_type": "prompt",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "jailbreak": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 1440,
+                    "check_offset": 0,
+                },
+            },
+            {
+                "blocked": False,
+                "source_type": "completion",
+                "content_filter_raw": [],
+                "content_filter_results": {
+                    "protected_material_code": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "protected_material_text": {
+                        "detected": False,
+                        "filtered": False,
+                    },
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
+                    "hate": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "sexual": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "violence": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                    "self_harm": {
+                        "filtered": False,
+                        "severity": "safe",
+                    },
+                },
+                "content_filter_offsets": {
+                    "start_offset": 0,
+                    "end_offset": 229,
+                    "check_offset": 0,
+                },
+            },
+        ],
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {
+                    "image_tokens": 0,
+                    "text_tokens": 0,
+                },
+                "output_tokens": 0,
+                "output_tokens_details": {
+                    "image_tokens": 0,
+                    "text_tokens": 0,
+                },
+                "total_tokens": 0,
+            },
+            "web_search": {
+                "num_requests": 0,
+            },
+        },
+        "id": "resp_0aa8face62e4223c006b1eb36b6f7087d185f1559210a7db1f",
+    },
+)
+
+GPT_6_1_TERRA_AGENT_STREAMING_TEST_CASE: Final = StreamingTranslationTestCase(
+    scenario="agent_tools_streaming",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={
+        **CODING_AGENT_REQUEST,
+        "model": "azure/gpt-6.1-terra",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    },
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={**OPENAI_RESPONSES_AGENT_REQUEST, "model": "gpt-6.1-terra", "stream": True},
+    mock_provider_frames=(
+        SSEFrame(
+            data={
+                "type": "response.created",
+                "response": {
+                    **OPENAI_RESPONSES_AGENT_RESPONSE,
+                    "id": "resp_0bdc7d9a06dc5aa6006b1eb36d7ed887d1963c8a48e6bad262",
+                    "created_at": 1797174125,
+                    "status": "in_progress",
+                    "access_programs": {
+                        "cyber": "standard",
+                    },
+                    "completed_at": None,
+                    "content_filters": None,
+                    "instructions": None,
+                    "model": "gpt-6.1-terra",
+                    "output": [],
+                    "prompt_cache_retention": "24h",
+                    "reasoning": {
+                        "context": "all_turns",
+                        "effort": "low",
+                        "mode": "standard",
+                        "summary": None,
+                    },
+                    "service_tier": "auto",
+                    "usage": None,
+                },
+                "sequence_number": 0,
+            },
+            event="response.created",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.in_progress",
+                "response": {
+                    **OPENAI_RESPONSES_AGENT_RESPONSE,
+                    "id": "resp_0bdc7d9a06dc5aa6006b1eb36d7ed887d1963c8a48e6bad262",
+                    "created_at": 1797174125,
+                    "status": "in_progress",
+                    "access_programs": {
+                        "cyber": "standard",
+                    },
+                    "completed_at": None,
+                    "content_filters": None,
+                    "instructions": None,
+                    "model": "gpt-6.1-terra",
+                    "output": [],
+                    "prompt_cache_retention": "24h",
+                    "reasoning": {
+                        "context": "all_turns",
+                        "effort": "low",
+                        "mode": "standard",
+                        "summary": None,
+                    },
+                    "service_tier": "auto",
+                    "usage": None,
+                },
+                "sequence_number": 1,
+            },
+            event="response.in_progress",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.output_item.added",
+                "item": {
+                    "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5ca087d197614427e848ecab",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "arguments": "",
+                    "call_id": "call_TZ1Z78JrM1cL1cf2IAGrujIW",
+                    "name": "search_code",
+                },
+                "output_index": 0,
+                "sequence_number": 2,
+            },
+            event="response.output_item.added",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.function_call_arguments.delta",
+                "delta": '{"query":"retries_remaining"}',
+                "item_id": "fc_0bdc7d9a06dc5aa6006b1eb36e5ca087d197614427e848ecab",
+                "obfuscation": "vGe",
+                "output_index": 0,
+                "sequence_number": 3,
+            },
+            event="response.function_call_arguments.delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.function_call_arguments.done",
+                "arguments": '{"query":"retries_remaining"}',
+                "item_id": "fc_0bdc7d9a06dc5aa6006b1eb36e5ca087d197614427e848ecab",
+                "output_index": 0,
+                "sequence_number": 4,
+            },
+            event="response.function_call_arguments.done",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.output_item.done",
+                "item": {
+                    "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5ca087d197614427e848ecab",
+                    "type": "function_call",
+                    "status": "completed",
+                    "arguments": '{"query":"retries_remaining"}',
+                    "call_id": "call_TZ1Z78JrM1cL1cf2IAGrujIW",
+                    "name": "search_code",
+                },
+                "output_index": 0,
+                "sequence_number": 5,
+            },
+            event="response.output_item.done",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.output_item.added",
+                "item": {
+                    "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5cc487d1979fec6502e0ce83",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "arguments": "",
+                    "call_id": "call_MK5DX2ui80CRDZwIpeJMDsrU",
+                    "name": "run_tests",
+                },
+                "output_index": 1,
+                "sequence_number": 6,
+            },
+            event="response.output_item.added",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.function_call_arguments.delta",
+                "delta": '{"path":"tests/test_retry.py"}',
+                "item_id": "fc_0bdc7d9a06dc5aa6006b1eb36e5cc487d1979fec6502e0ce83",
+                "obfuscation": "HJ",
+                "output_index": 1,
+                "sequence_number": 7,
+            },
+            event="response.function_call_arguments.delta",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.function_call_arguments.done",
+                "arguments": '{"path":"tests/test_retry.py"}',
+                "item_id": "fc_0bdc7d9a06dc5aa6006b1eb36e5cc487d1979fec6502e0ce83",
+                "output_index": 1,
+                "sequence_number": 8,
+            },
+            event="response.function_call_arguments.done",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.output_item.done",
+                "item": {
+                    "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5cc487d1979fec6502e0ce83",
+                    "type": "function_call",
+                    "status": "completed",
+                    "arguments": '{"path":"tests/test_retry.py"}',
+                    "call_id": "call_MK5DX2ui80CRDZwIpeJMDsrU",
+                    "name": "run_tests",
+                },
+                "output_index": 1,
+                "sequence_number": 9,
+            },
+            event="response.output_item.done",
+        ),
+        SSEFrame(
+            data={
+                "type": "response.completed",
+                "response": {
+                    **OPENAI_RESPONSES_AGENT_RESPONSE,
+                    "id": "resp_0bdc7d9a06dc5aa6006b1eb36d7ed887d1963c8a48e6bad262",
+                    "created_at": 1797174125,
+                    "status": "completed",
+                    "access_programs": {
+                        "cyber": "standard",
+                    },
+                    "completed_at": 1797174126,
+                    "content_filters": [
+                        {
+                            "blocked": False,
+                            "source_type": "prompt",
+                            "content_filter_raw": [],
+                            "content_filter_results": {
+                                "defender_for_ai": {
+                                    "detected": False,
+                                    "filtered": False,
+                                    "details": {
+                                        "evaluation": "unavailable",
+                                        "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                                    },
+                                },
+                                "hate": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "sexual": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "violence": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "self_harm": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "jailbreak": {
+                                    "detected": False,
+                                    "filtered": False,
+                                },
+                            },
+                            "content_filter_offsets": {
+                                "start_offset": 0,
+                                "end_offset": 972,
+                                "check_offset": 0,
+                            },
+                        },
+                        {
+                            "blocked": False,
+                            "source_type": "completion",
+                            "content_filter_raw": [],
+                            "content_filter_results": {
+                                "protected_material_text": {
+                                    "detected": False,
+                                    "filtered": False,
+                                },
+                                "protected_material_code": {
+                                    "detected": False,
+                                    "filtered": False,
+                                },
+                                "defender_for_ai": {
+                                    "detected": False,
+                                    "filtered": False,
+                                    "details": {
+                                        "evaluation": "unavailable",
+                                        "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                                    },
+                                },
+                                "hate": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "sexual": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "violence": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                                "self_harm": {
+                                    "filtered": False,
+                                    "severity": "safe",
+                                },
+                            },
+                            "content_filter_offsets": {
+                                "start_offset": 0,
+                                "end_offset": 186,
+                                "check_offset": 0,
+                            },
+                        },
+                    ],
+                    "instructions": None,
+                    "model": "gpt-6.1-terra",
+                    "output": [
+                        {
+                            "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5ca087d197614427e848ecab",
+                            "type": "function_call",
+                            "status": "completed",
+                            "arguments": '{"query":"retries_remaining"}',
+                            "call_id": "call_TZ1Z78JrM1cL1cf2IAGrujIW",
+                            "name": "search_code",
+                        },
+                        {
+                            "id": "fc_0bdc7d9a06dc5aa6006b1eb36e5cc487d1979fec6502e0ce83",
+                            "type": "function_call",
+                            "status": "completed",
+                            "arguments": '{"path":"tests/test_retry.py"}',
+                            "call_id": "call_MK5DX2ui80CRDZwIpeJMDsrU",
+                            "name": "run_tests",
+                        },
+                    ],
+                    "prompt_cache_retention": "24h",
+                    "reasoning": {
+                        "context": "all_turns",
+                        "effort": "low",
+                        "mode": "standard",
+                        "summary": None,
+                    },
+                    "service_tier": "default",
+                    "usage": {
+                        "input_tokens": 448,
+                        "input_tokens_details": {
+                            "cache_write_tokens": 0,
+                            "cached_tokens": 0,
+                        },
+                        "output_tokens": 53,
+                        "output_tokens_details": {
+                            "reasoning_tokens": 0,
+                        },
+                        "total_tokens": 501,
+                    },
+                },
+                "sequence_number": 10,
+            },
+            event="response.completed",
+        ),
+    ),
+    expected_litellm_message=coding_agent_stream_message(
+        ("call_TZ1Z78JrM1cL1cf2IAGrujIW", "call_MK5DX2ui80CRDZwIpeJMDsrU")
+    ),
+    expected_litellm_usage={
+        "prompt_tokens": 448,
+        "completion_tokens": 53,
+        "total_tokens": 501,
+        "prompt_tokens_details": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "cache_creation_tokens": 0,
+        },
+        "completion_tokens_details": {
+            "reasoning_tokens": 0,
+        },
     },
 )

@@ -1259,3 +1259,249 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "tool_usage": AZURE_RESPONSES_RESPONSE["tool_usage"],
     },
 )
+
+
+GPT_6_1_TERRA_CONTENT_FILTERS: Final[JsonValue] = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "jailbreak": {
+                "detected": False,
+                "filtered": False,
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 575,
+            "check_offset": 0,
+        },
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_text": {
+                "detected": False,
+                "filtered": False,
+            },
+            "protected_material_code": {
+                "detected": False,
+                "filtered": False,
+            },
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 507,
+            "check_offset": 0,
+        },
+    },
+]
+
+GPT_6_1_TERRA_ENCRYPTED_REASONING: Final = (
+    "gAAAAABrHrNjlXrMVk5X-c1sLF2Ldc_P-bWFEE_UNDZtfP6jD7iHdzjOkdEHM29RCrUfqF2nWBxDCFVCpR3JcNzYBq"
+    "k4FiTfVGLi1QbG1JItra-3ug4ZrlAUFZZjincHvxm4jNuvyIKlcPSgHqTRaqcPGyDQaNHOq4kb8-59eeNQ1whDgpNA"
+    "GIv_u5LN3E_H8XilR_-iYul5b5G6QCBizTjJuUWEzs6SBr-Ua_8L9m7SuSIsR-9QAd9jCZuBYdnlclQ0EpMM5qhvcg"
+    "_Utp_rgWlh3vjs1ZZ0ZnRPB4vnLQftOsWQ96P242qQpDvOOHjFQOSaF8iaooxrFKHEyI93-e-ggwZFRmnBk4X2cL-0"
+    "3lCLALkte0qMvgrS7feKgSkp7w7JMz5Mr-W2mhZxQrMl_wN9wo6hGhYOBlfBqZbbg3RfhCRo3M_9dUe6nkbNOc0Jze"
+    "u_nBer-yg2aOT4hEvuTYh4h24QCPmtA6fKL5mei4gkXzoJi3Mqw_biP5TKYJZLcRq9-5HB67jbauClNSB_ZVajdN5a"
+    "Nh0rv41Av5X3TAQOc0R3uQcEVMenRZ6VA6E-6rVHcANYR7zv65IHjmDUONY_fpPOSSC9UlVLxX2CnBByo-RKapwaG1"
+    "nzRgkdOg3ybIrhJQcab-EVMS3L1-lVnNVludVVA9E4uSTn5k-5dsu8GCE5o8BuIYiI2Tle_rd3Yk5CeUnkFvexbO_x"
+    "2HLmG5lyejlXvDYxFIvhG_u-veB8MJoZSdidd7XT84uIAGiomokPKwpC_ai7lV4B1eZb7P5_Zyi8hkOj0eyMWsoW-I"
+    "ByfpKoSbGsoMCTIM35n421WdClrUKmWYULPKCwH2xcnP8JWsk2mtCJLgSFkfvSCi7u-vOx4QNjK7-dAwED3Hx-V2FB"
+    "InOGChFikG6Vlh7iyT6LDimnpcUaI5mb-TfDGKhBZ_bt0IYVjgSPW335sNgcvqWxEGhASUF47GVyPrhN7-vGYZ_yPt"
+    "Plr423ojqb1WfoO0XtrIXuo-_fBu-thB4JGuJgwNZZouI87bfjC3ST6Fse6H9b63xCiTeb0xlQsBv0mm09MstAQ8gP"
+    "uWSDEwaIE_8trJrhEJNn9ZFw7AmYlnY__usXyISmFsb8rikmWcvCETUNFFvjhlj9x1Quvg_w0ZYo4qsOq320yFCp27"
+    "xhChzjxfoWVTKlRd7Vfz9oG81dhEaZ_i8NFE_cYBEZBtCfuPHDrSIMimAi-ykeRrhdzNVXISKw4VGqfe6Hqg31ME8d"
+    "bSkPVHtcn6Np1UBqxp5Ouwp14GPJb7Kyq-IaoITVPk11GMo31TqjfAgv64aVwsHM35qSUmmnyV00W0NVQNiT1y3rDi"
+    "tHu5Gad-w760ep8A_hdrJXQd9efYJx_MdlLZ7qhHJ89IP0AFWGiO8mK5icqr-YWF6MNUoJNZylSluMuQ1WQL6GoVge"
+    "RHaz9QF2Xo6ucpl18DJFIHmvoEV-6N5Vr97w8D0zCrQLxN53fL-P5mB1fUbFQwG7L5Vk1jCz6ROhRKE_f1rRivQRDY"
+    "WUGPi1XV6lfAVz5O0KAdVhPtrODtgrwWjAeWu5LYURZGwuro5G28CkJs51fpv-I4EPxPLItvHifpRj0E5hFx5gxPoZ"
+    "z8y23WZ5p-SuWV01ZXethM4ga27tM-ztRJPG9ZRjgZ-H3_wtnFh-lRaL2HCrG2I3jlgsPGIeZerqcTfetHT0uMCkV3"
+    "vzkjY_qosJ_JbhPGZbu0eKqKGxu2Vh3Q-4oDzXpOL_zpwe3U90A2eDvdfkllZyRnTy1FLQ_HBO7NHExsxRRlwyaxSp"
+    "N-wKr75pUy9fBu0BVYIMiZ96ssAoNjEGbMrZWyq1sL4_5vdsQh0Ncf_lREpJcRERqtbgh6KEfWWqk3dDNhvTEwFFBM"
+    "uzuu5xyAMemcRSLCVOZBXawEm1BUCVDIizTJMcLd_9E259oYDtnvuOgx0-yGmW7p8RWXViLd-zBDSTSyH2S6Gzs0fd"
+    "G78AY_y_vGQ6C7oJU3rfMewacDiITMyishDqYBFgt5TrXP61mzMnzLtH7W9DPl0yVvfU6DqJhduvhJVq61waFwKqBt"
+    "2O4Ih_YJfPJhcCzjYLHHsSjrVazQAxDrlJkgcEj49zhSqp2c3OTmyznZxL6Vbxhy6xRVubGScq736pKV5viY_jLeWm"
+    "WhUq6NrvmM4XaZp3YhGD88KMzXfphJXPc1_X9_OVmb2oMybtVX9GqQ_NmTT5tLA9DIXaV9Ju0FEdOOkbDvxk140n3v"
+    "CRXt79QRfIADEeNMKA7eWcS-Md0y3jba8rOZFgTp0eYsV-GXfpmOj_8EmUbvOavMmyc-UNEa_N24FpWLcg3sCCH-On"
+    "BbSd3nMIMShSilCMlhk="
+)
+
+GPT_6_1_TERRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure/gpt-6.1-terra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={
+        **AZURE_RESPONSES_BRIDGE_REQUEST,
+        "model": "gpt-6.1-terra",
+        "stream": False,
+    },
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_09d9e07b2cd5f333006b1eb360fc2087d1aa8100007849bae9",
+        "created_at": 1797174113,
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "completed_at": 1797174115,
+        "content_filters": GPT_6_1_TERRA_CONTENT_FILTERS,
+        "instructions": None,
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "id": "rs_09d9e07b2cd5f333006b1eb3617d5087d19dfa0668d9d45365",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_1_TERRA_ENCRYPTED_REASONING,
+                "summary": [],
+            },
+            {
+                "id": "msg_09d9e07b2cd5f333006b1eb36266a487d1b1ebe7efb4901619",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+                    },
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_09d9e07b2cd5f333006b1eb362ce3887d19861a7932837d57b",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":160}',
+                "call_id": "call_dDCXse76Stz7z8ldIs6ixqL2",
+                "name": "read_file",
+            },
+        ],
+        "usage": {
+            "input_tokens": 312,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+            },
+            "output_tokens": 138,
+            "output_tokens_details": {
+                "reasoning_tokens": 73,
+            },
+            "total_tokens": 450,
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        "model": "azure/gpt-6.1-terra",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "content": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {
+                                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":160}',
+                                "name": "read_file",
+                            },
+                            "id": "call_dDCXse76Stz7z8ldIs6ixqL2",
+                            "type": "function",
+                        },
+                    ],
+                    "reasoning_items": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_09d9e07b2cd5f333006b1eb3617d5087d19dfa0668d9d45365",
+                            "encrypted_content": GPT_6_1_TERRA_ENCRYPTED_REASONING,
+                            "summary": [],
+                        },
+                    ],
+                    "provider_specific_fields": {
+                        "phase": "commentary",
+                        "openai_responses_replay": ANY,
+                    },
+                },
+            },
+        ],
+        "usage": {
+            "completion_tokens": 138,
+            "prompt_tokens": 312,
+            "total_tokens": 450,
+            "completion_tokens_details": {
+                "reasoning_tokens": 73,
+            },
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_creation_tokens": 0,
+            },
+        },
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "content_filters": GPT_6_1_TERRA_CONTENT_FILTERS,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": AZURE_RESPONSES_RESPONSE["tool_usage"],
+        "id": "resp_09d9e07b2cd5f333006b1eb360fc2087d1aa8100007849bae9",
+    },
+)
