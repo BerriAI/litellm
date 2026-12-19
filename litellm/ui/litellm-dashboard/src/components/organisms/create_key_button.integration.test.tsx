@@ -129,6 +129,7 @@ const OPENAPI_SCHEMA = {
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
+          send_invite_email: { anyOf: [{ type: "boolean" }, { type: "null" }], title: "Send Invite Email" },
         },
       },
     },
@@ -159,6 +160,7 @@ const ALL_CLOSED_PAYLOAD = {
   models: [],
   key_type: "llm_api",
   user_id: "test-user-id",
+  send_invite_email: undefined,
   duration: null,
   metadata: "{}",
 };
@@ -230,6 +232,12 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
+
+const pickAlice = async () => {
+  vi.mocked(userFilterUICall).mockResolvedValue([{ user_id: "alice", user_email: "alice@example.com" }] as never);
+  await userEvent.type(await userSearchInput(), "alice");
+  await userEvent.click(await screen.findByRole("option", { name: "alice@example.com (alice)" }));
+};
 
 const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
 
@@ -1069,6 +1077,54 @@ describe("CreateKey", () => {
       await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
 
       expect(await userSearchInput()).toBeInTheDocument();
+    });
+
+    it("keeps send_invite_email out of the payload for another user while the switch is off", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.user_id).toBe("alice");
+      expect(payload.send_invite_email).toBeUndefined();
+    });
+
+    it("sends send_invite_email for another user once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "alice", send_invite_email: true });
+    });
+
+    it("sends send_invite_email for a key owned by you once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "test-user-id", send_invite_email: true });
+    });
+
+    it("does not offer the email switch for a service account key", async () => {
+      await openModal();
+      await userEvent.click(screen.getByRole("radio", { name: "Service Account" }));
+
+      expect(screen.queryByRole("switch", { name: /Email the key to its owner/ })).not.toBeInTheDocument();
+    });
+
+    it("offers send_invite_email only as the owner switch, never as a free-text advanced field", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+
+      expect(await screen.findByRole("spinbutton", { name: "Soft Budget" })).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Send Invite Email" })).not.toBeInTheDocument();
     });
 
     it("hides the Another User option from a non-admin", async () => {

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Final, Protocol
 
 from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.shared.utils import TokenTypeCostBreakdown
+from litellm.cost.shared.token_cost import TokenTypeCostBreakdown
 from litellm.types.utils import ImageResponse, ModelInfo
 
 

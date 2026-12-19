@@ -9,7 +9,6 @@ import { Badge } from "@/components/ui/badge";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { PUBLIC_MODEL_HUB_SORTABLE_FIELDS } from "@/components/publicModelHub/publicModelHubFilters";
 import i18n from "@/i18n/i18n";
-import { displayMode } from "@/lib/decisionModels";
 import type { ModelCustomMetadataValue } from "@/components/AIHub/ModelCustomMetadata";
 import { formatModelModeLabel, ProviderLogo } from "@/components/AIHub/ModelHubProviders";
 import type { DeploymentPricing } from "@/components/molecules/models/deploymentPricing";
@@ -183,12 +182,10 @@ function OverflowChips({ items }: { items: string[] }) {
 }
 
 interface PublicModelHubColumnsDeps {
-  onModelClick: (model: ModelGroupInfo) => void;
   showProviderLogos?: boolean;
 }
 
 export const getPublicModelHubColumns = ({
-  onModelClick,
   showProviderLogos = false,
 }: PublicModelHubColumnsDeps): ColumnDef<ModelGroupInfo>[] => {
   const columns: ColumnDef<ModelGroupInfo>[] = [
@@ -233,7 +230,6 @@ export const getPublicModelHubColumns = ({
           }
           titleClassName="font-mono text-xs font-normal"
           className="max-w-72"
-          onClick={() => onModelClick(row.original)}
         />
       ),
     },
@@ -264,7 +260,7 @@ export const getPublicModelHubColumns = ({
           <span>
             {showProviderLogos
               ? formatModelModeLabel(row.original.mode)
-              : displayMode(row.original.mode) ?? i18n.t("aiHub.publicModelHubColumns.chatMode")}
+              : row.original.mode ?? i18n.t("aiHub.publicModelHubColumns.chatMode")}
           </span>
         </span>
       ),
@@ -427,11 +423,7 @@ export const getPublicModelHubColumns = ({
     }));
 };
 
-interface PublicAgentHubColumnsDeps {
-  onAgentClick: (agent: AgentCard) => void;
-}
-
-export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumnsDeps): ColumnDef<AgentCard>[] => [
+export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
   {
     id: "name",
     accessorKey: "name",
@@ -443,12 +435,7 @@ export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumns
     enableSorting: true,
     sortingFn: "alphanumeric",
     cell: ({ row }) => (
-      <IdentityCell
-        title={row.original.name}
-        titleClassName="font-mono text-xs font-normal"
-        className="max-w-72"
-        onClick={() => onAgentClick(row.original)}
-      />
+      <IdentityCell title={row.original.name} titleClassName="font-mono text-xs font-normal" className="max-w-72" />
     ),
   },
   {
@@ -523,11 +510,9 @@ export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumns
   },
 ];
 
-interface PublicMCPHubColumnsDeps {
-  onServerClick: (server: MCPServerData) => void;
-}
-
-export const getPublicMCPHubColumns = ({ onServerClick }: PublicMCPHubColumnsDeps): ColumnDef<MCPServerData>[] => [
+export const getPublicMCPHubColumns = (
+  authLabel: (value: string) => string = (value) => value,
+): ColumnDef<MCPServerData>[] => [
   {
     id: "server_name",
     accessorKey: "server_name",
@@ -543,7 +528,6 @@ export const getPublicMCPHubColumns = ({ onServerClick }: PublicMCPHubColumnsDep
         title={row.original.server_name}
         titleClassName="font-mono text-xs font-normal"
         className="max-w-72"
-        onClick={() => onServerClick(row.original)}
       />
     ),
   },
@@ -589,7 +573,10 @@ export const getPublicMCPHubColumns = ({ onServerClick }: PublicMCPHubColumnsDep
     enableSorting: true,
     sortingFn: "alphanumeric",
     cell: ({ row }) => (
-      <StatusBadge tone={row.original.auth_type === "none" ? "neutral" : "success"} label={row.original.auth_type} />
+      <StatusBadge
+        tone={row.original.auth_type === "none" ? "neutral" : "success"}
+        label={authLabel(row.original.auth_type)}
+      />
     ),
   },
 ];
