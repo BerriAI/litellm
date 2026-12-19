@@ -13,8 +13,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import ProxyErrorTypes, ProxyException
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpecialMCPServerNames
 from litellm.proxy.auth.auth_checks import get_user_object
 from litellm.proxy.auth.auth_utils import get_end_user_id_from_request_body, mark_authentication_failure
 from litellm.proxy.auth.host.facts import EndUserRow
@@ -217,6 +218,15 @@ async def _admit(authenticated: Authenticated, owner: LiteLLM_UserTable, host: "
     await host.key_budgets(key, owner, RouteChecks.runs_inference_checks(host.route))
 
 
+def _no_gateway_mcp() -> LiteLLM_ObjectPermissionTable:
+    """The MCP layer's own opt-out, which it reads from the caller before every other grant. The body check only
+    sees MCP tools the request names, and the gateway also takes them from stored prompts, deployment defaults and
+    guardrails, so the caller itself holds no MCP server. Every other grant on it stays unset."""
+    return LiteLLM_ObjectPermissionTable(
+        object_permission_id="personal-access-token", mcp_servers=[SpecialMCPServerNames.no_mcp_servers.value]
+    )
+
+
 async def _project(
     authenticated: Authenticated, owner: LiteLLM_UserTable, end_user: EndUserRow, host: "PythonAuthHost"
 ) -> UserAPIKeyAuth:
@@ -231,6 +241,7 @@ async def _project(
         valid_token_dict={
             "user_id": authenticated.user_id,
             "key_alias": key_alias(authenticated.token_id),
+            "object_permission": _no_gateway_mcp(),
             **end_user_stamps(end_user),
         },
         route=host.route,

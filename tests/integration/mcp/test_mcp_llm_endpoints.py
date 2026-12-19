@@ -1046,6 +1046,40 @@ def test_ungranted_key_gets_no_gateway_tools_and_the_peer_is_never_reached(gatew
         assert response.status_code in (200, 400, 401, 403), response.text
 
 
+def test_a_personal_access_token_runs_no_gateway_tool_its_deployment_adds_where_its_owners_key_does(
+    gateway: Gateway,
+) -> None:
+    with _rig(gateway, "chat", prices={**PRICES, "tools": [AUTO]}, server={"allow_all_keys": True}) as rig:
+        owner: Final = rig.scenario.user(user_role="internal_user")
+        key: Final = rig.scenario.key(user_id=owner)
+        minted: Final = gateway.request(
+            "POST",
+            "/management/v1/personal_access_tokens",
+            {"name": f"integration-{rig.alias}", "scopes": ["inference.invoke"]},
+            key=key,
+        )
+        assert minted.status_code == 201, minted.text
+        token_id: Final = str(minted.json()["token_id"])
+        rig.scenario.cleanups.callback(gateway.request, "DELETE", f"/management/v1/personal_access_tokens/{token_id}")
+        ask: Final[dict[str, JsonValue]] = {
+            "model": rig.model,
+            "messages": [{"role": "user", "content": f"add {rig.alias}"}],
+        }
+
+        by_the_token: Final = gateway.request("POST", "/v1/chat/completions", ask, key=str(minted.json()["token"]))
+        assert by_the_token.status_code == 200, by_the_token.text
+        assert _peer_add_calls(rig.peer) == (), "the gateway ran an MCP tool for a personal access token"
+        offered_to_the_token: Final = rig.upstream_tools()
+        assert offered_to_the_token and all(rig.tool not in names for names in offered_to_the_token), (
+            offered_to_the_token
+        )
+
+        by_the_key: Final = gateway.request("POST", "/v1/chat/completions", ask, key=key)
+        assert by_the_key.status_code == 200, by_the_key.text
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+        assert rig.final_text(by_the_key.json()) == ANSWER, by_the_key.text
+
+
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
 def test_allowed_tools_narrows_the_tool_list_handed_to_the_model(gateway: Gateway, surface: Surface) -> None:
     with _rig(gateway, surface) as rig:

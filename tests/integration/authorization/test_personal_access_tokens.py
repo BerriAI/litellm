@@ -12,6 +12,7 @@ import pytest
 import yaml
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from tests.integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from tests.integration._support.daily_activity import DAY, daily_rows, key_no_key_table_holds, user_row
 from tests.integration._support.database import read_rows, write_rows
@@ -259,6 +260,38 @@ def test_a_token_is_held_to_its_owners_model_budget_exactly_as_the_owners_key_is
         for served in (free, unbudgeted):
             assert _chat(gateway, served, key, "the key is served").status_code == 200
             assert _chat(gateway, served, token.secret, "the token is served").status_code == 200
+
+
+def test_a_token_is_held_to_a_budget_on_the_model_its_requested_alias_resolves_to(gateway: Gateway) -> None:
+    latest_alias: Final = "anthropic/claude-opus-latest"
+    versioned: Final = expand_model_latest_alias(latest_alias)[1]
+    spent: Final = {"budget_limit": 0, "time_period": "1d"}
+    with gateway.scenario() as scenario:
+        pinned: Final = scenario.model(model=versioned)
+        latest: Final = scenario.model(model=latest_alias)
+        owner: Final = scenario.user(user_role="internal_user")
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET model_max_budget = %s::jsonb WHERE user_id = %s',
+            (json.dumps({pinned: spent, versioned: spent}), owner),
+            database_url=gateway.database_url,
+        )
+        key: Final = scenario.key(user_id=owner)
+        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+
+        refused_key: Final = eventually(
+            lambda: _chat(gateway, latest, key, "the key asks for the alias"),
+            lambda response: "exceeded budget for model=" in response.text,
+            seconds=90,
+        )
+        served_as: Final = tuple(
+            name
+            for name in (pinned, versioned)
+            if f"LiteLLM User: {owner}, exceeded budget for model={name}" in refused_key.text
+        )
+        assert len(served_as) == 1, refused_key.text
+        refused_token: Final = _chat(gateway, latest, token.secret, "the token asks for the alias")
+        assert refused_token.status_code == refused_key.status_code, refused_token.text
+        assert _error(refused_token) == _error(refused_key), refused_token.text
 
 
 def _chat_for_customer(gateway: Gateway, model: str, credential: str, customer: str | None) -> httpx.Response:

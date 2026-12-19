@@ -13,7 +13,13 @@ import litellm
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth, hash_token
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    ProxyException,
+    SpecialMCPServerNames,
+    UserAPIKeyAuth,
+    hash_token,
+)
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.python import HttpCall, PythonAuthHost
 from litellm.proxy.auth.v2.authentication import Authenticated
@@ -130,6 +136,25 @@ async def test_a_token_authenticates_as_an_internal_user_with_its_owners_limits_
     )
     assert caller.via_virtual_key is True
     assert request.state.requires_key_model_check is True
+    assert caller.object_permission_id is None
+    permission: Final = caller.object_permission
+    assert permission is not None
+    assert permission.mcp_servers == [SpecialMCPServerNames.no_mcp_servers.value]
+    assert not any(
+        (
+            permission.mcp_access_groups,
+            permission.mcp_tool_permissions,
+            permission.mcp_toolsets,
+            permission.vector_stores,
+            permission.agents,
+            permission.agent_access_groups,
+            permission.models,
+            permission.search_tools,
+            permission.blocked_tools,
+            permission.skills,
+            permission.apps,
+        )
+    ), permission
     authenticated: Final = request.state.authv2
     assert isinstance(authenticated, Authenticated)
     assert (authenticated.user_id, authenticated.token_hash) == (owner.user_id, hash_token(secret))
