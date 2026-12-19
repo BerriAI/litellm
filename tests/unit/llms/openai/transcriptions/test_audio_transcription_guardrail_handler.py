@@ -2,6 +2,7 @@
 Unit tests for OpenAI Audio Transcription Guardrail Translation Handler
 """
 
+import faulthandler
 import random
 import re
 from functools import reduce
@@ -5110,6 +5111,40 @@ class TestPIIMaskingScenario:
         )
 
         assert tuple(word["word"] for word in result.words) == masked_words
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, spoken, reply, names",
+        [
+            ("I read xyz today.", ("I", "read", "xyz", "today."), f"I read {'*' * 40}x today.", ("xyz",)),
+            (
+                "约翰、玛丽亚、王小明都来了。他们都同意，他们都同意。谢谢大家。",
+                tuple("约 翰、 玛 丽 亚、 王 小 明 都 来 了。 他 们 都 同 意， 他 们 都 同 意。 谢 谢 大 家。".split()),
+                "**** ******** **** ******** **** ****都来了他们都同意他们都同意谢谢大家",
+                tuple("约翰玛丽亚王小明"),
+            ),
+        ],
+    )
+    async def test_long_star_masks_keep_every_star_in_the_words_without_stalling(
+        self, text: str, spoken: tuple[str, ...], reply: str, names: tuple[str, ...]
+    ):
+        response: Final = TranscriptionResponse(
+            text=text,
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": text}],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        faulthandler.dump_traceback_later(30, exit=True)
+        try:
+            result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+                response, self._only_reply(reply)
+            )
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+        words: Final = "".join(word["word"] for word in result.words)
+        assert words.count("*") == reply.count("*")
+        assert not any(map(words.__contains__, names))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

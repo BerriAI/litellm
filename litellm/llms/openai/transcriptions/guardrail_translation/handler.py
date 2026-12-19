@@ -62,7 +62,7 @@ _INNERMOST_BRACKETED: Final = re.compile(
     )
 )
 _GLUED_MASK: Final = re.compile(rf"{_INNERMOST_BRACKETED.pattern}|\*+")
-_MASK_RUN: Final = re.compile(f"(?:{_GLUED_MASK.pattern})+")
+_MASK_RUN: Final = re.compile(rf"(?:{_INNERMOST_BRACKETED.pattern}|\*)+")
 _TRAILING_MARKS: Final = re.compile(f"[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+$")
 _EDGE_MARKS: Final = re.compile(f"^[^\\w*{re.escape(''.join(_BRACKET_PAIRS))}]+|{_TRAILING_MARKS.pattern}")
 _JOINED_LETTERS: Final = re.compile(r"[^\W_]+(?:[^\w\s][^\W_]+)*")
