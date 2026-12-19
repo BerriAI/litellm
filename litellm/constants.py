@@ -917,6 +917,7 @@ PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
 TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
 PDF_MAX_XOBJECT_DRAWS_PER_PAGE: Final = 10_000
+BUDGET_HOLD_MAX_PDF_WORK: Final = 3_300_000
 OPENAI_MODEL_NAME_MAX_DASHES: Final = 16
 COST_MAP_KEY_MAX_SEGMENTS: Final = 8
 OPENAI_CHAT_MODES: Final = frozenset({"chat", "responses"})
