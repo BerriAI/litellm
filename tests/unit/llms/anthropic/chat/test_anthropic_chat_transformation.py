@@ -7058,19 +7058,16 @@ def test_billing_header_strip_forwards_a_non_string_system_text_for_the_provider
     assert result["system"] == [{"type": "text", "text": None}, {"type": "text", "text": "real"}]
 
 
-def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
+def test_translate_system_message_keeps_billing_header_first_for_bedrock_invoke():
     from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
         AmazonAnthropicClaudeConfig,
     )
 
-    config = AmazonAnthropicClaudeConfig()
-    assert config.should_strip_billing_metadata() is True
+    result: Final = AmazonAnthropicClaudeConfig().translate_system_message(
+        messages=_system_with_billing_header("real system prompt")
+    )
 
-    result = config.translate_system_message(messages=_system_with_billing_header("real system prompt"))
-
-    texts = [block["text"] for block in result]
-    assert all(not t.startswith("x-anthropic-billing-header:") for t in texts)
-    assert "real system prompt" in texts
+    assert [block["text"] for block in result] == [BILLING_HEADER_BLOCK["text"], "real system prompt"]
 
 
 @pytest.mark.parametrize(
@@ -7090,29 +7087,29 @@ def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
         (
             "litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation",
             "AmazonAnthropicClaudeConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
             "AmazonAnthropicClaudeMessagesConfig",
-            True,
+            False,
         ),
         ("litellm.llms.databricks.messages.transformation", "DatabricksAnthropicMessagesConfig", False),
         (
             "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation",
             "VertexAIAnthropicConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.azure_ai.anthropic.transformation",
             "AzureAnthropicConfig",
-            True,
+            False,
         ),
         ("litellm.llms.minimax.messages.transformation", "MinimaxMessagesConfig", True),
         (
             "litellm.llms.azure_ai.anthropic.messages_transformation",
             "AzureAnthropicMessagesConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.deepseek.messages.transformation",
@@ -7122,7 +7119,7 @@ def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
         (
             "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation",
             "VertexAIPartnerModelsAnthropicMessagesConfig",
-            True,
+            False,
         ),
     ],
 )

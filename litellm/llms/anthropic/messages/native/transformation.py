@@ -399,7 +399,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         system_content: Final = [
             block
             for source in (
-                anthropic_messages_request.get("system"),
+                anthropic_messages_request.get("system") or None,
                 *(m.get("content") for m in hoisted),
             )
             for block in as_system_content_blocks(source)
