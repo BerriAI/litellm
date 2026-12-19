@@ -1,14 +1,26 @@
 """What a role shows of an MCP server. Every field is listed, and an unlisted one is hidden. No I/O."""
 
-from collections.abc import Mapping
+import re
+from base64 import b64encode
+from collections.abc import Iterator, Mapping
+from itertools import chain
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
+from pydantic import BaseModel
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.untyped import is_list, is_mapping
 
 HIDDEN: Final = "[hidden]"
+
+
+_MIN_SECRET_LENGTH: Final = 4
+
+
+_ADDRESS: Final = re.compile(r"(?:http|ws)s?://[^\s\"'<>\\]+|\b(?:\d{1,3}\.){3}\d{1,3}\b", re.IGNORECASE)
+
 
 DISCOVERY: Final = frozenset(
     {
@@ -63,6 +75,24 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
+
+
+_SECRETS: Final = (
+    "credentials",
+    "static_headers",
+    "command",
+    "env",
+    "args",
+    "authentication_token",
+    "client_secret",
+    "client_private_key",
+    "id_jag_resource_client_secret",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+)
+
+
 NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
 _SHOWN_INFO: Final = frozenset(
     {
@@ -118,5 +148,65 @@ def server_for_role(server: LiteLLM_MCPServerTable, held: frozenset[Permission])
             **{name: getattr(server, name) for name in DISCOVERY},
             **{name: _config_value(server, name) for name in config},
             "mcp_info": info_for_role(server.mcp_info),
+            "health_check_error": hide_upstream_details(server.health_check_error, server),
         }
     )
+
+
+def _widest(today: object, role: object) -> object:
+    return role if today in (None, "", [], {}) else today
+
+
+def union_of_views(today: LiteLLM_MCPServerTable, role: LiteLLM_MCPServerTable) -> LiteLLM_MCPServerTable:
+    """Field by field, today's view wins wherever it shows something. A role never takes anything away."""
+    return today.model_copy(
+        update={
+            name: _widest(getattr(today, name), getattr(role, name)) for name in LiteLLM_MCPServerTable.model_fields
+        }
+    )
+
+
+def _address_secrets(address: object) -> Iterator[str]:
+    if not isinstance(address, str):
+        return
+    try:
+        parts: Final = urlsplit(address)
+    except ValueError:
+        return
+    login: Final = (parts.username or "", parts.password or "")
+    written: Final = (parts.hostname or "", *login, ":".join(login), parts.query, *parts.path.split("/"))
+    yield from chain(written, map(unquote, written), (value for _, value in parse_qsl(parts.query)))
+
+
+def _strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif is_mapping(value):
+        yield from chain.from_iterable(map(_strings, value.values()))
+    elif is_list(value):
+        yield from chain.from_iterable(map(_strings, value))
+
+
+def _stored_secrets(server: BaseModel) -> frozenset[str]:
+    stored: Final = server.model_dump(include={*_ADDRESSES, *_SECRETS, "env_vars"})
+    addresses: Final = chain.from_iterable(_address_secrets(stored.get(name)) for name in _ADDRESSES)
+    variables: Final = (variable.get("value") for variable in stored.get("env_vars") or ())
+    values: Final = _strings([*(stored.get(name) for name in _SECRETS), *variables])
+    # An error may quote the key of a "Bearer <key>" header alone, so each word counts too.
+    parts: Final = chain.from_iterable((value, *value.split()) for value in chain(addresses, values))
+    return frozenset(part for part in parts if len(part) >= _MIN_SECRET_LENGTH)
+
+
+def hide_upstream_details(text: str | None, server: BaseModel) -> str | None:
+    """An upstream error without any address, and without anything stored for this server.
+
+    Pass the running server where there is one: a database row holds its credential encrypted.
+    """
+    if not text:
+        return text
+    stored: Final = _stored_secrets(server)
+    # Basic auth sends the stored "user:password" in base64.
+    sent: Final = stored | {b64encode(secret.encode()).decode() for secret in stored}
+    secrets: Final = sorted(sent | {quote(secret, safe="") for secret in sent}, key=len, reverse=True)
+    without_addresses: Final = _ADDRESS.sub(HIDDEN, text)
+    return re.sub("|".join(map(re.escape, secrets)), HIDDEN, without_addresses) if secrets else without_addresses

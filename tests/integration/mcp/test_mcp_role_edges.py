@@ -9,7 +9,57 @@ import jwt
 import psycopg
 from integration._support.client import Scenario, eventually, string_value
 from integration._support.database import read_rows
-from integration._support.roles import assign, waiting_on
+from integration._support.mcp import (
+    mcp_peer,
+    register_mcp,
+)
+from integration._support.roles import assign, custom_role, person, unique, waiting_on
+
+
+def _ids(scenario: Scenario, path: str, key: str) -> set[str]:
+    response: Final = scenario.gateway.request("GET", path, key=key)
+    assert response.status_code == 200, response.text
+    return {server["server_id"] for server in response.json()}
+
+
+def test_a_role_adds_to_what_a_grant_already_shows(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    grant: Final = {"object_permission": {"mcp_servers": [server_id]}}
+    path: Final = f"/v1/mcp/server/{server_id}"
+    inspector: Final = custom_role(scenario, "mcp.server.read", "mcp.server.config.read")
+    granted, both = (
+        scenario.gateway.request("GET", path, key=who.key).json()
+        for who in (person(scenario, **grant), person(scenario, inspector, **grant))
+    )
+    lost: Final = {
+        name
+        for name, value in granted.items()
+        if name != "last_health_check" and value not in (None, "", [], {}) and both[name] != value
+    }
+    assert lost == set()
+
+
+def test_a_route_limited_key_keeps_its_reduced_view_when_its_owner_has_a_role(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    limited: Final = {"allowed_routes": ["/v1/mcp/server"], "object_permission": {"mcp_servers": [server_id]}}
+    inspector: Final = custom_role(scenario, "mcp.server.read", "mcp.server.config.read")
+    plain, reader = (person(scenario, **limited), person(scenario, inspector, **limited))
+
+    def listed(key: str) -> dict[str, dict[str, object]]:
+        servers: Final = scenario.gateway.request("GET", "/v1/mcp/server", key=key).json()
+        return {server["server_id"]: server for server in servers}
+
+    assert listed(reader.key)[server_id] == listed(plain.key)[server_id]
+
+
+def test_the_connected_app_view_lists_no_server_a_role_only_shows(scenario: Scenario) -> None:
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, unique("srv"))
+    viewer: Final = person(scenario, "mcp-viewer")
+    assert server_id in _ids(scenario, "/v1/mcp/server", viewer.key)
+    assert server_id not in _ids(scenario, "/v1/mcp/server?connected_app_view=true", viewer.key)
 
 
 def test_nobody_becomes_a_role_holder_through_the_team_they_share(scenario: Scenario) -> None:

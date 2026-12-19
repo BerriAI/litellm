@@ -60,6 +60,8 @@ BUILT_IN_ROLES: Final[Mapping[str, BuiltInRole]] = MappingProxyType(
 # Holding any one of these opens the route. The handler then checks what the request actually does.
 _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyType(
     {
+        ("GET", "/v1/mcp/server"): _VIEWER,
+        ("GET", "/v1/mcp/server/{server_id}"): _VIEWER,
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),
     }

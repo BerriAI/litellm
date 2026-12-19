@@ -28,6 +28,35 @@ def _edit(gateway: Gateway, who: Person, server_id: str, **fields: object) -> tu
     return response.status_code, response.text
 
 
+def test_a_viewer_sees_every_server_and_no_stored_secret(scenario: Scenario) -> None:
+    secret: Final = uuid.uuid4().hex
+    server_id: Final = _server(
+        scenario,
+        url=f"https://mcp.example.invalid/{secret}/mcp?token={secret}",
+        auth_type="bearer_token",
+        credentials={"auth_value": secret},
+        static_headers={"x-team": secret},
+    )
+    nobody: Final = person(scenario)
+    viewer: Final = person(scenario, "mcp-viewer")
+    inspector: Final = holder(scenario, "mcp.server.read", "mcp.server.config.read")
+
+    def listed(who: Person) -> tuple[dict[str, object] | None, str]:
+        response: Final = scenario.gateway.request("GET", "/v1/mcp/server", key=who.key)
+        assert response.status_code == 200, response.text
+        return next((row for row in response.json() if row["server_id"] == server_id), None), response.text
+
+    assert listed(nobody)[0] is None
+    shown, body = listed(viewer)
+    assert (shown["url"], shown["static_headers"], secret in body) == (None, None, False)
+    shown, body = listed(inspector)
+    assert (shown["url"], shown["static_headers"], secret in body) == (
+        "https://mcp.example.invalid",
+        {"x-team": "[hidden]"},
+        False,
+    )
+
+
 def test_an_auditor_finds_who_changed_a_server_and_no_other_tables(scenario: Scenario) -> None:
     secret: Final = uuid.uuid4().hex
     server_id: Final = _server(scenario, url=f"https://mcp.example.invalid/{secret}", static_headers={"x-team": secret})

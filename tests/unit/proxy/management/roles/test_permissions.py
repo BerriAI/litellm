@@ -18,6 +18,8 @@ ROLES: Final = {
     "mcp-auditor": {*INSPECTOR, "mcp.audit.read"},
 }
 OPENED: Final = {
+    "GET /v1/mcp/server": {"mcp.server.read"},
+    "GET /v1/mcp/server/{server_id}": {"mcp.server.read"},
     "GET /audit": {"mcp.audit.read"},
     "GET /audit/{id}": {"mcp.audit.read"},
 }
