@@ -26,6 +26,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerHealth";
+import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
+import { Alert, AlertTitle } from "@/components/shared/Alert";
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
 import { MCPManagementTabPanels } from "./MCPManagementTabPanels";
@@ -192,6 +194,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   }, [mcpServers, healthStatuses]);
 
   const { isAdmin, canViewLiveConnections } = roleAccess(userRole);
+  const { permissions, isError: permissionsUnavailable } = useMyPermissions();
   const {
     tab,
     setTab,
@@ -514,6 +517,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           }
         />
         {renderHeader()}
+        {permissionsUnavailable && (
+          <Alert variant="warning">
+            <AlertTitle>{t("mcpServers.servers.permissionsUnavailable")}</AlertTitle>
+          </Alert>
+        )}
         <ImportMCPServers
           accessToken={accessToken}
           open={isImportVisible}
@@ -548,6 +556,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                 mcpServer={selectedServer}
                 onBack={handleBack}
                 isProxyAdmin={isAdmin}
+                permissions={permissions}
                 isEditing={editServer}
                 accessToken={accessToken}
                 userID={userID}

@@ -1,7 +1,15 @@
 import { AUTH_TYPE, TRANSPORT } from "@/components/mcp_tools/types";
+import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
 export type EditGroup = "limits" | "metadata" | "connection" | "proxy_admin";
 
 export const EVERY_GROUP: ReadonlySet<EditGroup> = new Set(["limits", "metadata", "connection", "proxy_admin"]);
+
+// A save replaces a whole list of headers or variables, so editing them needs to see what is there.
+const GROUP_PERMISSIONS: readonly (readonly [EditGroup, readonly PermissionName[]])[] = [
+  ["limits", ["mcp.server.limits.update"]],
+  ["metadata", ["mcp.server.metadata.update"]],
+  ["connection", ["mcp.server.connection.update", "mcp.server.read", "mcp.server.config.read"]],
+];
 
 /** Transports that run a program or read a file on the gateway, which no role may choose. */
 export const PROXY_ADMIN_TRANSPORTS: ReadonlySet<string> = new Set([TRANSPORT.STDIO, TRANSPORT.OPENAPI]);
@@ -51,3 +59,12 @@ const INFO_GROUP: ReadonlyMap<string, EditGroup> = new Map([
 export const groupOfField = (name: string): EditGroup => FIELD_GROUP.get(name.split(".")[0]) ?? "connection";
 
 export const groupOfInfo = (key: string): EditGroup => INFO_GROUP.get(key) ?? "connection";
+
+export const editableGroups = (managesEverything: boolean, permissions: Permissions): ReadonlySet<EditGroup> =>
+  managesEverything
+    ? EVERY_GROUP
+    : new Set(
+        GROUP_PERMISSIONS.filter(([, names]) => names.every((name) => hasPermission(permissions, name))).map(
+          ([group]) => group,
+        ),
+      );

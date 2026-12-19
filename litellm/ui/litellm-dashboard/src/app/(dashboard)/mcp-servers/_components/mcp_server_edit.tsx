@@ -76,6 +76,7 @@ import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
 import {
   allFieldsValue,
+  editedPaths,
   mountedPaths,
   resetFields,
   savedMountedValues,
@@ -126,11 +127,14 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   // A refetch behind an open form must not turn someone else's change into one of ours.
   const [mcpServer] = useState(latest);
   const controlPlane = useControlPlane();
+  const editsEverything = editable.has("proxy_admin");
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
   const { schema, registerValidation } = useMcpFormSchema();
   const form = useZodForm(schema, { mode: "onChange", defaultValues: initialValues });
   const registry = useMountRegistry();
+  // A field shows its help in place of its error.
+  const showsAddressHint = !editsEverything && form.formState.errors.url === undefined;
   const mountedValues = useMountedValues(form, registry);
   const [costConfig, setCostConfig] = useState<MCPServerCostInfo>({});
   const [tools, setTools] = useState<any[]>([]);
@@ -713,12 +717,19 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   const submitForm = async () => {
     if (isOAuthPending || logoPending) return;
     const isSameSession = captureProxySession();
-    const isValid = await form.trigger(mountedPaths(registry) as string[]);
+    // A role may see a shortened URL, which would fail a check the saved one passed.
+    const paths = editsEverything ? mountedPaths(registry) : editedPaths(registry, form, initialValues);
+    const isValid = await form.trigger([...paths]);
     if (!isValid) {
       return;
     }
     if (!isSameSession()) {
       toast.error(t("controlPlane.dataplaneChanged"));
+      return;
+    }
+    const { transport, url } = allFieldsValue(form);
+    if (!editsEverything && transport !== initialValues.transport && url === initialValues.url) {
+      form.setError("url", { type: "hidden", message: t("mcpServers.serverEdit.fields.urlNeededForTransport") });
       return;
     }
     await handleSave(projectMountedValues(registry, form.getValues) as unknown as EditServerFormValues);
@@ -763,6 +774,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
         toolNameToDisplayName,
         toolNameToDescription,
         removeStoredApp,
+        // A role is not shown the command, so only the server can check it.
+        unchecked: !editsEverything,
       };
       const built = buildEditServerPayload(values, uiState);
       if (built.kind !== "ok") {
@@ -838,14 +851,18 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
 
   return (
     <Tabs defaultValue="server">
-      <TabsList variant="line" className="grid h-auto w-full grid-cols-2 rounded-none border-b p-0">
-        <TabsTrigger value="server" className="rounded-none py-2">
-          {t("mcpServers.serverEdit.tabs.server")}
-        </TabsTrigger>
-        <TabsTrigger value="cost" className="rounded-none py-2">
-          {t("mcpServers.serverEdit.tabs.cost")}
-        </TabsTrigger>
-      </TabsList>
+      {editsEverything ? (
+        <TabsList variant="line" className="grid h-auto w-full grid-cols-2 rounded-none border-b p-0">
+          <TabsTrigger value="server" className="rounded-none py-2">
+            {t("mcpServers.serverEdit.tabs.server")}
+          </TabsTrigger>
+          <TabsTrigger value="cost" className="rounded-none py-2">
+            {t("mcpServers.serverEdit.tabs.cost")}
+          </TabsTrigger>
+        </TabsList>
+      ) : (
+        <p className="text-sm text-muted-foreground">{t("mcpServers.serverEdit.roleNotice")}</p>
+      )}
       <div className="mt-6">
         <TabsContent value="server" keepMounted>
           <McpFormProvider form={form} registerValidation={registerValidation}>
@@ -924,6 +941,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                   <MountedFormField
                     label={t("mcpServers.serverEdit.fields.url")}
                     name="url"
+                    help={showsAddressHint ? t("mcpServers.serverEdit.fields.urlHostOnly") : undefined}
                     required
                     rules={{
                       validate: {

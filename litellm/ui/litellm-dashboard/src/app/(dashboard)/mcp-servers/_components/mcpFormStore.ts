@@ -105,6 +105,9 @@ export const savedMountedValues = (registry: MountRegistry, saved: MountedFormVa
   projectMountedValues(registry, ((names: readonly string[]) =>
     names.map((name) => get(saved, name))) as McpForm["getValues"]);
 
+export const editedPaths = (registry: MountRegistry, form: McpForm, saved: MountedFormValues): readonly string[] =>
+  mountedPaths(registry).filter((path) => JSON.stringify(form.getValues(path)) !== JSON.stringify(get(saved, path)));
+
 export const useMountedValues = (form: McpForm, registry: MountRegistry): MountedFormValues => {
   useWatch({ control: form.control });
   return projectMountedValues(registry, form.getValues);

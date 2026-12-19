@@ -14069,6 +14069,8 @@
         "transportRequired": "Transport Type is required",
         "url": "MCP Server URL",
         "urlRequired": "Please enter a server URL",
+        "urlHostOnly": "Only the host is shown. Enter the full URL to change it.",
+        "urlNeededForTransport": "Enter the full URL to change the transport",
         "specUrl": "OpenAPI Spec URL",
         "specUrlTooltip": "URL to an OpenAPI specification (JSON or YAML). MCP tools will be automatically generated from the API endpoints defined in the spec.",
         "specUrlRequired": "Please enter an OpenAPI spec URL",
@@ -14138,7 +14140,8 @@
       "actions": {
         "cancel": "Cancel",
         "save": "Save Changes"
-      }
+      },
+      "roleNotice": "Your role lets you change some of these settings. The rest are greyed out."
     },
     "oauthFormFields": {
       "flowType": {
@@ -14543,7 +14546,8 @@
       "empty": {
         "noServers": "No MCP servers configured. Click '+ Add New MCP Server' to get started.",
         "noMatches": "No servers match the current filters or search."
-      }
+      },
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again."
     },
     "submissionsTab": {
       "status": {

@@ -1,6 +1,25 @@
 import { describe, expect, it } from "vitest";
 
-import { canChooseAuthType, EVERY_GROUP, groupOfField, groupOfInfo } from "./mcpAccess";
+import { canChooseAuthType, editableGroups, EVERY_GROUP, groupOfField, groupOfInfo } from "./mcpAccess";
+
+describe("editableGroups", () => {
+  it.each([
+    [["mcp.server.limits.update"], ["limits"]],
+    [["mcp.server.metadata.update"], ["metadata"]],
+    [["mcp.server.connection.update"], []],
+    [["mcp.server.connection.update", "mcp.server.config.read"], []],
+    [["mcp.server.connection.update", "mcp.server.read", "mcp.server.config.read"], ["connection"]],
+    [["mcp.server.read", "mcp.server.config.read"], []],
+  ])("turns %j into %j", (permissions, groups) => {
+    expect([...editableGroups(false, permissions)]).toEqual(groups);
+  });
+
+  it("keeps some settings for a proxy admin whatever a role holds", () => {
+    const every = ["mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"];
+    expect(editableGroups(false, every).has("proxy_admin")).toBe(false);
+    expect(editableGroups(true, [])).toBe(EVERY_GROUP);
+  });
+});
 
 describe("canChooseAuthType", () => {
   it.each(["oauth2_token_exchange", "oauth2_id_jag", "aws_sigv4"])("keeps %s for a proxy admin", (authType) => {

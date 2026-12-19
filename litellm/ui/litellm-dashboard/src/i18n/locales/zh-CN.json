@@ -13763,6 +13763,8 @@
         "transportRequired": "请选择传输类型",
         "url": "MCP 服务器 URL",
         "urlRequired": "请输入服务器 URL",
+        "urlHostOnly": "仅显示主机。如需更改，请输入完整 URL。",
+        "urlNeededForTransport": "如需更改传输方式，请输入完整 URL",
         "specUrl": "OpenAPI 规范 URL",
         "specUrlTooltip": "OpenAPI 规范的 URL，支持 JSON 或 YAML。将根据规范中定义的 API 端点自动生成 MCP 工具。",
         "specUrlRequired": "请输入 OpenAPI 规范 URL",
@@ -13832,7 +13834,8 @@
       "actions": {
         "cancel": "取消",
         "save": "保存更改"
-      }
+      },
+      "roleNotice": "您的角色允许您更改其中的部分设置。其余设置显示为灰色。"
     },
     "oauthFormFields": {
       "flowType": {
@@ -14237,7 +14240,8 @@
       "empty": {
         "noServers": "尚未配置 MCP 服务器，请点击“添加 MCP 服务器”开始。",
         "noMatches": "没有匹配当前筛选或搜索条件的服务器。"
-      }
+      },
+      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。"
     },
     "submissionsTab": {
       "status": {

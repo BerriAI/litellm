@@ -344,3 +344,82 @@ describe("MCPServerEdit live tool preview", () => {
     expect(networking.listMCPTools).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("MCPServerEdit for a role that may change some settings", () => {
+  const SHORTENED: MCPServer = { ...BASE, url: "https://example.com", static_headers: { "X-Key": "[hidden]" } };
+  const save = () => fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(networking.listMCPTools).mockResolvedValue({ tools: [], error: null });
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(SHORTENED as never);
+  });
+
+  it("greys out the settings it may not change and says so", () => {
+    renderEditor(SHORTENED, new Set<EditGroup>(["limits"]));
+
+    expect(screen.getByPlaceholderText("e.g. 60")).toBeEnabled();
+    expect(screen.getByLabelText("Description")).toBeDisabled();
+    expect(screen.getByLabelText("MCP Server URL")).toBeDisabled();
+    expect(screen.getByText(/Your role lets you change some of these settings/)).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Cost Configuration" })).not.toBeInTheDocument();
+  });
+
+  it("saves a limit without sending back the shortened address or a hidden header", async () => {
+    renderEditor(SHORTENED, new Set<EditGroup>(["limits"]));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "60" } });
+    save();
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({ server_id: "srv_1", rpm: 60 });
+  });
+
+  it("saves a limit on a stdio server whose command it is not shown", async () => {
+    renderEditor({ ...BASE, transport: "stdio", url: null }, new Set<EditGroup>(["limits"]));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "60" } });
+    save();
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({ server_id: "srv_1", rpm: 60 });
+  });
+
+  it("asks for the whole address before it changes the transport, since only the host is shown", async () => {
+    renderEditor(SHORTENED, new Set<EditGroup>(["connection"]));
+    await selectOption("Transport Type", "Server-Sent Events (SSE)");
+    save();
+    expect(await screen.findByText("Enter the full URL to change the transport")).toBeInTheDocument();
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
+
+    const url = "https://example.com/sse";
+    fireEvent.change(screen.getByLabelText(/MCP Server URL/), { target: { value: url } });
+    save();
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({
+      server_id: "srv_1",
+      transport: "sse",
+      url,
+    });
+  });
+
+  it("opens the access section for reading while its settings stay greyed out", async () => {
+    renderEditor(SHORTENED, new Set<EditGroup>(["limits"]));
+    const section = screen.getByRole("button", { name: /Permission Management/ });
+    expect(section).toBeEnabled();
+    await userEvent.click(section);
+    expect(section).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /Add Static Header/ })).toBeDisabled();
+  });
+
+  it("sends only the changed info keys with a new description", async () => {
+    renderEditor(SHORTENED, new Set<EditGroup>(["metadata"]));
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "new words" } });
+    save();
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({
+      server_id: "srv_1",
+      description: "new words",
+      mcp_info: { description: "new words" },
+    });
+  });
+});

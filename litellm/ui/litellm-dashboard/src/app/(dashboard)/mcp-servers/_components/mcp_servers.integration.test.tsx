@@ -12,6 +12,9 @@ import { TOOLS_OAUTH_UI_STATE_KEY } from "@/hooks/mcpOAuthUtils";
 import { setSecureItem } from "@/utils/secureStorage";
 import { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 
+const session = vi.hoisted(() => ({ accessToken: "123", userId: "admin-user-id", userRole: "Internal User" }));
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => session }));
+
 vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
@@ -437,4 +440,58 @@ describe("MCPServers URL state", () => {
       expect(onUrlUpdate.mock.calls.some(([update]) => update.searchParams.has("server"))).toBe(false);
     },
   );
+});
+
+describe("MCPServers for a person with roles", () => {
+  const signedInWith = (answer: () => Response) =>
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      return url.includes("/users/me/permissions") ? answer() : Response.json({});
+    });
+  const holding = (...permissions: string[]) => signedInWith(() => Response.json({ permissions }));
+  const open = async (searchParams = "") => {
+    renderPage(searchParams, { userRole: "Internal User" });
+    await screen.findAllByText("Alpha");
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("offers no added tab or settings without a role", async () => {
+    holding();
+    await open("?server=alpha");
+
+    expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+  });
+
+  it("shows settings to read without a way to edit them", async () => {
+    holding("mcp.server.config.read");
+    await open("?server=alpha&server_tab=settings");
+
+    expect(await screen.findByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Edit Settings" })).toBeDisabled();
+  });
+
+  it("opens the settings for editing to someone who may change the limits", async () => {
+    holding("mcp.server.limits.update");
+    await open("?server=alpha&server_tab=settings");
+
+    expect(await screen.findByRole("button", { name: "Edit Settings" })).toBeEnabled();
+  });
+
+  it("keeps the page and says so when the permissions cannot be loaded", async () => {
+    signedInWith(() => Response.json({ detail: "down" }, { status: 503 }));
+    await open();
+
+    expect(await screen.findByText(/Your permissions could not be loaded/)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "All Servers" })).toBeInTheDocument();
+  });
 });
