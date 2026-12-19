@@ -68,8 +68,37 @@ const fakeFetch = (input: RequestInfo | URL) => {
   if (requestUrl(input).endsWith("/get/ui_settings")) {
     return uiSettings.respond();
   }
+  if (requestUrl(input).includes("/key/list")) {
+    const keyListPayload = {
+      keys: [
+        {
+          token: "key-token-dev",
+          key_alias: "alex-dev-local",
+          key_name: "key-...7rTg",
+          spend: 1.25,
+          max_budget: 25,
+          team_id: "team-platform",
+        },
+      ],
+      total_count: 1,
+      current_page: 1,
+      total_pages: 1,
+    };
+    return Promise.resolve(Response.json(keyListPayload));
+  }
   if (/\/(organization|team)\/list/.test(requestUrl(input))) {
-    return Promise.resolve(Response.json([]));
+    return Promise.resolve(
+      Response.json([
+        {
+          team_id: "team-platform",
+          team_alias: "Platform Engineering",
+          models: ["gpt-4o", "claude-sonnet-4-5"],
+          max_budget: 250,
+          spend: 12.5,
+          members_with_roles: [{ user_id: "maya-admin", role: "admin" }],
+        },
+      ]),
+    );
   }
   return Promise.resolve(
     new Response(JSON.stringify(blogPosts), { status: 200, headers: { "Content-Type": "application/json" } }),
@@ -313,5 +342,62 @@ describe("HomePage", () => {
     });
     expect(screen.queryByTestId("home-whats-new")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-updates")).not.toBeInTheDocument();
+  });
+
+  it("shows accessible models, virtual keys, teams, and quick-start actions for a Developer", async () => {
+    auth.userRole = "Internal User";
+    auth.userId = "alex-dev";
+    auth.isViewOnly = false;
+    renderHome();
+
+    const workspace = await screen.findByTestId("home-non-admin-workspace");
+    expect(await within(workspace).findByText("gpt-4o")).toBeInTheDocument();
+    expect(within(workspace).getByText("claude-sonnet-4-5")).toBeInTheDocument();
+    expect(await within(workspace).findByText("alex-dev-local")).toBeInTheDocument();
+    expect(within(workspace).getByText("$1.25 / $25.00")).toBeInTheDocument();
+    expect(within(workspace).getByRole("button", { name: /Try in Playground/i })).toHaveAttribute(
+      "href",
+      "/ui/llm-playground",
+    );
+    expect(within(workspace).getByRole("button", { name: /Create Virtual Key/i })).toHaveAttribute(
+      "href",
+      "/ui/api-keys?create=true",
+    );
+  });
+
+  it("shows Team Admin badge on administered teams for a Team Admin", async () => {
+    auth.userRole = "Internal User";
+    auth.userId = "maya-admin";
+    auth.isViewOnly = false;
+    renderHome();
+
+    const teamsCard = await screen.findByTestId("home-workspace-teams");
+    expect(within(teamsCard).getByText("Platform Engineering")).toBeInTheDocument();
+    expect(within(teamsCard).getByText("Team Admin")).toBeInTheDocument();
+    expect(within(teamsCard).getByText("2 models")).toBeInTheDocument();
+  });
+
+  it("hides write actions in the non-admin workspace for an Internal Viewer", async () => {
+    auth.userRole = "Internal Viewer";
+    auth.userId = "sam-viewer";
+    auth.isViewOnly = true;
+    renderHome();
+
+    const workspace = await screen.findByTestId("home-non-admin-workspace");
+    expect(await within(workspace).findByText("gpt-4o")).toBeInTheDocument();
+    expect(await within(workspace).findByText("alex-dev-local")).toBeInTheDocument();
+    expect(within(workspace).queryByRole("button", { name: /Try in Playground/i })).not.toBeInTheDocument();
+    expect(within(workspace).queryByRole("button", { name: /Create Virtual Key/i })).not.toBeInTheDocument();
+  });
+
+  it("does not render the non-admin workspace for Platform Admins", async () => {
+    auth.userRole = "Admin";
+    auth.userId = "admin-1";
+    auth.isViewOnly = false;
+    renderHome();
+
+    const board = screen.getByTestId("home-leaderboard");
+    expect(await within(board).findByText("gpt-6.1-sol")).toBeInTheDocument();
+    expect(screen.queryByTestId("home-non-admin-workspace")).not.toBeInTheDocument();
   });
 });

@@ -16,6 +16,8 @@ import { useBlogPosts } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { cardProvider, cardSummary, cardTitle, formatPublishedOn, latestLaunches } from "./homeContent";
 import { Logo } from "@/components/molecules/logo/Logo";
+import { isAdminRole } from "@/utils/roles";
+import NonAdminWorkspace from "./NonAdminWorkspace";
 import UpdatesFeed from "./UpdatesFeed";
 import { HOME_USAGE_DAYS, useHomeUsage } from "./useHomeUsage";
 
@@ -23,7 +25,8 @@ const LEADERBOARD = { metric: "tokens", dimension: "model_groups" } as const;
 
 export default function HomePage() {
   const { t, i18n } = useTranslation();
-  const { isViewOnly } = useAuthorized();
+  const { isViewOnly, userRole } = useAuthorized();
+  const showNonAdminWorkspace = Boolean(userRole) && !isAdminRole(userRole);
   const usage = useHomeUsage();
   const blogHidden = useBlogPostsHidden();
   const blog = useBlogPosts();
@@ -47,6 +50,8 @@ export default function HomePage() {
           </PageHeaderControls>
         )}
       </PageHeader>
+
+      {showNonAdminWorkspace && <NonAdminWorkspace />}
 
       <section aria-label={t("home.page.usageAria", { days: HOME_USAGE_DAYS })}>
         {usage.failed ? (
