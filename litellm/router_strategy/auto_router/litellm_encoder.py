@@ -6,7 +6,9 @@ from semantic_router.encoders.base import AsymmetricDenseMixin
 
 import litellm
 from litellm._logging import verbose_router_logger
+from litellm.constants import DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
+from litellm.types.litellm_params import AutoRouterInputTruncation
 
 if TYPE_CHECKING:
     from litellm.router_api import RoutingContext
@@ -23,6 +25,13 @@ def litellm_to_list(embeds: object) -> list[list[float]]:
     if not embeds or not isinstance(embeds, litellm.EmbeddingResponse) or not embeds.data:
         raise ValueError("No embeddings found in LiteLLM embedding response.")
     return [x["embedding"] for x in embeds.data]
+
+
+def validate_auto_router_input_truncation(value: object) -> AutoRouterInputTruncation:
+    """Validate that an auto-router input truncation mode is 'head' or 'tail'."""
+    if value in ("head", "tail"):
+        return value
+    raise ValueError(f"Unsupported auto_router_input_truncation: {value!r}. Expected 'head' or 'tail'.")
 
 
 class CustomDenseEncoder(DenseEncoder):
@@ -55,6 +64,7 @@ class LiteLLMRouterEncoder(CustomDenseEncoder, AsymmetricDenseMixin):
         model_name: str,
         score_threshold: float | None = None,
         max_input_chars: int = 0,
+        input_truncation: AutoRouterInputTruncation = DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION,
     ) -> None:
         """Initialize the LiteLLMEncoder.
 
@@ -72,7 +82,11 @@ class LiteLLMRouterEncoder(CustomDenseEncoder, AsymmetricDenseMixin):
             Callers that only rank text against short utterances, such as the auto-router, pass a
             limit so the encoder's context window cannot fail their request.
         :type max_input_chars: int
+        :param input_truncation: Which end of an over-long doc to preserve when cutting to
+            `max_input_chars` ("head" or "tail", defaulting to "head").
+        :type input_truncation: AutoRouterInputTruncation
         """
+        validated_truncation: Final = validate_auto_router_input_truncation(input_truncation)
         super().__init__(
             name=model_name,
             score_threshold=score_threshold if score_threshold is not None else 0.3,
@@ -80,20 +94,27 @@ class LiteLLMRouterEncoder(CustomDenseEncoder, AsymmetricDenseMixin):
         self.model_name = model_name
         self.ctx = ctx
         self.max_input_chars = max_input_chars
+        self.input_truncation: AutoRouterInputTruncation = validated_truncation
 
     def _clamp(self, docs: list[str]) -> list[str]:  # mutable-ok: embedding() takes `input: str | list`
-        """Cut every doc to `max_input_chars`, keeping the head, or return them whole when unset.
+        """Cut every doc to `max_input_chars`, keeping head or tail, or return them whole when unset.
 
-        The head carries the ask often enough to place it against a route, and a cut prompt still
-        routes where an over-long one just errors out.
+        The head carries the ask often enough to place it against a route, while `tail` preserves
+        instructions placed after pasted logs or code. A cut prompt still routes where an over-long
+        one just errors out.
         """
         limit: Final = self.max_input_chars
         if limit <= 0:
             return docs
-        clamped: Final = [doc[:limit] for doc in docs]
+        clamped: Final = (
+            [doc[-limit:] for doc in docs] if self.input_truncation == "tail" else [doc[:limit] for doc in docs]
+        )
         if clamped != docs:
             verbose_router_logger.debug(
-                "LiteLLMRouterEncoder: cut input to %s chars for embedding model %s", limit, self.model_name
+                "LiteLLMRouterEncoder: cut input to %s chars (%s) for embedding model %s",
+                limit,
+                self.input_truncation,
+                self.model_name,
             )
         return clamped
 
