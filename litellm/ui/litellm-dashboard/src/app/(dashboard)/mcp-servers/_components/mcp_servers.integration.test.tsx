@@ -472,7 +472,10 @@ describe("MCPServers for a person with roles", () => {
     expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
   });
 
-  it.each([["mcp.submission.read", "Submitted MCPs"]])("adds for %s only the %s tab", async (permission, tab) => {
+  it.each([
+    ["mcp.logs.read", "Activity"],
+    ["mcp.submission.read", "Submitted MCPs"],
+  ])("adds for %s only the %s tab", async (permission, tab) => {
     holding(permission);
     await open();
 

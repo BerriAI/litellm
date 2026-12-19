@@ -22,11 +22,13 @@ const ADMIN: McpTabAccess = {
   isAdmin: true,
   canViewLiveConnections: true,
   canReadSubmissions: true,
+  canViewActivity: true,
 };
 const ROLE_LOADING: McpTabAccess = {
   isAdmin: false,
   canViewLiveConnections: false,
   canReadSubmissions: false,
+  canViewActivity: false,
 };
 
 const server = (server_id: string): MCPServer => ({
@@ -90,13 +92,15 @@ describe("visiblePageTabs", () => {
         "network-settings",
         "submitted",
         "connections",
+        "activity",
       ],
     ],
     [
-      { ...ADMIN, canViewLiveConnections: false },
+      { ...ADMIN, canViewLiveConnections: false, canViewActivity: false },
       ["servers", "toolsets", "connect", "semantic-filter", "tool-search", "network-settings", "submitted"],
     ],
     [ROLE_LOADING, ["servers", "toolsets", "connect"]],
+    [{ ...ROLE_LOADING, canViewActivity: true }, ["servers", "toolsets", "connect", "activity"]],
     [{ ...ROLE_LOADING, canReadSubmissions: true }, ["servers", "toolsets", "connect", "submitted"]],
   ])("gives %o the tabs %o", (access, tabs) => {
     expect(visiblePageTabs(access)).toEqual(tabs);

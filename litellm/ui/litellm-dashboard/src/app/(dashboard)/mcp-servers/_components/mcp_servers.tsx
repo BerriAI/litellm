@@ -484,6 +484,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           {t("mcpServers.servers.tabs.liveConnections")}
         </TabsTrigger>
       )}
+      {access.canViewActivity && !controlPlane && (
+        <TabsTrigger value="activity" className="flex-none rounded-none px-4 py-2">
+          {t("mcpServers.servers.tabs.activity")}
+        </TabsTrigger>
+      )}
     </TabsList>
   );
 

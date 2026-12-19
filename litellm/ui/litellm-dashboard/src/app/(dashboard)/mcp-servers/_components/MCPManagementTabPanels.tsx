@@ -2,6 +2,7 @@ import MCPSemanticFilterSettings from "@/components/Settings/AdminSettings/MCPSe
 import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings";
 import { TabsContent } from "@/components/ui/tabs";
 import { isProxyAdminRole } from "@/utils/roles";
+import { MCPActivityTab } from "./MCPActivityTab";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
@@ -57,6 +58,11 @@ export function MCPManagementTabPanels({
       {access.canViewLiveConnections && (
         <TabsContent value="connections">
           <MCPGatewaySessionsTab accessToken={accessToken} canTerminate={isProxyAdminRole(userRole) && !isViewOnly} />
+        </TabsContent>
+      )}
+      {access.canViewActivity && (
+        <TabsContent value="activity">
+          <MCPActivityTab />
         </TabsContent>
       )}
     </>

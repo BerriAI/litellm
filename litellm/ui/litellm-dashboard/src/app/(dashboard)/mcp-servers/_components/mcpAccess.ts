@@ -92,6 +92,7 @@ export const mcpPageAccess = (role: string | null, permissions: Permissions) => 
     canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
     canDecideSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.decide"),
     canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),
+    canViewActivity: isProxyAdminTierRole(userRole) || hasPermission(permissions, "mcp.logs.read"),
   } as const;
 };
 

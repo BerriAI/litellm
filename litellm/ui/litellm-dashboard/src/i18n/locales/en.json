@@ -14538,7 +14538,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -15478,6 +15479,27 @@
         "calling": "Calling Tool...",
         "callAgain": "Call Again",
         "call": "Call Tool"
+      }
+    },
+    "activityTab": {
+      "errorHidden": "Not shown. The server was changed after this call, or its callers sign in with their own credential.",
+      "title": "Tool calls",
+      "description": "Every MCP call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "status": {
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
       }
     }
   },

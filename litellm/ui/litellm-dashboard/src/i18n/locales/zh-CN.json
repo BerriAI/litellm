@@ -14232,7 +14232,8 @@
         "toolSearch": "工具搜索",
         "networkSettings": "网络设置",
         "submitted": "已提交的 MCP 服务器",
-        "liveConnections": "实时连接"
+        "liveConnections": "实时连接",
+        "activity": "活动"
       },
       "searchPlaceholder": "按名称、别名、URL 或 ID 搜索",
       "resultCount": "共 {{total}} 个服务器，显示 {{shown}} 个",
@@ -15172,6 +15173,27 @@
         "calling": "正在调用工具…",
         "callAgain": "再次调用",
         "call": "调用工具"
+      }
+    },
+    "activityTab": {
+      "errorHidden": "未显示。该服务器在此次调用后已被更改，或调用者使用自己的凭据登录。",
+      "title": "工具调用",
+      "description": "通过网关进行的每次 MCP 调用。不显示参数和结果。",
+      "refresh": "刷新",
+      "loading": "正在加载工具调用...",
+      "empty": "没有可显示的工具调用。",
+      "loadMore": "加载更多",
+      "status": {
+        "success": "成功",
+        "failure": "失败"
+      },
+      "columns": {
+        "time": "时间",
+        "user": "用户",
+        "server": "服务器",
+        "tool": "工具",
+        "status": "状态",
+        "error": "错误"
       }
     }
   },

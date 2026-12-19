@@ -20,13 +20,17 @@ export const PAGE_TABS = [
   "network-settings",
   "submitted",
   "connections",
+  "activity",
 ] as const;
 export type McpPageTab = (typeof PAGE_TABS)[number];
 
 export const SERVER_TABS = ["overview", "tools", "settings", "user-credentials"] as const;
 export type McpServerTab = (typeof SERVER_TABS)[number];
 
-export type McpTabAccess = Pick<McpPageAccess, "isAdmin" | "canViewLiveConnections" | "canReadSubmissions">;
+export type McpTabAccess = Pick<
+  McpPageAccess,
+  "isAdmin" | "canViewLiveConnections" | "canReadSubmissions" | "canViewActivity"
+>;
 
 export interface McpServerAccess {
   canViewSettings: boolean;
@@ -43,6 +47,7 @@ const PAGE_TAB_GATES: Record<McpPageTab, (access: McpTabAccess) => boolean> = {
   "network-settings": ({ isAdmin }) => isAdmin,
   submitted: ({ canReadSubmissions }) => canReadSubmissions,
   connections: ({ canViewLiveConnections }) => canViewLiveConnections,
+  activity: ({ canViewActivity }) => canViewActivity,
 };
 
 const SERVER_TAB_GATES: Record<McpServerTab, (access: McpServerAccess) => boolean> = {

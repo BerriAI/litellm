@@ -19,6 +19,7 @@ const NOTHING = {
   canReadSubmissions: false,
   canDecideSubmissions: false,
   canWriteToolsets: false,
+  canViewActivity: false,
 };
 
 describe("mcpPageAccess", () => {
@@ -36,6 +37,7 @@ describe("mcpPageAccess", () => {
     ["mcp.submission.read", "canReadSubmissions"],
     ["mcp.submission.decide", "canDecideSubmissions"],
     ["mcp.toolset.write", "canWriteToolsets"],
+    ["mcp.logs.read", "canViewActivity"],
   ])("lets %s open only %s", (permission, action) => {
     expect(mcpPageAccess("Internal User", [permission])).toEqual({ ...NOTHING, [action]: true });
   });
