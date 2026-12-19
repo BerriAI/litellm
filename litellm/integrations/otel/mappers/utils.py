@@ -14,6 +14,7 @@ from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue
 from litellm.integrations.otel.model.payloads import LLMCallSpanData, ToolDefinition
 from litellm.integrations.otel.model.utils import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.litellm_core_utils.safe_json_dumps import escape_surrogates
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 
@@ -117,12 +118,17 @@ def json_if(payload: Mapping[str, object]) -> str | None:
     return json.dumps(payload) if payload else None
 
 
-def json_or_none(value: object) -> str | None:
+def json_or_none(value: object, *, ensure_ascii: bool = True) -> str | None:
     """JSON-serialize ``value`` (falling back to ``str``); ``None`` on failure."""
     try:
-        return json.dumps(value, default=str)
+        return _dumps(value, ensure_ascii=ensure_ascii)
     except Exception:
         return None
+
+
+def _dumps(value: object, *, ensure_ascii: bool) -> str:
+    text: Final = json.dumps(value, default=str, ensure_ascii=ensure_ascii)
+    return text if ensure_ascii else escape_surrogates(text)
 
 
 def stringify_message(message: object) -> str | None:
@@ -135,10 +141,10 @@ def stringify_message(message: object) -> str | None:
         return None
 
 
-def serialize_messages(messages: Sequence[object]) -> str | None:
+def serialize_messages(messages: Sequence[object], *, ensure_ascii: bool = True) -> str | None:
     """Round-trip a sequence of message dicts through ``stringify_message``."""
     serialized: Final = [json.loads(s) for s in (stringify_message(m) for m in messages) if s is not None]
-    return json.dumps(serialized) if serialized else None
+    return _dumps(serialized, ensure_ascii=ensure_ascii) if serialized else None
 
 
 def message_content(message: object) -> str | None:

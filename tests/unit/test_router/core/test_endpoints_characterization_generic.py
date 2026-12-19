@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
@@ -36,6 +37,7 @@ from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, fresh, provider_status_error
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
@@ -661,6 +663,30 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
         "/model/us.anthropic.claude/invoke",
         "bedrock",
     )
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 422, 500, 503])
+async def test_a_pass_through_error_that_is_no_rate_limit_is_retried_and_cools_no_deployment(
+    make_core: MakeCore, host: EndpointHost, status: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(status)), None)
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (len(host.deployments_called()), list(cooled_down(core, ["a", "b"]))) == (2, [])
+
+
+async def test_a_pass_through_rate_limit_cools_the_deployment_that_answered_it(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(provider_status_error(429)))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert list(cooled_down(core, ["a", "b"])) == host.deployments_called()
 
 
 @pytest.mark.parametrize(
