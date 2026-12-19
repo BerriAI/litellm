@@ -921,6 +921,28 @@ async def test_create_rejects_a_row_carrying_client_side_credentials() -> None:
     assert harness.router.acompletion.await_count == 0
 
 
+SERVICE_KEY_ROWS: Final = jsonl(
+    chat_row("row-1", "hi 1"),
+    chat_row(
+        "row-2",
+        "hi 2",
+        model="sap/gpt-4o",
+        api_key=json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"}),
+    ),
+)
+
+
+async def test_create_rejects_a_row_whose_api_key_is_a_service_key_document() -> None:
+    harness: Final = make_runner(content=SERVICE_KEY_ROWS)
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+    assert raised.value.code == "400"
+    assert raised.value.message.startswith("Invalid batch input file: line 2")
+    assert "api_key is not allowed in request body" in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
 async def test_create_forwards_row_credentials_when_the_admin_opted_in() -> None:
     harness = make_runner(
         content=CREDENTIAL_ROWS, general_settings=MappingProxyType({"allow_client_side_credentials": True})

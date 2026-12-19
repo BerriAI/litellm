@@ -1424,56 +1424,6 @@ export interface paths {
         patch: operations["assemblyai_proxy_route_assemblyai__endpoint__patch"];
         trace?: never;
     };
-    "/assistants": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Assistants
-         * @description Returns a list of assistants.
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/listAssistants
-         */
-        get: operations["get_assistants_assistants_get"];
-        put?: never;
-        /**
-         * Create Assistant
-         * @description Create assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        post: operations["create_assistant_assistants_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/assistants/{assistant_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Delete Assistant
-         * @description Delete assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        delete: operations["delete_assistant_assistants__assistant_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/audio/speech": {
         parameters: {
             query?: never;
@@ -6558,6 +6508,7 @@ export interface paths {
         /**
          * Get Ui Settings
          * @description Get UI-specific configuration flags.
+         *     Without a configured database, answers from config.yaml and the defaults.
          */
         get: operations["get_ui_settings_get_ui_settings_get"];
         put?: never;
@@ -13074,8 +13025,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13099,8 +13048,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13124,8 +13071,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13149,8 +13094,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -13176,8 +13119,6 @@ export interface paths {
          *     Examples:
          *         Standard route:
          *         - /openai/v1/chat/completions
-         *         - /openai/v1/assistants
-         *         - /openai/v1/threads
          *
          *         Dedicated passthrough (for Responses API):
          *         - /openai_passthrough/v1/responses
@@ -15520,6 +15461,7 @@ export interface paths {
          *
          *     Fetches the docs RSS feed with a 1-hour in-process cache.
          *     Falls back to the bundled local backup on any failure.
+         *     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
          */
         get: operations["get_litellm_blog_posts_public_litellm_blog_posts_get"];
         put?: never;
@@ -17371,6 +17313,40 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/skill-hub/refresh-schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Refresh Schedule
+         * @description Read the schedule that refreshes cached skills from their remote Git sources.
+         */
+        get: operations["get_refresh_schedule_skill_hub_refresh_schedule_get"];
+        put?: never;
+        /**
+         * Set Refresh Schedule
+         * @description Refresh every cached skill from its stored remote Git source on an interval.
+         *
+         *     Each run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,
+         *     and without credentials when the host has none, so a skill whose source needs a token the proxy was not
+         *     given is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+         *     source cannot change what is served without a review. A new version is published only when the source
+         *     content changed.
+         */
+        post: operations["set_refresh_schedule_skill_hub_refresh_schedule_post"];
+        /**
+         * Cancel Refresh Schedule
+         * @description Stop refreshing cached skills on an interval.
+         */
+        delete: operations["cancel_refresh_schedule_skill_hub_refresh_schedule_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -20371,100 +20347,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/threads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Threads
-         * @description Create a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
-         */
-        post: operations["create_threads_threads_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Thread
-         * @description Retrieves a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/getThread
-         */
-        get: operations["get_thread_threads__thread_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}/messages": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Messages
-         * @description Returns a list of messages for a given thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/listMessages
-         */
-        get: operations["get_messages_threads__thread_id__messages_get"];
-        put?: never;
-        /**
-         * Add Messages
-         * @description Create a message.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
-         */
-        post: operations["add_messages_threads__thread_id__messages_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/threads/{thread_id}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Run Thread
-         * @description Create a run.
-         *
-         *     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
-         */
-        post: operations["run_thread_threads__thread_id__runs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/tinyfish/{endpoint}": {
         parameters: {
             query?: never;
@@ -21329,7 +21211,7 @@ export interface paths {
          *         user_email: Optional[str]
          *             Filter users by partial email match
          *         search: Optional[str]
-         *             Combined search: matches users whose user_id or user_email contains the value (case-insensitive)
+         *             Combined search: matches users whose user_id, user_email, or user_alias contains the value (case-insensitive)
          *         team: Optional[str]
          *             Filter users by team id. Will match if user has this team in their teams array.
          *         page: int
@@ -22156,56 +22038,6 @@ export interface paths {
          */
         post: operations["make_agent_public_v1_agents__agent_id__make_public_post"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/assistants": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Assistants
-         * @description Returns a list of assistants.
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/listAssistants
-         */
-        get: operations["get_assistants_v1_assistants_get"];
-        put?: never;
-        /**
-         * Create Assistant
-         * @description Create assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        post: operations["create_assistant_v1_assistants_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/assistants/{assistant_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Delete Assistant
-         * @description Delete assistant
-         *
-         *     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-         */
-        delete: operations["delete_assistant_v1_assistants__assistant_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -25195,100 +25027,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/threads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Create Threads
-         * @description Create a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
-         */
-        post: operations["create_threads_v1_threads_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Thread
-         * @description Retrieves a thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/threads/getThread
-         */
-        get: operations["get_thread_v1_threads__thread_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}/messages": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Messages
-         * @description Returns a list of messages for a given thread.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/listMessages
-         */
-        get: operations["get_messages_v1_threads__thread_id__messages_get"];
-        put?: never;
-        /**
-         * Add Messages
-         * @description Create a message.
-         *
-         *     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
-         */
-        post: operations["add_messages_v1_threads__thread_id__messages_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/threads/{thread_id}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Run Thread
-         * @description Create a run.
-         *
-         *     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
-         */
-        post: operations["run_thread_v1_threads__thread_id__runs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/tool/list": {
         parameters: {
             query?: never;
@@ -27646,26 +27384,6 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
-    "/wrapped/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Wrapped Summary
-         * @description Summarize one calendar year of usage across this gateway for a proxy admin.
-         */
-        get: operations["get_wrapped_summary_wrapped_summary_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/{mcp_server_name}/authorize": {
         parameters: {
             query?: never;
@@ -29330,6 +29048,12 @@ export interface components {
              */
             model_deprecations_enabled: boolean;
             /**
+             * Prompt Cache Alerts Enabled
+             * @description Whether prompt cache alerts are enabled. Defaults to general_settings.prompt_cache_alerts.
+             * @default false
+             */
+            prompt_cache_alerts_enabled: boolean;
+            /**
              * @description Effective built-in thresholds. Only Enterprise admins can edit them.
              * @default {
              *       "latency": {
@@ -29383,7 +29107,7 @@ export interface components {
          * @description Enum for alert types and management event types
          * @enum {string}
          */
-        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "model_deprecation_warnings" | "performance_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
+        AlertType: "llm_exceptions" | "llm_too_slow" | "llm_requests_hanging" | "budget_alerts" | "spend_reports" | "failed_tracking_spend" | "user_spend_thresholds" | "user_spend_anomalies" | "db_exceptions" | "daily_reports" | "cooldown_deployment" | "new_model_added" | "model_deprecation_warnings" | "performance_alerts" | "service_alerts" | "spend_alerts" | "outage_alerts" | "region_outage_alerts" | "fallback_reports" | "new_virtual_key_created" | "virtual_key_updated" | "virtual_key_deleted" | "new_team_created" | "team_updated" | "team_deleted" | "new_internal_user_created" | "internal_user_updated" | "internal_user_deleted" | "mcp_tool_description_blocked" | "mcp_pinned_tools_changed";
         /** AlertUpdate */
         AlertUpdate: {
             /**
@@ -30948,6 +30672,11 @@ export interface components {
              * @default false
              */
             forward_messages_as_sent: boolean | null;
+            /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
             /**
              * Guard Name
              * @description Name of the guardrail in guardrails.ai
@@ -32759,7 +32488,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "get_assistants" | "aget_assistants" | "create_assistants" | "acreate_assistants" | "delete_assistant" | "adelete_assistant" | "acreate_thread" | "create_thread" | "aget_thread" | "get_thread" | "a_add_message" | "add_message" | "aget_messages" | "get_messages" | "arun_thread" | "run_thread" | "arun_thread_stream" | "run_thread_stream" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -34207,6 +33936,12 @@ export interface components {
              */
             background_health_checks?: boolean | null;
             /**
+             * Bill All Guardrail Entries On Failure
+             * @description Include custom guardrail charges added after the proxy cleans request metadata on failed calls
+             * @default false
+             */
+            bill_all_guardrail_entries_on_failure: boolean;
+            /**
              * Blocked File Extensions
              * @description file extensions (e.g. ['.exe', '.sh']) rejected on /v1/files uploads, for any purpose, matched case-insensitively against the uploaded filename. Deprecated in favour of allowed_file_extensions; still enforced, after the allowlist, when set
              */
@@ -34391,6 +34126,12 @@ export interface components {
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */
             fail_closed_rate_limit_enforcement?: boolean | null;
+            /**
+             * Fail Startup On Invalid Guardrail
+             * @description Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.
+             * @default false
+             */
+            fail_startup_on_invalid_guardrail: boolean;
             /**
              * Failed Login Block Seconds
              * @description How long a blocked source address, or source address and username, stays blocked. Every attempt from a blocked key, right or wrong, is refused with 429 before the password is checked; the block is not extended by refused attempts. Set under `general_settings` in config.yaml. Defaults to 300
@@ -34679,6 +34420,12 @@ export interface components {
              */
             otel?: boolean | null;
             /**
+             * Parse Request Body Like Route
+             * @description Parse request bodies consistently during authorization and routing.
+             * @default true
+             */
+            parse_request_body_like_route: boolean;
+            /**
              * Pass Through Endpoints
              * @description Set-up pass-through endpoints for provider-specific endpoints. Docs - https://docs.litellm.ai/docs/proxy/pass_through
              */
@@ -34792,6 +34539,13 @@ export interface components {
              * @description Lets a non-admin change max_budget or budget_limits on a key they created and still own via /key/update. 'disabled' (default) requires an admin for any budget change. 'lower_only' lets the owner add or lower limits. 'ceiling' also lets the owner raise or remove limits when they could create that key with the new budget via /key/generate.
              */
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
+            /**
+             * Skill Hub Refresh Tokens
+             * @description Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.
+             */
+            skill_hub_refresh_tokens?: {
+                [key: string]: string;
+            } | null;
             /** @description Opt-in external scanner for manual admin review of skill submissions */
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
             /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
@@ -34818,6 +34572,18 @@ export interface components {
              * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).
              */
             supported_db_objects?: components["schemas"]["SupportedDBObjectType"][] | null;
+            /**
+             * Team Guardrails Apply To All Teams
+             * @description Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.
+             * @default false
+             */
+            team_guardrails_apply_to_all_teams: boolean;
+            /**
+             * Team Guardrails Resolve Os Environ
+             * @description Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.
+             * @default false
+             */
+            team_guardrails_resolve_os_environ: boolean;
             /**
              * Transcribe Media Buckets
              * @description S3 bucket names that keys other than proxy admins may read media from and write transcripts to through the Amazon Transcribe pass-through. Unset means only proxy admins can start transcription jobs.
@@ -36278,6 +36044,11 @@ export interface components {
              * @description Default maximum budget (in USD) for new users created
              */
             max_budget?: number | null;
+            /**
+             * Max Parallel Requests
+             * @description Default maximum parallel requests for new users
+             */
+            max_parallel_requests?: number | null;
             /**
              * Models
              * @description Default list of models that new users can access
@@ -38107,6 +37878,8 @@ export interface components {
             litellm_params: components["schemas"]["LitellmParams"];
             /** Policy Template */
             policy_template?: string | null;
+            /** Team Id */
+            team_id?: unknown;
             /** Updated At */
             updated_at?: string | null;
         };
@@ -40970,6 +40743,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -41945,6 +41720,13 @@ export interface components {
              */
             client_secret?: string | null;
             /**
+             * Compression Mode
+             * @description How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.
+             * @default lossless
+             * @enum {string}
+             */
+            compression_mode: "lossless" | "lossy_inline";
+            /**
              * Confidence Threshold
              * @description Only block or mask when detection confidence >= this value; below threshold, allow or log_only.
              * @default 0.5
@@ -42097,10 +41879,21 @@ export interface components {
              */
             forward_messages_as_sent: boolean | null;
             /**
+             * Full Request Metadata
+             * @description Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default
+             */
+            full_request_metadata?: boolean | null;
+            /**
              * Gateway Name
              * @description noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans
              */
             gateway_name?: string | null;
+            /**
+             * Gateway Turn
+             * @description Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.
+             * @default false
+             */
+            gateway_turn: boolean;
             /**
              * Grounding Check
              * @description Enable grounding verification to ensure output is grounded in provided context.
@@ -46472,6 +46265,12 @@ export interface components {
              */
             show_in_model_hub: boolean;
             /**
+             * Strip Litellm Params
+             * @description Remove top-level request body keys that share a name with a LiteLLM parameter (litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. Set to False to send the target those keys as the client sent them. LiteLLM reads them for its own use either way.
+             * @default true
+             */
+            strip_litellm_params: boolean;
+            /**
              * Target
              * @description The URL to which requests for this path should be forwarded.
              */
@@ -47751,6 +47550,14 @@ export interface components {
              * @constant
              */
             ttl_seconds: 300;
+        };
+        /** PromptCacheMonitoringUpdate */
+        PromptCacheMonitoringUpdate: {
+            /**
+             * Prompt Cache Alerts Enabled
+             * @description Enable or disable prompt cache alerts.
+             */
+            prompt_cache_alerts_enabled: boolean;
         };
         /** PromptCacheOptions */
         PromptCacheOptions: {
@@ -50424,6 +50231,25 @@ export interface components {
              */
             type: "tool_search_output";
         };
+        /** ResponsesAPIAllowedToolsToolChoice */
+        ResponsesAPIAllowedToolsToolChoice: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "auto" | "required";
+            /** Tools */
+            tools: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Type
+             * @constant
+             */
+            type: "allowed_tools";
+        } & {
+            [key: string]: unknown;
+        };
         /** ResponsesAPIBackgroundOptions */
         ResponsesAPIBackgroundOptions: {
             /**
@@ -50648,7 +50474,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** Tool Choice */
-            tool_choice?: ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
+            tool_choice?: components["schemas"]["ResponsesAPIAllowedToolsToolChoice"] | ("none" | "auto" | "required") | components["schemas"]["ToolChoiceAllowedParam"] | components["schemas"]["ToolChoiceTypesParam"] | components["schemas"]["ToolChoiceFunctionParam"] | components["schemas"]["ToolChoiceMcpParam"] | components["schemas"]["ToolChoiceCustomParam"] | components["schemas"]["ToolChoiceApplyPatchParam"] | components["schemas"]["ToolChoiceShellParam"] | null;
             /** Tools */
             tools?: (components["schemas"]["FunctionTool"] | components["schemas"]["FileSearchTool"] | components["schemas"]["ComputerTool"] | components["schemas"]["ComputerUsePreviewTool"] | components["schemas"]["WebSearchTool"] | components["schemas"]["Mcp"] | components["schemas"]["CodeInterpreter"] | components["schemas"]["ImageGeneration"] | components["schemas"]["LocalShell"] | components["schemas"]["FunctionShellTool"] | components["schemas"]["CustomTool"] | components["schemas"]["NamespaceTool"] | components["schemas"]["ToolSearchTool"] | components["schemas"]["WebSearchPreviewTool"] | components["schemas"]["ApplyPatchTool"])[] | components["schemas"]["ResponseFunctionToolCall"][] | {
                 [key: string]: unknown;
@@ -52174,6 +52000,70 @@ export interface components {
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
+        /** SkillHubRefreshResult */
+        SkillHubRefreshResult: {
+            /**
+             * Refreshed
+             * @description Skills that got a new version
+             * @default []
+             */
+            refreshed: string[];
+            /**
+             * Skipped
+             * @description Skills that could not be refreshed
+             * @default []
+             */
+            skipped: components["schemas"]["SkillHubRefreshSkip"][];
+            /**
+             * Unchanged
+             * @description Skills whose source had not changed
+             * @default []
+             */
+            unchanged: string[];
+        };
+        /** SkillHubRefreshSchedule */
+        SkillHubRefreshSchedule: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes, or null when no refresh is scheduled
+             */
+            interval_hours: number | null;
+            /** @description What the most recent finished scheduled refresh did with each cached skill */
+            last_result: components["schemas"]["SkillHubRefreshResult"] | null;
+            /**
+             * Last Run
+             * @description When the most recent scheduled refresh started
+             */
+            last_run: string | null;
+            /**
+             * Next Run
+             * @description When the next scheduled refresh is due
+             */
+            next_run: string | null;
+            /**
+             * Scheduled
+             * @description Whether cached skills are refreshed from their sources on an interval
+             */
+            scheduled: boolean;
+        };
+        /** SkillHubRefreshScheduleRequest */
+        SkillHubRefreshScheduleRequest: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes of the cached skills
+             */
+            interval_hours: number;
+        };
+        /** SkillHubRefreshSkip */
+        SkillHubRefreshSkip: {
+            /** Name */
+            name: string;
+            /**
+             * Reason
+             * @description Why the skill was not refreshed
+             */
+            reason: string;
+        };
         /** SkillHubRegistration */
         SkillHubRegistration: {
             author?: components["schemas"]["PluginAuthor"] | null;
@@ -57560,6 +57450,8 @@ export interface components {
             effective_max_budget?: number | null;
             /** Max Budget */
             max_budget?: number | null;
+            /** Max Parallel Requests */
+            max_parallel_requests?: number | null;
             /** Metadata */
             metadata?: {
                 [key: string]: unknown;
@@ -58034,101 +57926,6 @@ export interface components {
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
         };
-        /** WrappedDay */
-        WrappedDay: {
-            /**
-             * Date
-             * Format: date
-             */
-            date: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedGrowth */
-        WrappedGrowth: {
-            /** First Month */
-            first_month: number;
-            /** Last Month */
-            last_month: number;
-            /** Multiple */
-            multiple: number;
-        };
-        /** WrappedInsights */
-        WrappedInsights: {
-            /** Breakout Multiple */
-            breakout_multiple: number | null;
-            growth: components["schemas"]["WrappedGrowth"] | null;
-            /** Longest Streak Days */
-            longest_streak_days: number;
-            top_ai_tool: components["schemas"]["WrappedRank"] | null;
-            /** Top Model Share */
-            top_model_share: number | null;
-        };
-        /** WrappedProvider */
-        WrappedProvider: {
-            /** Name */
-            name: string | null;
-            /** Percent */
-            percent: number;
-        };
-        /** WrappedRank */
-        WrappedRank: {
-            /** Name */
-            name: string;
-            /** Requests */
-            requests: number;
-        };
-        /** WrappedStatus */
-        WrappedStatus: {
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "preparing" | "partial";
-        };
-        /** WrappedSummary */
-        WrappedSummary: {
-            /** Busiest Weekday */
-            busiest_weekday: string;
-            /** Cache Savings */
-            cache_savings: number;
-            /** Daily Requests */
-            daily_requests: components["schemas"]["WrappedDay"][];
-            /**
-             * Gateway Level
-             * @enum {string}
-             */
-            gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
-            insights?: components["schemas"]["WrappedInsights"] | null;
-            /** Models Used */
-            models_used: number;
-            /** Monthly Requests */
-            monthly_requests: number[];
-            /** Partial */
-            partial: boolean;
-            peak_day: components["schemas"]["WrappedDay"];
-            /** Providers */
-            providers: components["schemas"]["WrappedProvider"][];
-            /** Top Agents */
-            top_agents: components["schemas"]["WrappedRank"][];
-            /** Top Clients */
-            top_clients: components["schemas"]["WrappedRank"][];
-            /** Top Model */
-            top_model: string | null;
-            /**
-             * Top Models
-             * @default []
-             */
-            top_models: components["schemas"]["WrappedRank"][];
-            /** Total Requests */
-            total_requests: number;
-            /** Total Spend */
-            total_spend: number;
-            /** Total Tokens */
-            total_tokens: number;
-            /** Year */
-            year: number;
-        };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
             /** Error */
@@ -58447,15 +58244,6 @@ export interface components {
              * @constant
              */
             type?: "approximate";
-        };
-        /** updateDeployment */
-        updateDeployment: {
-            /** Blocked */
-            blocked?: boolean | null;
-            litellm_params?: components["schemas"]["updateLiteLLMParams"] | null;
-            model_info?: components["schemas"]["litellm__types__router__ModelInfo"] | null;
-            /** Model Name */
-            model_name?: string | null;
         };
         /** updateLiteLLMParams */
         updateLiteLLMParams: {
@@ -59121,6 +58909,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Workspace Id */
+            workspace_id?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -60497,7 +60287,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AlertMonitoringUpdate"] | components["schemas"]["ModelDeprecationMonitoringUpdate"] | components["schemas"]["AlertThresholdsUpdate"];
+                "application/json": components["schemas"]["AlertMonitoringUpdate"] | components["schemas"]["ModelDeprecationMonitoringUpdate"] | components["schemas"]["PromptCacheMonitoringUpdate"] | components["schemas"]["AlertThresholdsUpdate"];
             };
         };
         responses: {
@@ -61419,77 +61209,6 @@ export interface operations {
             };
         };
     };
-    get_assistants_assistants_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    create_assistant_assistants_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    delete_assistant_assistants__assistant_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                assistant_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     audio_speech_audio_speech_post: {
         parameters: {
             query?: never;
@@ -61658,6 +61377,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path?: never;
@@ -77515,7 +77235,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["updateDeployment"];
+                "application/json": components["schemas"]["PatchModelRequest"];
             };
         };
         responses: {
@@ -84296,6 +84016,79 @@ export interface operations {
             };
         };
     };
+    get_refresh_schedule_skill_hub_refresh_schedule_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
+    set_refresh_schedule_skill_hub_refresh_schedule_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillHubRefreshScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_refresh_schedule_skill_hub_refresh_schedule_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
     list_skills_skill_hub_skills_get: {
         parameters: {
             query?: {
@@ -88637,150 +88430,6 @@ export interface operations {
             };
         };
     };
-    create_threads_threads_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_thread_threads__thread_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_messages_threads__thread_id__messages_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    add_messages_threads__thread_id__messages_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_thread_threads__thread_id__runs_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     tinyfish_proxy_route_tinyfish__endpoint__get: {
         parameters: {
             query?: never;
@@ -90127,7 +89776,7 @@ export interface operations {
                 sso_user_ids?: string | null;
                 /** @description Filter users by partial email match */
                 user_email?: string | null;
-                /** @description Combined search: matches users whose 'user_id' or 'user_email' contains the value (case-insensitive). */
+                /** @description Combined search: matches users whose 'user_id', 'user_email', or 'user_alias' contains the value (case-insensitive). */
                 search?: string | null;
                 /** @description Filter users by team id */
                 team?: string | null;
@@ -91143,77 +90792,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentMakePublicResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_assistants_v1_assistants_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    create_assistant_v1_assistants_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    delete_assistant_v1_assistants__assistant_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                assistant_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -96416,150 +95994,6 @@ export interface operations {
             };
         };
     };
-    create_threads_v1_threads_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_thread_v1_threads__thread_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_messages_v1_threads__thread_id__messages_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    add_messages_v1_threads__thread_id__messages_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_thread_v1_threads__thread_id__runs_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                thread_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     list_tools_v1_tool_list_get: {
         parameters: {
             query?: {
@@ -100412,38 +99846,6 @@ export interface operations {
             };
         };
     };
-    get_wrapped_summary_wrapped_summary_get: {
-        parameters: {
-            query?: {
-                /** @description Calendar year, defaults to the current UTC year */
-                year?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WrappedSummary"] | components["schemas"]["WrappedStatus"] | null;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     authorize__mcp_server_name__authorize_get: {
         parameters: {
             query: {
@@ -100455,6 +99857,7 @@ export interface operations {
                 response_type?: string | null;
                 scope?: string | null;
                 resource?: string | null;
+                team?: string | null;
             };
             header?: never;
             path: {

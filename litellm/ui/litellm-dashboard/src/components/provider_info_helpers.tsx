@@ -86,6 +86,8 @@ export enum Providers {
   AIOHTTP_OPENAI = "Aiohttp Openai",
   Anthropic = "Anthropic",
   ANTHROPIC_TEXT = "Anthropic Text",
+  ANTHROPIC_GOOGLE_CLOUD = "Anthropic on Google Cloud",
+  CLAUDE_SUBSCRIPTION = "Claude Subscription",
   AssemblyAI = "AssemblyAI",
   AUTO_ROUTER = "Auto Router",
   Bedrock = "Amazon Bedrock",
@@ -225,6 +227,8 @@ export const provider_map: Record<string, string> = {
   AIOHTTP_OPENAI: "aiohttp_openai",
   Anthropic: "anthropic",
   ANTHROPIC_TEXT: "anthropic_text",
+  ANTHROPIC_GOOGLE_CLOUD: "anthropic_google_cloud",
+  CLAUDE_SUBSCRIPTION: "claude_subscription",
   AssemblyAI: "assemblyai",
   AUTO_ROUTER: "auto_router",
   Azure: "azure",
@@ -355,7 +359,12 @@ export const provider_map: Record<string, string> = {
   ZeroGPU: "zerogpu",
 };
 
-const standaloneSubproviderSlugs = new Set<string>(["bedrock_mantle", "meta_llama", "perplexity_orchestrator"]);
+const standaloneSubproviderSlugs = new Set<string>([
+  "anthropic_google_cloud",
+  "bedrock_mantle",
+  "meta_llama",
+  "perplexity_orchestrator",
+]);
 
 export const resolveLitellmProviderSlug = (provider: string): string =>
   provider_map[provider] ?? provider.toLowerCase();
@@ -370,6 +379,8 @@ export const providerLogoMap: Partial<Record<Providers, string>> = {
   [Providers.AIOHTTP_OPENAI]: openaiSmallLogo.src,
   [Providers.Anthropic]: anthropicLogo.src,
   [Providers.ANTHROPIC_TEXT]: anthropicLogo.src,
+  [Providers.ANTHROPIC_GOOGLE_CLOUD]: anthropicLogo.src,
+  [Providers.CLAUDE_SUBSCRIPTION]: anthropicLogo.src,
   [Providers.AssemblyAI]: assemblyaiSmallLogo.src,
   [Providers.Azure]: microsoftAzureLogo.src,
   [Providers.Azure_AI_Studio]: microsoftAzureLogo.src,
@@ -502,6 +513,8 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.AIML]: "aiml/flux-pro/v1.1",
   [Providers.AIAND]: "aiand/openai/gpt-oss-120b",
   [Providers.Anthropic]: "claude-3-opus",
+  [Providers.ANTHROPIC_GOOGLE_CLOUD]: "anthropic_google_cloud/claude-opus-5-5",
+  [Providers.CLAUDE_SUBSCRIPTION]: "claude-sonnet-5-5",
   [Providers.Azure]: "my-deployment",
   [Providers.Azure_AI_Studio]: "azure_ai/command-r-plus",
   [Providers.Azure_Speech]: "azure_speech/short-audio",

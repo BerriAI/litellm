@@ -534,6 +534,7 @@ BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts a
 
 API_BASE_CHAT_PROVIDERS: Final = (
     "abliteration", "ai21", "ai21_chat", "aiand", "aiml", "aiohttp_openai", "amazon_nova", "anthropic",
+    "anthropic_google_cloud",
     "anthropic_text", "apertis", "assemblyai", "azure_ai", "baseten", "bigmodel", "cerebras", "charity_engine",
     "chatgpt", "chutes", "clf_ai_gateway", "cloudflare", "codestral", "cognition", "cohere", "cohere_chat",
     "cometapi", "compactifai", "coralbricks", "cortecs", "custom", "custom_openai", "darkbloom", "dashscope",
@@ -598,6 +599,7 @@ CHAT_PROVIDERS_OFF_THE_WIRE: Final = MappingProxyType(
              "watsonx_text"),
             VENDOR_AUTH,
         ),
+        "claude_subscription": "sends only to api.anthropic.com and refuses any other api_base",
         "github_copilot": DEVICE_LOGIN,
         "vllm": "runs the local vllm package instead of calling a server",
     }
