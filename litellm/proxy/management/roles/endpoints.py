@@ -1,20 +1,25 @@
+import json
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass
 from typing import Annotated, Final, TypeAlias, TypeVar
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.models.role import RoleAssignment
+from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
-from litellm.proxy.management.roles.administrator import needs_no_row, refuse_unless_admin_now
+from litellm.proxy.management.roles.administrator import built_in_admin_ids, needs_no_row, refuse_unless_admin_now
 from litellm.proxy.management.roles.dependency import RolesOfCaller
 from litellm.proxy.management.roles.exceptions import (
+    license_needed,
     no_database,
     only_proxy_admins,
+    role_not_found,
     roles_unavailable,
+    user_not_found,
 )
 from litellm.proxy.management.roles.permissions import (
     BUILT_IN_ROLES,
@@ -22,12 +27,15 @@ from litellm.proxy.management.roles.permissions import (
     Permission,
 )
 from litellm.proxy.management.roles.schemas import (
+    AssignedRoleResponse,
+    AssignedRolesResponse,
     MyPermissionsResponse,
     RoleResponse,
     RolesResponse,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
-from litellm.repositories.role_repository import RoleRepository
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
+from litellm.repositories.role_repository import AssignOutcome, RoleRepository
 
 router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX, tags=["Roles"])
 _T = TypeVar("_T")
@@ -72,6 +80,13 @@ async def _administrator(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_
 Administrator: TypeAlias = Annotated[RoleAdministrator, Depends(_administrator)]
 
 
+def _require_license() -> None:
+    from litellm.proxy.proxy_server import premium_user
+
+    if premium_user is not True:
+        raise license_needed()
+
+
 def _names(permissions: Iterable[Permission]) -> tuple[str, ...]:
     return tuple(sorted(permission.value for permission in permissions))
 
@@ -83,6 +98,28 @@ def _built_in_response(role: BuiltInRole) -> RoleResponse:
         description=role.description,
         permissions=_names(role.permissions),
         built_in=True,
+    )
+
+
+async def _audit(
+    admin: RoleAdministrator,
+    action: AUDIT_ACTIONS,
+    *,
+    before: RoleAssignment | None = None,
+    after: RoleAssignment | None = None,
+) -> None:
+    subject: Final = after or before
+    if subject is None:
+        return
+    await create_object_audit_log(
+        object_id=subject.user_id,
+        action=action,
+        litellm_changed_by=None,
+        user_api_key_dict=admin.caller,
+        litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+        table_name=LitellmTableNames.ROLE_ASSIGNMENT_TABLE_NAME,
+        before_value=json.dumps(before.model_dump(mode="json")) if before else None,
+        after_value=json.dumps(after.model_dump(mode="json")) if after else None,
     )
 
 
@@ -101,3 +138,47 @@ async def get_my_permissions(
     """What the dashboard offers the signed-in user. A proxy admin holds everything."""
     is_admin: Final = caller.user_role == LitellmUserRoles.PROXY_ADMIN
     return MyPermissionsResponse(permissions=_names(Permission if is_admin else await roles.held()))
+
+
+@router.get("/users/{user_id:path}/roles")
+async def list_user_roles(user_id: str, admin: Administrator) -> AssignedRolesResponse:
+    """List the roles a user holds and who gave them. Proxy admins only."""
+    assignments: Final = await _stored(admin.store.assignments(user_id))
+    names: Final = {
+        **{role.role_id: role.name for role in BUILT_IN_ROLES.values()},
+    }
+    return AssignedRolesResponse(
+        roles=tuple(
+            AssignedRoleResponse(
+                role_id=held.role_id,
+                name=names.get(held.role_id),
+                known=held.role_id in names,
+                assigned_by=held.assigned_by,
+                created_at=held.created_at,
+            )
+            for held in assignments
+        )
+    )
+
+
+@router.put("/users/{user_id:path}/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def assign_role(user_id: str, role_id: str, admin: Administrator) -> Response:
+    """Give a user a role. Proxy admins only, and it needs an enterprise license."""
+    _require_license()
+    if role_id not in BUILT_IN_ROLES:
+        raise role_not_found(role_id)
+    outcome: Final = await _stored(admin.store.assign(user_id, role_id, admin.name, built_in_admin_ids()))
+    if outcome == AssignOutcome.USER_NOT_FOUND:
+        raise user_not_found(user_id)
+    if isinstance(outcome, RoleAssignment):
+        await _audit(admin, "created", after=outcome)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/users/{user_id:path}/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def unassign_role(user_id: str, role_id: str, admin: Administrator) -> Response:
+    """Works without a license and for a role this version does not know, so power can always be taken away."""
+    removed: Final = await _stored(admin.store.unassign(user_id, role_id))
+    if removed is not None:
+        await _audit(admin, "deleted", before=removed)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

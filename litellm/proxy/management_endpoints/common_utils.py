@@ -610,6 +610,7 @@ async def admin_can_invite_user(
         return False
 
     from litellm.proxy.auth.auth_checks import get_user_object
+    from litellm.proxy.management.roles.authorize import CallerRoles
 
     try:
         cache: Final = user_api_key_cache or UserApiKeyCache()
@@ -635,6 +636,10 @@ async def admin_can_invite_user(
             LitellmUserRoles.PROXY_ADMIN,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
         ):
+            return False
+
+        # An invitation sets the person's password, so it would hand over everything their roles allow.
+        if await CallerRoles(user_id=target_user_id, prisma_client=prisma_client).held():
             return False
 
         if _org_admin_can_invite_user(admin_user_obj, target_user_obj):
