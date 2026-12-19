@@ -21,7 +21,7 @@ GROUPS: Final = MappingProxyType(
         "extensions": ("observability", "compatibility"),
         "mcp": ("mcp",),
         "sdk": ("sdk",),
-        "cost": ("cost_calculation",),
+        "cost": ("cost_calculation", "parameters"),
         "security": ("security",),
     }
 )
