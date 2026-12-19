@@ -1542,6 +1542,54 @@ def test_streamed_native_computer_tool_use_is_one_computer_call_item(respx_mock:
     assert ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA not in {event.type for event in events}
 
 
+_DECLARED_COMPUTER_FUNCTION: Final = {
+    "type": "function",
+    "name": "computer",
+    "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
+}
+_DECLARED_COMPUTER_FUNCTION_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_fn",
+    "name": "computer",
+    "input": {"action": "screenshot"},
+}
+
+
+def test_a_call_to_a_declared_function_named_computer_stays_a_function_call(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(_DECLARED_COMPUTER_FUNCTION_CALL))
+
+    response: Final = litellm.responses(
+        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+        input="Take a screenshot.",
+        tools=[_COMPUTER_USE_PREVIEW, _DECLARED_COMPUTER_FUNCTION],
+        api_key="mock_api_key",
+    )
+
+    assert [(item.type, item.call_id) for item in response.output] == [("function_call", "toolu_fn")]
+
+
+def test_a_streamed_call_to_a_declared_function_named_computer_stays_a_function_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_tool_use_stream(_DECLARED_COMPUTER_FUNCTION_CALL)
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+            input="Take a screenshot.",
+            tools=[_COMPUTER_USE_PREVIEW, _DECLARED_COMPUTER_FUNCTION],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    completed: Final = events[-1]
+    assert completed.type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert [(item.type, item.call_id) for item in completed.response.output] == [("function_call", "toolu_fn")]
+
+
 _LOOKUP_TOOL: Final = {
     "type": "function",
     "name": "lookup",
@@ -1693,6 +1741,87 @@ def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_cont
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["container"] == "container_abc"
     assert "printf hello-42 > /tmp/state.txt" in json.dumps(sent["messages"])
+    assert replayed_container_id not in json.dumps(sent["messages"])
+
+
+_REPLAYED_HOSTED_TOOL_STEPS: Final = (
+    {"role": "user", "content": "Click the search box, then count the files."},
+    {
+        "type": "computer_call",
+        "call_id": "toolu_click",
+        "action": {"type": "click", "button": "left", "x": 640, "y": 400},
+        "pending_safety_checks": [],
+        "status": "completed",
+    },
+    {
+        "type": "computer_call_output",
+        "call_id": "toolu_click",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,c2NyZWVuc2hvdA=="},
+    },
+    {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_count",
+        "code": "ls | wc -l",
+        "container_id": "container_abc",
+        "outputs": [],
+        "status": "completed",
+    },
+)
+_HOSTED_TOOL_ROUTES: Final = pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "replays_steps"),
+    [
+        ("gemini-3.8-flash", "gemini", False),
+        ("mistral/mistral-large-latest", "mistral", False),
+        (_MODEL, "anthropic", True),
+    ],
+)
+
+
+def _claude_answers_a_computer_call(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(_CTRL_CLICK_MEMBER_CALL))
+    litellm.responses(
+        model=_MODEL, input="Click the search box.", tools=[_COMPUTER_USE_PREVIEW], api_key="mock_api_key"
+    )
+
+
+def _assert_replays_hosted_tool_steps(messages: Sequence[object], replays_steps: bool) -> None:
+    called, _ = _history_tool_ids(messages)
+    sent: Final = json.dumps(messages, default=str)
+    assert called == (["toolu_click"] if replays_steps else [])
+    assert ("ls | wc -l" in sent) is replays_steps
+    assert "c2NyZWVuc2hvdA==" in sent
+    assert "container_abc" not in sent
+
+
+@_HOSTED_TOOL_ROUTES
+def test_replayed_computer_and_code_interpreter_steps_reach_only_claude(
+    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+) -> None:
+    _claude_answers_a_computer_call(respx_mock)
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=[*_REPLAYED_HOSTED_TOOL_STEPS, {"role": "user", "content": "What did you find?"}],
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    _assert_replays_hosted_tool_steps(request["messages"], replays_steps)
+
+
+@pytest.mark.asyncio
+@_HOSTED_TOOL_ROUTES
+async def test_previous_response_id_replays_computer_and_code_interpreter_steps_only_to_claude(
+    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str, replays_steps: bool
+) -> None:
+    _claude_answers_a_computer_call(respx_mock)
+    hosted_tool_turn: Final = {
+        **_search_turn([]),
+        "proxy_server_request": {"model": _MODEL, "input": list(_REPLAYED_HOSTED_TOOL_STEPS)},
+    }
+
+    messages: Final = await _follow_up_messages_after(hosted_tool_turn, model, custom_llm_provider, tools=())
+
+    _assert_replays_hosted_tool_steps(messages, replays_steps)
 
 
 @pytest.mark.parametrize("drop_params", [False, True])

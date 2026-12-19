@@ -127,3 +127,26 @@ def test_computer_call_claude_cannot_run_answers_400_only_when_the_bridge_sends_
     assert rejected.value.status_code == 400
     assert [message.get("role") for message in read] == ["user"]
     assert [message.get("role") for message in gemini_request["messages"]] == ["user"]
+
+
+def test_computer_call_claude_cannot_run_is_dropped_under_drop_params() -> None:
+    history: Final = [
+        {"type": "message", "role": "user", "content": "Go back a page"},
+        {
+            "type": "computer_call",
+            "call_id": "call_1",
+            "action": {"type": "click", "button": "back", "x": 1, "y": 2},
+            "pending_safety_checks": [],
+            "status": "completed",
+        },
+    ]
+
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="claude-sonnet-5-5",
+        input=history,
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+        drop_params=True,
+    )
+
+    assert [message.get("role") for message in request["messages"]] == ["user"]

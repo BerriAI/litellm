@@ -7719,6 +7719,32 @@ def test_eager_input_streaming_not_set_on_computer_use_tool():
     assert "eager_input_streaming" not in mapped_tool
 
 
+@pytest.mark.parametrize(
+    "tool",
+    [
+        {"type": "web_search"},
+        {"type": "bash_20250124"},
+        {"type": "computer_20251124", "function": {"name": "computer"}},
+        {"type": "computer_20251124", "function": {"name": "computer", "parameters": {"display_width_px": 1024}}},
+    ],
+    ids=["web_search_without_name", "bash_without_name", "computer_without_parameters", "computer_without_height"],
+)
+def test_malformed_hosted_tool_answers_400(respx_mock: respx.MockRouter, tool: dict[str, object]) -> None:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages")
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[tool],
+            api_key="mock_api_key",
+        )
+
+    assert rejected.value.status_code == 400
+    assert "Missing required parameter" in rejected.value.message
+    assert not route.called
+
+
 def _computer_tool_with_defer_loading_and_allowed_callers(tool_type: str) -> dict[str, object]:
     return {
         "type": tool_type,

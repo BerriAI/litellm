@@ -197,6 +197,7 @@ from .claude_hosted_tools import (
     claude_code_execution_step_code,
     claude_computer_member_call_message,
     claude_tools_for_openai_hosted_tools,
+    declares_computer_function,
     first_unrunnable_computer_call,
     is_claude_code_execution_use,
     is_computer_member_call,
@@ -654,6 +655,7 @@ TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
     {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
 )
 _TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call", "computer_call"})
+_CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES: Final = frozenset({"computer_call", "code_interpreter_call"})
 
 
 def _read_positions(
@@ -1233,6 +1235,39 @@ def _dropped_item_keys(item_cache_control: bool, tool_call_provider_fields: bool
             ("provider_specific_fields", tool_call_provider_fields),
         )
         if not kept
+    )
+
+
+def _screenshot_as_user_content(output: object) -> object:
+    match output:
+        case None:
+            return ""
+        case str() | list():
+            return output
+        case _:
+            return [output]
+
+
+def _screenshot_as_user_turn(item: object) -> object:
+    if message_field(item, "type") != "computer_call_output":
+        return item
+    cache_control: Final = message_field(item, "cache_control")
+    return {
+        "type": "message",
+        "role": "user",
+        "content": _screenshot_as_user_content(message_field(item, "output")),
+        **({"cache_control": cache_control} if cache_control else {}),
+    }
+
+
+def _claude_hosted_tool_steps_for_other_models(input: str | ResponseInputParam) -> str | ResponseInputParam:
+    if not isinstance(input, list):
+        return input
+    kept: Final = (item for item in input if message_field(item, "type") not in _CLAUDE_HOSTED_TOOL_CALL_ITEM_TYPES)
+    return (
+        cast(  # cast-ok: the same input items, minus the computer and code interpreter calls, screenshots as user turns
+            ResponseInputParam, [_screenshot_as_user_turn(item) for item in kept]
+        )
     )
 
 
@@ -1974,6 +2009,9 @@ class LiteLLMCompletionResponsesConfig:
             routed_model_info(request_kwargs.get("model_info")),
         )
         request_input: Final = with_compaction_items_as_params(input)
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(
+            _resolved_chat_config(model, custom_llm_provider)
+        )
         native_compaction: Final = _replays_compaction_block(
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
@@ -1992,9 +2030,8 @@ class LiteLLMCompletionResponsesConfig:
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
-            ),
+            keep_tool_references=builds_anthropic_request,
+            replay_claude_hosted_tools=builds_anthropic_request,
         )
         converted_messages: Final = (
             input_messages
@@ -2024,7 +2061,11 @@ class LiteLLMCompletionResponsesConfig:
         unrunnable_computer_call: Final = first_unrunnable_computer_call(
             _input_to_read(request_input, not native_compaction, native_compaction)
         )
-        if unrunnable_computer_call is not None and provider_builds_anthropic_request(model, custom_llm_provider):
+        if (
+            unrunnable_computer_call is not None
+            and builds_anthropic_request
+            and not drops_unsupported_params(request_kwargs.get("drop_params"))
+        ):
             raise unrunnable_computer_call
         reads_gemini_slices: Final = target_reads_gemini_slices(model, custom_llm_provider, request_kwargs)
         bridged_messages: Final = [
@@ -2109,6 +2150,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        replay_claude_hosted_tools: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2150,6 +2192,10 @@ class LiteLLMCompletionResponsesConfig:
         that builds an Anthropic request: a Claude ``tool_search_call`` and its
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
+
+        ``replay_claude_hosted_tools`` belongs to the same callers: a
+        ``computer_call`` then goes back as Claude's computer tool call and a
+        ``code_interpreter_call`` as text Claude reads. Everyone else drops both.
         """
         messages: list[
             AllMessageValues
@@ -2171,7 +2217,12 @@ class LiteLLMCompletionResponsesConfig:
             else input
         )
         dumped_input: Final = with_compaction_items_as_params(input_items)
-        read_input: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
+        since_compaction: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
+        read_input: Final = (
+            since_compaction
+            if replay_claude_hosted_tools
+            else _claude_hosted_tool_steps_for_other_models(since_compaction)
+        )
         sent_input: Final = _without_item_keys(
             read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
@@ -2273,6 +2324,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Final = partial(
             target_fills_empty_user_turns, model, provider, _routed_base_model(request_kwargs)
         )
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(_resolved_chat_config(model, provider))
         lookup: Final = session_lookup or partial(
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
@@ -2284,7 +2336,8 @@ class LiteLLMCompletionResponsesConfig:
                 if request_input is None or not target_refuses_blank_text(model, provider)
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_tool_references=builds_anthropic_request,
+            replay_claude_hosted_tools=builds_anthropic_request,
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
@@ -3128,9 +3181,10 @@ class LiteLLMCompletionResponsesConfig:
         if input_item.get("type") == "web_search_call":
             return list(_web_search_call_messages(input_item, late_hosted_tool_results))
         if input_item.get("type") == "code_interpreter_call":
+            replayed_step: Final = {key: value for key, value in input_item.items() if key != "container_id"}
             return [
                 GenericChatCompletionMessage(
-                    role="assistant", content="Hosted code interpreter: " + json.dumps(dict(input_item), default=str)
+                    role="assistant", content="Hosted code interpreter: " + json.dumps(replayed_step, default=str)
                 )
             ]
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
@@ -4042,6 +4096,7 @@ class LiteLLMCompletionResponsesConfig:
         )
         tool_search: Final = tool_search_routing(request_tools)
         computer_use_requested: Final = requests_openai_computer_use(request_tools)
+        computer_is_a_declared_function: Final = declares_computer_function(request_tools)
 
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
@@ -4067,7 +4122,7 @@ class LiteLLMCompletionResponsesConfig:
                         tool_id, tool_name, tool_arguments, web_search_calls, tool_search
                     )
                     or LiteLLMCompletionResponsesConfig._computer_call_item(
-                        tool, tool_name, tool_arguments, computer_use_requested
+                        tool, tool_name, tool_arguments, computer_use_requested, computer_is_a_declared_function
                     )
                 ) is not None:
                     responses_tools.append(hosted_tool_call)
@@ -4138,9 +4193,13 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _computer_call_item(
-        tool: ChatCompletionMessageToolCall, tool_name: str, tool_arguments: str, computer_use_requested: bool
+        tool: ChatCompletionMessageToolCall,
+        tool_name: str,
+        tool_arguments: str,
+        computer_use_requested: bool,
+        computer_is_a_declared_function: bool,
     ) -> ResponseComputerToolCall | None:
-        if not computer_use_requested or not is_computer_member_call(tool):
+        if not computer_use_requested or not is_computer_member_call(tool, computer_is_a_declared_function):
             return None
         return openai_computer_call(tool.id or "", tool_name, tool_arguments, "completed")
 

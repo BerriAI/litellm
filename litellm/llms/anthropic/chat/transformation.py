@@ -1587,12 +1587,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         elif tool["type"].startswith("computer_"):
             ## check if all required 'display_' params are given
             if "parameters" not in tool["function"]:
-                raise ValueError("Missing required parameter: parameters")
+                raise AnthropicError(status_code=400, message="Missing required parameter: parameters")
 
             _display_width_px: Final[int | None] = tool["function"]["parameters"].get("display_width_px")
             _display_height_px: Final[int | None] = tool["function"]["parameters"].get("display_height_px")
             if _display_width_px is None or _display_height_px is None:
-                raise ValueError("Missing required parameter: display_width_px or display_height_px")
+                raise AnthropicError(
+                    status_code=400, message="Missing required parameter: display_width_px or display_height_px"
+                )
 
             _computer_tool: Final = AnthropicComputerTool(
                 type=tool["type"],
@@ -1609,7 +1611,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         elif any(tool["type"].startswith(t) for t in ANTHROPIC_HOSTED_TOOLS):
             function_name_obj: Final = tool.get("name", tool.get("function", {}).get("name"))
             if function_name_obj is None or not isinstance(function_name_obj, str):
-                raise ValueError("Missing required parameter: name")
+                raise AnthropicError(status_code=400, message="Missing required parameter: name")
             function_name: Final = function_name_obj
 
             additional_tool_params: Final = {}

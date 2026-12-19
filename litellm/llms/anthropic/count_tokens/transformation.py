@@ -499,6 +499,18 @@ def without_dropped_paths(options: Mapping[str, JsonValue], additional_drop_para
     return dict(_json_options(kept))
 
 
+def _computer_tool_betas(tools: JsonValue) -> tuple[str, ...]:
+    tool_types: Final = (
+        (tool.get("type") for tool in tools if isinstance(tool, dict)) if isinstance(tools, list) else ()
+    )
+    betas: Final = (
+        AnthropicModelInfo().get_computer_tool_beta_header(tool_type)
+        for tool_type in tool_types
+        if isinstance(tool_type, str)
+    )
+    return tuple(beta for beta in betas if beta is not None)
+
+
 def messages_count_options(
     translator: "AnthropicMessagesConfig",
     model: str,
@@ -658,6 +670,7 @@ class AnthropicCountTokensConfig:
         messages: Sequence[Mapping[str, JsonValue]],
         context_management: JsonValue = None,
         thinking: JsonValue = None,
+        tools: JsonValue = None,
     ) -> dict[str, str]:
         """The count-tokens headers around a resolved Anthropic auth header
         (``AnthropicModelInfo.get_auth_header``): x-api-key for a static key, an Authorization
@@ -682,6 +695,7 @@ class AnthropicCountTokensConfig:
             *fallback_betas,
             *context_management_betas(context_management),
             *AnthropicModelInfo().thinking_betas(thinking),
+            *_computer_tool_betas(tools),
         )
         return {
             "Content-Type": "application/json",

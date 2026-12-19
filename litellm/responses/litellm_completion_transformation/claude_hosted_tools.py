@@ -176,13 +176,22 @@ def requests_openai_computer_use(tools: object) -> bool:
     return any(message_field(tool, "type") == "computer_use_preview" for tool in parts_of(tools))
 
 
-def is_computer_member_call(tool_call: object) -> bool:
+def declares_computer_function(tools: object) -> bool:
+    return any(
+        message_field(tool, "type") == "function" and message_field(tool, "name") == COMPUTER_TOOLSET_NAME
+        for tool in parts_of(tools)
+    )
+
+
+def is_computer_member_call(tool_call: object, computer_is_a_declared_function: bool) -> bool:
     match (
         message_field(tool_call, "provider_specific_fields"),
         message_field(message_field(tool_call, "function"), "name"),
     ):
-        case ({"toolset_name": "computer"}, _) | (_, "computer"):
+        case ({"toolset_name": "computer"}, _):
             return True
+        case (_, "computer"):
+            return not computer_is_a_declared_function
         case _:
             return False
 
