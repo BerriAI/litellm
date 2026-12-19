@@ -5219,3 +5219,69 @@ def test_a_rejection_that_is_not_about_strict_tools_is_raised_without_a_second_r
         )
 
     assert strict_flags_sent == [(True,)]
+
+
+def test_a_rejected_strict_tool_the_caller_wrote_in_anthropic_format_is_raised_with_strict_kept():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    openai_tool: Final = _strict_tool_with_pattern(r"\bfoo\b")["function"]
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[{"name": "save", "strict": True, "input_schema": openai_tool["parameters"]}],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_tools_recovers_from_both(is_async: bool):
+    requests_sent: Final[list[tuple[str, object]]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent: Final = (body["messages"][1]["content"][0]["id"], body["tools"][0].get("strict"))
+        requests_sent.append(sent)
+        rejection: Final = (
+            _TOOL_USE_ID_REJECTION
+            if "." in sent[0]
+            else _CLAUDE_STRICT_TOOL_REJECTIONS[0]
+            if sent[1] is True
+            else None
+        )
+        if rejection is None:
+            return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+        return httpx.Response(
+            400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+        )
+
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": _KIMI_TOOL_ROUND,
+        "tools": [{**_BASH_TOOL, "function": {**_BASH_TOOL["function"], "strict": True}}],
+        "api_base": "http://gateway.test",
+        "api_key": "anthropic-key",
+        "client": client,
+    }
+
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert [strict for _, strict in requests_sent] == [True, True, None]
+    assert ["." in tool_use_id for tool_use_id, _ in requests_sent] == [True, False, False]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'

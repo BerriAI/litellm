@@ -956,6 +956,9 @@ def _with_strict_input_schema(
     return {**tool, "input_schema": sanitize_input_schema_for_anthropic(strict_schema), "strict": True}
 
 
+STRICT_FORWARDED_TOOL_NAMES_PARAM: Final = "litellm_strict_forwarded_tool_names"
+
+
 def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]], strict_tool_count: int) -> bool:
     return (
         strict_tool_count <= STRICT_TOOLS_MAX_PER_REQUEST
@@ -2645,12 +2648,22 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         strict_requested: Final = _parameters_of_openai_tools_requesting_strict(requested_params.get("tools"))
         mapped_tools: Final = validated_object_list(mapped_params.get("tools"))
         if strict_requested and mapped_tools is not None and requested_params.get("tool_choice") != "none":
-            mapped_params["tools"] = _tools_with_strict_forwarded(
+            tools_sent: Final = _tools_with_strict_forwarded(
                 tools=mapped_tools,
                 requested=strict_requested,
                 route_takes_strict=self.forwards_strict_tools(model),
                 output_format=mapped_params.get("output_format"),
             )
+            mapped_params["tools"] = tools_sent
+            strict_forwarded: Final = sorted(
+                str(fields["name"])
+                for tool in tools_sent
+                if (fields := object_mapping(tool)) is not None
+                and fields.get("strict") is True
+                and fields.get("name") in strict_requested
+            )
+            if strict_forwarded:
+                mapped_params[STRICT_FORWARDED_TOOL_NAMES_PARAM] = strict_forwarded
 
         return optional_params
 
@@ -3204,7 +3217,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         request_body: Final = {
             "model": model,
             "messages": anthropic_messages,
-            **{key: value for key, value in request_params.items() if key != "extra_body"},
+            **{
+                key: value
+                for key, value in request_params.items()
+                if key not in ("extra_body", STRICT_FORWARDED_TOOL_NAMES_PARAM)
+            },
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
