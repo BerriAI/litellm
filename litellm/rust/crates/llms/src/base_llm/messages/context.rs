@@ -35,6 +35,9 @@ pub struct MessagesShapeOptions {
 pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Mirrors Python's `is_known_non_reasoning_model`, which an unlisted model never is
+    #[serde(default)]
+    pub known_non_reasoning: bool,
     #[serde(default)]
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
@@ -117,6 +120,7 @@ impl Default for MessagesModelCapabilities {
     fn default() -> Self {
         Self {
             supports_reasoning: false,
+            known_non_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
             supports_between_tools_thinking: false,

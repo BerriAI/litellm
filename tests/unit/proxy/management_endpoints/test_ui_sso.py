@@ -8361,7 +8361,7 @@ class TestCliSsoAttributionMetadata:
         get_user_info_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch):
+    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy._types import LiteLLM_UserTable
         from litellm.proxy.management_endpoints import ui_sso
 
@@ -8385,7 +8385,7 @@ class TestCliSsoAttributionMetadata:
             id="test-user-123",
             email="test@example.com",
             team_ids=[],
-            extra_fields={"employment_type": "contractor"},
+            extra_fields={"employment_type": "contract\x00or"},
         )
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
@@ -8396,9 +8396,8 @@ class TestCliSsoAttributionMetadata:
             "session_data": None,
         }
         mock_prisma = MagicMock()
-        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(
-            return_value=MagicMock(metadata={"auth_provider": "generic"})
-        )
+        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + '}' * 110)
+        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
@@ -8447,8 +8446,9 @@ class TestCliSsoAttributionMetadata:
         update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
             "data"
         ]
-        assert update_data["metadata"]["acme_employment_type"] == "contractor"
-        assert update_data["metadata"]["auth_provider"] == "generic"
+        metadata: Final = json.loads(update_data["metadata"])
+        assert metadata["acme_employment_type"] == "contractor"
+        assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):
@@ -12009,6 +12009,32 @@ async def test_sso_login_still_joins_the_team_and_warns_when_creating_it_fails(
     warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert events == [("join", "finance")]
     assert len(warnings) == 1 and "finance" in warnings[0] and str(create_error.detail) in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_sso_login_warns_naming_the_user_and_every_claimed_group_that_has_no_team(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import add_missing_team_member
+
+    events: Final[list[tuple[str, str]]] = []  # mutable-ok: records call order across awaited tasks
+    add, create = _recording_team_calls(events)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        await add_missing_team_member(
+            NewUserResponse(user_id="alice", key="sk-x", teams=["g-held"]),
+            ["g-held", "ops-team", "g1", "finance", "sales-team"],
+            add_team_member=add,
+            existing_team_ids=_only_group_teams_exist,
+            team_id_to_upsert="finance",
+            create_team=create,
+        )
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert events == [("join", "g1"), ("create", "finance"), ("join", "finance")]
+    assert len(warnings) == 1, warnings
+    assert all(named in warnings[0] for named in ("alice", "ops-team", "sales-team")), warnings[0]
+    assert not any(team in warnings[0] for team in ("g-held", "g1", "finance")), warnings[0]
 
 
 @pytest.mark.parametrize("value, expected", [(False, False), ("false", False), ("true", True), (None, None)])

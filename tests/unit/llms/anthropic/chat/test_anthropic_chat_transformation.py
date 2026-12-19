@@ -6412,6 +6412,26 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
 
 
+@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
+def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
+    usage_fields: dict[str, object],
+) -> None:
+    out = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hello"}],
+            **usage_fields,
+        },
+        raw_response=httpx.Response(status_code=200),
+        model_response=ModelResponse(),
+    )
+
+    assert out.choices[0].message.content == "hello"
+    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
+
+
 def test_streaming_iterator_reverse_maps_tool_use_name():
     """Streaming `content_block_start` for tool_use should reverse-map the name."""
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
