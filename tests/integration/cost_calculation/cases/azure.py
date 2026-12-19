@@ -6396,7 +6396,271 @@ AZURE_GPT_6_1_TERRA_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_response
     AZURE_GPT_6_1_TERRA_RESPONSES_JSON.expected,
 )
 
+_AZURE_GPT_6_3_ASTRA_RESPONSE_MODEL: Final = "gpt-6.3-astra-2026-12-11"
+_AZURE_GPT_6_3_ASTRA_DEFENDER_FILTER: Final[dict[str, JsonValue]] = {
+    "detected": False,
+    "filtered": False,
+    "details": {"evaluation": "unavailable", "evaluationReason": "missing_or_unknown_provider_evaluation_status"},
+}
+_AZURE_GPT_6_3_ASTRA_PROMPT_FILTER_RESULTS: Final[list[JsonValue]] = [
+    {
+        "prompt_index": 0,
+        "content_filter_results": {
+            **_GPT_6_PROMPT_FILTER_RESULTS[0]["content_filter_results"],
+            "defender_for_ai": _AZURE_GPT_6_3_ASTRA_DEFENDER_FILTER,
+        },
+    }
+]
+_AZURE_GPT_6_3_ASTRA_LATENCY_CHECKPOINT: Final[dict[str, JsonValue]] = {
+    "engine_tbt_ms": 42,
+    "engine_ttft_ms": 2742,
+    "engine_ttlt_ms": 3907,
+    "pre_inference_ms": 132,
+    "service_tbt_ms": 43,
+    "service_ttft_ms": 3046,
+    "service_ttlt_ms": 4216,
+    "user_visible_ttft_ms": 2913,
+}
+_AZURE_GPT_6_3_ASTRA_CONTENT_FILTERS: Final[list[JsonValue]] = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": _AZURE_GPT_6_3_ASTRA_PROMPT_FILTER_RESULTS[0]["content_filter_results"],
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 2746, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            **_GPT_6_CONTENT_FILTER_RESULTS,
+            "defender_for_ai": _AZURE_GPT_6_3_ASTRA_DEFENDER_FILTER,
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 118, "check_offset": 0},
+    },
+]
+_AZURE_GPT_6_3_ASTRA_RESPONSES_USAGE: Final[dict[str, JsonValue]] = {
+    "input_tokens": 1840,
+    "input_tokens_details": {
+        "cache_write_tokens": 0,
+        "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+        "cached_tokens": 0,
+    },
+    "output_tokens": 412,
+    "output_tokens_details": {"reasoning_tokens": 0},
+    "total_tokens": 2252,
+}
+_AZURE_GPT_6_3_ASTRA_RESPONSES_FIELDS: Final[dict[str, JsonValue]] = {
+    "access_programs": {"cyber": "standard"},
+    "frequency_penalty": 0.0,
+    "image": {"context_compression": "disabled"},
+    "input_transformations": [],
+    "presence_penalty": 0.0,
+    "prompt_cache_retention": "24h",
+    "reasoning": {"context": "all_turns", "effort": "medium", "mode": "standard", "summary": None},
+    "text": {"format": {"type": "text"}, "verbosity": "medium"},
+    "tool_usage": {
+        "image_gen": {
+            "input_tokens": 0,
+            "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+            "output_tokens": 0,
+            "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+            "total_tokens": 0,
+        },
+        "web_search": {"num_requests": 0},
+    },
+    "top_logprobs": 0,
+    "usage": _AZURE_GPT_6_3_ASTRA_RESPONSES_USAGE,
+}
+
+
+def _azure_gpt_6_3_astra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
+    case: Final = _azure_case_from_gpt_6_1_sol(
+        base, name, "azure/gpt-6.3-astra", _AZURE_GPT_6_3_ASTRA_RESPONSE_MODEL, expected
+    )
+    body: Final = cast(JsonResponse, case.response).body
+    choice: Final = cast(dict[str, JsonValue], cast(list[JsonValue], body["choices"])[0])
+    return case.model_copy(
+        update={
+            "response": cast(JsonResponse, case.response).model_copy(
+                update={
+                    "body": {
+                        **body,
+                        "choices": [
+                            {
+                                **choice,
+                                "content_filter_results": {
+                                    **cast(dict[str, JsonValue], choice["content_filter_results"]),
+                                    "defender_for_ai": _AZURE_GPT_6_3_ASTRA_DEFENDER_FILTER,
+                                },
+                            }
+                        ],
+                        "prompt_filter_results": _AZURE_GPT_6_3_ASTRA_PROMPT_FILTER_RESULTS,
+                    }
+                }
+            )
+        }
+    )
+
+
+def _azure_gpt_6_3_astra_stream_chunk(choices: list[JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "choices": choices,
+        "created": 1797438383,
+        "id": "chatcmpl-$REQUEST_ID",
+        "model": _AZURE_GPT_6_3_ASTRA_RESPONSE_MODEL,
+        "obfuscation": "KWH5FgGfSg9o",
+        "object": "chat.completion.chunk",
+        "service_tier": "default",
+        "system_fingerprint": None,
+        "usage": None,
+    }
+
+
+_AZURE_GPT_6_3_ASTRA_INPUT_TEXT_EXPECTED: Final = ExactExpected(
+    spend=0.04368, input_cost=0.020608, output_cost=0.023072, prompt_tokens=1840, completion_tokens=412
+)
+AZURE_GPT_6_3_ASTRA_INPUT_TEXT: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_INPUT_TEXT, "azure-gpt-6.3-astra-input_text", _AZURE_GPT_6_3_ASTRA_INPUT_TEXT_EXPECTED
+)
+AZURE_GPT_6_3_ASTRA_STREAM: Final = AZURE_GPT_6_1_SOL_STREAM.model_copy(
+    update={
+        "name": "azure-gpt-6.3-astra-stream",
+        "model": "azure/gpt-6.3-astra",
+        "response": SseResponse(
+            content_type="text/event-stream",
+            frames=sse_frames(
+                {
+                    "choices": [],
+                    "created": 0,
+                    "id": "",
+                    "model": "",
+                    "object": "",
+                    "prompt_filter_results": _AZURE_GPT_6_3_ASTRA_PROMPT_FILTER_RESULTS,
+                },
+                _azure_gpt_6_3_astra_stream_chunk(
+                    [
+                        {
+                            "content_filter_results": {},
+                            "delta": {"content": "", "refusal": None, "role": "assistant"},
+                            "finish_reason": None,
+                            "index": 0,
+                            "logprobs": None,
+                        }
+                    ]
+                ),
+                _azure_gpt_6_3_astra_stream_chunk(
+                    [
+                        {
+                            "content_filter_results": {},
+                            "delta": {"content": "scripted answer 493cd994b1de"},
+                            "finish_reason": None,
+                            "index": 0,
+                            "logprobs": None,
+                        }
+                    ]
+                ),
+                _azure_gpt_6_3_astra_stream_chunk(
+                    [{"content_filter_results": {}, "delta": {}, "finish_reason": "stop", "index": 0, "logprobs": None}]
+                ),
+                {
+                    **_azure_gpt_6_3_astra_stream_chunk([]),
+                    "latency_checkpoint": _AZURE_GPT_6_3_ASTRA_LATENCY_CHECKPOINT,
+                    "routing": {"serving_pipereplica": "d20261211082742-a5c8bc6c-prefill-r16-dp0-prefill"},
+                    "usage": {
+                        "completion_tokens": 412,
+                        "completion_tokens_details": {
+                            "accepted_prediction_tokens": 0,
+                            "audio_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "rejected_prediction_tokens": 0,
+                        },
+                        "prompt_tokens": 1840,
+                        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
+                        "total_tokens": 2252,
+                    },
+                },
+                done=True,
+            ),
+        ),
+        "expected": _AZURE_GPT_6_3_ASTRA_INPUT_TEXT_EXPECTED,
+    }
+)
+AZURE_GPT_6_3_ASTRA_REASONING: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_REASONING,
+    "azure-gpt-6.3-astra-reasoning",
+    ExactExpected(spend=0.240128, input_cost=0.013888, output_cost=0.22624, prompt_tokens=1240, completion_tokens=4040),
+)
+AZURE_GPT_6_3_ASTRA_CACHE_READ: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_CACHE_READ,
+    "azure-gpt-6.3-astra-cache_read",
+    ExactExpected(
+        spend=0.03532928, input_cost=0.01404928, output_cost=0.02128, prompt_tokens=12928, completion_tokens=380
+    ),
+)
+AZURE_GPT_6_3_ASTRA_CACHE_WRITE_5M: Final = _azure_gpt_6_3_astra_case(
+    AZURE_GPT_6_1_SOL_CACHE_WRITE_5M,
+    "azure-gpt-6.3-astra-cache_write_5m",
+    ExactExpected(spend=0.20048, input_cost=0.1792, output_cost=0.02128, prompt_tokens=12928, completion_tokens=380),
+)
+AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON: Final = AZURE_GPT_6_3_ASTRA_INPUT_TEXT.model_copy(
+    update={
+        "name": "azure-gpt-6.3-astra-messages_bridged_json",
+        "endpoint": "/v1/messages",
+        "request": AZURE_GPT_6_1_SOL_MESSAGES_BRIDGED_JSON.request,
+    }
+)
+AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM: Final = _azure_messages_stream_case(
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,
+    AZURE_GPT_6_3_ASTRA_STREAM,
+    "azure-gpt-6.3-astra-messages_bridged_stream",
+)
+_AZURE_GPT_6_3_ASTRA_RESPONSES_BASE: Final = _azure_responses_json_case(
+    AZURE_GPT_6_3_ASTRA_INPUT_TEXT,
+    "azure-gpt-6.3-astra-responses_json",
+    "gpt-6.3-astra",
+    _AZURE_GPT_6_3_ASTRA_CONTENT_FILTERS,
+)
+AZURE_GPT_6_3_ASTRA_RESPONSES_JSON: Final = _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.model_copy(
+    update={
+        "response": cast(JsonResponse, _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.response).model_copy(
+            update={
+                "body": {
+                    **cast(JsonResponse, _AZURE_GPT_6_3_ASTRA_RESPONSES_BASE.response).body,
+                    **_AZURE_GPT_6_3_ASTRA_RESPONSES_FIELDS,
+                }
+            }
+        )
+    }
+)
+AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM: Final = _responses_stream_case(
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
+    "azure-gpt-6.3-astra-responses_stream",
+    "gpt-6.3-astra",
+    18,
+    include_content_filters=True,
+    content_filters=_AZURE_GPT_6_3_ASTRA_CONTENT_FILTERS,
+    cache_write_ttl_details=True,
+)
+AZURE_GPT_6_3_ASTRA_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_api(
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
+    "azure-gpt-6.3-astra-tool_call",
+    "azure/gpt-6.3-astra",
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON.expected,
+)
+
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
+    AZURE_GPT_6_3_ASTRA_INPUT_TEXT,
+    AZURE_GPT_6_3_ASTRA_STREAM,
+    AZURE_GPT_6_3_ASTRA_REASONING,
+    AZURE_GPT_6_3_ASTRA_CACHE_READ,
+    AZURE_GPT_6_3_ASTRA_CACHE_WRITE_5M,
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,
+    AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM,
+    AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,
+    AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM,
+    AZURE_GPT_6_3_ASTRA_TOOL_CALL,
     AZURE_GPT_6_1_TERRA_INPUT_TEXT,
     AZURE_GPT_6_1_TERRA_TOOL_CALL,
     AZURE_GPT_6_2_SOL_TOOL_CALL,
@@ -6555,6 +6819,11 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(
         plain=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON, streamed=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM
     ),
+    StreamParityTestCase(plain=AZURE_GPT_6_3_ASTRA_INPUT_TEXT, streamed=AZURE_GPT_6_3_ASTRA_STREAM),
+    StreamParityTestCase(plain=AZURE_GPT_6_3_ASTRA_RESPONSES_JSON, streamed=AZURE_GPT_6_3_ASTRA_RESPONSES_STREAM),
+    StreamParityTestCase(
+        plain=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON, streamed=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM
+    ),
     StreamParityTestCase(plain=AZURE_GPT_6_1_TERRA_INPUT_TEXT, streamed=AZURE_GPT_6_1_TERRA_STREAM),
     StreamParityTestCase(plain=AZURE_GPT_6_1_TERRA_RESPONSES_JSON, streamed=AZURE_GPT_6_1_TERRA_RESPONSES_STREAM),
     StreamParityTestCase(
@@ -6605,6 +6874,13 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
         ("/v1/chat/completions",),
         deployment=Deployment(model="azure/responses/gpt-6.1-terra"),
     ),
+    *bridge_pairs(
+        (AZURE_GPT_6_3_ASTRA_RESPONSES_JSON,),
+        ("/v1/chat/completions",),
+        deployment=Deployment(model="azure/responses/gpt-6.3-astra"),
+    ),
+    BridgeCostParityTestCase(native=AZURE_GPT_6_3_ASTRA_INPUT_TEXT, bridged=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=AZURE_GPT_6_3_ASTRA_STREAM, bridged=AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=AZURE_GPT_6_1_TERRA_INPUT_TEXT, bridged=AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_JSON),
     BridgeCostParityTestCase(native=AZURE_GPT_6_1_TERRA_STREAM, bridged=AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=AZURE_GPT_6_2_SOL_INPUT_TEXT, bridged=AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON),

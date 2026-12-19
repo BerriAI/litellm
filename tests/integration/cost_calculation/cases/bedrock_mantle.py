@@ -575,7 +575,9 @@ def _mantle_gpt_usage(
     }
 
 
-_MANTLE_GPT_INPUT_TRANSFORMATIONS_MODELS: Final = frozenset({"openai.gpt-6.2-sol", "openai.gpt-6.2-astra"})
+_MANTLE_GPT_INPUT_TRANSFORMATIONS_MODELS: Final = frozenset(
+    {"openai.gpt-6.2-sol", "openai.gpt-6.2-astra", "openai.gpt-6.3-astra"}
+)
 
 
 def _mantle_gpt_extra_body(provider_model: str) -> dict[str, JsonValue]:
@@ -881,6 +883,31 @@ _MANTLE_GPT_61_TERRA_CASES: Final = _mantle_gpt_cases(
     ExactExpected(spend=0.4171783, input_cost=0.4114, output_cost=0.0057783, prompt_tokens=300000, completion_tokens=412),
     ExactExpected(spend=0.5124922, input_cost=0.50864, output_cost=0.0038522, prompt_tokens=272000, completion_tokens=412),
 )
+_MANTLE_GPT_63_ASTRA_CASES: Final = _mantle_gpt_cases(
+    "openai.gpt-6.3-astra",
+    0,
+    ExactExpected(
+        spend=0.00521136, input_cost=0.00014256, output_cost=0.0050688, prompt_tokens=9, completion_tokens=64
+    ),
+    _mantle_gpt_usage(9, 105, 0),
+    ExactExpected(
+        spend=0.00845856, input_cost=0.00014256, output_cost=0.008316, prompt_tokens=9, completion_tokens=105
+    ),
+    0,
+    ExactExpected(
+        spend=0.003787344, input_cost=0.002520144, output_cost=0.0012672, prompt_tokens=3144, completion_tokens=16
+    ),
+    ExactExpected(spend=9.5529456, input_cost=9.504, output_cost=0.0489456, prompt_tokens=300000, completion_tokens=412),
+    ExactExpected(
+        spend=3.5337456, input_cost=3.4848, output_cost=0.0489456, prompt_tokens=300000, completion_tokens=412
+    ),
+    ExactExpected(
+        spend=4.3411104, input_cost=4.30848, output_cost=0.0326304, prompt_tokens=272000, completion_tokens=412
+    ),
+)
+_MANTLE_GPT_63_ASTRA_CASES_WITH_A_REAL_CAPTURE: Final = tuple(
+    case for case in _MANTLE_GPT_63_ASTRA_CASES if "tiered" not in case.name
+)
 
 _MANTLE_GPT_AUDIT3_CASES: Final = (
     *_mantle_gpt_audit3_cases(
@@ -986,6 +1013,25 @@ _MANTLE_GPT_AUDIT3_CASES: Final = (
         29,
         14,
         ExactExpected(spend=0.0041668275, input_cost=0.0038956775, output_cost=0.00027115, prompt_tokens=1667, completion_tokens=29, cache_creation_cost=0.0038919375),
+    ),
+    *_mantle_gpt_audit3_cases(
+        "openai.gpt-6.3-astra",
+        46,
+        17,
+        0,
+        ExactExpected(
+            spend=0.00207504, input_cost=0.00072864, output_cost=0.0013464, prompt_tokens=46, completion_tokens=17
+        ),
+        17,
+        0,
+        ExactExpected(
+            spend=0.03434508,
+            input_cost=0.03299868,
+            output_cost=0.0013464,
+            prompt_tokens=1667,
+            completion_tokens=17,
+            cache_creation_cost=0.032967,
+        ),
     ),
 )
 
@@ -1228,6 +1274,7 @@ _MANTLE_GPT_CASE_SETS: Final = (
     _MANTLE_GPT_62_SOL_CASES,
     _MANTLE_GPT_62_ASTRA_CASES,
     _MANTLE_GPT_61_TERRA_CASES,
+    _MANTLE_GPT_63_ASTRA_CASES,
 )
 
 BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
@@ -1238,6 +1285,7 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     _mantle_gpt_bridge(_MANTLE_GPT_62_SOL_CASES[0]),
     _mantle_gpt_bridge(_MANTLE_GPT_62_ASTRA_CASES[0]),
     _mantle_gpt_bridge(_MANTLE_GPT_61_TERRA_CASES[0]),
+    _mantle_gpt_bridge(_MANTLE_GPT_63_ASTRA_CASES[0]),
     BridgeCostParityTestCase(
         native=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
         bridged=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_CHAT_BRIDGED_JSON,
@@ -1268,6 +1316,7 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     *_MANTLE_GPT_62_SOL_CASES,
     *_MANTLE_GPT_62_ASTRA_CASES,
     *_MANTLE_GPT_61_TERRA_CASES,
+    *_MANTLE_GPT_63_ASTRA_CASES_WITH_A_REAL_CAPTURE,
     *_MANTLE_GPT_AUDIT3_CASES,
     BEDROCK_MANTLE_CLAUDE_OPUS_5_5_INPUT_TEXT,
     BEDROCK_MANTLE_CLAUDE_OPUS_5_5_STREAM,
@@ -1294,6 +1343,7 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=_MANTLE_GPT_62_SOL_CASES[0], streamed=_MANTLE_GPT_62_SOL_CASES[1]),
     StreamParityTestCase(plain=_MANTLE_GPT_62_ASTRA_CASES[0], streamed=_MANTLE_GPT_62_ASTRA_CASES[1]),
     StreamParityTestCase(plain=_MANTLE_GPT_61_TERRA_CASES[0], streamed=_MANTLE_GPT_61_TERRA_CASES[1]),
+    StreamParityTestCase(plain=_MANTLE_GPT_63_ASTRA_CASES[0], streamed=_MANTLE_GPT_63_ASTRA_CASES[1]),
     StreamParityTestCase(
         plain=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_STREAM
     ),
