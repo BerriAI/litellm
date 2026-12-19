@@ -918,15 +918,17 @@ def _own_max_output_tokens(model: str) -> int | None:
         return None
 
 
-def _strict_openai_tool_name(tool: Mapping[str, object], nested: bool) -> str | None:
+def _strict_openai_tool(tool: Mapping[str, object], nested: bool) -> tuple[str, Mapping[str, object]] | None:
     if "input_schema" in tool:
         return None
     function: Final = object_mapping(tool.get("function")) or (tool if nested else {})
     name: Final = function.get("name")
-    return name if function.get("strict") is True and isinstance(name, str) else None
+    if function.get("strict") is not True or not isinstance(name, str):
+        return None
+    return name, object_mapping(function.get("parameters")) or {}
 
 
-def _names_of_openai_tools_requesting_strict(tools: object) -> frozenset[str]:
+def _parameters_of_openai_tools_requesting_strict(tools: object) -> Mapping[str, Mapping[str, object]]:
     top_level: Final = tuple(
         fields for tool in validated_object_list(tools) or () if (fields := object_mapping(tool)) is not None
     )
@@ -934,16 +936,20 @@ def _names_of_openai_tools_requesting_strict(tools: object) -> frozenset[str]:
         validated_object_list(tool.get("tools")) or () for tool in top_level if tool.get("type") == "namespace"
     )
     candidates: Final = chain(
-        (_strict_openai_tool_name(tool, nested=False) for tool in top_level if tool.get("type") != "namespace"),
-        (_strict_openai_tool_name(object_mapping(tool) or {}, nested=True) for tool in nested),
+        (_strict_openai_tool(tool, nested=False) for tool in top_level if tool.get("type") != "namespace"),
+        (_strict_openai_tool(object_mapping(tool) or {}, nested=True) for tool in nested),
     )
-    return frozenset(name for name in candidates if name is not None)
+    return dict(candidate for candidate in candidates if candidate is not None)
 
 
-def _with_strict_input_schema(tool: Mapping[str, object]) -> Mapping[str, object] | None:
-    input_schema: Final = object_mapping(tool.get("input_schema"))
-    if input_schema is None:
+def _with_strict_input_schema(
+    tool: Mapping[str, object], openai_parameters: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    translated_schema: Final = object_mapping(tool.get("input_schema"))
+    if translated_schema is None:
         return None
+    translation_lost_a_root_ref: Final = "$ref" in openai_parameters
+    input_schema: Final = openai_parameters if translation_lost_a_root_ref else translated_schema
     strict_schema: Final = AnthropicConfig.native_output_schema(defs_unpacked(input_schema, keep_ref_siblings=True))
     if strict_schema is None:
         return None
@@ -959,7 +965,10 @@ def _within_strict_request_limits(strict_schemas: Sequence[Mapping[str, object]]
 
 
 def _tools_with_strict_forwarded(
-    tools: Sequence[object], requested: frozenset[str], route_takes_strict: bool, output_format: object
+    tools: Sequence[object],
+    requested: Mapping[str, Mapping[str, object]],
+    route_takes_strict: bool,
+    output_format: object,
 ) -> Sequence[object]:
     """
     Put ``strict: true`` on the translated tools whose OpenAI form asked for it.
@@ -976,7 +985,7 @@ def _tools_with_strict_forwarded(
         if route_takes_strict
         and fields.get("type") == "custom"
         and fields.get("name") in requested
-        and (strict_tool := _with_strict_input_schema(fields)) is not None
+        and (strict_tool := _with_strict_input_schema(fields, requested[str(fields["name"])])) is not None
     }
     caller_strict_tools: Final = tuple(
         fields for fields in fields_by_tool if fields.get("strict") is True and fields.get("name") not in candidates
@@ -992,7 +1001,7 @@ def _tools_with_strict_forwarded(
     )
     within_limits: Final = _within_strict_request_limits(strict_schemas, len(candidates) + len(caller_strict_tools))
     forwarded: Final = candidates if within_limits else {}
-    dropped: Final = sorted(requested - forwarded.keys())
+    dropped: Final = sorted(requested.keys() - forwarded.keys())
     if dropped:
         litellm.verbose_logger.warning(
             "litellm sent the tools %s without `strict`, so the provider does not enforce their schemas, because %s.",
@@ -2633,9 +2642,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             non_default_params=request_params, optional_params=optional_params
         )
 
-        strict_requested: Final = _names_of_openai_tools_requesting_strict(requested_params.get("tools"))
+        strict_requested: Final = _parameters_of_openai_tools_requesting_strict(requested_params.get("tools"))
         mapped_tools: Final = validated_object_list(mapped_params.get("tools"))
-        if strict_requested and mapped_tools is not None:
+        if strict_requested and mapped_tools is not None and requested_params.get("tool_choice") != "none":
             mapped_params["tools"] = _tools_with_strict_forwarded(
                 tools=mapped_tools,
                 requested=strict_requested,

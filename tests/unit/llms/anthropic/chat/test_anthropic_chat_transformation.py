@@ -13568,3 +13568,37 @@ def test_a_tool_already_in_anthropic_format_keeps_the_strict_the_caller_set():
 
     assert tools[0] is native_tool
     assert "strict" not in tools[1]
+
+
+def test_a_strict_tool_whose_parameters_are_a_root_ref_keeps_the_referenced_fields():
+    parameters: Final = {
+        "$ref": "#/$defs/Risk",
+        "$defs": {
+            "Risk": {
+                "type": "object",
+                "properties": {"why": {"type": "string"}},
+                "required": ["why"],
+                "additionalProperties": False,
+            }
+        },
+    }
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    assert tool["strict"] is True
+    assert tool["input_schema"] == {
+        "type": "object",
+        "properties": {"why": {"type": "string"}},
+        "required": ["why"],
+        "additionalProperties": False,
+    }
+
+
+def test_strict_is_not_forwarded_when_the_caller_forbids_tool_calls(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        (tool,) = _mapped_tools(
+            AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()], "tool_choice": "none"}
+        )
+
+    assert "strict" not in tool
+    assert _strict_drop_warnings(caplog) == ()
