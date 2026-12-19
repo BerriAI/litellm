@@ -1529,6 +1529,46 @@ async def test_dcr_bridge_tools_list_preserves_only_local_challenge(
     assert raised.value.local_challenge is expected_local
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("accepted_audiences", "suffix"),
+    [
+        pytest.param(["api://billing"], ', error="invalid_token"', id="refused-by-the-gateway"),
+        pytest.param(None, "", id="refused-by-the-upstream"),
+    ],
+)
+async def test_mcp_listing_of_a_bridge_links_the_gateway_metadata(
+    monkeypatch: pytest.MonkeyPatch, accepted_audiences: list[str] | None, suffix: str
+) -> None:
+    from pydantic import TypeAdapter
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(_upstream_rejecting_the_token))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    server: Final = _server(MCPAuth.true_passthrough).model_copy(
+        update={"dcr_bridge": True, "accepted_audiences": accepted_audiences}
+    )
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, _GATEWAY, "/mcp/docs", reauthorize_as="docs")
+    context: Final = mcp_operations.prepare_context(
+        UserAPIKeyAuth(token="h", user_id="u1"), oauth2_headers={"Authorization": "Bearer rejected"}
+    )
+    token: Final = active_mcp_request_ctx_var.set(_request_context(gate, "tools/list"))
+    try:
+        await catalog.get_filtered_server_tools(
+            server, context=context, allowed_mcp_servers=[server], prefetched_oauth_creds={}
+        )
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+    await asyncio.wait_for(gate({"type": "http.response.start", "status": 200, "headers": []}), 1)
+
+    start: Final = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    headers: Final = TypeAdapter(list[tuple[bytes, bytes]]).validate_python(start["headers"])
+    assert dict(headers)[b"www-authenticate"].decode() == (
+        f'Bearer resource_metadata="{_GATEWAY}/.well-known/oauth-protected-resource/mcp/docs"{suffix}'
+    )
+
+
 def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
     parsed: Final = parse_auth_profiles("tickets", profiles)
     assert isinstance(parsed, tuple)
