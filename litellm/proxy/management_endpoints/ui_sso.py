@@ -4340,7 +4340,7 @@ class SSOAuthenticationHandler:
                 # params used for Audit Logging
                 http_request=Request(scope={"type": "http", "method": "POST"}),
                 user_api_key_dict=UserAPIKeyAuth(
-                    user_role=LitellmUserRoles.PROXY_ADMIN,
+                    token="",
                     key_alias=f"litellm.{MicrosoftSSOHandler.__name__}",
                 ),
             )

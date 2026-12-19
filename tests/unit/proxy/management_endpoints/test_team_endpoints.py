@@ -33,6 +33,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     Member,
     NewTeamRequest,
+    PatchTeamRequest,
     ProxyErrorTypes,
     ProxyException,
     ResetSpendRequest,
@@ -69,6 +70,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_teams,
     list_available_teams,
     new_team,
+    patch_team,
     raise_on_invalid_team_logging_shape,
     reset_team_member_budget_fn,
     reset_team_member_spend_fn,
@@ -19534,6 +19536,39 @@ async def test_org_admin_update_team_keeps_the_team_blocked_ai_tools(
         await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
 
     assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "written"),
+    [
+        ({"metadata": {"blocked_ai_tools": None}}, {"region": "us"}),
+        ({"metadata": {"region": "eu"}}, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+    ],
+    ids=["null-clears", "omitted-keeps"],
+)
+async def test_patch_team_null_clears_the_team_blocked_ai_tools(
+    body: dict[str, object], written: dict[str, object]
+) -> None:
+    assert await _written_metadata("patch", {"region": "us", "blocked_ai_tools": ["copilot"]}, body) == written
+
+
+@pytest.mark.asyncio
+async def test_org_admin_cannot_clear_the_team_blocked_ai_tools_with_a_patch_null() -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await patch_team(
+                team_id="test_team_id",
+                data=PatchTeamRequest.model_validate({"metadata": {"blocked_ai_tools": None}}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    assert str(exc.value.code) == "403"
+    assert "Only proxy admins can change blocked_ai_tools on a team." in str(exc.value.message)
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio

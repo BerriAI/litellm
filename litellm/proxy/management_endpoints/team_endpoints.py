@@ -3374,6 +3374,9 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
+        cleared_block: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+            {"blocked_ai_tools": ()} if _merge_patch_clears_blocked_ai_tools(patch_fields.get("metadata")) else {}
+        )
 
         if "metadata" in patch_fields:
             existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
@@ -3385,7 +3388,7 @@ async def patch_team(
             existing_metadata = existing_team_row.metadata if isinstance(existing_team_row.metadata, dict) else {}
             patch_fields["metadata"] = apply_json_merge_patch(existing_metadata, subscript(patch_fields, "metadata"))
 
-        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **patch_fields})
+        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **cleared_block, **patch_fields})
 
         result: Final = await update_team(
             data=update_request,
@@ -3396,6 +3399,13 @@ async def patch_team(
         return result["data"]
     except Exception as e:  # noqa: BLE001  # normalize every failure to the proxy exception contract
         raise handle_exception_on_proxy(e)
+
+
+def _merge_patch_clears_blocked_ai_tools(patch_metadata: object) -> bool:
+    fields: Final = as_str_mapping(patch_metadata)
+    if fields is None or BLOCKED_AI_TOOLS_METADATA_KEY not in fields:
+        return False
+    return fields[BLOCKED_AI_TOOLS_METADATA_KEY] is None
 
 
 def _set_budget_reset_at(
