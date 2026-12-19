@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -10,7 +11,6 @@ from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, REDACTED_BY_LITELM_
 from litellm.litellm_core_utils.core_helpers import http_error_status
 
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
-_OBJECT_ADAPTER: Final = TypeAdapter(object)
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 _NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -20,6 +20,166 @@ _OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
 PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
     {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content"}
 )
+
+
+# Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by
+# ``:``. Covers JSON bodies and Python dict-reprs in provider error strings.
+# ``prompt`` is included for ``/v1/completions``-style payloads where the user
+# input lives under a top-level ``prompt`` key rather than ``messages``.
+_ERROR_MESSAGE_PROMPT_LEAK_KEYS: Final = ("input", "messages", "prompt")
+
+
+# Assignment-style keys: Pydantic v2 validation errors render the offending
+# value as ``input_value=<repr>`` inside ``[type=..., input_value=...,
+# input_type=...]``. The same prompt body that would appear under an
+# ``"input"`` JSON key is echoed here as a Python repr, so we redact it
+# under the same store_prompts_in_spend_logs gate.
+_ERROR_MESSAGE_ASSIGN_LEAK_KEYS: Final = ("input_value",)
+
+
+_SENSITIVE_KEY_START_PATTERN: Final = re.compile(
+    r"(?:"
+    r"['\"](?:" + "|".join(_ERROR_MESSAGE_PROMPT_LEAK_KEYS) + r")['\"]\s*:\s*"
+    r"|"
+    r"\b(?:" + "|".join(_ERROR_MESSAGE_ASSIGN_LEAK_KEYS) + r")\s*=\s*"
+    r")"
+)
+
+
+def _scan_quoted_string_end(text: str, start: int, quote: str) -> int:
+    """
+    Given ``text[start] == quote`` (``'`` or ``"``), return the index just
+    past the matching close quote, honoring backslash escapes. Returns
+    ``-1`` if unterminated.
+    """
+    n: Final = len(text)
+    i = start + 1
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == quote:
+            return i + 1
+        i += 1
+    return -1
+
+
+def _scan_balanced_value_end(text: str, start: int) -> int:
+    """
+    Given ``text[start]`` is ``[``, ``{``, ``'`` or ``"``, return the index
+    just past the matching close, accounting for nested brackets and
+    quoted strings (with escape sequences). Returns ``-1`` if the
+    structure is unterminated.
+
+    Implemented iteratively (no self-recursion): the bracket scanner
+    inlines a quote-skip helper rather than re-entering itself, since
+    JSON-style values cannot contain another bracket *as a first char*
+    inside a quoted string — only the quote-skip case can occur.
+    """
+    n: Final = len(text)
+    if start >= n:
+        return -1
+    first: Final = text[start]
+    if first in ("'", '"'):
+        return _scan_quoted_string_end(text, start, first)
+    if first == "[":
+        close = "]"
+    elif first == "{":
+        close = "}"
+    else:
+        return -1
+    depth = 0
+    i = start
+    while i < n:
+        c = text[i]
+        if c in ("'", '"'):
+            end = _scan_quoted_string_end(text, i, c)
+            if end == -1:
+                return -1
+            i = end
+            continue
+        if c == first:
+            depth += 1
+        elif c == close:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
+_PROVIDER_ERROR_PROMPT_KEY_PATTERN: Final = re.compile(
+    r"(?:"
+    r"['\"](?:" + "|".join(sorted(PROMPT_BEARING_PROVIDER_ERROR_KEYS)) + r")['\"]\s*:\s*"
+    r"|"
+    r"\b(?:" + "|".join(_ERROR_MESSAGE_ASSIGN_LEAK_KEYS) + r")\s*=\s*"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LITELM_STRING) -> str:
+    """
+    Strip echoed request input from provider error strings.
+
+    Provider validation errors (e.g. OpenAI ``RateLimitError`` carrying 178
+    pydantic validation errors, each with its own ``'input': [...]`` field)
+    embed the full request body in their message. When prompts must not be
+    stored in spend logs, that echo is a back-door leak.
+
+    Two leak shapes are handled:
+
+    - Quoted-key form — ``"<key>": <value>`` where ``key`` is ``input``,
+      ``messages`` or ``prompt`` (covers JSON bodies, Python dict-reprs,
+      and ``/v1/completions`` payloads).
+    - Assignment form — ``input_value=<value>`` from Pydantic v2 validation
+      errors, which render the offending value as a Python repr inside
+      ``[type=..., input_value=..., input_type=...]``.
+
+    The value scan understands nested ``[]`` / ``{}`` and quoted strings,
+    so multi-modal payloads (``'messages': [{'content': [{...}]}]``) and
+    user text containing brackets (``"secret[123"``) are handled correctly.
+    """
+    return _redact_values_after_keys(text, _SENSITIVE_KEY_START_PATTERN, marker)
+
+
+def redact_prompt_keys_in_provider_error_text(text: str, marker: str = REDACTED_BY_LITELM_STRING) -> str:
+    return _redact_values_after_keys(text, _PROVIDER_ERROR_PROMPT_KEY_PATTERN, marker)
+
+
+def _redact_values_after_keys(text: str, key_pattern: re.Pattern[str], marker: str) -> str:
+    if not text:
+        return text
+    redaction: Final = f'"{marker}"'
+    out: Final[list[str]] = []
+    n: Final = len(text)
+    pos = 0
+    while pos < n:
+        m = key_pattern.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.end()])
+        v_start = m.end()
+        if v_start >= n:
+            break
+        first = text[v_start]
+        if first in ("[", "{", "'", '"'):
+            v_end = _scan_balanced_value_end(text, v_start)
+            if v_end == -1:
+                # Unterminated value — redact through the rest of the string
+                # so a malformed leak can't slip past.
+                out.append(redaction)
+                pos = n
+                break
+            out.append(redaction)
+            pos = v_end
+        else:
+            # Unquoted scalar (number, null, bare identifier) — not a leak
+            # carrier, leave intact and resume after the key match.
+            pos = v_start
+    return "".join(out)
 
 
 def _validated_error_dict(value: object) -> dict[str, object] | None:  # mutable-ok: validated dict copy
@@ -54,29 +214,15 @@ def redacted_provider_specific_fields(
     return redacted if _is_json_compliant(redacted) else None
 
 
-def _redact_json_prompt_string(value: str) -> str:
-    stripped: Final = value.strip()
-    if not stripped or stripped[0] not in ("{", "["):
-        return value
-    try:
-        parsed: Final[object] = _OBJECT_ADAPTER.validate_json(value)
-    except ValueError:
-        return value
-    if not isinstance(parsed, (Mapping, list)):
-        return value
-    typed_parsed: Final[object] = (
-        _OBJECT_MAPPING.validate_python(parsed) if isinstance(parsed, Mapping) else _OBJECT_LIST.validate_python(parsed)
-    )
-    redacted: Final = redact_prompt_fields_from_provider_error(typed_parsed)
-    return json.dumps(redacted, default=str) if redacted != typed_parsed else value
-
-
-def redact_prompt_fields_from_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return _ERROR_BODY.validate_python(redact_prompt_fields_from_provider_error(fields))
+def redact_prompt_fields_from_provider_specific_fields(
+    fields: Mapping[str, object], marker: str = REDACTED_BY_LITELM_STRING
+) -> Mapping[str, object]:
+    return _ERROR_BODY.validate_python(redact_prompt_fields_from_provider_error(fields, marker))
 
 
 def redact_prompt_fields_from_provider_error(
     fields: object,
+    marker: str = REDACTED_BY_LITELM_STRING,
 ) -> object:
     if not isinstance(fields, (Mapping, list)):
         return fields
@@ -94,7 +240,7 @@ def redact_prompt_fields_from_provider_error(
         if isinstance(current, Mapping) and isinstance(target, dict):
             for key, item in _OBJECT_MAPPING.validate_python(current).items():
                 if isinstance(key, str) and key.lower() in PROMPT_BEARING_PROVIDER_ERROR_KEYS:
-                    target[key] = REDACTED_BY_LITELM_STRING
+                    target[key] = marker
                 elif isinstance(item, Mapping):
                     child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
                     target[key] = child_dict
@@ -104,7 +250,7 @@ def redact_prompt_fields_from_provider_error(
                     target[key] = child_list
                     stack.append((_OBJECT_LIST.validate_python(item), child_list))
                 elif isinstance(item, str):
-                    target[key] = _redact_json_prompt_string(item)
+                    target[key] = redact_prompt_keys_in_provider_error_text(item, marker)
                 else:
                     target[key] = item
         elif isinstance(current, list) and isinstance(target, list):
@@ -118,7 +264,7 @@ def redact_prompt_fields_from_provider_error(
                     target.append(child_list_item)
                     stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
                 elif isinstance(item, str):
-                    target.append(_redact_json_prompt_string(item))
+                    target.append(redact_prompt_keys_in_provider_error_text(item, marker))
                 else:
                     target.append(item)
     return root

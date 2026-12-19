@@ -4723,28 +4723,38 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
 
 
-def test_redact_standard_logging_payload_redacts_error_provider_specific_fields() -> None:
+def test_redact_standard_logging_payload_redacts_echoed_prompt_in_error_fields_in_place() -> None:
     from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 
+    echoed: Final = "Provider returned error - {'messages': [{'role': 'user', 'content': 'secret prompt'}], 'model': 'm'}"
+    kept: Final = "Provider returned error - {'messages': \"redacted-by-litellm\", 'model': 'm'}"
     payload: Final[dict[str, object]] = {
         "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_str": echoed,
         "error_information": {
             "error_code": "400",
-            "error_class": "ContentPolicyViolationError",
-            "error_message": "Filtered",
+            "error_class": "BadRequestError",
+            "error_message": echoed,
+            "traceback": f"Traceback (most recent call last):\nBadRequestError: {echoed}",
             "provider_specific_fields": {
                 "innererror": {"code": "ContentFiltered"},
                 "input": [{"content": "secret prompt"}],
-                "request": json.dumps({"messages": [{"role": "user", "content": "encoded prompt"}]}),
+                "request": '{"Messages":[{"role":"user","content":"secret prompt"}],"model":"m"}',
+                "metadata": {"raw": echoed, "note": '{"system": "secret prompt"}'},
             },
         },
     }
     redacted: Final = redacted_standard_logging_payload(payload)
+    assert "secret prompt" not in json.dumps(redacted)
+    assert redacted["error_str"] == kept
     error_info: Final = redacted["error_information"]
     assert isinstance(error_info, dict)
-    provider_fields: Final = error_info["provider_specific_fields"]
-    assert isinstance(provider_fields, dict)
-    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
-    assert provider_fields["input"] == "REDACTED_BY_LITELM"
-    assert "encoded prompt" not in str(provider_fields["request"])
-    assert json.loads(str(provider_fields["request"]))["messages"] == "REDACTED_BY_LITELM"
+    assert error_info["error_code"] == "400"
+    assert error_info["error_message"] == kept
+    assert error_info["traceback"] == f"Traceback (most recent call last):\nBadRequestError: {kept}"
+    assert error_info["provider_specific_fields"] == {
+        "innererror": {"code": "ContentFiltered"},
+        "input": "redacted-by-litellm",
+        "request": '{"Messages":"redacted-by-litellm","model":"m"}',
+        "metadata": {"raw": kept, "note": '{"system": "redacted-by-litellm"}'},
+    }
