@@ -32691,7 +32691,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+            provider: "openai" | "bedrock" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -52808,18 +52808,6 @@ export interface components {
              */
             anthropic_workspace_ids: string[];
             /**
-             * Azure Cost Management Scopes
-             * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
-             * @default []
-             */
-            azure_cost_management_scopes: string[];
-            /**
-             * Azure Cost Service Names
-             * @description Limit the Azure bill to these Cost Management ServiceName values; empty counts every charge in the scopes, which fits a subscription or resource group that holds only model deployments
-             * @default []
-             */
-            azure_cost_service_names: string[];
-            /**
              * Bedrock Cost Explorer Services
              * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
              * @default [
@@ -52833,25 +52821,6 @@ export interface components {
              * @default []
              */
             bedrock_linked_account_ids: string[];
-            /**
-             * Gcp Billing Export Table
-             * @description The Cloud Billing standard usage cost export table in BigQuery, as <project>.<dataset>.<table>. Required for the vertex_ai provider
-             */
-            gcp_billing_export_table?: string | null;
-            /**
-             * Gcp Billing Project Ids
-             * @description Scope the Google Cloud bill to these project ids; empty compares against every project in the export. Captured spend is never scoped, so list every project LiteLLM's Vertex AI traffic uses
-             * @default []
-             */
-            gcp_billing_project_ids: string[];
-            /**
-             * Gcp Billing Service Names
-             * @description service.description values in the export summed as the Vertex AI bill. Partner models are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Vertex AI"
-             *     ]
-             */
-            gcp_billing_service_names: string[];
             /**
              * Lookback Days
              * @default 7
@@ -52869,7 +52838,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
+            providers: ("openai" | "bedrock" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -85223,8 +85192,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials, scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
