@@ -395,6 +395,15 @@
       "supports_reasoning": true
     }
   },
+  "vanjobber": {
+    "base_url": "https://api.vanjobber.com/v1",
+    "api_key_env": "VANJOBBER_API_KEY",
+    "api_base_env": "VANJOBBER_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
+  },
   "lyceum": {
     "base_url": "https://api.lyceum.technology/openai/v1",
     "api_key_env": "LYCEUM_API_KEY",
