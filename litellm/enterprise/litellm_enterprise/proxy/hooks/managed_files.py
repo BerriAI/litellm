@@ -2369,9 +2369,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     file_ids.append(file_id)
 
             for parts_field in ("content", "output"):
-                parts = item.get(parts_field)
-                if isinstance(parts, dict):
-                    parts = [parts]
+                field_value = item.get(parts_field)
+                parts = [field_value] if isinstance(field_value, dict) else field_value
                 if isinstance(parts, list):
                     for part in parts:
                         if isinstance(part, dict):
