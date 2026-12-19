@@ -16,6 +16,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -102,6 +103,71 @@ function SsoEnabledNotice() {
   );
 }
 
+function shouldShowOssTelemetryPrompt(
+  uiConfig: { oss_telemetry_consent_prompt?: boolean } | undefined,
+  selectedWorkerId: string | null,
+): boolean {
+  return Boolean(uiConfig?.oss_telemetry_consent_prompt) && !selectedWorkerId;
+}
+
+function buildLoginPayload(values: LoginFormValues, selectedWorker: boolean, ossTelemetryOptIn: boolean | undefined) {
+  return {
+    username: values.username,
+    password: values.password,
+    useV3: selectedWorker,
+    ...(ossTelemetryOptIn !== undefined ? { ossTelemetryOptIn } : {}),
+  };
+}
+
+function OssTelemetryConsentCheckbox({
+  visible,
+  checked,
+  disabled,
+  onCheckedChange,
+}: {
+  visible: boolean;
+  checked: boolean;
+  disabled: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const id = useId();
+  if (!visible) {
+    return null;
+  }
+  return (
+    <div className="flex items-start gap-2.5 rounded-md border border-border/60 bg-muted/40 p-3">
+      <Checkbox
+        id={id}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={(next) => onCheckedChange(Boolean(next))}
+        className="mt-0.5"
+      />
+      <div className="space-y-0.5 text-xs leading-relaxed">
+        <label htmlFor={id} className="cursor-pointer font-medium text-foreground">
+          {t("login.form.ossTelemetryConsent.label")}
+        </label>
+        <p className="text-muted-foreground">
+          <Trans
+            i18nKey="login.form.ossTelemetryConsent.description"
+            components={{
+              docs: (
+                <a
+                  href="https://docs.litellm.ai/docs/proxy/telemetry"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:text-foreground"
+                />
+              ),
+            }}
+          />
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function LoginPageContent() {
   const { t } = useTranslation();
   const [isLoading, setIsLoading] = useState(true);
@@ -109,6 +175,7 @@ function LoginPageContent() {
   const loginMutation = useLogin();
   const { workers, selectWorker } = useWorker();
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
+  const [ossTelemetryOptIn, setOssTelemetryOptIn] = useState(true);
   const workerFieldId = useId();
   const form = useZodForm(loginSchema, { defaultValues: { username: "", password: "" } });
 
@@ -182,35 +249,40 @@ function LoginPageContent() {
     setIsLoading(false);
   }, [isConfigLoading, uiConfig]);
 
-  const handleSubmit = ({ username, password }: LoginFormValues) => {
+  const showOssTelemetryPrompt = shouldShowOssTelemetryPrompt(uiConfig, selectedWorkerId);
+
+  const handleSubmit = (values: LoginFormValues) => {
     // If a worker is selected, point proxyBaseUrl at it before login
     const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
     if (selectedWorker) {
       switchToWorkerUrl(selectedWorker.url);
     }
 
-    loginMutation.mutate(
-      { username, password, useV3: !!selectedWorker },
-      {
-        onSuccess: (data) => {
-          // Update the worker context with the selected worker
-          if (selectedWorker) {
-            selectWorker(selectedWorker.worker_id);
-            // Stay on the CP's UI — proxyBaseUrl already points at the worker
-            navigateToUiPage("/ui/?login=success");
-          } else {
-            // Normal (non-control-plane) login — follow the server's redirect
-            navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? data.redirect_url);
-          }
-        },
-        onError: () => {
-          // Reset proxyBaseUrl on login failure
-          if (selectedWorker) {
-            switchToWorkerUrl(null);
-          }
-        },
-      },
+    const loginPayload = buildLoginPayload(
+      values,
+      !!selectedWorker,
+      showOssTelemetryPrompt ? ossTelemetryOptIn : undefined,
     );
+
+    loginMutation.mutate(loginPayload, {
+      onSuccess: (data) => {
+        // Update the worker context with the selected worker
+        if (selectedWorker) {
+          selectWorker(selectedWorker.worker_id);
+          // Stay on the CP's UI — proxyBaseUrl already points at the worker
+          navigateToUiPage("/ui/?login=success");
+        } else {
+          // Normal (non-control-plane) login — follow the server's redirect
+          navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? data.redirect_url);
+        }
+      },
+      onError: () => {
+        // Reset proxyBaseUrl on login failure
+        if (selectedWorker) {
+          switchToWorkerUrl(null);
+        }
+      },
+    });
   };
 
   const error = loginMutation.error instanceof Error ? loginMutation.error.message : null;
@@ -343,6 +415,13 @@ function LoginPageContent() {
                       />
                     )}
                   </FormField>
+
+                  <OssTelemetryConsentCheckbox
+                    visible={showOssTelemetryPrompt}
+                    checked={ossTelemetryOptIn}
+                    disabled={isLoginLoading}
+                    onCheckedChange={setOssTelemetryOptIn}
+                  />
 
                   <Button type="submit" size="lg" disabled={isLoginLoading} className="w-full">
                     {isLoginLoading && (

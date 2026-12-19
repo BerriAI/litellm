@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 from litellm._version import version as litellm_version
 from litellm.litellm_core_utils.cli_token_utils import load_cli_token
+from litellm.proxy.client.oss_telemetry import record_cli_command
 
 from .commands.auth import (
     cli_context_obj,
@@ -222,6 +223,13 @@ def cli(ctx: click.Context, show_version: bool, base_url: str | None, api_key: s
     if show_version:
         print_version(base_url, resolved_api_key)
         ctx.exit()
+
+    if ctx.invoked_subcommand is not None:
+        record_cli_command(
+            command=ctx.info_name or "lite",
+            subcommand=ctx.invoked_subcommand,
+            litellm_version=litellm_version,
+        )
 
     # If no subcommand was invoked, start interactive mode
     if ctx.invoked_subcommand is None:

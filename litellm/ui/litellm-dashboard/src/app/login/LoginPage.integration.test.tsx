@@ -189,4 +189,75 @@ describe("LoginPage submit payload", () => {
     expect(mockMutate.mock.calls[0][0]).toStrictEqual({ username: "admin", password: "sk-9876", useV3: true });
     expect(switchToWorkerUrl).toHaveBeenCalledWith("http://worker-a:4000");
   });
+
+  it("shows pre-checked OSS telemetry consent checkbox when prompt is enabled and submits true by default", async () => {
+    const user = userEvent.setup();
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        auto_redirect_to_sso: false,
+        server_root_path: "/",
+        proxy_base_url: null,
+        sso_configured: false,
+        oss_telemetry_consent_prompt: true,
+      },
+      isLoading: false,
+    });
+
+    renderLoginPage();
+    await screen.findByRole("heading", { name: "Login" });
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Help improve LiteLLM with anonymous OSS telemetry",
+    });
+    expect(checkbox).toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    await user.click(screen.getByRole("button", { name: "Login" }));
+
+    await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
+    const expectedOptIn = {
+      username: "admin",
+      password: "test-password",
+      useV3: false,
+      ossTelemetryOptIn: true,
+    };
+    expect(mockMutate.mock.calls[0][0]).toStrictEqual(expectedOptIn);
+  });
+
+  it("submits ossTelemetryOptIn:false when the user unchecks the telemetry consent box", async () => {
+    const user = userEvent.setup();
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        auto_redirect_to_sso: false,
+        server_root_path: "/",
+        proxy_base_url: null,
+        sso_configured: false,
+        oss_telemetry_consent_prompt: true,
+      },
+      isLoading: false,
+    });
+
+    renderLoginPage();
+    await screen.findByRole("heading", { name: "Login" });
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Help improve LiteLLM with anonymous OSS telemetry",
+    });
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    await user.click(screen.getByRole("button", { name: "Login" }));
+
+    await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
+    const expectedOptOut = {
+      username: "admin",
+      password: "test-password",
+      useV3: false,
+      ossTelemetryOptIn: false,
+    };
+    expect(mockMutate.mock.calls[0][0]).toStrictEqual(expectedOptOut);
+  });
 });
