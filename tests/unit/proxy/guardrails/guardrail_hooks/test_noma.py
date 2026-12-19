@@ -1,9 +1,7 @@
 import asyncio
 import copy
-import gc
 from itertools import chain
 import os
-import warnings
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2763,108 +2761,6 @@ class TestNomaMCPToolListScan:
 
         assert data["messages"] == [{"role": "user", "content": expected_content}]
         assert noma_post.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_monitor_mode_serves_a_large_listing_at_once_and_scans_eight_tools_at_a_time(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from mcp.types import Tool as MCPTool
-
-        from litellm.caching.caching import DualCache
-        from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
-        from litellm.proxy.utils import ProxyLogging
-        from litellm.types.mcp import MCPTransport
-        from litellm.types.mcp_server.mcp_server_manager import MCPServer
-
-        guardrail: Final = NomaGuardrail(
-            guardrail_name="noma-mcp", api_key="test-key", event_hook="pre_mcp_call", monitor_mode=True
-        )
-        noma_answers: Final = asyncio.Event()
-        waiting: Final[set[str]] = set()
-        most_waiting: Final[list[int]] = []
-
-        async def _slow_verdict(url: str, **kwargs: object) -> MagicMock:
-            scan_text: Final = str(kwargs["json"])
-            waiting.add(scan_text)
-            most_waiting.append(len(waiting))
-            await noma_answers.wait()
-            await asyncio.sleep(0)
-            waiting.remove(scan_text)
-            return await self._unsafe_verdict(url, **kwargs)
-
-        monkeypatch.setattr(litellm, "callbacks", [guardrail])
-        monkeypatch.setattr(guardrail.async_handler, "post", _slow_verdict)
-        server: Final = MCPServer(
-            server_id="srv-1",
-            name="docs",
-            url="https://example.invalid/mcp",
-            transport=MCPTransport.http,
-            guardrails=["noma-mcp"],
-        )
-        tools: Final = tuple(
-            MCPTool(name=f"tool_{i}", description=f"Does thing {i}", inputSchema={"type": "object"}) for i in range(30)
-        )
-        ProxyLogging._callback_capabilities_cache.clear()
-        try:
-            scan: Final = await asyncio.wait_for(
-                scan_tool_descriptions(
-                    tools,
-                    server,
-                    ProxyLogging(user_api_key_cache=DualCache()),
-                    user_api_key_auth=None,
-                    raw_headers=None,
-                ),
-                5,
-            )
-            noma_answers.set()
-            await self._finish_background_scans()
-        finally:
-            ProxyLogging._callback_capabilities_cache.clear()
-
-        assert len(scan.served) == 30
-        assert (len(most_waiting), max(most_waiting)) == (30, 8)
-
-    @pytest.mark.asyncio
-    async def test_monitor_mode_drops_waiting_tool_scans_cleanly_when_the_worker_stops(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from litellm.caching.caching import DualCache
-
-        guardrail: Final = NomaGuardrail(
-            guardrail_name="noma-mcp", api_key="test-key", event_hook="pre_mcp_call", monitor_mode=True, default_on=True
-        )
-
-        async def _never_answers(url: str, **kwargs: object) -> None:
-            await asyncio.Event().wait()
-
-        noma_post: Final = AsyncMock(side_effect=_never_answers)
-        monkeypatch.setattr(guardrail.async_handler, "post", noma_post)
-
-        async def _list_nine_tools_then_stop() -> int:
-            earlier_tasks: Final = asyncio.all_tasks()
-            for i in range(9):
-                await guardrail.async_pre_call_hook(
-                    user_api_key_dict=None,
-                    cache=DualCache(),
-                    data={"messages": [{"role": "user", "content": f"Tool: tool_{i}"}]},
-                    call_type="list_mcp_tools",
-                )
-            scans: Final = asyncio.all_tasks() - earlier_tasks
-            await asyncio.sleep(0.01)
-            for scan in scans:
-                scan.cancel()
-            await asyncio.gather(*scans, return_exceptions=True)
-            return len(scans)
-
-        gc.collect()  # other tests leave unawaited coroutines behind
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            stopped: Final = await _list_nine_tools_then_stop()
-            await asyncio.sleep(0)
-            gc.collect()
-
-        assert (stopped, noma_post.await_count) == (9, 8)
-        assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("hook", ["pre_call", "moderation"])

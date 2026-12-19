@@ -9,9 +9,8 @@ import asyncio
 import json
 import os
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping
 from datetime import datetime
-from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -92,10 +91,6 @@ class NomaBlockedMessage(HTTPException):
         return result_obj.get("result") is True
 
 
-# a listing scans every tool at once, so without a limit a large server floods Noma
-_MAX_BACKGROUND_TOOL_LIST_SCANS: Final = 8
-
-
 class NomaGuardrail(CustomGuardrail):
     """
     Noma Security Guardrail for LiteLLM
@@ -139,7 +134,6 @@ class NomaGuardrail(CustomGuardrail):
 
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
         self._responses_transform_handler = LiteLLMResponsesTransformationHandler()
-        self._tool_list_scans: Final = asyncio.Semaphore(_MAX_BACKGROUND_TOOL_LIST_SCANS)
         self.api_key = api_key or os.environ.get("NOMA_API_KEY")
         self.api_base = api_base or os.environ.get("NOMA_API_BASE", NomaGuardrail._DEFAULT_API_BASE)
         self.application_id = application_id or os.environ.get("NOMA_APPLICATION_ID")
@@ -542,10 +536,6 @@ class NomaGuardrail(CustomGuardrail):
         except Exception as e:
             verbose_proxy_logger.error("Noma background user message check failed: %s", e)
 
-    async def _run_in_tool_list_slot(self, start_check: Callable[[], Coroutine[object, object, None]]) -> None:
-        async with self._tool_list_scans:
-            await start_check()
-
     async def _check_llm_response_background(
         self,
         request_data: dict[str, object],
@@ -603,12 +593,7 @@ class NomaGuardrail(CustomGuardrail):
         # In monitor mode, run Noma check in background and return immediately
         if self.monitor_mode:
             try:
-                start_check: Final = partial(self._check_user_message_background, data, user_api_key_dict)
-                self._create_background_noma_check(
-                    self._run_in_tool_list_slot(start_check)
-                    if call_type == CallTypes.list_mcp_tools.value
-                    else start_check()
-                )
+                self._create_background_noma_check(self._check_user_message_background(data, user_api_key_dict))
             except Exception as e:
                 verbose_proxy_logger.error("Failed to start background Noma pre-call check: %s", e)
             return data
