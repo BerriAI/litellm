@@ -20,23 +20,27 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 async def authenticate(request, api_key):
     if api_key == os.environ["LITELLM_MASTER_KEY"]:
         return UserAPIKeyAuth(api_key=api_key, user_role="proxy_admin")
+    supplied_id = {{"other": "another-permission", "none": None}}.get(api_key.split("-")[0], api_key)
     return UserAPIKeyAuth(
         api_key=api_key,
         user_id="reader",
         object_permission_id=api_key,
-        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id=api_key, mcp_servers=["{_SERVER}"]),
+        object_permission=supplied_id
+        and LiteLLM_ObjectPermissionTable(object_permission_id=supplied_id, mcp_servers=["{_SERVER}"]),
     )
 """
 
 
 def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_server(tmp_path: Path) -> None:
-    absent, unassigned, assigned = (f"caller-{uuid4().hex}" for _ in range(3))
+    absent, other_absent, none_absent, unassigned, assigned, other_assigned = (
+        f"{supplied}-{uuid4().hex}" for supplied in ("same", "other", "none", "same", "same", "other")
+    )
     (tmp_path / "profile_auth.py").write_text(_CUSTOM_AUTH)
     settings: Final = CONFIGURATION.validate_python(yaml.safe_load(_DEFAULTS.read_text()))
     general: Final = CONFIGURATION.validate_python(settings["general_settings"])
     config: Final = tmp_path / "config.yaml"
     with mcp_peer() as peer, gateway_from_environment() as shared:
-        server: Final = {**peer.registration(), "server_id": _SERVER, "alias": "archive"}
+        server: Final = {**peer.registration(), "server_id": _SERVER, "alias": "archive", "allow_all_keys": True}
         config.write_text(
             yaml.safe_dump(
                 {
@@ -47,7 +51,11 @@ def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_serve
             )
         )
         with owned_proxy(shared, tmp_path, {}, config=config) as gateway:
-            for link, grants in ((unassigned, {}), (assigned, {_SERVER: "Reader"})):
+            for link, grants in (
+                (unassigned, {}),
+                (assigned, {_SERVER: "Reader"}),
+                (other_assigned, {_SERVER: "Reader"}),
+            ):
                 write_rows(
                     'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, mcp_auth_profiles) '
                     "VALUES (%s, ARRAY[%s], %s::jsonb)",
@@ -55,11 +63,13 @@ def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_serve
                     database_url=gateway.database_url,
                 )
             served: Final = tuple(
-                call_tool(gateway, link, _SERVER, "archive-add", {"a": 2, "b": 3}) for link in (absent, unassigned)
+                call_tool(gateway, link, _SERVER, "archive-add", {"a": 2, "b": 3})
+                for link in (absent, other_absent, none_absent, unassigned)
             )
-            assert [response.status_code for response in served] == [200, 200], [r.text for r in served]
-            assert len(tool_calls(peer.drain())) == 2
-            refused: Final = call_tool(gateway, assigned, _SERVER, "archive-add", {"a": 2, "b": 3})
-            assert refused.status_code == 500, refused.text
-            assert "Reader" in refused.text and "does not exist" in refused.text
+            assert [response.status_code for response in served] == [200] * 4, [r.text for r in served]
+            assert len(tool_calls(peer.drain())) == 4
+            for link in (assigned, other_assigned):
+                refused = call_tool(gateway, link, _SERVER, "archive-add", {"a": 2, "b": 3})
+                assert refused.status_code == 500, refused.text
+                assert "Reader" in refused.text and "does not exist" in refused.text
             assert not tool_calls(peer.drain())
