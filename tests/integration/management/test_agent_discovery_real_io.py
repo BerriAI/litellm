@@ -9,15 +9,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from litellm.proxy.agent_discovery.contracts import DiscoverySource
+from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
-from litellm.proxy.agent_discovery.scans import Claim, claim, renew
-from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, stop, sync
+from litellm.proxy.agent_discovery.scans import Claim, Failure, claim, finish, purge, renew
+from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, resolve, stop, sync
 
 pytestmark: Final = pytest.mark.asyncio
 AWS: Final = DiscoverySource(
     provider="aws_agentcore", name="prod", identity_ref="qa", account="123456789012", region="us-east-1"
 )
+ROWS: Final = tuple(Agent(external_id=f"{i:03}", name="Billing") for i in range(51))
 
 
 def isolated_store() -> Iterator[Store]:
@@ -186,12 +187,60 @@ async def require_claim(store: Store) -> Claim:
     return work
 
 
+async def scan(store: Store, source: Record, agents: tuple[Agent, ...]) -> None:
+    await sync(store, source.source_id)
+    assert await finish(store, await require_claim(store), agents=agents)
+
+
 async def test_partial_migration_makes_discovery_unavailable(source_schema: tuple[Store, psycopg.Connection]):
     partial, db = source_schema
     for action in (create(partial, AWS), claim(partial)):
         with pytest.raises(psycopg.errors.UndefinedTable):
             await action
     assert db.execute('SELECT count(*) FROM "LiteLLM_Config"').fetchone() == (0,)
+
+
+async def test_expiry_during_publication_rolls_back_inventory_and_revision(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    from litellm.proxy.agent_discovery.scans import Expired
+
+    isolated, db = source_schema
+    with db.transaction():
+        db.execute((MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql").read_bytes())
+    source: Final = await create(isolated, AWS)
+    await scan(isolated, source, ROWS[:1])
+    await sync(isolated, source.source_id)
+    work: Final = await require_claim(isolated)
+    async with isolated.transaction() as tx:
+        await tx.db.execute(
+            """CREATE FUNCTION expire_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=clock_timestamp()
+                WHERE source_id=NEW.source_id;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER expire_claim AFTER INSERT ON "LiteLLM_ResourceDiscoveryInventory"
+            FOR EACH ROW EXECUTE PROCEDURE expire_claim()"""
+        )
+    with pytest.raises(Expired):
+        await finish(isolated, work, agents=ROWS[1:2])
+    async with isolated.transaction(read=True) as tx:
+        assert tx.get(source.source_id) == work.record
+        rows: Final = await tx.db.execute('SELECT external_id, missing_since FROM "LiteLLM_ResourceDiscoveryInventory"')
+        assert await rows.fetchall() == [{"external_id": "000", "missing_since": None}]
+
+
+async def test_provider_wait_beyond_calendar_range_settles_at_last_timestamp(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    assert await finish(store, work, failure="throttled", wait=999_999_999_999, receipt=True)
+    async with store.transaction(read=True) as tx:
+        record: Final = tx.get(first.source_id)
+        assert record.pending is None
+        assert record.retry_after is not None
+        assert record.retry_after.isoformat() == "9999-12-31T23:59:59.999999+00:00"
+    assert await claim(store) is None
 
 
 @pytest.mark.parametrize("ended", ["expired", "stopped"])
@@ -216,6 +265,27 @@ async def test_repeating_a_claim_returns_it_or_releases_it_once_it_ended(store: 
     if ended == "stopped":
         await stop(store, False, "operator")
     assert (await require_claim(store)).record.source_id == source.source_id
+
+
+async def test_lost_wait_blocks_alias_but_another_quota_proceeds(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    with pytest.raises(Conflict):
+        await resolve(store, first.source_id, work.scan_id, "operator")
+    await edit(store, first.source_id, DiscoverySourceEdit(revision=1, state="retired"))
+    replacement: Final = await create(store, AWS)
+    assert not await finish(store, work, failure="crash")
+    independent: Final = await create(store, AWS.model_copy(update={"name": "second", "account": "222222222222"}))
+    assert (await require_claim(store)).record.source_id == independent.source_id
+    with pytest.raises(Conflict):
+        await sync(store, replacement.source_id)
+    with pytest.raises(Conflict):
+        await resolve(store, first.source_id, uuid4(), "operator")
+    await resolve(store, first.source_id, work.scan_id, "operator")
+    assert not await finish(store, work, failure="throttled", wait=60, receipt=True)
+    assert await sync(store, replacement.source_id)
+    async with store.transaction(read=True) as tx:
+        assert tx.get(first.source_id).resolved_by == "operator"
 
 
 async def test_missing_switch_after_empty_stop_blocks_first_source(store: Store):
@@ -339,6 +409,33 @@ async def test_revisions_fence_concurrent_edits_and_invalid_settings(store: Stor
         await create(store, AWS)
 
 
+async def test_complete_publication_and_retention_before_inventory_reads(store: Store):
+    source: Final = await create(store, AWS)
+    await scan(store, source, ROWS[:2])
+    await scan(store, source, ROWS[:1])
+    async with store.transaction() as tx:
+        rows: Final = await tx.db.execute(
+            """SELECT external_id, missing_since IS NOT NULL AS missing
+            FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=%s ORDER BY external_id""",
+            (source.source_id,),
+        )
+        assert await rows.fetchall() == [
+            {"external_id": "000", "missing": False},
+            {"external_id": "001", "missing": True},
+        ]
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoveryInventory" SET missing_since=now()-interval '31 days'
+            WHERE source_id=%s AND missing_since IS NOT NULL""",
+            (source.source_id,),
+        )
+    await purge(store)
+    async with store.transaction(read=True) as tx:
+        left: Final = await tx.db.execute(
+            'SELECT external_id FROM "LiteLLM_ResourceDiscoveryInventory" WHERE source_id=%s', (source.source_id,)
+        )
+        assert await left.fetchall() == [{"external_id": "000"}]
+
+
 @pytest.mark.parametrize("interruption", ["failed_commit", "waiting_stop", "none"])
 async def test_dispatch_requires_a_committed_renewal_and_current_ownership(
     source_schema: tuple[Store, psycopg.Connection], interruption: str
@@ -401,6 +498,49 @@ async def test_dispatch_requires_a_committed_renewal_and_current_ownership(
         assert tx.get(source.source_id).pending == work.scan_id
 
 
+@pytest.mark.parametrize(
+    ("failure", "delays"),
+    [
+        ("transient", (30, 60, 120, 120)),
+        ("timeout", (30, 60, 120, 120)),
+        ("internal", (30, 60, 120, 120)),
+        ("crash", (30, 60)),
+        ("denied", (None, None)),
+        ("invalid", (None, None)),
+        ("scope", (None, None)),
+    ],
+)
+async def test_retry_backs_off_for_temporary_failures_and_waits_an_interval_for_the_rest(
+    store: Store, monkeypatch: pytest.MonkeyPatch, failure: Failure, delays: tuple[int | None, ...]
+) -> None:
+    from datetime import timedelta
+
+    monkeypatch.setattr("random.uniform", lambda _, longest: longest)
+    source: Final = await create(store, AWS)
+    for delay in delays:
+        await sync(store, source.source_id)
+        work = await require_claim(store)
+        assert await finish(store, work, failure=failure, receipt=True)
+        async with store.transaction(read=True) as tx:
+            due = tx.get(source.source_id).due
+        if delay is None:
+            assert due == work.record.due
+        else:
+            assert timedelta(seconds=delay - 10) < due - tx.now <= timedelta(seconds=delay)
+
+
+async def test_sync_flood_preserves_the_first_pending_request(store: Store):
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    times: Final = await asyncio.gather(*(sync(store, source.source_id) for _ in range(10)))
+    assert len(set(times)) == 1
+    assert await finish(store, work, agents=())
+    followup: Final = await require_claim(store)
+    assert followup.record.source_id == source.source_id
+    assert await finish(store, followup, agents=())
+    assert await claim(store) is None
+
+
 async def test_other_resource_claim_blocks_dispatch_until_expiry(store: Store):
     first: Final = await create(store, AWS)
     work: Final = await require_claim(store)
@@ -431,6 +571,26 @@ async def test_other_resource_claim_blocks_dispatch_until_expiry(store: Store):
 @pytest.fixture
 def other() -> Iterator[Store]:
     yield from isolated_store()
+
+
+async def test_expired_shared_wait_preserves_eligibility_order(store: Store):
+    east: Final = await create(store, AWS)
+    await edit(store, east.source_id, DiscoverySourceEdit(revision=1, state="paused"))
+    west: Final = await create(store, AWS.model_copy(update={"name": "west", "region": "us-west-2"}))
+    other: Final = await create(store, AWS.model_copy(update={"name": "other", "account": "222222222222"}))
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource"
+            SET due=now()-CASE WHEN source_id=%s THEN interval '100 seconds' ELSE interval '30 seconds' END,
+                retry_after=CASE WHEN source_id=%s THEN now()-interval '1 second' END
+            WHERE installation_id=%s""",
+            (west.source_id, east.source_id, store.installation),
+        )
+    work: Final = await claim(store)
+    assert work and work.record.source_id == other.source_id
+    assert await finish(store, work, agents=())
+    next_work: Final = await claim(store)
+    assert next_work and next_work.record.source_id == west.source_id
 
 
 @pytest.mark.parametrize(
