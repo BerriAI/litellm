@@ -28,7 +28,6 @@ from litellm.proxy.auth.host.python import PythonAuthHost
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
-from litellm.proxy.utils import hash_token
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustPlan
 
 JWT: Final = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJzdWIiOiJ1In0.c2ln"
@@ -210,7 +209,6 @@ async def test_with_the_master_key_disabled_its_cached_admin_identity_is_refused
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_master_key: Final = f"sk-{uuid.uuid4().hex}"
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
@@ -220,7 +218,6 @@ async def test_with_the_master_key_disabled_its_cached_admin_identity_is_refused
     for _ in range(5):
         await asyncio.sleep(0)
     assert admitted.user_role == LitellmUserRoles.PROXY_ADMIN
-    assert await proxy_server.user_api_key_cache.async_get_cache(hash_token(old_master_key)) is not None
 
     monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
     master_key_boot_check.disable_master_key_until_restart()

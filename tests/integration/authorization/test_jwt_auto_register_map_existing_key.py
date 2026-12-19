@@ -44,11 +44,13 @@ def _config(
     user_id_upsert: bool = False,
     issuers: tuple[dict[str, JsonValue], ...] = (),
     pool_limit: int | None = None,
+    master_key_disabled: bool = False,
 ) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config["general_settings"] = {
         **config["general_settings"],
         **({"database_connection_pool_limit": pool_limit} if pool_limit is not None else {}),
+        **({"disable_master_key": True} if master_key_disabled else {}),
         "enable_jwt_auth": True,
         "litellm_jwtauth": {
             "user_id_jwt_field": "sub",
@@ -156,13 +158,21 @@ def test_first_jwt_call_reuses_the_newest_durable_key_and_skips_every_ineligible
 
 
 @pytest.mark.parametrize(
-    ("behavior", "map_existing_key"), [("auto_register", True), ("link_only", False), ("link_only", True)]
+    ("behavior", "map_existing_key", "master_key_disabled"),
+    [
+        ("auto_register", True, False),
+        ("link_only", False, False),
+        ("link_only", True, False),
+        ("auto_register", True, True),
+        ("link_only", False, True),
+    ],
 )
 def test_route_restricted_keys_are_linked_without_bypassing_other_key_checks(
     gateway: Gateway,
     tmp_path: Path,
     behavior: Literal["auto_register", "link_only"],
     map_existing_key: bool,
+    master_key_disabled: bool,
 ) -> None:
     with _issuer() as (private_key, jwks_url), gateway.scenario() as scenario:
         model: Final = scenario.model()
@@ -186,7 +196,9 @@ def test_route_restricted_keys_are_linked_without_bypassing_other_key_checks(
                 "sub",
                 behavior=behavior,
                 map_existing_key=map_existing_key,
+                master_key_disabled=master_key_disabled,
             ),
+            remove_environment=("LITELLM_MASTER_KEY",) if master_key_disabled else (),
         ) as candidate:
             response: Final = _chat(candidate, model, token)
             repeated: Final = _chat(candidate, model, token)
