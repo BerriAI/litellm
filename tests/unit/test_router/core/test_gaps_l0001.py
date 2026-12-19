@@ -283,6 +283,22 @@ def test_routing_group_alternatives_count_the_deployments_of_every_member(make_c
     assert answers == {None: False, "grp": True, "one": False, "al": True, "m1": False, "zzz": False}
 
 
+@pytest.mark.parametrize(("refused_id", "expected"), [("b1", True), ("c1", False)], ids=["batch-only", "chat"])
+def test_a_deployment_serving_only_batches_is_a_routing_group_alternative_only_for_another_one(
+    make_core: MakeCore, refused_id: str, expected: bool
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("chat", "c1"),
+            deployment("batch1", "b1", model="azure/batch1", model_info={"mode": "batch"}),
+            deployment("batch2", "b2", model="azure/batch2", model_info={"mode": "batch"}),
+        ],
+        routing_groups=[_group("pool", ["chat", "batch1", "batch2"], "simple-shuffle")],
+    )
+
+    assert core.registry().resolve("pool", kind="routing_group_alternatives", refused_id=refused_id) is expected
+
+
 TEAM_MODELS: Final = [
     deployment("pub", "t1", model_info={"team_id": "T", "team_public_model_name": "pubm"}),
     deployment("pub2", "t2", model_info={"team_id": "T", "team_public_model_name": "pubm"}),

@@ -591,7 +591,7 @@ def _should_cooldown_deployment(
     is_single_deployment_model_group = False
     if model_group is not None and len(model_group) == 1:
         is_single_deployment_model_group = not (
-            ctx.registry().resolve(requested_model_group, kind="routing_group_alternatives")
+            ctx.registry().resolve(requested_model_group, kind="routing_group_alternatives", refused_id=deployment)
             or ctx.registry().resolve(deployment, kind="team_model_alternatives")
         )
     is_lone_deployment: Final = is_single_deployment_model_group and not _has_fallback_group(ctx, requested_model_group)
