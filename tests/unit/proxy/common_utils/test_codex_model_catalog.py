@@ -367,7 +367,8 @@ def test_model_list_body_sizes_a_known_models_window_off_the_deployments_the_key
     assert stock.context_window < 400000 < stock.max_context_window < 922000
 
     def windows(team_id: str) -> dict[str, int | None]:
-        models: Final = json.loads(codex_model_list_body(listing, entries, router, team_id))["models"]
+        rows: Final = codex_catalog_rows(listing, entries, router, team_id)
+        models: Final = json.loads(codex_model_list_body(rows))["models"]
         return {entry["slug"]: entry["context_window"] for entry in models}
 
     assert windows("team-1") == {"gpt-6-astra": stock.max_context_window, "astra-1m": stock.max_context_window}
@@ -392,7 +393,8 @@ def test_model_list_body_skips_a_limit_a_saved_model_info_response_copied_from_t
             ]
         )
         listing: Final = ({"id": "gpt-6-astra", "object": "model", "created": 0, "owned_by": "openai", "mode": "chat"},)
-        (entry,) = json.loads(codex_model_list_body(listing, (("gpt-6-astra", "gpt-6-astra"),), router))["models"]
+        rows: Final = codex_catalog_rows(listing, (("gpt-6-astra", "gpt-6-astra"),), router)
+        (entry,) = json.loads(codex_model_list_body(rows))["models"]
         return entry["context_window"]
 
     assert window({"key": "gpt-6-astra", "max_input_tokens": catalog_limit}) == stock.context_window
@@ -812,7 +814,9 @@ def test_model_list_body_is_cut_to_1_mib_only_for_a_codex_that_drops_a_larger_ca
     )
 
     body: Final = codex_model_list_body(
-        listing, tuple((name, name) for name in names), None, client_version=client_version, instructions="x" * 20_000
+        codex_catalog_rows(listing, tuple((name, name) for name in names), None),
+        client_version=client_version,
+        instructions="x" * 20_000,
     )
     slugs: Final[list[str]] = [entry["slug"] for entry in json.loads(body)["models"]]
 
@@ -934,7 +938,7 @@ def test_catalog_rows_read_an_alias_off_its_target_under_the_alias_name():
         search_tool_support=(None,),
         configured_max_input_tokens=(None,),
     )
-    (entry,) = json.loads(codex_model_list_body(listing, (("gpt-6", "gpt-6"),), router))["models"]
+    (entry,) = json.loads(codex_model_list_body(codex_catalog_rows(listing, (("gpt-6", "gpt-6"),), router)))["models"]
     assert (entry["slug"], entry["display_name"], [tier["id"] for tier in entry["service_tiers"]]) == (
         "gpt-6",
         "gpt-6",
@@ -962,7 +966,7 @@ def test_model_list_body_offers_a_tier_only_off_the_deployments_the_key_team_can
     entries = (("gpt-6-astra", "gpt-6-astra"),)
 
     def offered(team_id):
-        (entry,) = json.loads(codex_model_list_body(listing, entries, router, team_id))["models"]
+        (entry,) = json.loads(codex_model_list_body(codex_catalog_rows(listing, entries, router, team_id)))["models"]
         return [tier["id"] for tier in entry["service_tiers"]]
 
     assert offered("team-1") == ["ultrafast"]
@@ -996,7 +1000,7 @@ def test_model_list_body_takes_stock_metadata_off_the_deployment_the_key_team_ro
     stock = bundled_codex_models()["gpt-5.5"].model_dump(mode="json")
 
     def served(team_id):
-        return json.loads(codex_model_list_body(listing, entries, router, team_id))["models"]
+        return json.loads(codex_model_list_body(codex_catalog_rows(listing, entries, router, team_id)))["models"]
 
     for entry in served("team-1"):
         assert entry["model_messages"] == stock["model_messages"]
@@ -1032,7 +1036,7 @@ def test_model_list_body_offers_what_model_group_info_reports_for_each_listed_mo
     entries = tuple((name, name) for name in names)
 
     def offered(client_version):
-        body = codex_model_list_body(listing, entries, router, client_version=client_version)
+        body = codex_model_list_body(codex_catalog_rows(listing, entries, router), client_version=client_version)
         return {
             entry["slug"]: (
                 [level["effort"] for level in entry["supported_reasoning_levels"]],
@@ -1122,7 +1126,8 @@ def test_codex_tool_search_is_offered_off_the_route_and_model_info_and_only_when
         for name in names
     )
 
-    models = json.loads(codex_model_list_body(listing, tuple((name, name) for name in names), router))["models"]
+    rows = codex_catalog_rows(listing, tuple((name, name) for name in names), router)
+    models = json.loads(codex_model_list_body(rows))["models"]
 
     stock_support = bundled_codex_models()["gpt-5.5"].model_dump()["supports_search_tool"]
     assert {entry["slug"]: entry["supports_search_tool"] for entry in models} == {
@@ -1155,7 +1160,7 @@ def test_native_merged_catalog_offers_codex_tool_search_as_the_proxy_listing_doe
     entries = tuple((name, name) for name in names)
     upstream = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
 
-    listed = json.loads(codex_model_list_body(listing, entries, router))["models"]
+    listed = json.loads(codex_model_list_body(codex_catalog_rows(listing, entries, router)))["models"]
     merged = json.loads(merged_codex_catalog(upstream, codex_catalog_rows(listing, entries, router)))["models"][1:]
 
     assert [entry["slug"] for entry in merged] == list(names)
@@ -1455,7 +1460,8 @@ def _served(
     router: litellm.Router, *names: str, team_id: str | None = None, **listing: int
 ) -> dict[str, Mapping[str, object]]:
     body: Final = codex_model_list_body(
-        _listing(*names, **listing), tuple((name, name) for name in names), router, team_id, client_version="0.166.0"
+        codex_catalog_rows(_listing(*names, **listing), tuple((name, name) for name in names), router, team_id),
+        client_version="0.166.0",
     )
     return {entry["slug"]: entry for entry in json.loads(body)["models"]}
 
@@ -1663,9 +1669,7 @@ def test_model_list_body_takes_the_asking_releases_catalog_and_prompt() -> None:
     names: Final = ("gpt-release-only", "in-house")
 
     body: Final = codex_model_list_body(
-        _listing(*names),
-        tuple((name, name) for name in names),
-        router,
+        codex_catalog_rows(_listing(*names), tuple((name, name) for name in names), router),
         client_version="0.170.0",
         stock={"gpt-release-only": release_entry},
         instructions="release prompt",

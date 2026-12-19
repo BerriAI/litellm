@@ -308,6 +308,14 @@ def _codex_can_drive(model_id: str, mode: str | None) -> bool:
     return "*" not in model_id and (mode is None or mode in CODEX_CHAT_MODES)
 
 
+def codex_drivable_entries(
+    rows: Sequence[ModelInfoResponse], entries: Sequence[tuple[str, str]]
+) -> tuple[tuple[str, str], ...]:
+    """The `entries` whose listed row Codex can drive, the ones its catalog lists."""
+    drivable: Final = frozenset(row["id"] for row in rows if _codex_can_drive(row["id"], row.get("mode")))
+    return tuple(entry for entry in entries if entry[0] in drivable)
+
+
 @cache
 def _provider_model_names() -> Mapping[str, Callable[[str], str]]:
     """Imported on first use for the same reason as `tier_price_keys`."""
@@ -585,12 +593,15 @@ def _entries(
     first_priority: int,
     alias_defaults: CodexAliasDefaults,
     client_version: str | None,
+    stock_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({}),
 ) -> tuple[CodexCatalogEntry, ...]:
     known: Final = bundled_codex_models() if stock is None else stock
     prompt: Final = codex_base_instructions() if instructions is None else instructions
     served: Final = frozenset(row.id for row in drivable)
     return tuple(
-        _entry(first_priority + index, row, known, served, prompt, alias_defaults, client_version)
+        _entry(
+            first_priority + index, row, stock_by_id.get(row.id, known), served, prompt, alias_defaults, client_version
+        )
         for index, row in enumerate(drivable)
     )
 
@@ -622,6 +633,7 @@ def codex_models_response_json(
     byte_limit: int | None = CODEX_CATALOG_BYTE_LIMIT,
     alias_defaults: CodexAliasDefaults = "codex",
     client_version: str | None = None,
+    stock_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({}),
 ) -> CodexCatalogBody:
     """Codex's `ModelsResponse` body for `rows`, in listing order, cut to Codex's byte limit.
 
@@ -638,10 +650,10 @@ def codex_models_response_json(
     model's own name. Codex's own service tiers stay on a known model's entry only when no deployment
     behind the row prices tokens without pricing them, and only while the operator configures none. `client_version` is the
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
-    as a version too old for custom levels.
+    as a version too old for custom levels. `stock_by_id` gives the catalog a row id takes instead of `stock`.
     """
     drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
-    entries: Final = _entries(drivable, stock, instructions, 0, alias_defaults, client_version)
+    entries: Final = _entries(drivable, stock, instructions, 0, alias_defaults, client_version, stock_by_id)
     serialized: Final = tuple(_serialized(entry) for entry in entries)
     kept: Final = _kept_positions(
         entries, serialized, None if byte_limit is None else byte_limit - len(_BODY_PREFIX) - len(_BODY_SUFFIX) + 1
@@ -820,25 +832,24 @@ def codex_catalog_rows(
 
 
 def codex_model_list_body(
-    rows: Sequence[ModelInfoResponse],
-    entries: Sequence[tuple[str, str]],
-    llm_router: Router | None,
-    team_id: str | None = None,
-    label_entries: Sequence[tuple[str, str]] | None = None,
+    catalog_rows: Sequence[CodexCatalogRow],
     *,
     client_version: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
+    stock_by_id: Mapping[str, Mapping[str, CodexStockModel]] = MappingProxyType({}),
 ) -> str:
-    """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
-    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
+    """The `/v1/models?client_version=...` body for `codex_catalog_rows`' rows, logging the models Codex's byte
+    limit left out. `stock` and `instructions` are the requesting Codex release's catalog and prompt, the bundled
+    ones when None, and `stock_by_id` the catalog a listed id takes instead of `stock`."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        catalog_rows,
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,
         client_version=client_version,
+        stock_by_id=stock_by_id,
     )
     if body.left_out:
         verbose_proxy_logger.warning(
