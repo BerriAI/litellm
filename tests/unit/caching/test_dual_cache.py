@@ -472,8 +472,58 @@ async def test_dual_cache_late_attach_redis_wires_writes_and_ttl_async():
     await dual_cache.async_set_cache(key_after, val_after)
     mock_redis.async_set_cache.assert_called_once()
     assert mock_redis.async_set_cache.call_args[0][:2] == (key_after, val_after)
+    assert mock_redis.async_set_cache.call_args.kwargs["ttl"] == 99.0
 
     assert in_memory.get_cache(key_after) == val_after
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_writes_apply_separate_in_memory_and_redis_default_ttls():
+    """default_in_memory_ttl must not leak to Redis, and default_redis_ttl must be applied when ttl is omitted."""
+    mock_mem = MagicMock()
+    mock_mem.set_cache = MagicMock()
+    mock_mem.async_set_cache = AsyncMock()
+    mock_mem.async_set_cache_pipeline = AsyncMock()
+
+    mock_redis = MagicMock()
+    mock_redis.set_cache = MagicMock()
+    mock_redis.async_set_cache = AsyncMock()
+    mock_redis.async_set_cache_pipeline = AsyncMock()
+
+    dual = DualCache(
+        in_memory_cache=mock_mem,
+        redis_cache=mock_redis,
+        default_in_memory_ttl=10,
+        default_redis_ttl=300,
+    )
+
+    dual.set_cache("k1", "v1")
+    assert mock_mem.set_cache.call_args.kwargs["ttl"] == 10
+    assert mock_redis.set_cache.call_args.kwargs["ttl"] == 300
+
+    await dual.async_set_cache("k2", "v2")
+    assert mock_mem.async_set_cache.call_args.kwargs["ttl"] == 10
+    assert mock_redis.async_set_cache.call_args.kwargs["ttl"] == 300
+
+    await dual.async_set_cache_pipeline([("k3", "v3")])
+    assert mock_mem.async_set_cache_pipeline.call_args.kwargs["ttl"] == 10
+    assert mock_redis.async_set_cache_pipeline.call_args.kwargs["ttl"] == 300
+
+    # Explicit ttl overrides both defaults.
+    dual.set_cache("k4", "v4", ttl=42)
+    assert mock_mem.set_cache.call_args.kwargs["ttl"] == 42
+    assert mock_redis.set_cache.call_args.kwargs["ttl"] == 42
+
+    # Without default_redis_ttl, default_in_memory_ttl must not leak to Redis.
+    mock_redis.set_cache.reset_mock()
+    dual_no_redis_ttl = DualCache(
+        in_memory_cache=mock_mem,
+        redis_cache=mock_redis,
+        default_in_memory_ttl=10,
+        default_redis_ttl=None,
+    )
+    dual_no_redis_ttl.set_cache("k5", "v5")
+    assert "ttl" not in mock_redis.set_cache.call_args.kwargs
 
 
 class _BreakerOpenedLog(logging.Handler):
