@@ -23206,30 +23206,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/mcp/connectors": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Hosted Connector Catalog
-         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
-         */
-        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
-        put?: never;
-        /**
-         * Setup Hosted Connector
-         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
-         */
-        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/mcp/discover": {
         parameters: {
             query?: never;
@@ -38147,97 +38123,6 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
-        };
-        /** HostedConnector */
-        HostedConnector: {
-            /** Description */
-            description: string | null;
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "connected" | "connect" | "external" | "unavailable";
-            /** Transport */
-            transport: string;
-        };
-        /** HostedConnectorCatalog */
-        HostedConnectorCatalog: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request" | "none";
-            /** Mcps */
-            mcps: components["schemas"]["HostedConnector"][];
-            /** Pending */
-            pending: string[];
-            /** Teams */
-            teams: components["schemas"]["HostedConnectorTeam"][];
-        };
-        /** HostedConnectorReceipt */
-        HostedConnectorReceipt: {
-            /** Id */
-            id: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "created" | "pending" | "sharing_failed";
-        };
-        /** HostedConnectorSetup */
-        HostedConnectorSetup: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request";
-            /**
-             * Audience
-             * @default personal
-             * @enum {string}
-             */
-            audience: "personal" | "teams" | "organization";
-            /**
-             * Provider
-             * @enum {string}
-             */
-            provider: "pylon" | "linear";
-            /**
-             * Read Only
-             * @default true
-             */
-            read_only: boolean;
-            /**
-             * Region
-             * @default us
-             * @enum {string}
-             */
-            region: "us" | "eu";
-            /**
-             * Request Id
-             * @description Use a fresh UUID for each shared account and reuse it for retries.
-             */
-            request_id?: string;
-            /**
-             * Teams
-             * @default []
-             */
-            teams: string[];
-            /** Token */
-            token?: string | null;
-        };
-        /** HostedConnectorTeam */
-        HostedConnectorTeam: {
-            /** Id */
-            id: string;
-            /** In Organization */
-            in_organization: boolean;
-            /** Name */
-            name: string;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -93263,59 +93148,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-        };
-    };
-    hosted_connector_catalog_v1_mcp_connectors_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorCatalog"];
-                };
-            };
-        };
-    };
-    setup_hosted_connector_v1_mcp_connectors_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HostedConnectorSetup"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorReceipt"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

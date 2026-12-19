@@ -4203,6 +4203,7 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     arize_success_sampling_rate: ReadOnly[float | None]
     arize_error_sampling_rate: ReadOnly[float | None]
     arize_otlp_protocol: ReadOnly[ArizeOtlpProtocol | None]
+    arize_project_name: ReadOnly[str | None]
 
     # PostHog dynamic params
     posthog_api_key: str | None
@@ -4800,6 +4801,7 @@ class LlmProviders(str, Enum):
     COHERE_CHAT = "cohere_chat"
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
+    CLAUDE_SUBSCRIPTION = "claude_subscription"
     ANTHROPIC_TEXT = "anthropic_text"
     ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"

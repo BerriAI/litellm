@@ -17043,6 +17043,7 @@
         "remove": "Remove",
         "noDeployments": "None",
         "notTracked": "Fixed cost not tracked",
+        "feeNotSet": "No monthly fee is set for {{provider}} subscription account {{accountId}}, so its fixed cost is not tracked",
         "noPeriodsInRange": "None in range",
         "title": "Subscription fixed costs",
         "loadFailed": "Could not load subscription accounts for this range.",
