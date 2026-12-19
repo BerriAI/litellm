@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, get_args, get_type_hints
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
@@ -13,11 +13,22 @@ from litellm.proxy.guardrails.guardrail_hooks.content_text import (
     content_to_text,
     is_all_text_parts,
 )
-from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode
+from litellm.types.llms.anthropic import AnthropicOutputConfig
+from litellm.types.llms.openai import REASONING_EFFORT
+from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode, HeadroomRequestField
 
 ROW_KEYS: Final = ("messages", "input")
 _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_choice")
 _SENT_KEYS: Final = (*_REWRITABLE_KEYS, "model", "max_tokens", "max_output_tokens", "stream")
+# Where each wire shape carries the effort level (Chat Completions, Responses, Anthropic Messages) and the
+# levels that shape takes.
+_OPENAI_EFFORTS: Final = frozenset(get_args(REASONING_EFFORT))
+_EFFORT_LEVELS: Final = {
+    "reasoning_effort": _OPENAI_EFFORTS,
+    "reasoning": _OPENAI_EFFORTS,
+    "output_config": frozenset(get_args(get_type_hints(AnthropicOutputConfig)["effort"])),
+}
+_EFFORT_KEYS: Final = tuple(_EFFORT_LEVELS)
 _ANTHROPIC_BETA: Final = "anthropic-beta"
 _TOOL_CREDENTIAL_KEYS: Final = ("authorization", "headers")
 _STAT_KEYS: Final = (
@@ -128,15 +139,20 @@ def client_anthropic_beta(request: Mapping[str, object]) -> str | None:
     return next((value for value in values if isinstance(value, str)), None)
 
 
+def _sent_keys(fields: frozenset[HeadroomRequestField]) -> tuple[str, ...]:
+    return (*_SENT_KEYS, *(_EFFORT_KEYS if "reasoning_effort" in fields else ()))
+
+
 def gateway_payload(
     request: Mapping[str, object],
     model: str | None,
     mode: HeadroomCompressionMode,
     session_id: str | None,
     client_beta: str | None,
+    fields: frozenset[HeadroomRequestField] = frozenset(),
 ) -> Mapping[str, object]:
     return {
-        **{key: request[key] for key in _SENT_KEYS if key in request},
+        **{key: request[key] for key in _sent_keys(fields) if key in request},
         **({"model": model} if model else {}),
         "config": {"mode": mode, **({"session_id": session_id} if session_id else {})},
         "gateway": {
@@ -185,6 +201,26 @@ def request_rewrites(
     return {key: body[key] for key in sent if key in body}, tuple(
         key for key in sent if key == "tool_choice" and key not in body
     )
+
+
+def _returned_effort(levels: frozenset[str], sent: object, returned: object) -> object | None:
+    """The sent effort value carrying the level Headroom returned, or None when there is no new known level."""
+    if isinstance(sent, str):
+        return returned if returned in levels and returned != sent else None
+    sent_fields: Final = as_str_mapping(sent) or {}
+    level: Final = (as_str_mapping(returned) or {}).get("effort")
+    changed: Final = level in levels and level != sent_fields.get("effort")
+    return {**sent_fields, "effort": level} if changed and "effort" in sent_fields else None
+
+
+def effort_rewrites(payload: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
+    """Headroom may change the effort level the caller set, never add one or change the rest of its object."""
+    changed: Final = (
+        (key, _returned_effort(levels, payload[key], body.get(key)))
+        for key, levels in _EFFORT_LEVELS.items()
+        if key in payload
+    )
+    return {key: value for key, value in changed if value is not None}
 
 
 def extra_headers_with_beta(existing: object, beta: str | None) -> Mapping[str, object] | None:
