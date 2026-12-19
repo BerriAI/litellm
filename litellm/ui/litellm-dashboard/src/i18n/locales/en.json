@@ -592,6 +592,8 @@
   },
   "agents": {
     "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
       "source": "Source",
       "all": "All sources",
       "status": "Status",

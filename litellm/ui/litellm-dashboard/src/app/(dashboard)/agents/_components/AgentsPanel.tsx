@@ -2,12 +2,15 @@ import { useTerminology } from "@/contexts/TerminologyContext";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import React, { useState, useEffect } from "react";
+import { parseAsBoolean, useQueryState } from "nuqs";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
+import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
+import { DiscoveredAgents } from "./DiscoveredAgents";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -27,6 +30,7 @@ import { Button } from "@/components/ui/button";
 interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  isViewOnly?: boolean;
   teams?: Team[] | null;
 }
 
@@ -34,7 +38,7 @@ interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -47,6 +51,10 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const { data: uiConfig } = useUIConfig();
+  const [discovered, setDiscovered] = useQueryState("discovered", parseAsBoolean.withDefault(false));
+  const canRead = userRole && isProxyAdminTierRole(userRole);
+  const showDiscovery = uiConfig?.agent_discovery_enabled && canRead && accessToken;
 
   useEffect(() => {
     let cancelled = false;
@@ -141,8 +149,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     setAgentToDelete(null);
   };
 
-  return (
-    <PageContent>
+  const header = (
+    <>
       <PageHeader>
         <PageHeaderTitle>
           <Bot />
@@ -150,6 +158,34 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         </PageHeaderTitle>
         <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
       </PageHeader>
+      {showDiscovery && (
+        <Button
+          className="self-start"
+          variant="outline"
+          aria-pressed={discovered}
+          onClick={() => {
+            setSelectedAgentId(null);
+            void setDiscovered(!discovered);
+          }}
+        >
+          {t(discovered ? "agents.discovery.registered" : "agents.discovery.title")}
+        </Button>
+      )}
+    </>
+  );
+
+  if (discovered && showDiscovery) {
+    return (
+      <PageContent>
+        {header}
+        <DiscoveredAgents key={accessToken} token={accessToken} canWrite={!isViewOnly && isProxyAdminRole(userRole)} />
+      </PageContent>
+    );
+  }
+
+  return (
+    <PageContent>
+      {header}
 
       <Alert>
         <Info />
