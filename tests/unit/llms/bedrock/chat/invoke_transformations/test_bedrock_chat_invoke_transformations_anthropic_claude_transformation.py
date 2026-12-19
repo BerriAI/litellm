@@ -21,7 +21,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
 from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 ONE_PIXEL_PNG = base64.b64decode(
@@ -2282,10 +2282,10 @@ def test_invoke_model_that_cannot_force_the_json_tool_gets_native_output_without
     native: bool,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     set_native_structured_output(model, "bedrock" if map_flag else None)
     if map_flag is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output")
 
     config: Final = AmazonAnthropicClaudeConfig(model_info=model_info)
     optional_params: Final = config.map_openai_params(
@@ -2327,10 +2327,10 @@ def test_invoke_caller_schema_drops_unsupported_constraints_before_going_native(
     native_key: NativeStructuredOutputKey,
     caller_schema_param: Callable[[Mapping[str, object]], dict[str, object]],
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     set_native_structured_output(model, native_key)
     if native_key is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output")
     schema: Final = {
         "type": "object",
         "properties": {"age": {"type": "integer", "minimum": 0}},

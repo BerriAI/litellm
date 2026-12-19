@@ -13,7 +13,6 @@ from pydantic import ConfigDict, Field, TypeAdapter, model_validator
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
-    BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
     SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
 )
@@ -67,11 +66,11 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
         ),
     )
     bedrock_cost_explorer_services: tuple[str, ...] = Field(
-        BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
-        min_length=1,
+        (),
         description=(
-            "AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed "
-            "under their own service name, so list each one LiteLLM calls"
+            "Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon "
+            "Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party "
+            "model is billed under"
         ),
     )
     bedrock_linked_account_ids: tuple[str, ...] = Field(

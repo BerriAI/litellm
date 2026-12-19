@@ -21,7 +21,6 @@ from typing_extensions import assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
-    BEDROCK_COST_EXPLORER_DEFAULT_SERVICES,
     SPEND_CAPTURE_RATE_CHECK_JOB_ID,
     SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS,
     SPEND_CAPTURE_RATE_DOCS_URL,
@@ -212,7 +211,7 @@ def compute_capture_rate(
 
 @dataclass(frozen=True, slots=True)
 class BedrockBillingScope:
-    services: Sequence[str] = BEDROCK_COST_EXPLORER_DEFAULT_SERVICES
+    services: Sequence[str] = ()
     linked_account_ids: Sequence[str] = ()
 
 

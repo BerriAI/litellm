@@ -878,13 +878,37 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
     if credential is None:
+        from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+        model: Final = kwargs.get("model")
+        provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(
+            model if isinstance(model, str) else None
+        )
+        if provider == "anthropic":
+            raise BadRequestError(
+                message="The named Anthropic credential is unavailable.",
+                model=model if isinstance(model, str) else None,
+                llm_provider="anthropic",
+            )
         return None
+    mode: Final = credential.credential_values.get("anthropic_auth_type")
+    if (
+        "claude_subscription" in (mode, kwargs.get("anthropic_auth_type"))
+        and kwargs.get("anthropic_auth_type", mode) != mode
+    ):
+        raise BadRequestError(
+            message="The Anthropic auth type must match the named credential.", model=None, llm_provider="anthropic"
+        )
+    # Resolve only the saved subscription's explicit environment reference.
+    values: Final = credential_api_key_secret_reference(credential.credential_values)
+    token: Final = values.get("api_key")
+    resolved: Final = (
+        {**values, "api_key": os.environ.get(token.removeprefix("os.environ/"))}
+        if mode == "claude_subscription" and isinstance(token, str) and token.startswith("os.environ/")
+        else values
+    )
     return MappingProxyType(
-        {
-            key: value
-            for key, value in credential_api_key_secret_reference(credential.credential_values).items()
-            if key not in kwargs and key != "github_copilot_app_private_key"
-        }
+        {key: value for key, value in resolved.items() if key not in kwargs and key != "github_copilot_app_private_key"}
     )
 
 

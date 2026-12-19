@@ -2844,6 +2844,12 @@ def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
+
+    subscription: Final = ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+    if subscription and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+        return ctx.client.completion(ctx)
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -2860,17 +2866,25 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     optional_params: Final = ctx.optional_params
     timeout: Final = ctx.timeout
 
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (
+        ctx.api_key
+        if subscription
+        else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     # call /messages
     # default route for all anthropic models
     api_base = cast(
         str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/messages",
+        subscription_url(ctx.api_base, model)
+        if subscription
+        else (
+            api_base
+            or litellm.api_base
+            or get_secret("ANTHROPIC_API_BASE")
+            or get_secret("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/messages"
+        ),
     )
 
     # Check if we should disable automatic URL suffix appending
@@ -5050,6 +5064,10 @@ def completion(
             litellm_params=supplemental_params.params,
             azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
+        if kwargs.get("anthropic_auth_type") is not None:
+            from litellm.llms.claude_subscription import validate_anthropic_auth_type
+
+            validate_anthropic_auth_type(kwargs["anthropic_auth_type"], model, custom_llm_provider)
         _record_agentic_loop_params(
             logging_obj=logging,
             requested_model=requested_model,
@@ -5454,6 +5472,7 @@ def completion(
                         *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                         *provider_oauth_litellm_params,
                         *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
+                        "anthropic_auth_type",
                         "github_copilot_auth_type",
                         "litellm_credential_name",
                         "github_copilot_host",
@@ -5691,7 +5710,12 @@ def completion(
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
-        route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        route: Final = (
+            _complete_anthropic
+            if custom_llm_provider == "anthropic"
+            and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
         response: Final = cast(  # cast-ok: every route answers with a response, a stream, or a coroutine of either
