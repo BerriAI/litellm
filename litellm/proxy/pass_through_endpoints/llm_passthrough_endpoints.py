@@ -198,6 +198,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     refuse_websocket,
     truncated_close_reason,
     websocket_passthrough_request,
+    without_ignored_caller_trace_context,
 )
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     retargeted_request,
@@ -3649,7 +3650,7 @@ async def caller_headers_without_litellm_secrets(
     from litellm.proxy.litellm_pre_call_utils import filter_iap_provider_headers
     from litellm.proxy.proxy_server import general_settings_view
 
-    incoming: Final = safe_get_request_headers(request)
+    incoming: Final = without_ignored_caller_trace_context(safe_get_request_headers(request))
     dropped_by_name: Final = never_forwarded.union(
         (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
     )

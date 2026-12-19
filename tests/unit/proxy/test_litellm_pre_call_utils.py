@@ -5179,6 +5179,37 @@ def test_add_litellm_metadata_from_request_headers_baggage_sets_session_id_only(
     assert "litellm_trace_id" not in data
 
 
+@pytest.fixture
+def otel_v2(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true" if request.param else "false")
+    is_otel_v2_enabled.cache_clear()
+    yield
+    is_otel_v2_enabled.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "otel_v2, setting, names_the_session",
+    [(True, "true", False), (True, "TRUE", False), (True, "false", True), (True, "1", True), (False, "true", True)],
+    indirect=["otel_v2"],
+)
+def test_a_baggage_session_id_names_the_session_only_while_the_proxy_honours_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, otel_v2: None, setting: str, names_the_session: bool
+):
+    from litellm.proxy.litellm_pre_call_utils import _session_id_from_baggage
+
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    data: Final[dict[str, object]] = {"metadata": {}}
+    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+        headers={"baggage": "session.id=baggage-session-42,user.id=7"}, data=data, _metadata_variable_name="metadata"
+    )
+
+    session: Final = "baggage-session-42" if names_the_session else None
+    assert data.get("litellm_session_id") == session, data
+    assert _session_id_from_baggage("session.id=baggage-session-42") == session
+
+
 def test_add_litellm_metadata_from_request_headers_baggage_session_id_not_logged_raw(caplog):
     """The raw baggage session.id value must never reach the debug log line -
     it isn't sanitized until set_session_id() runs much later in
