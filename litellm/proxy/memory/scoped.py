@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
 
@@ -100,9 +101,10 @@ async def spaces(auth: UserAPIKeyAuth) -> tuple[MemorySpace, ...]:
 async def get(auth: UserAPIKeyAuth, key: str) -> ScopedMemory | None:
     if not litellm.memory_v2_enabled or not auth.user_id or not key.startswith("fact/"):
         return None
-    row: Final = await database(auth).query_first(
-        _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$2", auth.user_id, key
-    )
+    async with db_span("find_unique", "LiteLLM_MemoryTable"):
+        row: Final = await database(auth).query_first(
+            _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$2", auth.user_id, key
+        )
     return ScopedMemory.model_validate(row) if row else None
 
 
@@ -164,18 +166,19 @@ async def search(auth: UserAPIKeyAuth, request: SearchMemory) -> ScopedMemoryLis
         if remote and tags
         else None
     )
-    rows: Final = await database(auth).query_raw(
-        _SEARCH,
-        auth.user_id,
-        request.scope,
-        request.scope_id,
-        query,
-        pg_vector(vector if not remote else ()),
-        litellm.memory_embedding_model if vector and not remote else None,
-        json.dumps({h.key: h.distance for h in hits.vectors} if hits else {}),
-        request.page_size,
-        (request.page - 1) * request.page_size,
-    )
+    async with db_span("find_many", "LiteLLM_MemoryTable"):
+        rows: Final = await database(auth).query_raw(
+            _SEARCH,
+            auth.user_id,
+            request.scope,
+            request.scope_id,
+            query,
+            pg_vector(vector if not remote else ()),
+            litellm.memory_embedding_model if vector and not remote else None,
+            json.dumps({h.key: h.distance for h in hits.vectors} if hits else {}),
+            request.page_size,
+            (request.page - 1) * request.page_size,
+        )
     return ScopedMemoryList(
         memories=tuple(ScopedMemory.model_validate(r) for r in rows if r["memory_id"]),
         total=int(str(rows[0]["total"])),
@@ -239,17 +242,18 @@ async def save(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> Sco
         else None
     )
     try:
-        result: Final = await database(auth).query_first(
-            _INSERT if isinstance(request, SaveMemory) else _UPDATE,
-            auth.user_id,
-            memory_id,
-            request.content,
-            scope,
-            scope_id,
-            litellm.memory_embedding_model if vector and (not remote or indexed) else None,
-            pg_vector(vector if not remote else ()),
-            key if indexed else None,
-        )
+        async with db_span("upsert", "LiteLLM_MemoryTable", "insert" if isinstance(request, SaveMemory) else "update"):
+            result: Final = await database(auth).query_first(
+                _INSERT if isinstance(request, SaveMemory) else _UPDATE,
+                auth.user_id,
+                memory_id,
+                request.content,
+                scope,
+                scope_id,
+                litellm.memory_embedding_model if vector and (not remote or indexed) else None,
+                pg_vector(vector if not remote else ()),
+                key if indexed else None,
+            )
         if not result:
             raise HTTPException(409, "Memory or membership changed. Refresh and retry.")
     except Exception:
@@ -269,7 +273,8 @@ async def save(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> Sco
 
 
 async def delete(auth: UserAPIKeyAuth, key: str) -> MemoryDeleteResponse:
-    row: Final = await database(auth).query_first(_DELETE, auth.user_id, key)
+    async with db_span("delete", "LiteLLM_MemoryTable"):
+        row: Final = await database(auth).query_first(_DELETE, auth.user_id, key)
     if not row:
         raise HTTPException(404, "Memory not found or not editable.")
     if row.get("vector_key"):

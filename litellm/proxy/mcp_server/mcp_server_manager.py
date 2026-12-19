@@ -7941,7 +7941,7 @@ class MCPServerManager:
 
     async def _call_native_tool(
         self,
-        server: BuiltinArtifactsServer | BuiltinMemoryServer,
+        server: BuiltinToolServer,
         server_name: str,
         name: str,
         arguments: _ToolArguments | None,
