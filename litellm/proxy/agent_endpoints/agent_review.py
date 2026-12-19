@@ -7,6 +7,7 @@ from typing import Final
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key, destinations
 from litellm.proxy.agent_endpoints.agent_fields import (
     ADMIN_PARAMS,
+    OAUTH_PARAMS,
     PARAMS,
     PROXY_CARD_FIELDS,
     Leaf,
@@ -156,6 +157,14 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
+    kept: Final = frozenset(chain.from_iterable((path, *_sections(path)) for path in leaves(proposed)))
+
+    def removed(path: Path) -> Path:
+        # A section that went away as a whole would stay behind empty if only its settings were removed.
+        return next(section for section in (*_sections(path), path) if section not in kept)
+
+    def listed(path: Path) -> bool:
+        return path[1] in PARAMS and (len(path) == 2 or PARAMS[path[1]] != "oauth" or path[2] in OAUTH_PARAMS)
 
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
@@ -164,19 +173,16 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
             return False
         if leaf is None:
             # Removing a secret shows nothing of it.
-            return is_public(path) or path[0] == "static_headers" or (path[0] == "litellm_params" and path[1] in PARAMS)
+            return is_public(path) or path[0] == "static_headers" or (path[0] == "litellm_params" and listed(path))
         if not is_public(path) or leaf.hides_something:
             return False
         # A new agent has every column, used or not. Inside a card, even an empty object may be required.
         unused: Final = leaf.value is None or (len(path) == 1 and leaf.value == {})
         return base is not None or not unused
 
+    changes: Final = ((removed(path) if after is None else path, after) for path, _, after in _changes(base, proposed))
     return _nested(
-        {
-            path: None if after is None else after.value
-            for path, _, after in _changes(base, proposed)
-            if resubmittable(path, after)
-        }
+        {path: None if after is None else after.value for path, after in changes if resubmittable(path, after)}
     )
 
 

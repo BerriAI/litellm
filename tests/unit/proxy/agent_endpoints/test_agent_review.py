@@ -7,7 +7,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of
+from litellm.proxy.agent_endpoints.agent_fields import PARAMS, is_public, leaves, name_of
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
     displayed_to_author,
@@ -190,12 +190,27 @@ def test_a_suggestion_still_removes_the_credential_its_author_removed() -> None:
     assert isinstance(proposed, AgentSnapshot)
     suggestion: Final = json.loads(canonical_json_bytes(suggested_change(base, proposed)))
     assert suggestion == {
-        "litellm_params": {"model": None, "api_key": None, "extra_headers": {"X-Key": None}},
+        "litellm_params": {"model": None, "api_key": None, "extra_headers": None},
         "static_headers": {"security": None},
     }
     again: Final = edited(base, suggestion)
     assert isinstance(again, AgentSnapshot) and again.static_headers == {"X-Kept": "v"}
-    assert not {"model", "api_key"} & (again.litellm_params or {}).keys()
+    assert not again.litellm_params
+
+
+@given(agents, st.data())
+def test_a_suggestion_removes_exactly_what_its_author_removed(base: AgentSnapshot, data: st.DataObject) -> None:
+    params: Final = {name: value for name, value in (base.litellm_params or {}).items() if name in PARAMS}
+    names: Final = data.draw(st.sets(st.sampled_from(sorted(params)) if params else st.nothing()))
+    oauth: Final = params.get("databricks_oauth")
+    inner: Final = sorted(oauth) if isinstance(oauth, Mapping) else []
+    half: Final = data.draw(st.sets(st.sampled_from(inner) if inner else st.nothing()))
+    change: Final = {**({"databricks_oauth": dict.fromkeys(half)} if half else {}), **dict.fromkeys(names)}
+    proposed: Final = edited(base, {"litellm_params": change})
+    if isinstance(proposed, Refused):
+        return
+    again: Final = edited(base, json.loads(canonical_json_bytes(suggested_change(base, proposed))))
+    assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
 
 
 def test_a_suggestion_does_not_clear_settings_because_a_hidden_one_was_added() -> None:

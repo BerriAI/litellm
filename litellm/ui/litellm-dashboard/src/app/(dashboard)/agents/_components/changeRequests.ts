@@ -107,9 +107,11 @@ export function changeFailure(error: unknown) {
   };
 }
 
+export type ActionFailure = ReturnType<typeof changeFailure> & { action: Action };
+
 export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<ReturnType<typeof changeFailure>>();
+  const [error, setError] = useState<ActionFailure>();
   const active = useRef(false);
   const locked = useRef(false);
   useEffect(() => {
@@ -120,19 +122,24 @@ export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
   }, []);
 
   const blocked = busy || Boolean(error?.outdated || error?.uncertain);
-  const send = async (action: Action) => {
+  const send = async (action: Action): Promise<ActionFailure | undefined> => {
     if (locked.current || blocked) return;
     const sameSession = captureProxySession();
+    const fail = (reason?: unknown) => {
+      const failure = { ...changeFailure(reason), action };
+      setError(failure);
+      return failure;
+    };
     locked.current = true;
     setBusy(true);
     setError(undefined);
     try {
       const { data } = await submit(action);
       if (!active.current || !sameSession()) return;
-      if (data) onSuccess(data);
-      else setError(changeFailure(undefined));
+      if (!data) return fail();
+      onSuccess(data);
     } catch (reason) {
-      if (active.current && sameSession()) setError(changeFailure(reason));
+      if (active.current && sameSession()) return fail(reason);
     } finally {
       locked.current = false;
       if (active.current) setBusy(false);

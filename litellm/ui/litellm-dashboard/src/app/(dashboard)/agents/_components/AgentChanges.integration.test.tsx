@@ -211,7 +211,7 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Deploy" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
-    expect(onDeployed).not.toHaveBeenCalled();
+    expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a");
     respond({ current_version: 4, actions: ["reject"] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
@@ -229,7 +229,19 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled());
     expect(screen.getByLabelText(/Reviewer note/)).toHaveValue("Please revise");
+    expect(onDeployed).not.toHaveBeenCalled();
+  });
+
+  it("closes the agent's open page as soon as a deployment may have landed, and again on refresh", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(ui, detail);
+    const deploy = await screen.findByRole("button", { name: "Deploy" });
+    requested.mockImplementationOnce(() => Response.json({}, { status: 502 }));
+    await user.click(deploy);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
     expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a");
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(onDeployed).toHaveBeenCalledTimes(2);
   });
 
   it("prevents self review even for a full admin and withdraws without a body", async () => {

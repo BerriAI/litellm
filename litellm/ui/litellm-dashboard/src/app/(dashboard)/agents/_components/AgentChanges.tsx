@@ -68,11 +68,6 @@ function Changes(props: Props) {
     setEarlier(row);
     void update({ changes: "propose", changeId: null, historyAgent: null });
   }
-  function reload(agentId: string) {
-    // The answer to a decision can be lost after the agent has changed.
-    props.onDeployed(agentId);
-    refresh();
-  }
   function complete(row: ChangeDetail) {
     toast.success(t(`state.${row.status}`));
     if (row.status === "deployed") props.onDeployed(row.resource_id);
@@ -145,7 +140,8 @@ function Changes(props: Props) {
                               historyAgent={history ? historyAgent : null}
                               onBusy={setBusy}
                               onSuccess={complete}
-                              onRefresh={reload}
+                              onRefresh={refresh}
+                              onAgentChanged={props.onDeployed}
                               onRevise={revise}
                             />
                           )

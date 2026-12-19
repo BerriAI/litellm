@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { ChangeError, ChangeValue } from "./ChangeFeedback";
-import { type Action, type ChangeDetail, useChangeAction, useChangeDetail } from "./changeRequests";
+import { type Action, type ActionFailure, type ChangeDetail, useChangeAction, useChangeDetail } from "./changeRequests";
 import { ReviewDiff, reviewDiff } from "./ReviewDiff";
 
 type ReviewProps = {
@@ -24,7 +24,8 @@ type ReviewProps = {
   historyAgent: string | null;
   onSuccess: (result: ChangeDetail) => void;
   onRevise: (result: ChangeDetail) => void;
-  onRefresh: (agentId: string) => void;
+  onRefresh: () => void;
+  onAgentChanged: (agentId: string) => void;
   onBusy: (busy: boolean) => void;
 };
 
@@ -141,6 +142,12 @@ function reviewState(row: ChangeDetail) {
   };
 }
 
+// An answer can be lost after the agent has changed. Rejecting and withdrawing leave it as it was.
+function agentMayHaveChanged({ action, outdated, uncertain }: ActionFailure) {
+  const harmless = action.type === "withdraw" || (action.type === "decide" && !action.deploy);
+  return outdated || (uncertain && !harmless);
+}
+
 function ReviewBody({
   row,
   admin,
@@ -148,6 +155,7 @@ function ReviewBody({
   onSuccess,
   onRevise,
   onRefresh,
+  onAgentChanged,
   onBusy,
   note,
   setNote,
@@ -156,16 +164,20 @@ function ReviewBody({
   const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
   const { stale, canDecide, canDeploy, canWithdraw, canRevise } = reviewState(row);
+  const follow = (failure?: ActionFailure) => {
+    if (failure && agentMayHaveChanged(failure)) onAgentChanged(row.resource_id);
+  };
   const send = async (request: Action) => {
     onBusy(true);
     try {
-      await action.send(request);
+      follow(await action.send(request));
     } finally {
       onBusy(false);
     }
   };
   const refresh = () => {
-    onRefresh(row.resource_id);
+    follow(action.error);
+    onRefresh();
     action.clearError();
   };
   const controls = { row, blocked: action.blocked, send };
