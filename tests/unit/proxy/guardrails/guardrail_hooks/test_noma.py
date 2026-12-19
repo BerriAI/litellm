@@ -2763,6 +2763,66 @@ class TestNomaMCPToolListScan:
         assert noma_post.await_count == 1
 
     @pytest.mark.asyncio
+    async def test_monitor_mode_serves_a_large_listing_at_once_and_scans_eight_tools_at_a_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mcp.types import Tool as MCPTool
+
+        from litellm.caching.caching import DualCache
+        from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
+        from litellm.proxy.utils import ProxyLogging
+        from litellm.types.mcp import MCPTransport
+        from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+        guardrail: Final = NomaGuardrail(
+            guardrail_name="noma-mcp", api_key="test-key", event_hook="pre_mcp_call", monitor_mode=True
+        )
+        noma_answers: Final = asyncio.Event()
+        waiting: Final[set[str]] = set()
+        most_waiting: Final[list[int]] = []
+
+        async def _slow_verdict(url: str, **kwargs: object) -> MagicMock:
+            scan_text: Final = str(kwargs["json"])
+            waiting.add(scan_text)
+            most_waiting.append(len(waiting))
+            await noma_answers.wait()
+            await asyncio.sleep(0)
+            waiting.remove(scan_text)
+            return await self._unsafe_verdict(url, **kwargs)
+
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        monkeypatch.setattr(guardrail.async_handler, "post", _slow_verdict)
+        server: Final = MCPServer(
+            server_id="srv-1",
+            name="docs",
+            url="https://example.invalid/mcp",
+            transport=MCPTransport.http,
+            guardrails=["noma-mcp"],
+        )
+        tools: Final = tuple(
+            MCPTool(name=f"tool_{i}", description=f"Does thing {i}", inputSchema={"type": "object"}) for i in range(30)
+        )
+        ProxyLogging._callback_capabilities_cache.clear()
+        try:
+            scan: Final = await asyncio.wait_for(
+                scan_tool_descriptions(
+                    tools,
+                    server,
+                    ProxyLogging(user_api_key_cache=DualCache()),
+                    user_api_key_auth=None,
+                    raw_headers=None,
+                ),
+                5,
+            )
+            noma_answers.set()
+            await self._finish_background_scans()
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+
+        assert len(scan.served) == 30
+        assert (len(most_waiting), max(most_waiting)) == (30, 8)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("hook", ["pre_call", "moderation"])
     async def test_anonymize_input_refuses_pii_only_tool_listing(
         self, monkeypatch: pytest.MonkeyPatch, hook: str
