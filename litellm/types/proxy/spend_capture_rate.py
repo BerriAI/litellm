@@ -85,7 +85,6 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
     @model_validator(mode="before")
     @classmethod
     def _drop_removed_providers(cls, raw: object) -> object:
-        """Azure and Vertex AI reconciliation was removed; a config that still names them must keep booting."""
         if not isinstance(raw, Mapping):
             return raw
         settings: Final = _RAW_SETTINGS.validate_python(raw)
@@ -95,8 +94,6 @@ class SpendCaptureRateCheckSettings(LiteLLMBaseModel):
             if isinstance(providers, (list, tuple))
             else None
         )
-        if listed is not None and not listed:
-            raise ValueError("providers must name at least one provider")
         stale: Final = sorted(
             {key for key in settings if key in REMOVED_SPEND_CAPTURE_SETTINGS}
             | {provider for provider in listed or () if provider in REMOVED_SPEND_CAPTURE_PROVIDERS}

@@ -494,8 +494,6 @@ def test_settings_reject_typos_and_out_of_range_values():
     with pytest.raises(ValidationError, match="threshold"):
         SpendCaptureRateCheckSettings.model_validate({"threshold": 1.5})
     with pytest.raises(ValidationError, match="providers"):
-        SpendCaptureRateCheckSettings.model_validate({"providers": []})
-    with pytest.raises(ValidationError, match="providers"):
         SpendCaptureRateCheckSettings.model_validate({"providers": ["cohere"]})
     with pytest.raises(ValidationError, match="lookback_days"):
         SpendCaptureRateCheckSettings.model_validate({"lookback_days": SPEND_CAPTURE_RATE_MAX_RANGE_DAYS + 1})
@@ -868,6 +866,16 @@ async def test_a_config_that_names_only_removed_providers_checks_nothing() -> No
     assert results == ()
     alert.assert_not_awaited()
     publish.assert_not_called()
+
+
+def test_settings_that_named_only_removed_providers_load_again_after_being_saved() -> None:
+    saved: Final = SpendCaptureRateCheckSettings.model_validate({"providers": ["azure"], "threshold": 0.8}).model_dump(
+        exclude_unset=True
+    )
+
+    reloaded: Final = SpendCaptureRateCheckSettings.model_validate(saved)
+
+    assert (reloaded.providers, reloaded.threshold) == ((), 0.8)
 
 
 def test_a_removed_provider_does_not_excuse_an_unknown_setting() -> None:
