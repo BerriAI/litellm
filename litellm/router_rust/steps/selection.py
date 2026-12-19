@@ -330,7 +330,7 @@ def pick_sync(
     reserve: bool = False,
     routable_group: RoutableGroup = no_routable_group,
 ) -> object:
-    """``_select_deployment_sync``: cost-based routing has no sync pick."""
+    """``_select_deployment_sync``."""
     match selector:
         case LeastBusyLoggingHandler() if strategy == "least-busy":
             return selector.get_available_deployments(
@@ -353,6 +353,13 @@ def pick_sync(
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 routable_group=routable_group,
+            )
+        case LowestCostLoggingHandler() if strategy == "cost-based-routing":
+            return selector.get_available_deployments(
+                model_group=model,
+                healthy_deployments=deployments,
+                messages=messages,  # pyright: ignore[reportArgumentType]  # pick_sync passes messages through as object
+                input=input,  # pyright: ignore[reportArgumentType]  # same
             )
         case LowestLatencyLoggingHandler() if strategy == "latency-based-routing":
             return selector.get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts

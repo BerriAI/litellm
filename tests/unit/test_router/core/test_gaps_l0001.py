@@ -451,22 +451,20 @@ def test_sync_completion_under_latency_based_routing_reaches_the_group(make_core
     assert len(host.calls) == 10
 
 
-def test_sync_completion_under_cost_based_routing_finds_no_deployment(make_core: MakeCore, host: ScriptedHost) -> None:
-    """Oddity: the cost-based selector has no sync pick, so every sync pick under cost-based routing
-    rate-limits without calling a provider."""
+def test_sync_completion_under_cost_based_routing_reaches_the_group(make_core: MakeCore, host: ScriptedHost) -> None:
     core: Final = make_core(
-        model_list=[deployment("g", "a"), deployment("g", "b")], routing_strategy="cost-based-routing", num_retries=0
+        model_list=[deployment("g", "a"), deployment("g", "b")], routing_strategy="cost-based-routing"
     )
-    with pytest.raises(RouterRateLimitError) as raised:
+    for _ in range(10):
         core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
-    assert str(raised.value) == NO_DEPLOYMENTS_MESSAGE.format(model="g")
-    assert host.calls == []
+    assert set(host.deployments_called()) <= {"a", "b"}
+    assert len(host.calls) == 10
 
 
 @pytest.mark.asyncio
-async def test_pass_through_pick_under_cost_based_routing_finds_no_deployment(make_core: MakeCore) -> None:
+async def test_pass_through_pick_under_cost_based_routing_resolves_the_deployment(make_core: MakeCore) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "a", use_in_pass_through=True)], routing_strategy="cost-based-routing"
     )
-    with pytest.raises(RouterRateLimitError):
-        await core.select("g", kind="pass_through")
+    chosen: Final = await core.select("g", kind="pass_through")
+    assert chosen["model_info"]["id"] == "a"  # pyright: ignore[reportIndexIssue]
