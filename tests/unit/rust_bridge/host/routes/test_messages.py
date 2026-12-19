@@ -338,15 +338,24 @@ def test_azure_ad_token_is_the_one_python_mints(
 
 
 @pytest.mark.parametrize(
-    ("model", "provider", "expected"),
+    ("model", "provider", "base_model", "expected"),
     [
-        pytest.param("anthropic/claude-sonnet-4-5", "anthropic", False, id="anthropic"),
-        pytest.param("azure_ai/claude-sonnet-4-5", "azure_ai", True, id="azure_ai"),
-        pytest.param(_BEDROCK_INVOKE, "bedrock", True, id="bedrock_invoke"),
+        pytest.param("anthropic/claude-sonnet-4-5", "anthropic", None, False, id="anthropic"),
+        pytest.param("azure_ai/claude-sonnet-4-5", "azure_ai", None, True, id="azure_ai"),
+        pytest.param(_BEDROCK_INVOKE, "bedrock", None, True, id="bedrock_invoke"),
+        pytest.param(
+            "bedrock/invoke/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            "bedrock",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            True,
+            id="bedrock_invoke_profile_arn_of_a_claude_base_model",
+        ),
     ],
 )
-def test_filters_beta_headers_is_what_the_provider_config_says(model: str, provider: str, expected: bool) -> None:
-    assert messages_host.filters_beta_headers(model, provider, None) is expected
+def test_filters_beta_headers_is_what_the_provider_config_says(
+    model: str, provider: str, base_model: str | None, expected: bool
+) -> None:
+    assert messages_host.filters_beta_headers(model, provider, None, base_model) is expected
 
 
 def test_the_beta_map_stays_unloaded_until_a_filter_asks_and_then_loads_off_the_calling_thread(

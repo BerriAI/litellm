@@ -15694,6 +15694,7 @@ def _messages_route(
         deployment.get("model_info"),
         _deployment_api_base(deployment),
         stop_sequences=tuple(map(str, as_object_list(request_params.get("stop_sequences")) or ())),
+        base_model=params.get("base_model"),
     )
 
 

@@ -251,7 +251,7 @@ fn request_id_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn bedrock_error(status: u16, message: String, headers: &[(String, String)]) -> Error {
+pub(crate) fn bedrock_error(status: u16, message: String, headers: &[(String, String)]) -> Error {
     Error::Http(litellm_http::Error::upstream_with_headers(
         status,
         message,

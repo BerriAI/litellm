@@ -1401,6 +1401,16 @@ def _marks_the_route_sends(model: str, custom_llm_provider: str | None, messages
 _SECOND_SEARCH_CALL: Final = {**_SEARCH_CALL, "id": "srvtoolu_02Search"}
 
 
+_KEPT_SEARCH_CASES: Final = [
+    pytest.param(
+        (_SEARCH_CALL, _SECOND_SEARCH_CALL),
+        (_SEARCH_ANSWER, {**_SEARCH_ANSWER, "tool_call_id": "srvtoolu_02Search"}, _SYSTEM_NOTE),
+        id="both-search-calls-answered-before-a-system-message",
+    ),
+    pytest.param((_SEARCH_CALL, _WEATHER_CALL), (_SEARCH_ANSWER,), id="function-call-left-for-modify-params-to-answer"),
+]
+
+
 _CLIENT_MARKED_CONVERSATION: Final = (
     {
         "role": "system",
@@ -1524,19 +1534,7 @@ def test_cache_control_injection_points_keep_client_prompt_cache_breakpoints_on_
         pytest.param("claude-sonnet-4.6", "github_copilot", id="copilot-with-no-stored-login"),
     ],
 )
-@pytest.mark.parametrize(
-    ("tool_calls", "follow_ups"),
-    [
-        pytest.param(
-            (_SEARCH_CALL, _SECOND_SEARCH_CALL),
-            (_SEARCH_ANSWER, {**_SEARCH_ANSWER, "tool_call_id": "srvtoolu_02Search"}, _SYSTEM_NOTE),
-            id="both-search-calls-answered-before-a-system-message",
-        ),
-        pytest.param(
-            (_SEARCH_CALL, _WEATHER_CALL), (_SEARCH_ANSWER,), id="function-call-left-for-modify-params-to-answer"
-        ),
-    ],
-)
+@pytest.mark.parametrize(("tool_calls", "follow_ups"), _KEPT_SEARCH_CASES)
 def test_cache_control_hook_fills_the_mark_budget_every_claude_route_sends_after_marked_search_calls(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
@@ -1548,6 +1546,49 @@ def test_cache_control_hook_fills_the_mark_budget_every_claude_route_sends_after
     monkeypatch.setattr(litellm, "modify_params", True)
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
     monkeypatch.setenv("GITHUB_COPILOT_DEVICE_CODE_URL", "http://127.0.0.1:9/login/device/code")
+
+    processed: Final = _hooked_after_kept_searches(model, custom_llm_provider, tool_calls, follow_ups)
+
+    assert _marks_the_route_sends(model, custom_llm_provider, processed) == 4
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"base_model": "bedrock/us.anthropic.claude-sonnet-4-6"},
+        {"model_info": {"base_model": "us.anthropic.claude-sonnet-4-6"}},
+    ],
+    ids=["base-model", "model-info-base-model"],
+)
+@pytest.mark.parametrize(("tool_calls", "follow_ups"), _KEPT_SEARCH_CASES)
+def test_cache_control_hook_marks_an_invoke_profile_arn_with_a_claude_base_model_like_the_anthropic_spec_form(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, object],
+    tool_calls: tuple[dict[str, object], ...],
+    follow_ups: tuple[dict[str, object], ...],
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    spec_model: Final = f"bedrock/invoke/anthropic/{_PROFILE_ARN}"
+
+    spec_form: Final = _hooked_after_kept_searches(spec_model, None, tool_calls, follow_ups)
+    base_model_form: Final = _hooked_after_kept_searches(
+        f"bedrock/invoke/{_PROFILE_ARN}", None, tool_calls, follow_ups, **deployment
+    )
+
+    assert base_model_form == spec_form
+    assert _marks_the_route_sends(spec_model, None, base_model_form) == 4
+
+
+def _hooked_after_kept_searches(
+    model: str,
+    custom_llm_provider: str | None,
+    tool_calls: tuple[dict[str, object], ...],
+    follow_ups: tuple[dict[str, object], ...],
+    **deployment: object,
+) -> list[AllMessageValues]:
     marked_text: Final = {"type": "text", "text": "Context: a trip.", "cache_control": {"type": "ephemeral"}}
     kept_searches: Final = {
         "role": "assistant",
@@ -1578,7 +1619,8 @@ def test_cache_control_hook_fills_the_mark_budget_every_claude_route_sends_after
         "cache_control_injection_points": [
             {"location": "message", "role": "system"},
             {"location": "message", "index": -1},
-        ]
+        ],
+        **deployment,
     }
     AnthropicCacheControlHook.maybe_seed_default_injection_points(params, messages, model, custom_llm_provider)
 
@@ -1590,8 +1632,7 @@ def test_cache_control_hook_fills_the_mark_budget_every_claude_route_sends_after
         prompt_variables=None,
         dynamic_callback_params={},
     )
-
-    assert _marks_the_route_sends(model, custom_llm_provider, processed) == 4
+    return processed
 
 
 @pytest.mark.parametrize("tool_call_type", ["function", "custom", None])

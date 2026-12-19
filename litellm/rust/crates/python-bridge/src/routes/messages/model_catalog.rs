@@ -60,6 +60,15 @@ fn declared_flags<'py>(
     }
 }
 
+/// Python's `deployment_base_model`: the deployment's `model_info.base_model`, when set
+pub(super) fn declared_base_model(model_info: Option<Bound<'_, PyAny>>) -> Option<String> {
+    model_info
+        .and_then(|info| info.cast_into::<PyMapping>().ok())
+        .and_then(|info| info.get_item("base_model").ok())
+        .and_then(|value| value.extract::<String>().ok())
+        .filter(|base_model| !base_model.is_empty())
+}
+
 /// The deployment's own `model_info` verdict on taking `output_config` on a message.
 pub(super) fn declared_per_turn_effort(model_info: Option<Bound<'_, PyAny>>) -> Option<bool> {
     declared_flags(model_info)("supports_per_turn_effort")

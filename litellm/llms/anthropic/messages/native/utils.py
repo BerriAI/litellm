@@ -280,12 +280,13 @@ def normalize_native_messages(
 
 
 def provider_messages_config(
-    model: str, custom_llm_provider: str | None, api_base: str | None
+    model: str, custom_llm_provider: str | None, api_base: str | None, base_model: str | None = None
 ) -> BaseAnthropicMessagesConfig | None:
     provider_config: Final = (
         ProviderConfigManager.get_provider_anthropic_messages_config(
             model=model,
             provider=LlmProviders(custom_llm_provider),
+            base_model=base_model,
         )
         if custom_llm_provider is not None and custom_llm_provider in LlmProvidersSet
         else None

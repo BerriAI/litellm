@@ -3718,6 +3718,19 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
 
+    def has_configured_pricing(self) -> bool:
+        return get_base_model_from_metadata(self.model_call_details) is not None or use_custom_pricing_for_model(
+            self._litellm_params_view
+        )
+
+    def price_as_base_model(self, base_model: str) -> None:
+        own: Final = self._litellm_params_view
+        logged: Final[object] = self.model_call_details.get("litellm_params")
+        if isinstance(own, dict):
+            own["base_model"] = base_model
+        if is_str_keyed_dict(logged) and logged is not own:
+            self.model_call_details["litellm_params"] = {**logged, "base_model": base_model}
+
     def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
         mantle_region: Final = resolve_mantle_region_for_cost(
             custom_llm_provider=custom_llm_provider,

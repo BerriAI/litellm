@@ -129,10 +129,12 @@ def requests_compaction(context_management: object) -> bool:
     return anthropic_form is not None and _has_entry_of_type(anthropic_form.get("edits"), "compact_20260112")
 
 
-def provider_takes_compaction_blocks(model: str, custom_llm_provider: str | None) -> bool:
+def provider_takes_compaction_blocks(
+    model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+) -> bool:
     from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
 
-    chat_config: Final = provider_chat_config(model, custom_llm_provider)
+    chat_config: Final = provider_chat_config(model, custom_llm_provider, base_model=base_model)
     return chat_config_builds_anthropic_request(chat_config) and not isinstance(
         chat_config, BedrockClaudePlatformConfig
     )
