@@ -2,21 +2,25 @@ import asyncio
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 
 import psycopg
 import pytest
+from psycopg import sql
 import pytest_asyncio
 from prisma import Prisma
 
+from litellm.accounting.application import apply_deliveries
 from litellm.proxy._types import DBSpendUpdateTransactions
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, charged_team_ids, lock_teams
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories import unit_of_work
+from litellm.repositories.accounting_delivery_repository import DeliveryProjection
 from tests.integration._support.database import scratch_database
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
@@ -36,6 +40,30 @@ _CHARGES: Final = DBSpendUpdateTransactions(
     customer_org_list_transactions=None,
     customer_team_list_transactions=None,
     customer_member_list_transactions=None,
+)
+_DELIVERY: Final = DeliveryProjection(
+    {
+        "request_id": "request",
+        "startTime": datetime(2026, 12, 16, tzinfo=timezone.utc).isoformat(),
+        "api_key": _KEY,
+        "user": "user",
+        "team_id": "team",
+        "spend": 1.0,
+        "model": "gpt-test",
+        "model_group": "gpt-test",
+        "custom_llm_provider": "openai",
+        "request_tags": ["tag"],
+        "metadata": {
+            "accounting_entities": {
+                "api_key": _KEY,
+                "user": "user",
+                "team_id": "team",
+                "organization_id": "org",
+                "project_id": "project",
+            },
+            "accounting_model_access_groups": ["group"],
+        },
+    }
 )
 _SEED: Final = (
     "INSERT INTO \"LiteLLM_BudgetTable\" (budget_id, created_by, updated_by) VALUES ('budget', 't', 't')",
@@ -85,9 +113,32 @@ async def ledger(database: str) -> AsyncIterator[Prisma]:
         await client.disconnect()
 
 
+@pytest_asyncio.fixture(loop_scope="function")
+async def accounting(database: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[PrismaClient]:
+    monkeypatch.setenv("DATABASE_URL", database)
+    client: Final = PrismaClient(database_url=database, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
+    await client.db.connect()
+    try:
+        yield client
+    finally:
+        await client.db.disconnect()
+
+
 async def _apply_charges(client: Prisma, updates: DBSpendUpdateTransactions = _CHARGES) -> None:
     async with client.tx() as transaction:
+        await lock_teams(transaction, charged_team_ids(updates))
         await DBSpendUpdateWriter().apply_accounting_entities(client, ProxyLogging(UserApiKeyCache()), transaction, updates)
+
+
+async def _apply_delivery(client: PrismaClient) -> None:
+    async with client.db.tx() as transaction:
+        _ = await apply_deliveries(
+            transaction,
+            (_DELIVERY,),
+            prisma_client=client,
+            writer=DBSpendUpdateWriter(),
+            proxy_logging_obj=ProxyLogging(UserApiKeyCache()),
+        )
 
 
 async def _ledger_waits_for_a_lock(url: str, blocker: int) -> None:
@@ -106,8 +157,10 @@ def _spend(url: str) -> Sequence[object]:
     with psycopg.connect(url) as connection:
         return connection.execute(
             'SELECT (SELECT spend FROM "LiteLLM_UserTable"), (SELECT spend FROM "LiteLLM_TeamTable"), '
-            '(SELECT spend FROM "LiteLLM_TeamMembership"), (SELECT spend FROM "LiteLLM_VerificationToken"), '
-            '(SELECT spend FROM "LiteLLM_OrganizationTable"), (SELECT spend FROM "LiteLLM_ProjectTable")'
+            '(SELECT spend FROM "LiteLLM_TeamMembership"), '
+            '(SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s), '
+            '(SELECT spend FROM "LiteLLM_OrganizationTable"), (SELECT spend FROM "LiteLLM_ProjectTable")',
+            (_KEY,),
         ).fetchone() or ()
 
 
@@ -147,6 +200,18 @@ def _cascade_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
     connection.execute("UPDATE \"LiteLLM_TagTable\" SET spend = 0 WHERE budget_id = 'budget'")
 
 
+def _team_row_first(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("UPDATE \"LiteLLM_TeamTable\" SET team_alias = 'moving' WHERE team_id = 'team'")
+
+
+def _team_move_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("UPDATE \"LiteLLM_TeamTable\" SET organization_id = 'org' WHERE team_id = 'team'")
+
+
+def _child_key_rest(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("INSERT INTO \"LiteLLM_VerificationToken\" (token, organization_id) VALUES ('child', 'org')")
+
+
 @pytest.mark.parametrize(
     ("first", "rest"),
     [(_roster_first, _roster_rest), (_access_group_first, _access_group_rest), (_cascade_first, _cascade_rest)],
@@ -168,6 +233,66 @@ async def test_charges_wait_for_a_concurrent_writer_instead_of_deadlocking(
     await asyncio.wait_for(charges, timeout=20)
 
     assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("first", "rest"),
+    [
+        (_roster_first, _roster_rest),
+        (_access_group_first, _access_group_rest),
+        (_cascade_first, _cascade_rest),
+        (_team_row_first, _team_move_rest),
+        (_team_row_first, _child_key_rest),
+    ],
+    ids=["team_roster", "access_group", "budget_cascade", "team_moved_into_a_charged_org", "key_created_in_a_charged_org"],
+)
+@pytest.mark.asyncio(loop_scope="function")
+async def test_deliveries_wait_for_a_concurrent_writer_instead_of_deadlocking(
+    database: str, accounting: PrismaClient, first: _Writer, rest: _Writer
+) -> None:
+    """A delivery batch locks every charged row before reading its budget period, so it must block holding only
+    rows the other writer either never takes next or only checks exist, letting the other writer finish first."""
+    with psycopg.connect(database) as writer:
+        writer.execute("SET lock_timeout = '10s'")
+        first(writer)
+        delivery: Final = asyncio.create_task(_apply_delivery(accounting))
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        await asyncio.to_thread(rest, writer)
+        writer.commit()
+    await asyncio.wait_for(delivery, timeout=20)
+
+    assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("table", "spend"),
+    [
+        ("LiteLLM_UserTable", (0.0, 1.0, 1.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_TeamTable", (1.0, 0.0, 1.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_TeamMembership", (1.0, 1.0, 0.0, 1.0, 1.0, 1.0)),
+        ("LiteLLM_VerificationToken", (1.0, 1.0, 1.0, 0.0, 1.0, 1.0)),
+        ("LiteLLM_OrganizationTable", (1.0, 1.0, 1.0, 1.0, 0.0, 1.0)),
+        ("LiteLLM_ProjectTable", (1.0, 1.0, 1.0, 1.0, 1.0, 0.0)),
+    ],
+)
+@pytest.mark.asyncio(loop_scope="function")
+async def test_a_delivery_waiting_on_a_budget_reset_counts_only_toward_the_period_the_reset_starts(
+    database: str, accounting: PrismaClient, table: str, spend: tuple[float, ...]
+) -> None:
+    """A reset that zeroes a row while a delivery waits on that row's lock commits a period starting after the
+    request was served, so the delivery reads that start once the lock is granted and leaves the charge out."""
+    with psycopg.connect(database) as writer:
+        writer.execute("SET lock_timeout = '10s'")
+        writer.execute(
+            sql.SQL("UPDATE {} SET spend = 0, budget_period_start = %s").format(sql.Identifier(table)),
+            (datetime(2026, 12, 16, 1),),
+        )
+        delivery: Final = asyncio.create_task(_apply_delivery(accounting))
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        writer.commit()
+    await asyncio.wait_for(delivery, timeout=20)
+
+    assert _spend(database) == spend
 
 
 @pytest.mark.asyncio(loop_scope="function")

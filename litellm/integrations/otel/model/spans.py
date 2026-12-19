@@ -466,6 +466,8 @@ _POSTGRES_OPERATION_BY_CALL_TYPE: Final[Mapping[str, PostgresOperation]] = Mappi
         "reset_budget_cascade": PostgresOperation("transaction", None),
         "reset_spend_rows": PostgresOperation("update", None),
         "reset_budget_windows": PostgresOperation("select", None),
+        "reset_budget_linked_caches": PostgresOperation("select", None),
+        "lock_budget_period_rows": PostgresOperation("select", None),
         "write_budget_windows": PostgresOperation("update", None),
         "roll_window_spend_row": PostgresOperation("update", None),
         "open_window_spend_row": PostgresOperation("upsert", None),

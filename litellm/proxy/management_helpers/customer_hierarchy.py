@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
+from litellm.accounting.tier_clock import new_row_period_start
 from litellm.models.budget import (
     BudgetLimit,
     BudgetLimits,
@@ -953,6 +954,7 @@ class CustomerHierarchyStore:
                 "customer_org_id": organization_id,
                 "alias": payload.alias,
                 "budget_id": overall_id,
+                "budget_period_start": await new_row_period_start(self.budgets, overall_id, self.now),
                 "created_by": actor,
                 "updated_by": actor,
             }
@@ -1305,6 +1307,9 @@ class CustomerHierarchyStore:
             await self.create_budget(payload.budget_override, actor) if payload.budget_override is not None else None
         )
         member_id: Final = payload.customer_member_id or str(uuid4())
+        clock_id: Final = (
+            budget_id if payload.budget_override is None or payload.budget_override.budget_duration is None else None
+        )
         await self.members.create(
             data={
                 "customer_member_id": member_id,
@@ -1312,6 +1317,7 @@ class CustomerHierarchyStore:
                 "parent_org_id": organization_id,
                 "parent_team_ids": tuple(dict.fromkeys(payload.parent_team_ids)),
                 "budget_id": budget_id,
+                "budget_period_start": await new_row_period_start(self.budgets, clock_id, self.now),
                 "budget_override_id": override_id,
                 "budget_override_expires_at": override_expiry(None, payload, override_id),
                 "created_by": actor,

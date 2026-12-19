@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1267,6 +1268,64 @@ def test_customer_new_forwards_models_to_db(mock_prisma_client, mock_user_api_ke
 
     assert response.status_code == 200, response.text
     assert mock_prisma_client.db.litellm_endusertable.create.call_args.kwargs["data"]["models"] == ["allowed-model"]
+
+
+_TIER_STARTS: Final = {
+    "default-tier": datetime(2026, 11, 2, tzinfo=timezone.utc),
+    "own-tier": datetime(2026, 11, 3, tzinfo=timezone.utc),
+}
+
+
+def _tier_row(where: Mapping[str, str]) -> MagicMock:
+    tier: Final = MagicMock(
+        budget_duration="1d",
+        budget_reset_at=datetime.now(timezone.utc) + timedelta(days=1),
+        budget_period_start=_TIER_STARTS.get(where["budget_id"]),
+    )
+    tier.model_dump.return_value = {"budget_id": where["budget_id"]}
+    return tier
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "default_budget", "started"),
+    [
+        ("/customer/new", {"user_id": "c1"}, "default-tier", "default-tier"),
+        ("/end_user/new", {"user_id": "c1", "budget_id": "own-tier"}, "default-tier", "own-tier"),
+        ("/customer/new", {"user_id": "c1", "max_budget": 10.0}, "default-tier", None),
+        ("/customer/new", {"user_id": "c1"}, None, None),
+        ("/customer/block", {"user_ids": ["c1"]}, "default-tier", "default-tier"),
+        ("/customer/block", {"user_ids": ["c1"]}, None, None),
+    ],
+    ids=["default-tier", "own-tier", "new-budget", "no-tier", "blocked-on-default-tier", "blocked-without-a-tier"],
+)
+def test_a_new_customer_row_starts_in_the_current_period_of_the_tier_it_rides(
+    mock_prisma_client: MagicMock,
+    mock_user_api_key_auth: None,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: Mapping[str, object],
+    default_budget: str | None,
+    started: str | None,
+) -> None:
+    """A request served before its customer existed and delivered after the tier's last reset belongs to the closed
+    period, so the row starts where the tier's current period did and the delivery leaves that charge out."""
+    monkeypatch.setattr(litellm, "max_end_user_budget_id", default_budget)
+    mock_prisma_client.db.litellm_budgettable.find_unique = AsyncMock(side_effect=_tier_row)
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "new-budget"}))
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_endusertable.upsert = AsyncMock(
+        return_value=LiteLLM_EndUserTable(user_id="c1", blocked=True)
+    )
+
+    response: Final = client.post(path, json=body, headers={"Authorization": "Bearer k"})
+
+    assert response.status_code == 200, response.text
+    created: Final = (
+        mock_prisma_client.db.litellm_endusertable.upsert.call_args.kwargs["data"]["create"]
+        if path == "/customer/block"
+        else mock_prisma_client.db.litellm_endusertable.create.call_args.kwargs["data"]
+    )
+    assert created["budget_period_start"] == (None if started is None else _TIER_STARTS[started])
 
 
 def test_customer_new_without_a_license_refuses_model_budget(

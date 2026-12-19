@@ -1,12 +1,25 @@
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Final
 
-from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
-from litellm.accounting.projection import Contribution
+import litellm
+from litellm.accounting.budget_periods import (
+    ProjectedDelivery,
+    add_lifetime_spend,
+    closed_customers,
+    current_period_starts,
+    current_window_starts,
+    open_window_charges,
+    served_at,
+    split_closed_periods,
+)
+from litellm.accounting.delivery_projection import entity_transactions, sum_contributions
+from litellm.accounting.projection import Contribution, project
 from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend, commit_window_spend_updates
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.db_spend_update_writer import charged_team_ids, lock_teams
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     build_window_spend_transaction,
@@ -24,8 +37,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class AppliedDeliveries:
+    """``closed_customers`` are the customers this batch kept a charge from a closed period out of the spend of. A
+    customer whose row was created after that period closed was never seen by its reset, so its spend counter may
+    still hold the charge."""
+
     contributions: tuple[Contribution, ...] = ()
     windows: tuple[CommittedWindowSpend, ...] = ()
+    closed_customers: tuple[str, ...] = ()
 
 
 async def apply_deliveries(
@@ -39,11 +57,19 @@ async def apply_deliveries(
 ) -> AppliedDeliveries:
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
-    contributions: Final = project_deliveries(deliveries)
+    projected: Final = tuple(ProjectedDelivery(served_at(item.row), project(item.row)) for item in deliveries)
+    charged: Final = sum_contributions(chain.from_iterable(item.contributions for item in projected))
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
+    await lock_teams(transaction, charged_team_ids(entity_transactions(charged)))
+    starts: Final = await current_period_starts(
+        transaction, projected, litellm.budget_rollover is True, litellm.max_end_user_budget_id
+    )
+    charges: Final = split_closed_periods(projected, starts)
+    contributions: Final = sum_contributions(charges.current)
     await writer.apply_accounting_entities(
         prisma_client, proxy_logging_obj, transaction, entity_transactions(contributions)
     )
+    await add_lifetime_spend(transaction, sum_contributions(charges.closed))
     for table in sorted(DAILY_SPEND_TABLES.values(), key=lambda item: item.name):
         rows = tuple(
             {**dict(item.key), **dict(item.values), **dict(item.increments)}
@@ -71,11 +97,21 @@ async def apply_deliveries(
                 UsageUnitIncrement(int(counters["units"]), float(counters["cost"]), int(counters["untracked_units"])),
                 outer_transaction=transaction,
             )
-    windows: Final = tuple(_window(item) for item in contributions if item.table == "LiteLLM_BudgetWindowSpend")
-    committed: Final = await commit_window_spend_updates(
-        prisma_client, windows, outer_transaction=transaction, capture_spend=bool(CustomerBudgetAlerting.callbacks())
+    windows: Final = sum_contributions(
+        open_window_charges(projected, await current_window_starts(transaction, projected))
     )
-    return AppliedDeliveries(contributions, committed)
+    committed: Final = await commit_window_spend_updates(
+        prisma_client,
+        tuple(_window(item) for item in windows),
+        outer_transaction=transaction,
+        capture_spend=bool(CustomerBudgetAlerting.callbacks()),
+        carry_closed_windows=False,
+    )
+    return AppliedDeliveries(
+        (*(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend"), *windows),
+        committed,
+        closed_customers(charges),
+    )
 
 
 def _window(item: Contribution) -> WindowSpendTransaction:

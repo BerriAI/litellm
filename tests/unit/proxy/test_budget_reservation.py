@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -465,7 +464,7 @@ async def test_model_access_group_with_a_budget_reserves_against_the_reset_jobs_
 
     assert len(counters) == 1
     counter = counters[0]
-    assert counter.counter_key == _model_access_group_counter_key(SimpleNamespace(access_group_name="premium"))
+    assert counter.counter_key == _model_access_group_counter_key("premium")
     assert counter.source_cache_key == AuthObject.model_access_group("premium")
     assert counter.max_budget == 25.0
     assert counter.fallback_spend == 7.0

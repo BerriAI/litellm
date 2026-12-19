@@ -314,22 +314,22 @@ mod tests {
     /// organization, the budget and its duration, the limits, the member permissions and the access groups, as
     /// `row_to_json` reads them less their two times, and the access groups after the second
     const PYTHON_BARE_TEAM: &str = concat!(
-        r#"{"access_group_ids":[],"admins":[],"allow_team_guardrail_config":false,"blocked":false,"budget_d"#,
-        r#"uration":null,"budget_limits":null,"budget_reset_at":null,"default_team_member_models":[],"max_b"#,
-        r#"udget":null,"max_parallel_requests":null,"members":[],"members_with_roles":[],"metadata":{},"mod"#,
-        r#"el_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_permission_id":null,"orga"#,
-        r#"nization_id":null,"policies":[],"router_settings":{},"rpm_limit":null,"soft_budget":null,"spend""#,
-        r#":0,"team_alias":null,"team_id":"py-bare","team_member_permissions":[],"tpd_limit":null,"tpm_limi"#,
-        r#"t":null}"#,
+        r#"{"access_group_ids":[],"admins":[],"allow_team_guardrail_config":false,"blocked":false,"budget_p"#,
+        r#"eriod_start":null,"budget_duration":null,"budget_limits":null,"budget_reset_at":null,"default_te"#,
+        r#"am_member_models":[],"max_budget":null,"max_parallel_requests":null,"members":[],"members_with_r"#,
+        r#"oles":[],"metadata":{},"model_id":null,"model_max_budget":{},"model_spend":{},"models":[],"objec"#,
+        r#"t_permission_id":null,"organization_id":null,"policies":[],"router_settings":{},"rpm_limit":null"#,
+        r#","soft_budget":null,"spend":0,"team_alias":null,"team_id":"py-bare","team_member_permissions":[]"#,
+        r#","tpd_limit":null,"tpm_limit":null}"#,
     );
     const PYTHON_DEFAULTS_TEAM: &str = concat!(
         r#"{"access_group_ids":["wanted"],"admins":[],"allow_team_guardrail_config":false,"blocked":false,""#,
-        r#"budget_duration":"30d","budget_limits":null,"budget_reset_at":"2026-12-01T00:00:00","default_tea"#,
-        r#"m_member_models":[],"max_budget":10,"max_parallel_requests":null,"members":[],"members_with_role"#,
-        r#"s":[],"metadata":{},"model_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_p"#,
-        r#"ermission_id":null,"organization_id":"org","policies":[],"router_settings":{},"rpm_limit":10,"so"#,
-        r#"ft_budget":null,"spend":0,"team_alias":null,"team_id":"py-defaults","team_member_permissions":[""#,
-        r#"/key/generate"],"tpd_limit":null,"tpm_limit":100}"#,
+        r#"budget_period_start":null,"budget_duration":"30d","budget_limits":null,"budget_reset_at":"2026-1"#,
+        r#"2-01T00:00:00","default_team_member_models":[],"max_budget":10,"max_parallel_requests":null,"mem"#,
+        r#"bers":[],"members_with_roles":[],"metadata":{},"model_id":null,"model_max_budget":{},"model_spen"#,
+        r#"d":{},"models":[],"object_permission_id":null,"organization_id":"org","policies":[],"router_sett"#,
+        r#"ings":{},"rpm_limit":10,"soft_budget":null,"spend":0,"team_alias":null,"team_id":"py-defaults",""#,
+        r#"team_member_permissions":["/key/generate"],"tpd_limit":null,"tpm_limit":100}"#,
     );
     const PYTHON_ACCESS_GROUPS: &str =
         r#"[["stale", []], ["unrelated", ["other"]], ["wanted", ["py-defaults"]]]"#;

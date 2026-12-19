@@ -11712,11 +11712,14 @@ class ProxyStartupEvent:
 
         ### RESET BUDGET ###
         if general_settings.get("disable_reset_budget", False) is False:
+            from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
+
             budget_reset_job: Final = ResetBudgetJob(
                 proxy_logging_obj=proxy_logging_obj,
                 prisma_client=prisma_client,
                 reset_settings=get_budget_reset_settings(),
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
+                deliveries_configured=drains_spend_logs_ledger,
             )
 
             scheduler.add_job(

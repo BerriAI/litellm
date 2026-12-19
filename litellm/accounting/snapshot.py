@@ -48,6 +48,7 @@ _ACCOUNTING_FIELDS: Final = frozenset(
         "prompt_tokens",
         "completion_tokens",
         "startTime",
+        "endTime",
         "model",
         "model_group",
         "custom_llm_provider",

@@ -45,19 +45,36 @@ _SELECT_EXISTING_ROWS_SQL: Final = (
     "IN (SELECT * FROM unnest($1::text[], $2::text[], $3::text[]))"
 )
 
-_UPSERT_WINDOW_SPEND_SQL: Final = (
+_UPSERT_WINDOW_SPEND_HEAD: Final = (
     'INSERT INTO "LiteLLM_BudgetWindowSpend" '
     "(entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at) "
     "VALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), $5, "
     "($7::timestamptz AT TIME ZONE 'UTC'), ($7::timestamptz AT TIME ZONE 'UTC')) "
     "ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE SET "
     "spend = CASE "
-    'WHEN "LiteLLM_BudgetWindowSpend".window_start >= EXCLUDED.window_start '
-    'THEN "LiteLLM_BudgetWindowSpend".spend + $6 '
+)
+
+_UPSERT_WINDOW_SPEND_TAIL: Final = (
     "ELSE EXCLUDED.spend "
     "END, "
     'window_start = GREATEST("LiteLLM_BudgetWindowSpend".window_start, EXCLUDED.window_start), '
     "updated_at = ($7::timestamptz AT TIME ZONE 'UTC')"
+)
+
+_UPSERT_WINDOW_SPEND_SQL: Final = (
+    _UPSERT_WINDOW_SPEND_HEAD
+    + 'WHEN "LiteLLM_BudgetWindowSpend".window_start >= EXCLUDED.window_start '
+    + 'THEN "LiteLLM_BudgetWindowSpend".spend + $6 '
+    + _UPSERT_WINDOW_SPEND_TAIL
+)
+
+_UPSERT_OPEN_WINDOW_SPEND_SQL: Final = (
+    _UPSERT_WINDOW_SPEND_HEAD
+    + 'WHEN "LiteLLM_BudgetWindowSpend".window_start > EXCLUDED.window_start '
+    + 'THEN "LiteLLM_BudgetWindowSpend".spend '
+    + 'WHEN "LiteLLM_BudgetWindowSpend".window_start = EXCLUDED.window_start '
+    + 'THEN "LiteLLM_BudgetWindowSpend".spend + $6 '
+    + _UPSERT_WINDOW_SPEND_TAIL
 )
 
 _ROLL_WINDOW_SPEND_SQL: Final = (
@@ -469,12 +486,15 @@ async def commit_window_spend_updates(
     outer_transaction: _UpsertTransaction | None = None,
     *,
     capture_spend: bool = False,
+    carry_closed_windows: bool = True,
 ) -> tuple[CommittedWindowSpend, ...]:
     """Apply aggregated window increments to LiteLLM_BudgetWindowSpend.
 
     An increment at or behind the row's window_start adds into the row (this is
     how in-flight requests that raced a reset carry into the new window); an
     increment ahead of it rolls the window and starts from that increment.
+    With carry_closed_windows off, an increment behind the row's window_start
+    belongs to a window that already closed and leaves the row's spend alone.
 
     Statements are ordered by primary key so concurrent pods take row locks in
     the same order, with window_start breaking ties so an older window is
@@ -529,7 +549,16 @@ async def commit_window_spend_updates(
         )
         return tuple(
             chain.from_iterable(
-                [await _write_windows(db_transaction, items, now, capture) for capture, items in groups]
+                [
+                    await _write_windows(
+                        db_transaction,
+                        items,
+                        now,
+                        capture,
+                        carry_closed_windows,
+                    )
+                    for capture, items in groups
+                ]
             )
         )
 
@@ -539,7 +568,9 @@ async def _write_windows(
     items: tuple[tuple[WindowSpendTransaction, float], ...],
     now: datetime,
     capture: bool,
+    carry_closed_windows: bool,
 ) -> tuple[CommittedWindowSpend, ...]:
+    upsert_sql: Final = _UPSERT_WINDOW_SPEND_SQL if carry_closed_windows else _UPSERT_OPEN_WINDOW_SPEND_SQL
     if capture:
         return tuple(
             chain.from_iterable(
@@ -547,8 +578,7 @@ async def _write_windows(
                     _with_charged_reset(
                         _COMMITTED_WINDOWS.validate_python(
                             await database.query_raw(
-                                _UPSERT_WINDOW_SPEND_SQL
-                                + " RETURNING entity_type, entity_id, window_duration, window_start, spend",
+                                upsert_sql + " RETURNING entity_type, entity_id, window_duration, window_start, spend",
                                 *_upsert_params(transaction, seed_base, now),
                             )
                         ),
@@ -560,7 +590,7 @@ async def _write_windows(
         )
     async with database.batch_() as batcher:
         for transaction, seed_base in items:
-            batcher.execute_raw(_UPSERT_WINDOW_SPEND_SQL, *_upsert_params(transaction, seed_base, now))
+            batcher.execute_raw(upsert_sql, *_upsert_params(transaction, seed_base, now))
     return ()
 
 

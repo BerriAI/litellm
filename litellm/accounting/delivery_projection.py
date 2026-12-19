@@ -45,9 +45,13 @@ def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
     return Contribution(first.table, first.key, increments, values)
 
 
-def project_deliveries(deliveries: Iterable[DeliveryProjection]) -> tuple[Contribution, ...]:
-    ordered: Final = sorted(chain.from_iterable(project(delivery.row) for delivery in deliveries), key=_destination)
+def sum_contributions(contributions: Iterable[Contribution]) -> tuple[Contribution, ...]:
+    ordered: Final = sorted(contributions, key=_destination)
     return tuple(_sum(tuple(group)) for _, group in groupby(ordered, key=_destination))
+
+
+def project_deliveries(deliveries: Iterable[DeliveryProjection]) -> tuple[Contribution, ...]:
+    return sum_contributions(chain.from_iterable(project(delivery.row) for delivery in deliveries))
 
 
 def entity_transactions(

@@ -12,6 +12,7 @@ All /customer management endpoints
 #### END-USER/CUSTOMER MANAGEMENT ####
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, Protocol, TypeVar, overload
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.accounting.tier_clock import new_row_period_start
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -191,11 +193,14 @@ async def block_user(data: BlockUsers):
     try:
         records: Final[list[PrismaEndUserRow]] = []
         if prisma_client is not None:
+            period_start: Final = await new_row_period_start(
+                BudgetRepository(prisma_client).table, litellm.max_end_user_budget_id, datetime.now(timezone.utc)
+            )
             for id in data.user_ids:
                 record = await _typed_table(EndUserRepository(prisma_client)).upsert(
                     where={"user_id": id},
                     data={
-                        "create": {"user_id": id, "blocked": True},
+                        "create": {"user_id": id, "blocked": True, "budget_period_start": period_start},
                         "update": {"blocked": True},
                     },
                 )
@@ -504,8 +509,13 @@ async def new_end_user(
             new_end_user_obj.pop("object_permission", None)
 
         ## WRITE TO DB ##
+        period_start: Final = await new_row_period_start(
+            BudgetRepository(prisma_client).table,
+            None if _new_budget is not None else data.budget_id or litellm.max_end_user_budget_id,
+            datetime.now(timezone.utc),
+        )
         end_user_record: Final = await _typed_table(EndUserRepository(prisma_client)).create(
-            data=new_end_user_obj,
+            data={**new_end_user_obj, "budget_period_start": period_start},
             include={"litellm_budget_table": True, "object_permission": True},
         )
 

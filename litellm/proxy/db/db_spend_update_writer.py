@@ -2710,9 +2710,8 @@ class DBSpendUpdateWriter:
         transaction: _SpendTransaction,
         updates: DBSpendUpdateTransactions,
     ) -> None:
-        """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
-        applying a batch of charges cannot deadlock with a concurrent roster change."""
-        await lock_teams(transaction, charged_team_ids(updates))
+        """The caller holds every charged team's advisory lock (``lock_teams``) and took it before any row lock, the
+        order the team roster writers use, so applying a batch of charges cannot deadlock with a roster change."""
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
         )

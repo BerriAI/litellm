@@ -241,6 +241,48 @@ def family(http: TestClient, policy: Mapping[str, object] | None = None) -> dict
     return org.json()
 
 
+def test_new_members_and_organizations_start_in_the_current_period_of_the_tier_that_resets_them() -> None:
+    database: Final = Database()
+    http: Final = client(database=database)
+    template_id: Final = str(family(http)["default_budget_template_id"])
+    group_id: Final = organization_groups(http, {"name": "Standard"}).default_budgets[0].budget_id
+    period_start: Final = NOW - timedelta(hours=14)
+    for budget_id in (template_id, group_id):
+        asyncio.run(
+            database.litellm_budgettable.update(
+                where={"budget_id": budget_id},
+                data={
+                    "budget_duration": "1d",
+                    "budget_reset_at": NOW + timedelta(hours=10),
+                    "budget_period_start": period_start,
+                },
+            )
+        )
+    created: Final = tuple(
+        http.post(path, json=body)
+        for path, body in (
+            ("/management/v1/customer_members", {"customer_member_id": "template", "parent_team_ids": ["team"]}),
+            (
+                "/management/v1/customer_members",
+                {
+                    "customer_member_id": "own-window",
+                    "parent_team_ids": ["team"],
+                    "budget_override": {"budget_duration": "1mo", "max_budget": 5},
+                },
+            ),
+            ("/management/v1/customer_organizations", {"customer_org_id": "grouped", "budget_id": group_id}),
+            ("/management/v1/customer_organizations", {"customer_org_id": "own-budget", "budget": {"max_budget": 9}}),
+        )
+    )
+    assert all(response.status_code == 201 for response in created), [response.text for response in created]
+    members: Final = database.litellm_customermembertable.rows
+    organizations: Final = database.litellm_customerorganizationtable.rows
+    assert members["template"].model_dump()["budget_period_start"] == period_start
+    assert members["own-window"].model_dump()["budget_period_start"] is None
+    assert organizations["grouped"].model_dump()["budget_period_start"] == period_start
+    assert organizations["own-budget"].model_dump()["budget_period_start"] is None
+
+
 @pytest.mark.parametrize("field", ("budget_override", "budget"))
 def test_member_budget_id_must_name_one_of_its_organizations_templates(field: str) -> None:
     """An unowned `/budget/new` row and another member's override are both outside the organization (F4)."""

@@ -44,6 +44,7 @@ model LiteLLM_BudgetTable {
   budget_limits Json?
   cap_policy String?
   budget_reset_at DateTime?
+  budget_period_start DateTime?
   budget_reset_count Int @default(0)
   allowed_models String[] @default([]) // per-member model scope; empty = inherit team models
   temp_budget_increase Float?
@@ -157,6 +158,7 @@ model LiteLLM_CustomerOrganizationTable {
   app_groups LiteLLM_AppGroupCustomerOrgTable[]
   apps LiteLLM_AppCustomerOrgTable[]
   spend Float @default(0.0)
+  budget_period_start DateTime?
   budget_template_ids String[] @default([])
   budget_id String?
   budget LiteLLM_BudgetTable? @relation("CustomerOrganizationBudget", fields: [budget_id], references: [budget_id])
@@ -176,6 +178,7 @@ model LiteLLM_CustomerOrganizationTable {
 model LiteLLM_CustomerTeamTable {
   spend Float @default(0.0)
   spend_reset_window String?
+  budget_period_start DateTime?
   customer_team_id String @id @default(uuid())
   alias String?
   parent_org_id String
@@ -199,6 +202,7 @@ model LiteLLM_CustomerMemberTable {
   apps LiteLLM_AppCustomerMemberTable[]
   spend Float @default(0.0)
   spend_reset_window String?
+  budget_period_start DateTime?
   customer_member_id String @id @default(uuid())
   alias String?
   parent_org_id String
@@ -354,6 +358,7 @@ model LiteLLM_OrganizationTable {
     metadata  Json  @default("{}")
     models     String[]
     spend      Float    @default(0.0)
+    budget_period_start DateTime?
     model_spend      Json @default("{}")
     object_permission_id String?
     created_at    DateTime               @default(now()) @map("created_at")
@@ -400,6 +405,7 @@ model LiteLLM_TeamTable {
     tpd_limit     BigInt?
     budget_duration String? 
     budget_reset_at DateTime?
+    budget_period_start DateTime?
     blocked Boolean @default(false)
     created_at    DateTime               @default(now()) @map("created_at")
     updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
@@ -434,6 +440,7 @@ model LiteLLM_ProjectTable {
   metadata             Json     @default("{}")
   models               String[]
   spend                Float    @default(0.0)
+  budget_period_start  DateTime?
   model_spend          Json     @default("{}")
   model_rpm_limit      Json     @default("{}")
   model_tpm_limit      Json     @default("{}")
@@ -528,6 +535,7 @@ model LiteLLM_UserTable {
     rpm_limit     BigInt?
     budget_duration String? 
     budget_reset_at DateTime?
+    budget_period_start DateTime?
     allowed_cache_controls String[] @default([])
     policies         String[] @default([])
     model_spend      Json @default("{}")
@@ -745,6 +753,7 @@ model LiteLLM_VerificationToken {
     max_budget Float?    
     budget_duration String? 
     budget_reset_at DateTime?
+    budget_period_start DateTime?
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
     allowed_ips      String[] @default([])
@@ -895,6 +904,7 @@ model LiteLLM_EndUserTable {
   alias    String? // admin-facing alias
   spend      Float    @default(0.0)
   spend_reset_window String?
+  budget_period_start DateTime?
   allowed_model_region String? // require all user requests to use models in this specific region
   default_model String? // use along with 'allowed_model_region'. if no available model in region, default to this model.
   models String[] @default([])
@@ -911,6 +921,7 @@ model LiteLLM_EndUserTable {
 model LiteLLM_ModelAccessGroupBudgetTable {
   access_group_name String @id
   spend Float @default(0.0)
+  budget_period_start DateTime?
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
@@ -926,6 +937,7 @@ model LiteLLM_TagTable {
   models String[]
   model_info Json? // maps model_id to model_name
   spend Float @default(0.0)
+  budget_period_start DateTime?
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
@@ -1029,6 +1041,7 @@ model LiteLLM_TeamMembership {
   user_id    String
   team_id    String
   spend      Float    @default(0.0)
+  budget_period_start DateTime?
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])

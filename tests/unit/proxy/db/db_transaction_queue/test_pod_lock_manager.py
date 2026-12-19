@@ -5,11 +5,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import NoScriptError
 
 
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from tests.unit.proxy.db.db_transaction_queue.lock_store_double import ClockedLockStore, ScriptedClockedLockStore
 
 
 class MockRedisCache:
@@ -471,3 +473,85 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job", allow_reentrant=False) is False
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job") is True
+
+
+_LOCK_STORES = pytest.mark.parametrize(
+    "store_type", [ScriptedClockedLockStore, ClockedLockStore], ids=["lua", "get_fallback"]
+)
+
+
+@pytest.mark.asyncio
+@_LOCK_STORES
+async def test_renewing_keeps_the_lock_held_past_the_ttl_it_was_taken_with(store_type):
+    store = store_type()
+    holder = PodLockManager(redis_cache=store)
+    other = PodLockManager(redis_cache=store)
+    assert await holder.acquire_lock("job", ttl=10) is True
+
+    store.now = 8
+    assert await holder.renew_lock("job", ttl=10) is True
+    store.now = 15
+    assert await other.acquire_lock("job", ttl=10) is False
+    store.now = 18
+    assert await other.acquire_lock("job", ttl=10) is True
+
+
+@pytest.mark.asyncio
+@_LOCK_STORES
+async def test_renewing_leaves_a_lock_another_pod_holds_to_expire_on_its_own_schedule(store_type):
+    store = store_type()
+    holder = PodLockManager(redis_cache=store)
+    other = PodLockManager(redis_cache=store)
+    assert await holder.acquire_lock("job", ttl=10) is True
+
+    store.now = 8
+    assert await other.renew_lock("job", ttl=10) is False
+    store.now = 10
+    assert await other.acquire_lock("job", ttl=10) is True
+
+
+@pytest.mark.asyncio
+@_LOCK_STORES
+async def test_renewing_a_lapsed_lock_does_not_bring_it_back(store_type):
+    store = store_type()
+    holder = PodLockManager(redis_cache=store)
+    assert await holder.acquire_lock("job", ttl=10) is True
+
+    store.now = 12
+    assert await holder.renew_lock("job", ttl=10) is False
+    assert await PodLockManager(redis_cache=store).acquire_lock("job", ttl=10) is True
+
+
+class _FailingScriptStore(ClockedLockStore):
+    def async_register_script(self, script):
+        async def run(keys, args):
+            raise NoScriptError("No matching script")
+
+        return run
+
+
+class _UnreachableStore(ClockedLockStore):
+    async def async_get_cache(self, key, **_):
+        raise ConnectionError("Redis did not answer")
+
+
+@pytest.mark.asyncio
+async def test_renewing_falls_back_to_get_and_expire_when_the_script_fails():
+    store = _FailingScriptStore()
+    holder = PodLockManager(redis_cache=store)
+    assert await holder.acquire_lock("job", ttl=10) is True
+
+    store.now = 8
+    assert await holder.renew_lock("job", ttl=10) is True
+    store.now = 15
+    assert await PodLockManager(redis_cache=store).acquire_lock("job", ttl=10) is False
+
+
+@pytest.mark.asyncio
+async def test_renewing_reports_false_instead_of_raising_when_redis_cannot_answer():
+    store = _UnreachableStore()
+    holder = PodLockManager(redis_cache=store)
+    assert await holder.acquire_lock("job", ttl=10) is True
+
+    assert await holder.renew_lock("job", ttl=10) is False
+    assert await PodLockManager(redis_cache=None).renew_lock("job", ttl=10) is False

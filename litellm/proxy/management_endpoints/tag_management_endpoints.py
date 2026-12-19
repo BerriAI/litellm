@@ -13,7 +13,7 @@ All /tag management endpoints
 import json
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
 
@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.accounting.tier_clock import new_row_period_start
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -42,6 +43,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
+from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
@@ -355,6 +357,10 @@ async def new_tag(
             litellm_proxy_admin_name=litellm_proxy_admin_name,
         )
 
+        period_start: Final = await new_row_period_start(
+            BudgetRepository(prisma_client).table, tag.budget_id, datetime.now(timezone.utc)
+        )
+
         # Get model names for model_info
         model_info: Final = await _get_model_names(prisma_client, tag.models or [])
 
@@ -369,6 +375,7 @@ async def new_tag(
                     "model_info": json.dumps(model_info),
                     "spend": 0.0,
                     "budget_id": budget_id,
+                    "budget_period_start": period_start,
                     "created_by": user_api_key_dict.user_id,
                 }
             )
