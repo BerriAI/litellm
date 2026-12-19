@@ -104,7 +104,10 @@ if TYPE_CHECKING:
 
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _DECODED_JSON: Final = TypeAdapter(object)
-_CLAUDE_SCHEMA_TOO_COMPLEX: Final = "Schema is too complex"
+_STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
+    "Schema is too complex",
+    "disallowed feature structured_outputs",
+)
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -399,7 +402,10 @@ def _request_without_rejected_strict_tools(
     without_strict: Final = (
         tools_without_strict(request.get("tools"))
         if is_claude_strict_tools_rejection(error.status_code, error_text)
-        or (error.status_code == 400 and _CLAUDE_SCHEMA_TOO_COMPLEX in error_text)
+        or (
+            error.status_code == 400
+            and any(rejection in error_text for rejection in _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK)
+        )
         else None
     )
     if without_strict is None:
