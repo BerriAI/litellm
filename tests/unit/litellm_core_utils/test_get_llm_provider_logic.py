@@ -152,6 +152,23 @@ def test_inferred_provider_is_none_when_nothing_resolves(model: str | None) -> N
     assert inferred_provider(model) is None
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("meta-llama/Llama-3-8b-chat-hf", "https://api.together.xyz/v1"),
+        ("j2-ultra", None),
+        ("nvidia_nim/meta/llama3-8b-instruct", None),
+    ],
+    ids=["known-endpoint", "model-list", "openai-compatible-prefix"],
+)
+def test_non_string_api_key_error_does_not_echo_the_key(model: str, api_base: str | None) -> None:
+    secret: Final = "-".join(("sk", "test", os.urandom(12).hex()))
+    with pytest.raises(litellm.BadRequestError) as error:
+        get_llm_provider(model, api_base=api_base, api_key=secret.encode())
+    assert "dynamic_api_key needs to be a string, got bytes" in str(error.value)
+    assert secret not in str(error.value)
+
+
 @pytest.fixture()
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
