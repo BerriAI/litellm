@@ -153,6 +153,7 @@ def _responses_item_with_model_file_ids(item: object, model_id: object, model_fi
     if not isinstance(item, dict):
         return item
     fields: Final = as_str_mapping(item) or {}
+    output: Final = fields.get("output")
     return {
         **fields,
         **{
@@ -160,6 +161,11 @@ def _responses_item_with_model_file_ids(item: object, model_id: object, model_fi
             for parts_field in ("content", "output")
             if (parts := as_object_list(fields.get(parts_field))) is not None
         },
+        **(
+            {"output": _responses_part_with_model_file_id(output, model_id, model_file_id_mapping)}
+            if isinstance(output, dict)
+            else {}
+        ),
     }
 
 
@@ -171,7 +177,8 @@ def update_responses_input_with_model_file_ids(
     """
     Updates responses API input with provider-specific file IDs.
     A part of any type (input_file, input_image, input_audio, input_video_reference) can carry a file_id, in a
-    message's `content` or in a tool call output's `output`.
+    message's `content` or in a tool call output's `output`, which is a list of parts or, for a computer call, one
+    screenshot object.
 
     For managed files (unified file IDs), uses model_file_id_mapping if provided,
     otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly.

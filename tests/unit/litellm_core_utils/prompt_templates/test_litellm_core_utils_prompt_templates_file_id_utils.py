@@ -453,7 +453,41 @@ def test_update_responses_input_with_model_file_ids_maps_a_managed_id_in_a_tool_
     ]
 
 
-@pytest.mark.parametrize("output", ["plain text result", [{"type": "input_audio", "file_id": "file-provider-native"}]])
+def test_update_responses_input_with_model_file_ids_maps_a_managed_id_in_a_computer_call_screenshot() -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "file_id": UNIFIED_FILE_ID_B64},
+            }
+        ],
+        "model-A",
+        {UNIFIED_FILE_ID_B64: {"model-A": "file-for-model-A", "model-B": "file-for-model-B"}},
+    )
+
+    assert updated == [
+        {
+            "type": "computer_call_output",
+            "call_id": "call_1",
+            "output": {"type": "computer_screenshot", "file_id": "file-for-model-A"},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "plain text result",
+        {"type": "computer_screenshot", "image_url": "https://example.com/screen.png"},
+        {"type": "computer_screenshot", "file_id": "file-provider-native"},
+        [{"type": "input_audio", "file_id": "file-provider-native"}],
+    ],
+)
 def test_update_responses_input_with_model_file_ids_keeps_a_tool_output_without_managed_ids_as_sent(
     output: object,
 ) -> None:
