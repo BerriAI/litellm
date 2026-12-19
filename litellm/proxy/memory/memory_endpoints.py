@@ -69,7 +69,7 @@ async def memory_settings(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
     if not _is_admin(auth):
         raise HTTPException(403, "Memory settings require a gateway administrator.")
     return MemorySettings(
-        enabled=litellm.memory_search_enabled,
+        enabled=litellm.memory_content_search_enabled,
         embedding_model=litellm.memory_embedding_model,
         s3_vector_index=litellm.memory_s3_vector_index,
     )

@@ -58,8 +58,8 @@ class MemorySearchResponse(BaseModel, frozen=True):
 def database(auth: UserAPIKeyAuth) -> "PrismaWrapper":
     from litellm.proxy import proxy_server
 
-    if not litellm.memory_search_enabled or not auth.user_id:
-        raise HTTPException(403, "Memory search requires memory_search_enabled and a gateway user.")
+    if not litellm.memory_content_search_enabled or not auth.user_id:
+        raise HTTPException(403, "Content search requires memory_content_search_enabled and a gateway user.")
     if proxy_server.prisma_client is None:
         raise HTTPException(503, "Memory requires a database.")
     return proxy_server.prisma_client.writer_db
@@ -99,7 +99,7 @@ async def spaces(auth: UserAPIKeyAuth) -> tuple[MemorySpace, ...]:
 
 
 async def get(auth: UserAPIKeyAuth, key: str) -> MemoryFact | None:
-    if not litellm.memory_search_enabled or not auth.user_id or not key.startswith("fact/"):
+    if not litellm.memory_content_search_enabled or not auth.user_id or not key.startswith("fact/"):
         return None
     async with db_span("find_unique", "LiteLLM_MemoryTable"):
         row: Final = await database(auth).query_first(

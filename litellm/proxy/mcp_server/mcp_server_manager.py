@@ -8280,9 +8280,6 @@ class MCPServerManager:
             ):
                 return matched_server
 
-        if tool_name in MEMORY_NAMES:
-            memory: Final = self.get_mcp_server_by_id(MEMORY_ID)
-            return memory if isinstance(memory, BuiltinMemoryServer) else None
         return self._builtin_artifacts_server_for_tool(tool_name)
 
     _get_mcp_server_from_tool_name = get_mcp_server_from_tool_name

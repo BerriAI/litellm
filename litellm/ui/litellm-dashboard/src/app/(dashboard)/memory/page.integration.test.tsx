@@ -40,7 +40,7 @@ describe("Memory page access by role", () => {
       return Response.json(path.endsWith("/memory/settings") ? { enabled: false } : { memories: [], total: 0 });
     });
     renderAs("Admin");
-    expect(await screen.findByText(/memory_search_enabled/)).toBeInTheDocument();
+    expect(await screen.findByText(/memory_content_search_enabled/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Share feedback on GitHub" })).toHaveAttribute(
       "href",
       expect.stringContaining("/discussions/"),

@@ -1,11 +1,11 @@
-"""Optional embeddings for memory search. Text and permissions stay in Postgres."""
+"""Optional embeddings for memory content search. Text and permissions stay in Postgres."""
 
 import asyncio
 import hashlib
 import json
 import math
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import ClassVar, Final, Literal
 
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
@@ -17,6 +17,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BudgetExceededError
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock.web_identity_session_policy import S3_VECTORS_MEMORY_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.s3_vectors.vector_stores.transformation import split_s3_vectors_store_id
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import Vector, router_embedder
@@ -57,15 +58,22 @@ class _Matches(BaseModel, frozen=True):
     vectors: tuple[_Hit, ...] = ()
 
 
+class MemoryVectors(S3VectorsRAGIngestion):
+    _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = S3_VECTORS_MEMORY_SESSION_POLICY
+
+
 async def s3(
-    operation: Literal["PutVectors", "QueryVectors", "DeleteVectors"], payload: Mapping[str, object]
+    operation: Literal["PutVectors", "QueryVectors", "DeleteVectors"],
+    payload: Mapping[str, object],
+    *,
+    client: type[MemoryVectors] = MemoryVectors,
 ) -> _Matches | None:
     index: Final = litellm.memory_s3_vector_index
     if not index:
         return None
     try:
         bucket, name = split_s3_vectors_store_id(index, None)
-        store: Final = S3VectorsRAGIngestion(
+        store: Final = client(
             {"vector_store": {"custom_llm_provider": "s3_vectors", "vector_bucket_name": bucket, "index_name": name}}
         )
         result: Final = await asyncio.wait_for(store.vector_request(operation, payload), timeout=5)
