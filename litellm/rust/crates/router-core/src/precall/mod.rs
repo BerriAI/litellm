@@ -30,6 +30,10 @@ pub struct DeploymentFacts {
     /// The prompt's token count with this deployment's tokenizer, an inline PDF priced the way it
     /// bills one, when the host counted it.
     pub input_tokens: Option<i64>,
+    /// The aggregate token limit for an embedding request.
+    pub max_embedding_request_tokens: Option<i64>,
+    /// The total token count across the embedding request's inputs.
+    pub embedding_request_tokens: Option<i64>,
     /// The count came from a stand-in tokenizer, not the one the provider bills with.
     pub estimated: bool,
     /// `_deployment_lacks_params`: it does not support one of the requested params.
@@ -211,6 +215,63 @@ mod tests {
 
     fn ids(deployments: &[Arc<Deployment>]) -> Vec<&str> {
         deployments.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    #[rstest]
+    #[case::within_limits(3, 21, true)]
+    #[case::exactly_at_request_limit(3, 24, true)]
+    #[case::over_request_limit(3, 27, false)]
+    #[case::over_individual_limit(21, 21, false)]
+    fn embedding_limits_are_checked_independently(
+        #[case] longest: i64,
+        #[case] total: i64,
+        #[case] accepted: bool,
+    ) {
+        let only = deployment("only", json!({"model": "openai/a"}), json!({}));
+        let found = facts(&[(
+            "only",
+            DeploymentFacts {
+                max_embedding_request_tokens: Some(24),
+                embedding_request_tokens: Some(total),
+                ..counted(20, longest, false)
+            },
+        )]);
+
+        let result = filter("g", vec![only], &[], &found);
+
+        if accepted {
+            assert_eq!(ids(&result.unwrap().kept), ["only"]);
+        } else {
+            assert!(matches!(result, Err(Error::ContextWindowExceeded { .. })));
+        }
+    }
+
+    #[rstest]
+    fn embedding_request_limit_drops_only_the_smaller_deployment() {
+        let small = deployment("small", json!({"model": "openai/a"}), json!({}));
+        let big = deployment("big", json!({"model": "openai/b"}), json!({}));
+
+        let found = facts(&[
+            (
+                "small",
+                DeploymentFacts {
+                    max_embedding_request_tokens: Some(24),
+                    embedding_request_tokens: Some(27),
+                    ..counted(20, 3, false)
+                },
+            ),
+            (
+                "big",
+                DeploymentFacts {
+                    max_embedding_request_tokens: Some(30),
+                    embedding_request_tokens: Some(27),
+                    ..counted(20, 3, false)
+                },
+            ),
+        ]);
+
+        let filtered = filter("g", vec![small, big], &[], &found).unwrap();
+        assert_eq!(ids(&filtered.kept), ["big"]);
     }
 
     #[rstest]

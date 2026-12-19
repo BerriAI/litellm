@@ -856,3 +856,44 @@ async def test_a_deployment_over_its_own_budget_is_skipped(make_core: MakeCore) 
     await core.health().store.async_set_cache("deployment_spend:a:1d", 5.0)
     assert await _picked(core, times=10) == {"b"}
     core.retire()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_embedding_enforces_independent_request_token_limit(asynchronous: bool) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": f"openai/{OPENAI_EMBEDDER}",
+                    "mock_response": [0.1, 0.2],
+                },
+                "model_info": {
+                    "mode": "embedding",
+                    "max_input_tokens": 20,
+                    "max_embedding_request_tokens": 24,
+                },
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+
+    async def embed(inputs: list[str]) -> litellm.EmbeddingResponse:
+        if asynchronous:
+            return await router.aembedding(model="embed", input=inputs)
+        return router.embedding(model="embed", input=inputs)
+
+    text: Final = " hello" * 3
+
+    try:
+        assert isinstance(await embed([text] * 8), litellm.EmbeddingResponse)
+
+        with pytest.raises(litellm.ContextWindowExceededError):
+            await embed([" hello" * 21])
+
+        with pytest.raises(litellm.ContextWindowExceededError):
+            await embed([text] * 9)
+    finally:
+        router.retire_routing_state()
