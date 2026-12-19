@@ -360,6 +360,27 @@ def test_a_header_the_route_sets_replaces_a_raised_one_spelled_in_another_case()
     assert answered.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
+def test_a_proxy_exceptions_safe_headers_survive_the_route_wrapping() -> None:
+    raised: Final = ProxyException(
+        message="capacity_limit",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "secret"},
+    )
+
+    answered: Final = route_failure_proxy_exception(
+        raised, message="capacity_limit", default_status_code=500, headers={"x-litellm-call-id": "call-1"}
+    )
+
+    assert answered.code == 429
+    assert answered.headers == {
+        "Retry-After": "17",
+        "X-Test-Reason": "capacity_limit",
+        "x-litellm-call-id": "call-1",
+    }
+
+
 def test_a_carried_type_survives_the_wrapping() -> None:
     class _Carrier(Exception):
         type: str = "context_window_exceeded"
