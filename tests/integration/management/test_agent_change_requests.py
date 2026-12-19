@@ -198,3 +198,34 @@ def test_a_managed_agents_last_sign_in_keeps_its_time_zone(review: Review) -> No
     detail: Final = review.proxy.request("GET", f"/v1/agents/{review.agent}", key=review.admin)
     identity: Final = object_value(JSON_OBJECT.validate_json(detail.content)["identity"])
     assert (identity["client_id"], identity["last_authenticated_at"]) == ("client", "2026-01-02T03:04:05.678000Z")
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "status"),
+    (
+        ("application/json", b"", 200),
+        ("application/json", b"{}", 200),
+        ("application/x-www-form-urlencoded", b"", 200),
+        ("application/x-www-form-urlencoded", b"note=done", 400),
+        ("application/x-www-form-urlencoded", b"&", 400),
+        ("application/json", b"null", 400),
+        ("application/json", b"[]", 400),
+        ("application/json", b'{"note":"done"}', 400),
+        ("application/json", b"{", 400),
+    ),
+)
+def test_withdrawal_only_accepts_no_bytes_or_an_empty_json_object(
+    review: Review, content_type: str, raw: bytes, status: int
+) -> None:
+    path = review.propose(review.owner, "new description")
+    response = review.proxy.client.post(
+        f"{path}/withdraw",
+        content=raw,
+        headers={"Authorization": f"Bearer {review.owner}", "Content-Type": content_type},
+    )
+    assert response.status_code == status
+    if status == 400:
+        detail = object_value(JSON_OBJECT.validate_json(response.content)["detail"])
+        assert detail["code"] == "invalid_body" and detail["field"] == "body" and detail["message"]
+    stored = review.proxy.request("GET", path, key=review.owner)
+    assert JSON_OBJECT.validate_json(stored.content)["status"] == ("withdrawn" if status == 200 else "proposed")
