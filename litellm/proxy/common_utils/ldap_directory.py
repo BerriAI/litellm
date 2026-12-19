@@ -90,6 +90,7 @@ _INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incom
 _REFERRED: Final = DirectoryError("LDAP member entry is in a referred partition")
 _AMBIGUOUS: Final = DirectoryError("LDAP member lookup was ambiguous")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
+_MEMBER_READ_FAILED: Final = DirectoryError("LDAP member read did not complete successfully")
 
 
 class _Entry(BaseModel):
@@ -430,6 +431,44 @@ def _lookup(
     )
 
 
+def _read_member(
+    client: LDAPConnection, settings: LDAPSyncSettings, dn: str, stop: Event
+) -> _Entry | DirectoryError | None:
+    from ldap3.core.exceptions import LDAPNoSuchObjectResult, LDAPOperationResult
+
+    _check_cancelled(stop)
+    try:
+        _ = client.search(
+            search_base=dn,
+            search_filter=_PERSON_FILTER,
+            search_scope="BASE",
+            attributes=_user_attributes(settings),
+            time_limit=settings.timeout_seconds,
+        )
+    except LDAPNoSuchObjectResult:
+        return None
+    except LDAPOperationResult:
+        return _MEMBER_READ_FAILED
+    if client.result.get("result") != 0:
+        return _MEMBER_READ_FAILED
+    entries: Final = _entries(client.response)
+    if isinstance(entries, DirectoryError):
+        return entries
+    return entries[0] if entries else None
+
+
+def _read_members(
+    client: LDAPConnection, settings: LDAPSyncSettings, missed: Sequence[tuple[DnKey, str]], stop: Event
+) -> Mapping[DnKey, _Entry | DirectoryError | None]:
+    def reads() -> Iterator[tuple[DnKey, _Entry | DirectoryError | None]]:
+        for key, dn in missed:
+            yield key, (read := _read_member(client, settings, dn, stop))
+            if isinstance(read, DirectoryError):
+                return
+
+    return MappingProxyType(dict(reads()))
+
+
 def _member_options(settings: LDAPSyncSettings, entry: _Entry) -> tuple[tuple[str, object], ...]:
     prefix: Final = f"{settings.member_attribute.lower()};"
     return tuple(
@@ -625,7 +664,7 @@ def _dn_member(
     settings: LDAPSyncSettings,
     dn: _Dn | None,
     groups: Mapping[DnKey, _Members],
-    users: Mapping[DnKey, _Entry | DirectoryError],
+    users: Mapping[DnKey, _Entry | DirectoryError | None],
     found_groups: Mapping[DnKey, _Entry | DirectoryError],
 ) -> _Member:
     if dn is None:
@@ -657,14 +696,9 @@ def _next_level(
     user_base, group_base = bases
     parsed: Final = MappingProxyType({value: _parse_dn(value) for value in walk.pending})
     unknown: Final = tuple(dict.fromkeys(dn for dn in parsed.values() if dn is not None and dn.key not in groups))
-    users: Final = _lookup(
-        client,
-        settings,
-        settings.user_search_base,
-        _PERSON_FILTER,
-        tuple(dn for dn in unknown if _under(dn.key, user_base)),
-        _user_attributes(settings),
-        stop,
+    candidates: Final = tuple(dn for dn in unknown if _under(dn.key, user_base))
+    searched: Final = _lookup(
+        client, settings, settings.user_search_base, _PERSON_FILTER, candidates, _user_attributes(settings), stop
     )
     found_groups: Final = _lookup(
         client,
@@ -675,6 +709,15 @@ def _next_level(
         (settings.member_attribute, "objectClass"),
         stop,
     )
+    spellings: Final = MappingProxyType(
+        {dn.key: value for value, dn in reversed(tuple(parsed.items())) if dn is not None}
+    )
+    missed: Final = tuple(
+        (key, spellings[key])
+        for key in dict.fromkeys(dn.key for dn in candidates)
+        if key not in searched and not isinstance(found_groups.get(key), _Entry)
+    )
+    users: Final = MappingProxyType({**searched, **_read_members(client, settings, missed, stop)})
     known: Final = MappingProxyType(
         {
             **groups,
