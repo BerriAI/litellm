@@ -28868,6 +28868,8 @@ export interface components {
             updated_at?: string | null;
             /** Updated By */
             updated_by?: string | null;
+            /** Version */
+            version?: number | null;
         };
         /**
          * AgentSkill

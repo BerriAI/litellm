@@ -2,25 +2,29 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
+
+from pydantic import TypeAdapter
+from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints.agent_snapshot import (
     HistoryKeyUnavailable,
     UnreadableRevision,
 )
-from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.table_repositories import AgentsRepository
-from litellm.types.agents import AgentResponse
+from litellm.types.agents import AgentConfig, AgentResponse, PatchAgentRequest
 
 if TYPE_CHECKING:
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
@@ -35,13 +39,53 @@ _TRANSACTION_TIMEOUT: Final = timedelta(seconds=15)
 _DEADLINE_SECONDS: Final = 20
 _UNIQUE_VIOLATION: Final = "23505"
 _BAD_VALUE_STATES: Final = ("22", "23")  # data exceptions and broken constraints
+_AGENT: Final = '"LiteLLM_AgentsTable"'
+_STATE: Final = f"SELECT version, identity_managed, object_permission_id FROM {_AGENT} WHERE agent_id = $1"
+_CLAIM: Final = (
+    f"UPDATE {_AGENT} SET version = version + 1 "
+    "WHERE agent_id = $1 AND version = COALESCE($2::int, version) RETURNING version"
+)
+_LOCK_KEYS: Final = (
+    'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 ORDER BY token COLLATE "C" FOR UPDATE'
+)
+_LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
+_VERSION: Final = TypeAdapter(int)
+
+
+@dataclass(frozen=True, slots=True)
+class Create:
+    agent_id: str
+    agent: AgentConfig = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Replace:
+    agent_id: str
+    agent: AgentConfig = field(repr=False)
+    validate: Callable[[AgentResponse], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Patch:
+    agent_id: str
+    agent: PatchAgentRequest = field(repr=False)
+    validate: Callable[[AgentResponse], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Delete:
+    agent_id: str
+
+
+AdminChange: TypeAlias = Create | Replace | Patch | Delete
 
 
 @dataclass(frozen=True, slots=True)
 class Saved:
-    """One agent change. Call ``publish`` once its transaction has committed."""
+    """One agent change and the version it became. Call ``publish`` once its transaction has committed."""
 
     agent_id: str
+    version: int
     row: AgentResponse | Mapping[str, object] = field(repr=False)
     stale_bindings: BindingKeys = ()
     detached_groups: tuple[str, ...] = ()
@@ -134,3 +178,96 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
         if refusal is None:
             raise
         return refusal
+
+
+async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | None) -> int | Refused:
+    """Advance an agent past ``version``, or past whichever it has when that is None. Returns the new version."""
+    claimed: Final = await tx.query_first(_CLAIM, agent_id, version)
+    if claimed is not None:
+        return _VERSION.validate_python(claimed["version"])
+    current: Final = await tx.query_first(_STATE, agent_id)
+    return stale(None if current is None else _VERSION.validate_python(current["version"]))
+
+
+async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete) -> int | Refused:
+    state: Final = await tx.query_first(_STATE, change.agent_id)
+    if state is None:
+        return Refused("not_found", "Agent not found.")
+    version: Final = _VERSION.validate_python(state["version"])
+    # Other writers lock keys and permissions before the agent row, so this has to as well.
+    if isinstance(change, Delete) and state["identity_managed"]:
+        await tx.query_raw(_LOCK_KEYS, change.agent_id)
+    if isinstance(change, (Replace, Patch)) and change.agent.get("object_permission") is not None:
+        await tx.query_raw(_LOCK_PERMISSION, state["object_permission_id"])
+    # A deletion builds on nothing it read, so a save that lands first does not stand in its way.
+    return await _claim_version(tx, change.agent_id, None if isinstance(change, Delete) else version)
+
+
+async def _create(tx: PrismaTransaction, registry: AgentRegistry, change: Create, actor: str) -> Saved | Refused:
+    row, bindings = await registry.add_agent_in_transaction(change.agent, tx, actor, change.agent_id)
+    version: Final = await _claim_version(tx, change.agent_id, 0)
+    return version if isinstance(version, Refused) else Saved(change.agent_id, version, row, bindings)
+
+
+async def _delete(tx: PrismaTransaction, registry: AgentRegistry, change: Delete) -> Saved | Refused:
+    # Access group writes lock groups before agents, so a deletion has to as well.
+    groups: Final = await drop_agent_from_access_groups(tx, change.agent_id)
+    version: Final = await _advance(tx, change)
+    if isinstance(version, Refused):
+        return version
+    row, bindings = await registry.delete_agent_in_transaction(change.agent_id, tx)
+    return Saved(change.agent_id, version, row, bindings, groups)
+
+
+async def _update(
+    tx: PrismaTransaction, registry: AgentRegistry, change: Replace | Patch, actor: str
+) -> Saved | Refused:
+    version: Final = await _advance(tx, change)
+    if isinstance(version, Refused):
+        return version
+    row, bindings = (
+        await registry.update_agent_in_transaction(change.agent_id, change.agent, tx, actor, validate=change.validate)
+        if isinstance(change, Replace)
+        else await registry.patch_agent_in_transaction(
+            change.agent_id, change.agent, tx, actor, validate=change.validate
+        )
+    )
+    return Saved(change.agent_id, version, row, bindings)
+
+
+async def _save(tx: PrismaTransaction, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
+    match change:
+        case Create():
+            return await _create(tx, registry, change, actor)
+        case Replace() | Patch():
+            return await _update(tx, registry, change, actor)
+        case Delete():
+            return await _delete(tx, registry, change)
+        case _:
+            assert_never(change)
+
+
+def _versioned(saved: Saved) -> Saved:
+    if not isinstance(saved.row, AgentResponse):
+        return saved
+    return replace(saved, row=saved.row.model_copy(update={"version": saved.version}))
+
+
+async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
+    """Make an administrator's change as a new version of the agent, and publish it to every cache."""
+
+    async def save(tx: PrismaTransaction) -> Saved | Refused:
+        return await _save(tx, registry, change, actor)
+
+    first: Final = await transaction(client, save)
+    # An administrator's save applies to a newer version just as well, so losing one race is not a conflict.
+    raced: Final = isinstance(first, Refused) and first.code == "stale_version"
+    outcome: Final = await transaction(client, save) if raced else first
+    if isinstance(outcome, Saved):
+        await outcome.publish(client, registry)
+        return _versioned(outcome)
+    if raced and outcome.code == "stale_version":
+        return Refused(
+            "save_conflict", "This agent changed again. Reload and retry.", current_version=outcome.current_version
+        )
+    return outcome
