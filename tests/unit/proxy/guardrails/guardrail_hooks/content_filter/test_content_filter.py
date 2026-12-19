@@ -1428,6 +1428,7 @@ class TestContentFilterGuardrail:
             ("abxcd", False),
             ("abcd", True),
             ("beta gamma zetagamma", False),
+            ("zeta omega omega omega", True),
         ],
     )
     @pytest.mark.asyncio
@@ -1445,8 +1446,9 @@ class TestContentFilterGuardrail:
                         {"keyword": "gamma", "severity": "high"},
                         {"keyword": "delta one", "severity": "high"},
                         {"keyword": "ab*cd", "severity": "high"},
+                        {"keyword": "omega omega", "severity": "high"},
                     ],
-                    "exceptions": ["alpha beta", "beta gamma", "zeta", "x"],
+                    "exceptions": ["alpha beta", "beta gamma", "zeta omega", "zeta", "x"],
                 }
             )
         )
@@ -1501,6 +1503,7 @@ class TestContentFilterGuardrail:
             ("CAFÉ NOIR; café", "CAFÉ NOIR; [KEYWORD_REDACTED]"),
             ("Café noir, then CAFÉ.", "Café noir, then [KEYWORD_REDACTED]."),
             ("İİİİİİİİİİİİ CAFÉ NOIR; café", "İİİİİİİİİİİİ CAFÉ NOIR; [KEYWORD_REDACTED]"),
+            ("ΣΑΣ CAFÉ ΣΑΣ; café", "ΣΑΣ CAFÉ ΣΑΣ; [KEYWORD_REDACTED]"),
         ],
     )
     @pytest.mark.asyncio
@@ -1515,7 +1518,7 @@ class TestContentFilterGuardrail:
                     "description": "exception phrase in another case",
                     "default_action": "MASK",
                     "keywords": [{"keyword": "café", "severity": "high"}],
-                    "exceptions": ["café noir"],
+                    "exceptions": ["café noir", "σας café σας"],
                 }
             )
         )

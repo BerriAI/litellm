@@ -315,6 +315,9 @@ def _exception_finder(exceptions: frozenset[str]) -> Pattern[str]:
 
 
 def _lower_keeping_positions(text: str) -> str:
+    lowered: Final = text.lower()
+    if len(lowered) == len(text):
+        return lowered
     return "".join(char.lower() if len(char.lower()) == 1 else char for char in text)
 
 
@@ -1254,9 +1257,10 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return None
 
-    def _keyword_matches(self, keyword: str, text_lower: str) -> tuple[re.Match[str], ...]:
+    def _keyword_matches(self, keyword: str, text_lower: str) -> tuple[range, ...]:
         pattern: Final = self._keyword_to_regex_pattern(keyword)
-        return tuple(re.finditer(pattern if " " in keyword else rf"\b{pattern}\b", text_lower))
+        bounded: Final = pattern if " " in keyword else rf"\b{pattern}\b"
+        return tuple(range(*found.span(1)) for found in re.finditer(f"(?=({bounded}))", text_lower))
 
     def _categories_listing(self, keyword: str) -> Iterator[str]:
         return (name for name, category in self.loaded_categories.items() if keyword in category.enforced_keywords)
@@ -1292,7 +1296,7 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _has_unexcused_match(self, keyword: str, text_lower: str) -> bool:
         matches: Final = self._keyword_matches(keyword, text_lower)
         covered: Final = self._exception_positions(keyword, text_lower) if matches else frozenset[int]()
-        return any(covered.isdisjoint(range(*found.span())) for found in matches)
+        return any(covered.isdisjoint(span) for span in matches)
 
     def _check_category_keywords(
         self, text: str, excused_categories: frozenset[str] = frozenset()
