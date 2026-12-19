@@ -3,6 +3,8 @@ package litellm
 import (
 	"fmt"
 	"log"
+	"reflect"
+	"sort"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -200,8 +202,74 @@ func resourceLiteLLMTeamMemberAddCreate(d *schema.ResourceData, m interface{}) e
 }
 
 func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) error {
-	// The API doesn't provide a way to read specific team members
-	// We'll maintain the state as is
+	roster, err := getTeamRoster(m.(*Client), d.Get("team_id").(string))
+	if err != nil {
+		return err
+	}
+	if roster == nil {
+		log.Printf("[WARN] Team %s not found, removing its members from state", d.Id())
+		d.SetId("")
+		return nil
+	}
+
+	managed := map[string]bool{}
+	for _, key := range []string{"max_budget_in_team", "tpm_limit", "rpm_limit", "budget_duration", "allowed_models"} {
+		managed[key] = isManagedSetting(d, key)
+	}
+	managedValues := func(s teamMemberSettings) map[string]interface{} {
+		values := map[string]interface{}{}
+		for key, value := range map[string]interface{}{
+			"max_budget_in_team": s.MaxBudget,
+			"tpm_limit":          s.TPMLimit,
+			"rpm_limit":          s.RPMLimit,
+			"budget_duration":    s.BudgetDuration,
+			"allowed_models":     append([]string{}, s.AllowedModels...),
+		} {
+			if managed[key] {
+				values[key] = value
+			}
+		}
+		return values
+	}
+	stateValues := managedValues(teamMemberSettings{
+		MaxBudget:      d.Get("max_budget_in_team").(float64),
+		TPMLimit:       d.Get("tpm_limit").(int),
+		RPMLimit:       d.Get("rpm_limit").(int),
+		BudgetDuration: d.Get("budget_duration").(string),
+		AllowedModels:  expandAllowedModels(d.Get("allowed_models").([]interface{})),
+	})
+	refreshed := stateValues
+	configured := d.Get("member").(*schema.Set).List()
+	sort.Slice(configured, func(i, j int) bool {
+		return getMemberKey(configured[i].(map[string]interface{})) < getMemberKey(configured[j].(map[string]interface{}))
+	})
+	present := make([]interface{}, 0, len(configured))
+	for _, raw := range configured {
+		stateMember := raw.(map[string]interface{})
+		userID, _ := stateMember["user_id"].(string)
+		userEmail, _ := stateMember["user_email"].(string)
+		member := roster.findMember(userID, userEmail)
+		if member == nil {
+			continue
+		}
+		present = append(present, map[string]interface{}{
+			"user_id":    userID,
+			"user_email": userEmail,
+			"role":       member.Role,
+		})
+		if reflect.DeepEqual(refreshed, stateValues) {
+			refreshed = managedValues(roster.settingsFor(member))
+		}
+	}
+
+	if err := d.Set("member", present); err != nil {
+		return err
+	}
+	for key, value := range refreshed {
+		if err := d.Set(key, value); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
