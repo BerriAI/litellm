@@ -1,7 +1,6 @@
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from itertools import chain, groupby
-from operator import itemgetter
 from types import MappingProxyType
 from typing import Final
 
@@ -34,6 +33,10 @@ _PROPOSABLE: Final = frozenset(("agent_name", "agent_card_params", "litellm_para
 _NOT_PROPOSABLE: Final = MappingProxyType({"litellm_params": ADMIN_PARAMS, "agent_card_params": PROXY_CARD_FIELDS})
 
 
+def _head(path: Path) -> str:
+    return path[0]
+
+
 def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
     """Rebuild an object from its settings. A setting inside a section wins over a value for the whole section."""
 
@@ -41,8 +44,8 @@ def _nested(values: Mapping[Path, FrozenJsonValue]) -> FrozenJsonObject:
         inside: Final = {path[1:]: values[path] for path in paths if len(path) > 1}
         return _nested(inside) if inside else values[paths[0]]
 
-    first: Final = itemgetter(0)
-    return MappingProxyType({head: section(tuple(paths)) for head, paths in groupby(sorted(values, key=first), first)})
+    by_head: Final = groupby(sorted(values, key=_head), _head)
+    return MappingProxyType({head: section(tuple(paths)) for head, paths in by_head})
 
 
 def displayed(snapshot: AgentSnapshot) -> FrozenJsonObject:
@@ -157,7 +160,7 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False
-        if len(path) > 1 and path[1] in _NOT_PROPOSABLE.get(path[0], ()):
+        if path[1:2] and path[1] in _NOT_PROPOSABLE.get(path[0], ()):
             return False
         if leaf is None:
             # Removing a secret shows nothing of it.
