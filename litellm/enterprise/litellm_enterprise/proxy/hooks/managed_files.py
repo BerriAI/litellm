@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -2159,10 +2160,14 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 data["model_file_id_mapping"] = model_file_id_mapping
 
             # Check access for file_search vector_store_ids
-            if tools:
-                unified_vs_ids = self.get_vector_store_ids_from_file_search_tools(tools)
-                if unified_vs_ids:
-                    await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
+            unified_vs_ids = self.get_vector_store_ids_from_file_search_tools(
+                [
+                    *(tools if isinstance(tools, list) else []),
+                    *map(dict, configuration_update_tool_definitions(input_data)),
+                ]
+            )
+            if unified_vs_ids:
+                await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
             create_request: Final = _REQUEST_FIELDS.validate_python(data)
             if _is_streamed_background_create(create_request):
                 return _with_managed_background_marker(create_request)

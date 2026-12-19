@@ -7551,3 +7551,37 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     )
 
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update_kind", ["add", "replace"])
+async def test_responses_denies_an_inaccessible_managed_vector_store_in_configuration_update_tools(
+    update_kind: str,
+) -> None:
+    unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-other-team;resource_id,vs_other_team;model_id,m"
+    managed_vector_store_id: Final = base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
+    hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())
+    file_search: Final = {"type": "file_search", "vector_store_ids": [managed_vector_store_id]}
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+            AsyncMock(return_value=[]),
+        ),
+        pytest.raises(HTTPException) as denied,
+    ):
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller", team_id="team-caller"),
+            cache=DualCache(),
+            data={
+                "model": "gpt-6.3-astra",
+                "input": [
+                    {"role": "user", "content": "Search the handbook."},
+                    {"type": "configuration_update", "tools": {update_kind: [{"definition": file_search}]}},
+                ],
+            },
+            call_type="aresponses",
+        )
+
+    assert denied.value.status_code == 403, denied.value.detail
