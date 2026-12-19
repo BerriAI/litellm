@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
@@ -209,6 +210,11 @@ def _validate_push_notification_url(url: str) -> None:
         validate_url(url)
     except (SSRFError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+_CALLER_CREDENTIAL_HEADERS: Final = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-goog-api-key"}
+)
 
 
 def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
@@ -1045,12 +1051,13 @@ async def invoke_agent_a2a(
 
         # 2. Convention-based forwarding: x-a2a-{agent_id_or_name}-{header_name}
         #    Matches both agent_id (UUID) and agent_name (alias), case-insensitive.
+        allow_caller_credentials: Final = litellm_params.get(A2A_ALLOW_CONVENTION_CREDENTIAL_HEADERS_PARAM) is True
         for alias in (agent.agent_id.lower(), agent.agent_name.lower()):
             prefix = f"x-a2a-{alias}-"
             for key, val in normalized.items():
                 if key.startswith(prefix):
                     header_name = key[len(prefix) :]
-                    if header_name:
+                    if header_name and (allow_caller_credentials or header_name not in _CALLER_CREDENTIAL_HEADERS):
                         dynamic_headers[header_name] = val
 
         merged_agent_headers: Final = merge_agent_headers(
