@@ -677,7 +677,7 @@ def test_any_order_of_edits_decisions_and_restores_keeps_one_unbroken_history(pr
         @precondition(lambda self: self.pending)
         @rule(data=st.data())
         def deploy(self, data: st.DataObject) -> None:
-            path: Final = data.draw(st.sampled_from(sorted(self.pending)))
+            path: Final = data.draw(st.sampled_from(tuple(self.pending)))
             made_from, description = self.pending[path]
             fresh: Final = made_from == self.version
             expected: Final = (200, None) if fresh else (409, "stale_version")
@@ -690,7 +690,7 @@ def test_any_order_of_edits_decisions_and_restores_keeps_one_unbroken_history(pr
         @precondition(lambda self: self.pending)
         @rule(data=st.data(), withdrawn=st.booleans())
         def close(self, data: st.DataObject, withdrawn: bool) -> None:
-            path: Final = data.draw(st.sampled_from(sorted(self.pending)))
+            path: Final = data.draw(st.sampled_from(tuple(self.pending)))
             answer: Final = (
                 self._send("POST", f"{path}/withdraw", {}, self.review.owner)
                 if withdrawn
@@ -703,7 +703,7 @@ def test_any_order_of_edits_decisions_and_restores_keeps_one_unbroken_history(pr
         @precondition(lambda self: self.decided)
         @rule(data=st.data(), deploy=st.booleans())
         def decide_again(self, data: st.DataObject, deploy: bool) -> None:
-            path: Final = data.draw(st.sampled_from(sorted(self.decided)))
+            path: Final = data.draw(st.sampled_from(tuple(self.decided)))
             body: Final[JsonValue] = {"deploy": deploy, "note": "again"}
             assert self._send("POST", f"{path}/decide", body) == (409, "already_decided")
 
