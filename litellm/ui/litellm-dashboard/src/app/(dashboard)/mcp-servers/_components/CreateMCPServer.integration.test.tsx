@@ -1833,6 +1833,26 @@ describe("CreateMCPServer", () => {
   });
 
   describe("when modal is cancelled", () => {
+    it("discards a pending logo upload when the dialog closes and reopens", async () => {
+      const user = userEvent.setup();
+      const decode = Promise.withResolvers<ImageBitmap>();
+      vi.stubGlobal("createImageBitmap", () => decode.promise);
+      try {
+        const { rerender } = render(<CreateMCPServer {...defaultProps} />);
+        await user.click(screen.getByRole("button", { name: "GitHub" }));
+        await user.upload(screen.getByLabelText("Upload image"), new File(["logo"], "icon.png", { type: "image/png" }));
+        expect(screen.getByRole("button", { name: "Add MCP Server" })).toBeDisabled();
+        rerender(<CreateMCPServer {...defaultProps} isModalVisible={false} />);
+        rerender(<CreateMCPServer {...defaultProps} />);
+        await act(async () => decode.reject(new Error("Cancelled image")));
+        expect(screen.queryByAltText("Selected logo")).not.toBeInTheDocument();
+        expect(screen.queryByText(/Couldn’t load this image/)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Add MCP Server" })).toBeEnabled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("should call setModalVisible(false) when cancel is clicked", async () => {
       render(<CreateMCPServer {...defaultProps} />);
 
@@ -1989,6 +2009,60 @@ describe("CreateMCPServer", () => {
         const nameInput = getServerNameInput();
         expect(nameInput).toHaveValue("github_mcp");
       });
+    });
+
+    it("should preselect the catalog entry's auth type", async () => {
+      const prefillData = {
+        name: "granola",
+        title: "Granola",
+        description: "Meeting notes",
+        category: "Productivity",
+        transport: "http",
+        url: "https://mcp.granola.ai/mcp",
+        auth_type: "oauth2",
+      };
+
+      render(<CreateMCPServer {...defaultProps} prefillData={prefillData} />);
+
+      expect(await screen.findByText("Authorization URL (optional)")).toBeInTheDocument();
+    });
+
+    it("should leave the auth type unset when the catalog entry names none", async () => {
+      const prefillData = {
+        name: "exa",
+        title: "Exa",
+        description: "Search",
+        category: "Search",
+        transport: "http",
+        url: "https://mcp.exa.ai/mcp",
+      };
+
+      render(<CreateMCPServer {...defaultProps} prefillData={prefillData} />);
+
+      await waitFor(() => expect(getServerNameInput()).toHaveValue("exa"));
+      expect(screen.getByText("Select auth type")).toBeInTheDocument();
+      expect(screen.queryByText("Authorization URL (optional)")).not.toBeInTheDocument();
+    });
+
+    it("should clear a preselected auth type when another catalog entry without one is picked", async () => {
+      const base = { description: "", category: "Productivity", transport: "http" };
+      const granola = {
+        ...base,
+        name: "granola",
+        title: "Granola",
+        url: "https://mcp.granola.ai/mcp",
+        auth_type: "oauth2",
+      };
+      const exa = { ...base, name: "exa", title: "Exa", url: "https://mcp.exa.ai/mcp" };
+
+      const { rerender } = render(<CreateMCPServer {...defaultProps} prefillData={granola} />);
+      expect(await screen.findByText("Authorization URL (optional)")).toBeInTheDocument();
+
+      rerender(<CreateMCPServer {...defaultProps} prefillData={exa} />);
+
+      await waitFor(() => expect(getServerNameInput()).toHaveValue("exa"));
+      expect(await screen.findByText("Select auth type")).toBeInTheDocument();
+      expect(screen.queryByText("Authorization URL (optional)")).not.toBeInTheDocument();
     });
 
     const sqlitePrefill = {

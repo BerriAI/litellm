@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET sso_user_id = $2,\n    updated_at = NOW() AT TIME ZONE 'UTC'\nWHERE user_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7fbff80ca38adc8e58cb3b97ee2f6b9a7f47cdf9f616878216093c55cab0553d"
+}

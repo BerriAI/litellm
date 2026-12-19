@@ -16,12 +16,15 @@ pub enum Handling {
     },
     /// A security check the Rust client cannot perform and Python's async client already refuses, so asking for it
     /// fails instead of connecting without it.
-    Reject { check: &'static str, asked: Asked },
+    Reject {
+        check: &'static str,
+        rejected_when: RejectWhen,
+    },
 }
 
 /// Which values of a `Reject` row ask for its check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asked {
+pub enum RejectWhen {
     /// A flag read as true. False asks for nothing.
     WhenTrue,
     /// Any present value, like a list of flags. An empty one asks for nothing.
@@ -155,8 +158,11 @@ const fn warn_unless(consequence: &'static str, met: fn(&Value) -> bool) -> Sett
     })
 }
 
-const fn reject(check: &'static str, asked: Asked) -> Setting {
-    Setting::new(Handling::Reject { check, asked })
+const fn reject(check: &'static str, rejected_when: RejectWhen) -> Setting {
+    Setting::new(Handling::Reject {
+        check,
+        rejected_when,
+    })
 }
 
 const NO_EQUIVALENT: &str = "the Rust client has no equivalent";
@@ -423,15 +429,15 @@ impl Kwarg {
             Self::SslCertfile => read().env().in_url(FromUrl::Rediss),
             Self::SslCheckHostname => read().env().in_url(FromUrl::Rediss),
             Self::SslCiphers => warn(RUSTLS).env(),
-            Self::SslExcludeVerifyFlags => reject(VERIFY_FLAGS, Asked::WhenSet),
-            Self::SslIncludeVerifyFlags => reject(VERIFY_FLAGS, Asked::WhenSet),
+            Self::SslExcludeVerifyFlags => reject(VERIFY_FLAGS, RejectWhen::WhenSet),
+            Self::SslIncludeVerifyFlags => reject(VERIFY_FLAGS, RejectWhen::WhenSet),
             Self::SslKeyfile => read().env().in_url(FromUrl::Rediss),
             Self::SslMinVersion => warn_unless(RUSTLS, is_met_by_rustls).env(),
             Self::SslOcspContext => warn(OCSP).env(),
             Self::SslOcspExpectedCert => warn(OCSP).env(),
             Self::SslPassword => read().env().in_url(FromUrl::Rediss),
-            Self::SslValidateOcsp => reject(REVOCATION, Asked::WhenTrue).env(),
-            Self::SslValidateOcspStapled => reject(REVOCATION, Asked::WhenTrue).env(),
+            Self::SslValidateOcsp => reject(REVOCATION, RejectWhen::WhenTrue).env(),
+            Self::SslValidateOcspStapled => reject(REVOCATION, RejectWhen::WhenTrue).env(),
             Self::StartupNodes => read().target().named_by_cache().or_secrets(
                 When::Always,
                 Read::Secret,
@@ -466,16 +472,19 @@ pub(crate) fn setting(kwarg: &str) -> Option<Setting> {
 }
 
 /// The check a `Reject` row stands for and which values ask for it.
-pub(crate) fn refusal(kwarg: &str) -> Option<(&'static str, Asked)> {
+pub(crate) fn refusal(kwarg: &str) -> Option<(&'static str, RejectWhen)> {
     match setting(kwarg)?.handling {
-        Handling::Reject { check, asked } => Some((check, asked)),
+        Handling::Reject {
+            check,
+            rejected_when,
+        } => Some((check, rejected_when)),
         Handling::Read | Handling::Warn { .. } => None,
     }
 }
 
 /// A warned setting the kwargs set, with what dropping it means. A kwarg with no row is not a Redis setting, so it
 /// is dropped without a warning.
-pub(crate) fn ignored(source: &str, kwarg: &str, value: &Value) -> Option<Ignored> {
+pub(crate) fn ignored_kwarg(source: &str, kwarg: &str, value: &Value) -> Option<Ignored> {
     let consequence = setting(kwarg)?.warning(value)?;
     Some(Ignored {
         setting: source.to_owned(),

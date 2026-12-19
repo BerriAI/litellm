@@ -1,5 +1,4 @@
 import json
-from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -9,7 +8,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.jina_ai.embedding.transformation import JinaAIEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -264,22 +263,7 @@ def test_jina_ai_img_embeddings_transforms_mixed_text_and_image_inputs(
         }
     )
 
-    logging_obj: Final = Logging(
-        model="jina_ai/jina-embeddings-v4",
-        messages=[],
-        stream=False,
-        call_type="embedding",
-        start_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
-        litellm_call_id="call-id",
-        function_id="function-id",
-    )
-
-    response: Final = litellm.embedding(
-        model="jina_ai/jina-embeddings-v4",
-        input=input_data,
-        api_key="jina-test-key",
-        litellm_logging_obj=logging_obj,
-    )
+    response: Final = litellm.embedding(model="jina_ai/jina-embeddings-v4", input=input_data, api_key="jina-test-key")
 
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content) == {
@@ -287,7 +271,48 @@ def test_jina_ai_img_embeddings_transforms_mixed_text_and_image_inputs(
         "input": expected_payload_input,
     }
     assert response.data[0]["embedding"] == [0.1, 0.2]
-    assert logging_obj.model_call_details["input"] == expected_payload_input
+
+
+class _PostApiCallInputRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: Final[list[object]] = []
+
+    def log_post_api_call(self, kwargs, response_obj, start_time, end_time):
+        self.inputs.append(kwargs["input"])
+
+
+@pytest.mark.parametrize(
+    ("input_data", "expected_logged_input"),
+    [
+        ("hello world", ["hello world"]),
+        (
+            ["A picture of a cat", f"data:image/png;base64,{_PIXEL_PNG}"],
+            [{"text": "A picture of a cat"}, {"image": _PIXEL_PNG}],
+        ),
+    ],
+    ids=["text", "text_and_image"],
+)
+def test_jina_ai_embedding_post_api_call_logs_the_input_sent_to_jina(
+    input_data: str | list[str],
+    expected_logged_input: list[object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respx_mock.post("https://api.jina.ai/v1/embeddings").respond(
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "jina-embeddings-v4",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+    )
+    recorder: Final = _PostApiCallInputRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    litellm.embedding(model="jina_ai/jina-embeddings-v4", input=input_data, api_key="jina-test-key")
+
+    assert recorder.inputs == [expected_logged_input]
 
 
 @pytest.mark.parametrize(
@@ -305,4 +330,3 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/jina/v1/embeddings"
     )
-

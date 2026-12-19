@@ -121,15 +121,15 @@ impl<T> Declared<T> {
     pub async fn resolve(mut self) -> Result<T, Error> {
         match self.reply.try_recv() {
             Ok(reply) => return reply.and_then(self.decode),
-            Err(TryRecvError::Closed) => return Err(abandoned()),
+            Err(TryRecvError::Closed) => return Err(abandoned_error()),
             Err(TryRecvError::Empty) => {}
         }
         self.batch.flush().await;
-        self.settled().await
+        self.await_reply().await
     }
 
-    pub async fn settled(self) -> Result<T, Error> {
-        let reply = self.reply.await.unwrap_or_else(|_| Err(abandoned()));
+    pub async fn await_reply(self) -> Result<T, Error> {
+        let reply = self.reply.await.unwrap_or_else(|_| Err(abandoned_error()));
         reply.and_then(self.decode)
     }
 
@@ -139,7 +139,7 @@ impl<T> Declared<T> {
     }
 }
 
-fn abandoned() -> Error {
+fn abandoned_error() -> Error {
     Error::Transport(RedisError::from(io::Error::new(
         io::ErrorKind::Interrupted,
         "the batch flush carrying this op was cancelled",

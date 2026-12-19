@@ -221,6 +221,8 @@ describe("(dashboard) Layout", () => {
     { segment: "caching", present: ["p-4", "sm:p-6"], absent: ["h-full", "overflow-hidden", "pb-0"] },
     { segment: "api-keys", present: ["p-4", "sm:p-6", "h-full"], absent: ["overflow-hidden", "pb-0"] },
     { segment: "playground", present: ["p-4", "sm:p-6", "h-full", "overflow-hidden", "pb-0", "sm:pb-0"], absent: [] },
+    { segment: "", present: ["p-4", "sm:p-6"], absent: ["h-full", "overflow-hidden", "pb-0"] },
+    { segment: "teams", present: ["p-4", "sm:p-6", "h-full"], absent: ["overflow-hidden", "pb-0"] },
     { segment: "lens", present: [], absent: ["p-4", "sm:p-6", "h-full", "pb-0"] },
   ])("wraps /ui/$segment in only the classes of its page frame variant", async ({ segment, present, absent }) => {
     vi.mocked(usePathname).mockReturnValue(`/ui/${segment}`);
@@ -313,6 +315,33 @@ describe("(dashboard) Layout", () => {
 
       await waitFor(() => expect(replaceMock).toHaveBeenCalledWith(expect.stringContaining("/change-password")));
     });
+
+    it.each(["/ui/change-password", "/ui/change-password/"])(
+      "leaves a flagged session already on %s in place so its redirect_to survives",
+      async (pathname) => {
+        vi.mocked(usePathname).mockReturnValue(pathname);
+        const flaggedClaims = {
+          user_id: "flagged-user",
+          key: "sk-session",
+          login_method: "username_password",
+          password_reset_required: true,
+        };
+        document.cookie = `token=${sessionCookie(flaggedClaims)}; Path=/`;
+
+        render(
+          <AuthProvider>
+            <Layout>
+              <div data-testid="page-content" />
+            </Layout>
+          </AuthProvider>,
+        );
+
+        pendingUiConfig.resolve();
+
+        expect(await screen.findByTestId("page-content")).toBeInTheDocument();
+        expect(replaceMock).not.toHaveBeenCalled();
+      },
+    );
 
     it("does not reroute an unflagged session", async () => {
       document.cookie = `token=${sessionCookie({

@@ -1,4 +1,4 @@
-"""A stand-in for ``NativeCacheInvalidation``: every publish is recorded and delivered to each joined worker, as
+"""A stand-in for ``RustCacheInvalidation``: every publish is recorded and delivered to each joined worker, as
 the shared channel delivers it to every pod, the publisher included."""
 
 from __future__ import annotations
