@@ -90,6 +90,7 @@ from litellm.constants import (
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
+from litellm.cost.row_configs import with_row_configs
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -4050,6 +4051,10 @@ def _supports_provider_info_factory(model: str, custom_llm_provider: str | None,
     return None
 
 
+def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
+    return row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+
+
 def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> bool:
     """
     Check if the given model supports function calling and return a boolean value.
@@ -4087,8 +4092,8 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
             if bare_model_key is not None:
-                bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
-                if bare_entry.get(key, False) is True:
+                bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
+                if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
 
             supported_by_provider = _supports_provider_info_factory(model, custom_llm_provider, key)
@@ -7797,6 +7802,13 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
+def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
+    entry: Final = _first_registered_match(candidates, custom_llm_provider)[1]
+    return entry is not None and any(
+        value is not None and ("cost_per" in field or field == "tiered_pricing") for field, value in entry.items()
+    )
+
+
 def _model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
@@ -8141,7 +8153,13 @@ def _look_up_model_info(
                         e,
                     )
 
-        if not catalog_only and custom_llm_provider == "huggingface":
+        if (
+            not catalog_only
+            and custom_llm_provider == "huggingface"
+            and not _has_registered_price(
+                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            )
+        ):
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return ModelInfoBase(
                 key=model,
@@ -8192,12 +8210,13 @@ def _look_up_model_info(
             _model_info: dict[str, Any] | None = lookup[1]
 
             if _model_info is not None and key is not None:
-                fill_missing: Final = mapped_model_fill_missing(key, _model_info)
-                if fill_missing is not None:
-                    _model_info = {
-                        **{k: v for k, v in fill_missing.items() if k not in _model_info},
-                        **_model_info,
-                    }
+                _model_info = dict(
+                    with_row_configs(
+                        _model_info,
+                        registered=_registered_fields(_model_info),
+                        rule_filled=mapped_model_fill_missing(key, _model_info),
+                    )
+                )
 
             if _model_info is None:
                 generalization: Final = _get_model_info_from_generalization(
@@ -9829,8 +9848,9 @@ def _shorten_text(text: str, ratio: float) -> str:
 
 def _shorten_part(part: object, ratio: float) -> object:
     fields: Final = as_str_mapping(part)
-    text: Final = None if fields is None or fields.get("type") != "text" else fields.get("text")
-    return {**fields, "text": _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
+    kind: Final = None if fields is None else fields.get("type")
+    text: Final = fields.get(kind) if fields is not None and kind in ("text", "refusal") else None
+    return {**fields, kind: _shorten_text(text, ratio)} if fields is not None and isinstance(text, str) else part
 
 
 def _shorten_content(content: object, ratio: float) -> object:
@@ -11406,8 +11426,11 @@ class ProviderConfigManager:
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
-        if provider == LlmProviders.NACE:
-            return litellm.NaceDecisionsConfig(model=model)
+        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI):
+            return {
+                LlmProviders.NACE: litellm.NaceDecisionsConfig,
+                LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig.for_model,
+            }[provider](model=model)
         if provider == LlmProviders.OPENROUTER:
             return litellm.OpenRouterDecisionsConfig()
         if provider == LlmProviders.FIREWORKS_AI:

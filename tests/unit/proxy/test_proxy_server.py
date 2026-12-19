@@ -48,7 +48,11 @@ from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
@@ -1293,6 +1297,37 @@ def test_bedrock_embedding(mock_aembedding, client_no_auth):
         assert len(result["data"][0]["embedding"]) > 10  # this usually has len==1536 so
     except Exception as e:
         pytest.fail(f"LiteLLM Proxy test failed. Exception - {str(e)}")
+
+
+class _PassthroughBlockGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        self.raise_passthrough_exception(violation_message="Blocked by word policy.", request_data=data)
+
+
+@mock_patch_aembedding()
+def test_embedding_guardrail_passthrough_block_answers_400(
+    mock_aembedding: mock.AsyncMock, client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = _PassthroughBlockGuardrail(
+        guardrail_name="passthrough-block", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, guardrail])
+
+    response: Final = client_no_auth.post(
+        "/v1/embeddings", json={"model": "amazon-embeddings", "input": ["blocked text"]}
+    )
+
+    assert (response.status_code, mock_aembedding.await_count) == (400, 0), response.text
+    assert response.json()["error"]["provider_specific_fields"] == {
+        "error": "Violated guardrail policy",
+        "reason": "Blocked by word policy.",
+    }, response.text
 
 
 @pytest.mark.skip(reason="AWS Suspended Account")
@@ -4909,6 +4944,24 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves_it_unset(value: bool) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {}})
+    with pytest.raises(
+        HTTPException,
+        match=r"general_settings\.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+    ) as refused:
+        config.reject_config_owned_writes(
+            section_name="general_settings", changed_keys={"fail_startup_on_invalid_guardrail": value}
+        )
+    assert refused.value.status_code == 400
 
 
 @pytest.mark.parametrize(
