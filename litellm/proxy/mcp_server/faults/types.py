@@ -23,8 +23,9 @@ caller's problem to fix or the gateway operator's."""
 
 GATEWAY_CREDENTIAL_CODES: Final[frozenset[str]] = frozenset({"invalid_client", "unauthorized_client"})
 """RFC 6749 error codes that indict the OAuth client's credentials or grant authorization. When the
-gateway presented its own stored credentials, these are gateway-side faults the caller cannot act on;
-when the caller supplied the credentials, they are the caller's to fix."""
+gateway presented its own stored credentials, these are gateway-side faults the caller cannot act on,
+except ``unauthorized_client`` on a refresh grant, which is treated as a dead refresh token; when the
+caller supplied the credentials, they are the caller's to fix."""
 
 GATEWAY_CAPABILITY_CODES: Final[frozenset[str]] = frozenset({"invalid_target"})
 """Codes that indict gateway configuration regardless of whose credentials were presented:
