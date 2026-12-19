@@ -1,18 +1,32 @@
+import base64
 import dataclasses
+import hashlib
+import hmac
 import json
+import os
+import uuid
 from typing import Final
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given
 from hypothesis import strategies as st
 
+from litellm.proxy.agent_endpoints import agent_snapshot
 from litellm.proxy.agent_endpoints.agent_snapshot import (
     MAX_NESTING_DEPTH,
     AgentSnapshot,
+    HistoryKeyUnavailable,
+    UnreadableRevision,
     canonical_json_bytes,
+    resealed,
     same_configuration,
+    seal,
+    unseal,
 )
 
+STANDARD: Final = "v1:acr-gcm:"
+FIPS: Final = "v1:acr-fips-gcm:"
 JSON_VALUES: Final = st.recursive(
     st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False, allow_infinity=False) | st.text(),
     lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.text(), inner, max_size=3),
@@ -28,6 +42,25 @@ SNAPSHOTS: Final = st.builds(
     enabled=st.booleans(),
     tpm_limit=st.none() | st.integers(),
 )
+
+
+def _key() -> str:
+    return "unit-signing-" + uuid.uuid4().hex
+
+
+def _sealed_by_hand(payload: bytes, key: str) -> str:
+    nonce: Final = os.urandom(12)
+    sealed: Final = AESGCM(hashlib.sha256(key.encode()).digest()).encrypt(nonce, payload, STANDARD.encode())
+    return STANDARD + base64.urlsafe_b64encode(nonce + sealed).decode()
+
+
+@given(SNAPSHOTS)
+def test_a_stored_configuration_reads_back_exactly_and_hides_its_values(snapshot: AgentSnapshot) -> None:
+    key: Final = _key()
+    first, second = seal(snapshot, signing_key=key), seal(snapshot, signing_key=key)
+    assert first != second
+    assert canonical_json_bytes(unseal(first, signing_key=key)) == canonical_json_bytes(snapshot)
+    assert canonical_json_bytes(unseal(second, signing_key=key)) == canonical_json_bytes(snapshot)
 
 
 @given(SNAPSHOTS)
@@ -108,5 +141,74 @@ def test_nesting_is_bounded_without_a_recursion_error(levels: int, accepted: boo
         with pytest.raises(ValueError, match="maximum depth"):
             AgentSnapshot.from_mapping({"agent_name": "a", "litellm_params": {"root": nested}})
         return
+    key: Final = _key()
     snapshot: Final = AgentSnapshot.from_mapping({"agent_name": "a", "litellm_params": {"root": nested}})
-    assert json.loads(canonical_json_bytes(snapshot))["litellm_params"] == {"root": nested}
+    assert unseal(seal(snapshot, signing_key=key), signing_key=key) == snapshot
+
+
+def test_a_missing_or_blank_key_stops_both_directions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_snapshot._enc, "get_salt_key", lambda: None)
+    with pytest.raises(HistoryKeyUnavailable):
+        seal(AgentSnapshot("a"))
+    with pytest.raises(HistoryKeyUnavailable):
+        unseal(STANDARD + "anything")
+    with pytest.raises(HistoryKeyUnavailable):
+        seal(AgentSnapshot("a"), signing_key="   ")
+
+
+def test_a_key_the_cipher_cannot_use_is_reported_as_unavailable() -> None:
+    with pytest.raises(HistoryKeyUnavailable):
+        seal(AgentSnapshot(agent_name="a"), signing_key="\udc80")
+
+
+def test_anything_but_an_intact_envelope_under_the_right_key_is_unreadable() -> None:
+    key: Final = _key()
+    envelope: Final = seal(AgentSnapshot("a"), signing_key=key)
+    payload: Final = envelope.removeprefix(STANDARD)
+    flipped: Final = bytearray(base64.urlsafe_b64decode(payload))
+    flipped[-1] ^= 0xFF
+    deep: Final = b'{"agent_name":"a","litellm_params":' + b'{"a":' * 150 + b"1" + b"}" * 151
+    for damaged in (
+        "",
+        "v2:acr-gcm:" + payload,
+        STANDARD + "!!!not-base64!!!",
+        STANDARD + base64.urlsafe_b64encode(b"short").decode(),
+        STANDARD + base64.urlsafe_b64encode(bytes(flipped)).decode(),
+        _sealed_by_hand(b"\xff\xfe\xfd", key),
+        _sealed_by_hand(b'["not", "an", "object"]', key),
+        _sealed_by_hand(b'{"agent_name":"a","spend":42}', key),
+        _sealed_by_hand(b'{"agent_name":"a","litellm_params":{"x":NaN}}', key),
+        _sealed_by_hand(deep, key),
+    ):
+        with pytest.raises(UnreadableRevision):
+            unseal(damaged, signing_key=key)
+    with pytest.raises(UnreadableRevision):
+        unseal(envelope, signing_key=_key())
+
+
+def test_either_mode_reads_what_the_other_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    key, snapshot = _key(), AgentSnapshot("a", litellm_params={"k": "v"})
+    standard: Final = seal(snapshot, signing_key=key)
+    # OpenSSL offers these two primitives only on a FIPS build, so the test supplies the same constructions.
+    monkeypatch.setattr(
+        agent_snapshot._enc, "_kbkdf_hmac_sha256", lambda k, label, ctx: hmac.digest(k, label + ctx, "sha256")
+    )
+    monkeypatch.setattr(
+        agent_snapshot._enc,
+        "_fips_seal_aes_gcm",
+        lambda k, text: (nonce := os.urandom(12)) + AESGCM(k).encrypt(nonce, text, None),
+    )
+    monkeypatch.setattr(agent_snapshot, "fips_mode_active", lambda: True)
+    sealed: Final = seal(snapshot, signing_key=key)
+    assert (standard.startswith(STANDARD), sealed.startswith(FIPS)) == (True, True)
+    assert resealed(sealed, from_key=key, to_key=key) is None
+    assert (resealed(standard, from_key=key, to_key=key) or "").startswith(FIPS)
+    assert unseal(sealed, signing_key=key) == unseal(standard, signing_key=key) == snapshot
+    with pytest.raises(UnreadableRevision):
+        unseal(sealed, signing_key=_key())
+    with pytest.raises(HistoryKeyUnavailable):
+        seal(snapshot, signing_key="short")
+    monkeypatch.setattr(agent_snapshot, "fips_mode_active", lambda: False)
+    assert resealed(standard, from_key=key, to_key=key) is None
+    assert (resealed(sealed, from_key=key, to_key=key) or "").startswith(STANDARD)
+    assert unseal(sealed, signing_key=key) == snapshot
