@@ -1251,6 +1251,23 @@ def _without_claude_hosted_tool_calls(
     return [item for item in input if message_field(item, "type") not in dropped]
 
 
+def _computer_call_output_ids(input: str | ResponseInputParam) -> frozenset[str]:
+    return frozenset(
+        str(message_field(item, "call_id"))
+        for item in parts_of(input)
+        if message_field(item, "type") == "computer_call_output"
+    )
+
+
+def _with_outputs_as_user_turns(
+    messages: Sequence[_MessageT], call_ids: frozenset[str]
+) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
+    return tuple(
+        _tool_output_as_user_turn(message) if _tool_output_call_id(message) in call_ids else message
+        for message in messages
+    )
+
+
 def _as_input_param(item: object) -> object:
     return item.model_dump(exclude_none=True) if isinstance(item, ResponseCompactionItem) else item
 
@@ -2178,7 +2195,8 @@ class LiteLLMCompletionResponsesConfig:
         hosted tool items Claude gets back, each only when the request declares
         the matching Claude tool: a ``computer_call`` as Claude's computer tool
         call, and a ``code_interpreter_call`` as text Claude reads. Other such
-        items are dropped.
+        items are dropped, and when ``replay_reasoning`` is on, the screenshot a
+        dropped ``computer_call`` got back reaches the model as a user turn.
         """
         messages: list[
             AllMessageValues
@@ -2242,7 +2260,11 @@ class LiteLLMCompletionResponsesConfig:
                 _first_invalid_web_search_call(dumped_input if caller_input is None else caller_input, read_input)
                 or error
             ) from error
-        messages.extend(converted)
+        messages.extend(
+            _with_outputs_as_user_turns(converted, _computer_call_output_ids(read_input))
+            if replay_reasoning and "computer_call" not in replayed_claude_tool_calls
+            else converted
+        )
         if route_fills_empty_user_turns is not None:
             messages.extend(
                 restored_empty_user_turn(sent_input, messages, item_cache_control, route_fills_empty_user_turns)

@@ -4175,6 +4175,40 @@ def test_tool_use_turn_waiting_on_a_server_call_keeps_its_thinking_and_both_call
     assert [block["tool_use_id"] for block in replayed[2]["content"]] == ["toolu_01Weather"]
 
 
+_STILL_CHECKING: Final = {"type": "text", "text": "Still checking."}
+
+
+@pytest.mark.parametrize("thinking_inline", [False, True], ids=["thinking_blocks", "inline_thinking"])
+@pytest.mark.parametrize("split_reply", [False, True], ids=["one_reply", "reply_split_in_two"])
+def test_new_user_message_after_a_turn_waiting_on_a_server_call_drops_the_server_call_it_never_ran(
+    thinking_inline: bool, split_reply: bool
+):
+    parsed: Final = _parsed_assistant_message(
+        [_FETCH_AND_WEATHER_THINKING, _CHECKING_BOTH, _FETCH_STILL_WAITING_ON_ITS_RESULT, _WEATHER_TOOL_USE], "tool_use"
+    ).model_dump()
+    message: Final = (
+        {**parsed, "thinking_blocks": None, "content": [_FETCH_AND_WEATHER_THINKING, _CHECKING_BOTH]}
+        if thinking_inline
+        else parsed
+    )
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Fetch example.com, then tell me the weather in Paris"},
+        message,
+        *(({"role": "assistant", "content": _STILL_CHECKING["text"]},) if split_reply else ()),
+        {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+        {"role": "user", "content": "Is that warm for December?"},
+    )
+
+    assert replayed[1]["content"] == [
+        _FETCH_AND_WEATHER_THINKING,
+        _CHECKING_BOTH,
+        _WEATHER_TOOL_USE,
+        *((_STILL_CHECKING,) if split_reply else ()),
+    ]
+    assert [block["type"] for block in replayed[2]["content"]] == ["tool_result", "text"]
+
+
 _PARIS_TEXT: Final = "Paris is the capital of France."
 _PARIS_ANSWER: Final[Mapping[str, str]] = {"type": "text", "text": _PARIS_TEXT}
 

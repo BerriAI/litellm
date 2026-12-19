@@ -2491,18 +2491,36 @@ def _last_block_id_among(blocks: Sequence[Mapping[str, object]], ids: frozenset[
     return next(block_id for block in reversed(blocks) if (block_id := _block_id(block)) in ids)
 
 
+def _assistant_indexes_a_user_message_follows(messages: Sequence[AllMessageValues]) -> frozenset[int]:
+    runs: Final = tuple(
+        (is_assistant, tuple(indexes))
+        for is_assistant, indexes in itertools.groupby(
+            range(len(messages)), key=lambda index: message_field(messages[index], "role") == "assistant"
+        )
+    )
+    return frozenset(
+        itertools.chain.from_iterable(
+            indexes
+            for (is_assistant, indexes), (_, next_indexes) in itertools.pairwise(runs)
+            if is_assistant and any(message_field(messages[index], "role") == "user" for index in next_indexes)
+        )
+    )
+
+
 def _paused_turn_replay(
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     is_final_message: bool,
+    user_writes_next: bool,
 ) -> tuple[
     tuple[_AnthropicToolInvokeItem, ...],
     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
 ]:
     unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
     if not unrun_ids:
-        return tuple(tool_invokes), tuple(thinking_blocks)
+        left_unrun_ids: Final = _unrun_server_tool_use_ids(tool_invokes) if user_writes_next else frozenset()
+        return tuple(block for block in tool_invokes if _block_id(block) not in left_unrun_ids), tuple(thinking_blocks)
     dropped_ids: Final = (
         unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
     )
@@ -3728,6 +3746,7 @@ def anthropic_messages_pt(
     force_base64 = is_bedrock_invoke or is_vertex_ai
 
     tool_result_later_in_turn: Final = _tool_result_later_in_turn(messages, replaced_server_tool_answers)
+    assistant_indexes_a_user_message_follows: Final = _assistant_indexes_a_user_message_follows(messages)
     msg_i = 0
     while msg_i < len(messages):
         user_content: list[AnthropicMessagesUserMessageValues] = []
@@ -3923,7 +3942,10 @@ def anthropic_messages_pt(
             )
             turn_paused = bool(_paused_server_tool_use_ids(tool_invoke_results))
             replayed_tool_invokes, replayed_thinking_blocks = _paused_turn_replay(
-                tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
+                tool_invoke_results,
+                thinking_blocks or (),
+                is_final_message=msg_i == len(messages) - 1,
+                user_writes_next=msg_i in assistant_indexes_a_user_message_follows,
             )
 
             if (

@@ -2260,6 +2260,53 @@ async def test_previous_response_id_back_to_claude_keeps_a_reply_that_only_ran_c
     ]
 
 
+_SCREENSHOT_MEMBER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_shot",
+    "name": "screenshot",
+    "toolset_name": "computer",
+    "input": {},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools", [(_CODE_INTERPRETER,), (_CODE_INTERPRETER, _LOOKUP_TOOL)], ids=["code_interpreter", "with_a_function"]
+)
+async def test_previous_response_id_back_to_claude_without_computer_use_sends_the_screenshot_as_a_user_image(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tools: Sequence[Mapping[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER],
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _SCREENSHOT_MEMBER_CALL),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([claude_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_shot",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                },
+                {"role": "user", "content": "Now click the search bar."},
+            ],
+            tools=[dict(tool) for tool in tools],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert "toolu_shot" not in json.dumps(sent)
+    assert [block["type"] for block in sent[-1]["content"]] == ["image", "text"]
+
+
 _OPENAI_SDK_BASE_URL: Final = "http://openai-sdk.test/v1"
 _CODE_EXECUTION_PREAMBLE: Final = {"type": "text", "text": "I will compute it with Python. "}
 _CLICK_NARRATION: Final = {"type": "text", "text": "Clicking the search box."}
