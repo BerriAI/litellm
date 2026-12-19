@@ -2,16 +2,24 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { Button } from "@/components/ui/button";
+import { useManagedAgents } from "./changeRequests";
 import { ProposalEditor, type ProposalProps } from "./ProposalEditor";
 
 export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const { userId } = props;
+  const { userId, earlier } = props;
   const teams = useTeams();
-  const [team, setTeam] = useState("");
+  const list = useManagedAgents();
+  const reload = () => void list.refetch();
+  const [target, setTarget] = useState(earlier?.made_from != null ? earlier.resource_id : "");
+  const [team, setTeam] = useState(earlier?.team_id ?? "");
+  const agents = list.data ?? [];
   const available = teams.data?.filter(
     (row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId),
   );
+  const selected = agents.find((agent) => agent.agent_id === target);
+  const missing = Boolean(target && !selected);
+  const showRetry = !selected && (target || list.isError);
   if (teams.isError && !teams.data) {
     return (
       <div role="alert">
@@ -22,7 +30,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
       </div>
     );
   }
-  if (!available) return <p role="status">{t("loading")}</p>;
+  if (!available || list.isPending) return <p role="status">{t("loading")}</p>;
   if (!available.length) return <p role="alert">{t("noTeams")}</p>;
   return (
     <div className="grid min-w-0 grid-cols-1 gap-4">
@@ -41,7 +49,41 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
           ))}
         </select>
       </label>
-      <ProposalEditor {...props} team={available.some((row) => row.team_id === team) ? team : ""} />
+      <label className="grid min-w-0 gap-1">
+        {t("agent")}
+        <select
+          className="h-9 w-full min-w-0 rounded-md border bg-background py-1 pr-8 pl-2 text-sm"
+          disabled={Boolean(earlier)}
+          value={target}
+          onChange={(e) => setTarget(e.target.value)}
+        >
+          <option value="">{t("create")}</option>
+          {target && !selected && <option value={target}>{target}</option>}
+          {agents.map((agent) => (
+            <option key={agent.agent_id} value={agent.agent_id}>
+              {agent.agent_name} · {t("version", { version: agent.version })}
+            </option>
+          ))}
+        </select>
+      </label>
+      {showRetry && (
+        <div role="alert">
+          {t("listFailed")}
+          <Button variant="link" onClick={reload}>
+            {t("retry")}
+          </Button>
+        </div>
+      )}
+      {!missing && (
+        <ProposalEditor
+          key={target}
+          {...props}
+          agent={selected}
+          listFailed={list.isError}
+          onReload={reload}
+          team={available.some((row) => row.team_id === team) ? team : ""}
+        />
+      )}
     </div>
   );
 }

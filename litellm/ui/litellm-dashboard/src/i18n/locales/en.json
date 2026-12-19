@@ -600,6 +600,7 @@
       "historyHint": "Choose an agent or enter its ID to see past versions, including deleted agents.",
       "submitHint": "Only the fields you change go to review. The live agent stays as it is until approval.",
       "loading": "Loading changes…",
+      "listFailed": "The agent list could not refresh. Retry to get the latest versions.",
       "loadFailed": "Could not load change requests. Refresh and try again.",
       "teamsFailed": "Could not verify your teams.",
       "noTeams": "Join an active team before proposing changes.",
@@ -653,6 +654,8 @@
       "reject": "Reject",
       "deploy": "Deploy",
       "withdraw": "Withdraw proposal",
+      "revise": "Revise and propose again",
+      "reviseHint": "Check your changes and re-enter any new protected values. This creates a separate proposal.",
       "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits, and runtime settings stay in place.",
       "restore": "Restore version",
       "confirmRestore": "Confirm restore",
@@ -666,6 +669,7 @@
         "delete": "Deleted",
         "rollback": "Restored"
       },
+      "create": "Create a new agent",
       "fields": {
         "name": "Agent name",
         "description": "Description",
@@ -681,6 +685,7 @@
       "advancedHint": "Leave fields blank to keep existing values. Objects update by key. Arrays replace the entire list.",
       "emptyChange": "Change at least one field to submit.",
       "invalid": "Check the value for {{field}}.",
+      "reconcile": "I reviewed v{{version}} and want to apply my edits to it.",
       "submit": "Submit for review"
     },
     "killSwitchConfig": {

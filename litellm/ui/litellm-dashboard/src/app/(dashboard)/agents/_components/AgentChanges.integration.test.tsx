@@ -135,6 +135,20 @@ describe("agent change requests", () => {
     expect(requested).not.toHaveBeenCalled();
   });
 
+  it("sends a rejected suggestion again with the author's edits", async () => {
+    const user = userEvent.setup();
+    const suggested = { litellm_params: { cost_per_query: 2, extra_body: { items: [1.5, 0, false, null] } } };
+    respond({ status: "rejected", actions: [], suggested_change: suggested });
+    asMember();
+    renderWithProviders(ui, detail);
+    await user.click(await screen.findByRole("button", { name: "Revise and propose again" }));
+    fireEvent.change(await screen.findByLabelText("Cost per query"), { target: { value: "0.25" } });
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { litellm_params: { ...suggested.litellm_params, cost_per_query: 0.25 } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 3, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
   it("shows the reviewed JSON without rounding numbers or confusing null with absence", async () => {
     respond({
       diff: {
@@ -210,6 +224,111 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
 
+  it("sends only the member's change and guards the submission while the response is pending", async () => {
+    const user = userEvent.setup();
+    asMember();
+    server.teams = [
+      team,
+      { ...team, team_id: "blocked", team_alias: "Blocked", blocked: true },
+      { ...team, team_id: "other", team_alias: "Other", members_with_roles: [] },
+    ];
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Propose a change" }));
+    expect(requested).not.toHaveBeenCalled();
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    expect(screen.queryByRole("option", { name: /Blocked|Other/ })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "after" } });
+    fireEvent.change(screen.getByLabelText("Cost per query"), { target: { value: "0" } });
+    respond({ actions: ["withdraw"], diff: null });
+    const submitted = { ...row, actions: ["withdraw"], diff: null };
+    requested.mockImplementationOnce(() => Response.json(submitted, { status: 201 }));
+    await user.dblClick(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("button", { name: "Withdraw proposal" })).toBeEnabled();
+    expect(requested.mock.calls.filter(([method]) => method === "POST")).toEqual([
+      [
+        "POST",
+        root,
+        {
+          resource_type: "agent",
+          team_id: "t",
+          resource_id: "a",
+          made_from: 3,
+          change: { agent_card_params: { description: "after" }, litellm_params: { cost_per_query: 0 } },
+        },
+      ],
+    ]);
+  });
+
+  it("keeps the member's draft while the agent moves and the list fails to reload", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
+    const stale = { code: "stale_version", message: "Reload the agent.", current_version: 4 };
+    requested.mockImplementationOnce(() => Response.json({ detail: stale }, { status: 409 }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
+
+    server.agents = null;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/agent list could not refresh/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+
+    server.agents = [{ ...agent, version: 4 }];
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    const review = await screen.findByRole("checkbox", { name: /I reviewed v4/ });
+    expect(screen.getByLabelText("Description")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.click(review);
+    requested.mockClear();
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { agent_card_params: { description: "my draft" } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 4, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
+  it.each([
+    [400, { code: "invalid_field", message: "Use an absolute HTTP URL.", field: "agent_card_params.url" }, "Use an"],
+    [403, { code: "agent_not_allowed", message: "Your team cannot use this agent." }, "Your team"],
+    [409, { code: "retry_transaction", message: "Try again." }, "Try again."],
+    [503, { code: "access_unavailable", message: "Could not check access." }, "Could not check access."],
+  ])("lets the member correct or resend a proposal refused with %i", async (status, refusal, shown) => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
+    requested.mockImplementationOnce(() => Response.json({ detail: refusal }, { status }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(shown);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my corrected draft" } });
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { agent_card_params: { description: "my corrected draft" } };
+    const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 3, change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
+  it("warns before resending a proposal nobody confirmed, and keeps the draft", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "a");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my draft" } });
+    requested.mockImplementationOnce(() => Response.json({}, { status: 502 }));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Description")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeEnabled();
+  });
+
   it("keeps the member's draft when their teams fail to refresh", async () => {
     const user = userEvent.setup();
     asMember();
@@ -219,6 +338,16 @@ describe("agent change requests", () => {
     server.teams = null;
     await act(() => testQueryClient.refetchQueries());
     expect(screen.getByLabelText("Agent name")).toHaveValue("my draft");
+  });
+
+  it("does not offer to revise a change to an agent that was deleted", async () => {
+    const suggested_change = { agent_card_params: { description: "after" } };
+    respond({ actions: ["withdraw"], current_version: null, suggested_change });
+    asMember();
+    renderWithProviders(ui, detail);
+    expect(await screen.findByRole("button", { name: "Withdraw proposal" })).toBeEnabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("The live agent is no longer available.");
+    expect(screen.queryByRole("button", { name: "Revise and propose again" })).not.toBeInTheDocument();
   });
 
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
@@ -264,20 +393,10 @@ describe("agent change requests", () => {
 
   it("shows an agent's saved versions and opens one of them", async () => {
     const user = userEvent.setup();
-    const first = {
-      ...row,
-      id: "first",
-      status: "deployed",
-      kind: "admin_create",
-      version: 1,
-      actions: [],
-      diff: null,
-    };
+    const first = { ...row, id: "first", status: "deployed", kind: "admin_create", version: 1, actions: [], diff: null };
     const items = [{ ...first, id: "second", kind: "admin_edit", version: 2 }, first];
     requested.mockImplementation((_, path) =>
-      Response.json(
-        path.includes("?") ? { items, next_cursor: null } : { ...first, config: { agent_name: "Original" } },
-      ),
+      Response.json(path.includes("?") ? { items, next_cursor: null } : { ...first, config: { agent_name: "Original" } }),
     );
     renderWithProviders(ui);
     await user.click(await screen.findByRole("button", { name: "Version history" }));

@@ -23,6 +23,7 @@ type ReviewProps = {
   historyHead?: number | null;
   historyAgent: string | null;
   onSuccess: (result: ChangeDetail) => void;
+  onRevise: (result: ChangeDetail) => void;
   onRefresh: () => void;
   onBusy: (busy: boolean) => void;
 };
@@ -128,21 +129,31 @@ function Restore({ row, blocked, send, expected }: Controls & { expected: number
   );
 }
 
-// The proxy decides what this person may do.
+// The proxy decides what this person may do. Only a deleted agent leaves nothing to revise.
 function reviewState(row: ChangeDetail) {
+  const deleted = row.made_from !== null && row.current_version === null;
   return {
     stale: row.status === "proposed" && row.made_from !== row.current_version,
     canDecide: row.actions.includes("reject"),
     canDeploy: row.actions.includes("deploy"),
     canWithdraw: row.actions.includes("withdraw"),
+    canRevise: row.suggested_change !== null && !deleted,
   };
 }
 
-function ReviewBody({ row, admin, historyHead, onSuccess, onRefresh, onBusy }: ReviewProps & { row: ChangeDetail }) {
+function ReviewBody({
+  row,
+  admin,
+  historyHead,
+  onSuccess,
+  onRevise,
+  onRefresh,
+  onBusy,
+}: ReviewProps & { row: ChangeDetail }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
-  const { stale, canDecide, canDeploy, canWithdraw } = reviewState(row);
+  const { stale, canDecide, canDeploy, canWithdraw, canRevise } = reviewState(row);
   const send = async (request: Action) => {
     onBusy(true);
     try {
@@ -171,6 +182,11 @@ function ReviewBody({ row, admin, historyHead, onSuccess, onRefresh, onBusy }: R
       {canWithdraw && (
         <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>
           {t("withdraw")}
+        </Button>
+      )}
+      {canRevise && (
+        <Button disabled={action.blocked} onClick={() => onRevise(row)}>
+          {t("revise")}
         </Button>
       )}
       {admin && historyHead != null && <Restore key={historyHead} {...controls} expected={historyHead} />}
