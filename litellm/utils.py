@@ -5013,7 +5013,17 @@ def model_cost_registration_write(
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
-_name_index_is_current: Final[ContextVar[bool]] = ContextVar("_name_index_is_current", default=False)
+@dataclass(slots=True)
+class _RegistrationBatch:
+    name_index_is_current: bool
+
+    def trusts_the_name_index(self) -> bool:
+        trusted: Final = self.name_index_is_current
+        self.name_index_is_current = True
+        return trusted
+
+
+_registration_batch: Final[ContextVar[_RegistrationBatch | None]] = ContextVar("_registration_batch", default=None)
 
 
 @contextmanager
@@ -5021,19 +5031,24 @@ def model_cost_registration_batch() -> Generator[None]:
     """Register many entries as one batch, as a router registering its deployments does.
 
     A registration drops the name index over ``litellm.model_cost`` so it heals a key changed by hand
-    in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. A batch
-    drops it once when it starts and each registration inside keeps it current as it writes, so
-    registering N deployments scans the table once instead of N times. A key changed by hand inside
-    the batch, in a way the stamp cannot see, is found by the first registration after it."""
-    if _name_index_is_current.get():
+    in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. Only the
+    first registration of a batch drops it and each later one keeps it current as it writes, so
+    registering N deployments scans the table once instead of N times, and a batch that registers
+    nothing scans nothing. A key changed by hand after that first registration, in a way the stamp
+    cannot see, is found by the first registration after the batch."""
+    if _registration_batch.get() is not None:
         yield
         return
-    model_cost_inputs.invalidate()
-    batching: Final = _name_index_is_current.set(True)
+    batching: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=False))
     try:
         yield
     finally:
-        _name_index_is_current.reset(batching)
+        _registration_batch.reset(batching)
+
+
+def _trusts_the_name_index() -> bool:
+    batch: Final = _registration_batch.get()
+    return batch is not None and batch.trusts_the_name_index()
 
 
 def _register_on_current_map(
@@ -5042,10 +5057,10 @@ def _register_on_current_map(
     """Writes ``entries`` into the live table and returns those no built-in row matched."""
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
-        written = model_cost_inputs.register(live, entries, persist, custom_llm_provider, _name_index_is_current.get())
+        written = model_cost_inputs.register(live, entries, persist, custom_llm_provider, _trusts_the_name_index())
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
-    last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider, _name_index_is_current.get())
+    last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider, _trusts_the_name_index())
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
 
@@ -5165,14 +5180,14 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    replaying: Final = _name_index_is_current.set(True)
+    replaying: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=True))
     try:
         if _LiveDeploymentReplay.callback is not None:
             _LiveDeploymentReplay.callback()
         for extra_replay in _LiveDeploymentReplay.extra:
             extra_replay()
     finally:
-        _name_index_is_current.reset(replaying)
+        _registration_batch.reset(replaying)
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)

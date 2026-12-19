@@ -1039,27 +1039,26 @@ def _priced_deployment(model_id: str, provider: str | None) -> dict[str, object]
 
 def test_a_model_list_build_keeps_the_name_index_through_its_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
-    removed, *_, last = litellm.model_cost
+    removed, *_ = litellm.model_cost
     register_model: Final = litellm.register_model
     found_after_a_deployment_registers: Final[dict[str, str | None]] = {}
 
-    def swap_a_key_in_by_hand_before_the_first_registration(
+    def swap_a_key_in_by_hand_after_the_first_deployment_registers(
         model_cost: Mapping[str, object], **kwargs: object
     ) -> object:
-        if removed in litellm.model_cost:
+        if "lit-build-first" in litellm.model_cost and removed in litellm.model_cost:
             assert get_model_cost_key(removed.upper()) == removed
             del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
             last_row: Final = litellm.model_cost.pop(last)
             litellm.model_cost["Lit-Swapped-During-The-Build"] = {"litellm_provider": "openai", "mode": "chat"}
             litellm.model_cost[last] = last_row
         registered: Final = register_model(model_cost=model_cost, **kwargs)
         found: Final = get_model_cost_key("lit-swapped-during-the-build")
-        found_after_a_deployment_registers.update(
-            {key: found for key in model_cost if key.startswith("lit-build-")}
-        )
+        found_after_a_deployment_registers.update({key: found for key in model_cost if key.startswith("lit-build-")})
         return registered
 
-    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_before_the_first_registration)
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_deployment_registers)
 
     Router(model_list=[_priced_deployment("lit-build-first", None), _priced_deployment("lit-build-second", None)])
 

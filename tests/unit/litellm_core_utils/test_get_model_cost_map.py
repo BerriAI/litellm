@@ -609,21 +609,35 @@ def _swap_a_key_in_by_hand(swapped_in: str) -> None:
 
 
 @pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
-def test_a_registration_batch_drops_the_name_index_when_it_starts_and_keeps_it_through_its_registrations():
+def test_only_the_first_registration_of_a_batch_drops_the_name_index():
     install_model_cost_map(_BUNDLED)
     first, *_ = litellm.model_cost
     assert get_model_cost_key(first.upper()) == first
     _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
 
     with model_cost_registration_batch():
+        litellm.register_model({"lit-registered-first-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
         assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
         _swap_a_key_in_by_hand("Lit-Swapped-Inside-The-Batch")
-        litellm.register_model({"lit-registered-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
-        assert get_model_cost_key("LIT-REGISTERED-IN-THE-BATCH") == "lit-registered-in-the-batch"
+        litellm.register_model({"lit-registered-second-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("LIT-REGISTERED-SECOND-IN-THE-BATCH") == "lit-registered-second-in-the-batch"
         assert get_model_cost_key("lit-swapped-inside-the-batch") is None
 
     litellm.register_model({"lit-registered-after-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
     assert get_model_cost_key("lit-swapped-inside-the-batch") == "Lit-Swapped-Inside-The-Batch"
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_a_batch_that_registers_nothing_keeps_the_name_index():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        pass
+
+    assert get_model_cost_key("lit-swapped-before-the-batch") is None
 
 
 @pytest.mark.usefixtures("own_model_cost")

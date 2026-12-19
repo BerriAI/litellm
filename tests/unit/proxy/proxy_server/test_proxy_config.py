@@ -164,16 +164,17 @@ def test_database_models_added_together_keep_the_name_index_through_their_regist
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", litellm.Router(model_list=[]))
     monkeypatch.setenv("LITELLM_SALT_KEY", "proxy-config-test-salt")
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
-    removed, *_, last = litellm.model_cost
+    removed, *_ = litellm.model_cost
     register_model: Final = litellm.register_model
     found_after_a_model_registers: Final[dict[str, str | None]] = {}
 
-    def swap_a_key_in_by_hand_before_the_first_registration(
+    def swap_a_key_in_by_hand_after_the_first_model_registers(
         model_cost: Mapping[str, object], **kwargs: object
     ) -> object:
-        if removed in litellm.model_cost:
+        if "lit-db-first" in litellm.model_cost and removed in litellm.model_cost:
             assert get_model_cost_key(removed.upper()) == removed
             del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
             last_row: Final = litellm.model_cost.pop(last)
             litellm.model_cost["Lit-Swapped-During-The-Sync"] = {"litellm_provider": "openai", "mode": "chat"}
             litellm.model_cost[last] = last_row
@@ -182,7 +183,7 @@ def test_database_models_added_together_keep_the_name_index_through_their_regist
         found_after_a_model_registers.update({key: found for key in model_cost if key.startswith("lit-db-")})
         return registered
 
-    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_before_the_first_registration)
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_model_registers)
 
     def priced(model_id: str) -> SimpleNamespace:
         return SimpleNamespace(
