@@ -305,7 +305,9 @@ def _format_fragments(value: object) -> Iterator[str]:
 def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
     digest: Final = hashlib.sha256()
     for fragment in fragments:
-        digest.update(fragment.encode())
+        encoded: Final = fragment.encode()
+        digest.update(f"{len(encoded)}:".encode())
+        digest.update(encoded)
     hash_hex: Final = digest.hexdigest()
     verbose_logger.debug("Hashed cache key (SHA-256): %s", hash_hex)
     return hash_hex

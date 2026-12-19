@@ -436,7 +436,7 @@ def test_a_preset_key_litellm_hashed_from_the_same_request_still_derives_the_key
 
 
 _SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
-_SKY_QUESTION_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
+_SKY_QUESTION_UNSCOPED_KEY: Final = "7bf42ca0dec52841b822287d80d3bf69ad075bc5ee9b491923c2121c3b9ed4ed"
 _TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
 _TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
 
@@ -597,6 +597,20 @@ def test_exact_cache_key_still_includes_prompt():
     key_a = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "a"}])
     key_b = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "b"}])
     assert key_a != key_b
+
+
+def test_exact_cache_key_keeps_field_boundaries():
+    cache = Cache(type=LiteLLMCacheType.LOCAL)
+    with_temperature = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
+    )
+    temperature_in_prompt = cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policytemperature: 0.7"
+    )
+    assert with_temperature != temperature_in_prompt
+    assert with_temperature == cache.get_cache_key(
+        model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
+    )
 
 
 @pytest.mark.parametrize(
