@@ -534,9 +534,19 @@ def test_runtime_404_on_claude_falls_back_to_mantle(counting_proxy: OwnedProxy, 
         assert _mantle_bodies(mantle) == (_mantle_body(system=system, tools=_TOOLS),)
 
 
-def test_runtime_404_and_mantle_404_surface_provider_error(counting_proxy: OwnedProxy, mantle_port: int) -> None:
+@pytest.mark.parametrize(
+    ("system", "status", "runtime_message"),
+    [
+        (f"{_SYSTEM} status=400", 400, "scripted 400"),
+        (f"{_SYSTEM} status=404", 404, "scripted 404"),
+        (_SYSTEM, 400, _UNSUPPORTED),
+    ],
+    ids=["runtime_rejects_request", "runtime_404", "runtime_cannot_count"],
+)
+def test_mantle_404_on_the_retry_surfaces_the_runtime_error(
+    counting_proxy: OwnedProxy, mantle_port: int, system: str, status: int, runtime_message: str
+) -> None:
     gateway: Final = counting_proxy.gateway
-    system: Final = f"{_SYSTEM} status=404"
     with (
         wire_server(_runtime) as runtime,
         wire_server(_mantle(_rejecting(404)), port=mantle_port) as mantle,
@@ -544,8 +554,8 @@ def test_runtime_404_and_mantle_404_surface_provider_error(counting_proxy: Owned
     ):
         model: Final = _fallback_deployment(scenario, runtime.url)
         response: Final = _count(gateway, {**_bare(model), "system": system, "tools": _TOOLS})
-        assert response.status_code == 404, response.text
-        assert _REJECTION in response.text
+        assert response.status_code == status, response.text
+        assert runtime_message in response.text and _REJECTION not in response.text, response.text
         assert len(_runtime_count_targets(runtime)) == 1
         assert _mantle_bodies(mantle) == (_mantle_body(system=system, tools=_TOOLS),)
 
@@ -1203,15 +1213,14 @@ def test_mantle_outage_between_concurrent_lifted_waves_errors_then_recovers(
             assert tuple(pool.map(count, clients)) == ((200, _MANTLE_COUNT),) * len(clients)
             assert _mantle_bodies(mantle) == (_MANTLE_LIFTED,) * len(clients)
         outage: Final = tuple(pool.map(count, clients))
-        for status, tokens in outage:
-            assert 500 <= status < 600 and tokens is None, outage
+        assert outage == ((400, None),) * len(clients)
         with wire_server(_mantle(_strict), port=mantle_port) as revived:
             assert tuple(pool.map(count, clients)) == ((200, _MANTLE_COUNT),) * len(clients)
             assert _mantle_bodies(revived) == (_MANTLE_LIFTED,) * len(clients)
         assert len(_runtime_count_targets(runtime)) == 3 * len(clients)
 
 
-@pytest.mark.parametrize("status", [400, 403, 404, 500, 503])
+@pytest.mark.parametrize("status", [400, 403, 429, 500, 503])
 def test_messages_count_tokens_surfaces_the_mantle_status_when_mantle_errors(
     counting_proxy: OwnedProxy, mantle_port: int, status: int
 ) -> None:
@@ -1250,13 +1259,15 @@ def test_messages_count_tokens_errors_when_mantle_answers_without_input_tokens(
         assert _mantle_bodies(mantle) == (_MANTLE_BARE,)
 
 
-def test_messages_count_tokens_errors_when_mantle_is_unreachable(counting_proxy: OwnedProxy) -> None:
+def test_messages_count_tokens_keeps_the_runtime_rejection_when_mantle_is_unreachable(
+    counting_proxy: OwnedProxy,
+) -> None:
     gateway: Final = counting_proxy.gateway
     with wire_server(_runtime) as runtime, gateway.scenario() as scenario:
         model: Final = _fallback_deployment(scenario, runtime.url)
         response: Final = _count(gateway, _full(model))
-        assert 500 <= response.status_code < 600, response.text
-        assert "input_tokens" not in response.text, response.text
+        assert response.status_code == 400, response.text
+        assert _UNSUPPORTED in response.text and "input_tokens" not in response.text, response.text
         assert len(_runtime_count_targets(runtime)) == 1
 
 
@@ -1504,8 +1515,7 @@ def test_mantle_outage_between_concurrent_waves_errors_then_recovers(
             assert tuple(pool.map(generate_then_count, clients)) == ((200, 200, _MANTLE_COUNT),) * len(clients)
             assert _mantle_bodies(mantle) == (_MANTLE_FULL,) * len(clients)
         outage: Final = tuple(pool.map(count_only, clients))
-        for status, tokens in outage:
-            assert 500 <= status < 600 and tokens is None, outage
+        assert outage == ((400, None),) * len(clients)
         with wire_server(_mantle(), port=mantle_port) as revived:
             assert tuple(pool.map(generate_then_count, clients)) == ((200, 200, _MANTLE_COUNT),) * len(clients)
             assert _mantle_bodies(revived) == (_MANTLE_FULL,) * len(clients)
