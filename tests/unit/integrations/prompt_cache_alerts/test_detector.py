@@ -454,13 +454,18 @@ async def test_a_failed_completion_resets_its_deployment(respx_mock: respx.MockR
     assert watched.events() == ["reset"]
 
 
-async def test_registration_is_opt_in_and_leaves_the_callback_lists_on_shutdown(
+async def test_registration_needs_the_flag_and_the_setting_and_leaves_the_callback_lists_on_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy.proxy_server import register_prompt_cache_alerts
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
+    async with AsyncExitStack() as resources:
+        register_prompt_cache_alerts({"prompt_cache_alerts": True}, MagicMock(), resources)
+        assert litellm.callbacks == []
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", "true")
     async with AsyncExitStack() as resources:
         register_prompt_cache_alerts({}, MagicMock(), resources)
         assert litellm.callbacks == []
