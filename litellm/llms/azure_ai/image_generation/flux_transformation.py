@@ -2,7 +2,14 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
-from litellm.exceptions import BadRequestError, UnsupportedParamsError
+import httpx
+
+from litellm.exceptions import (
+    BadRequestError,
+    ContentPolicyViolationError,
+    UnsupportedParamsError,
+    error_response_without_credentials,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.image_generation import GPTImageGenerationConfig
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
@@ -18,6 +25,23 @@ FLUX2_DROPPED_OPENAI_PARAMS: Final[tuple[OpenAIImageGenerationOptionalParams, ..
 
 class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
     """Azure Foundry BFL API configuration for FLUX image generation."""
+
+    def parse_image_generation_response(
+        self, model: str, raw_response: httpx.Response
+    ) -> dict[str, object]:  # mutable-ok: inherited image response converter contract
+        response: Final = super().parse_image_generation_response(model, raw_response)
+        reason: Final = response.get("stop_reason")
+        if reason == "refusal" or (
+            response.get("data") == []
+            and reason in ("content_filter", "content_filtered", "Content Moderated", "Request Moderated")
+        ):
+            raise ContentPolicyViolationError(
+                message=f"Azure AI FLUX image generation refusal (stop_reason={reason})",
+                model=model,
+                llm_provider="azure_ai",
+                response=error_response_without_credentials(400, raw_response, "https://ai.azure.com/"),
+            )
+        return response
 
     @staticmethod
     def get_flux2_image_generation_url(
