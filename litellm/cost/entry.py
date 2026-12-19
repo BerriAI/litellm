@@ -57,10 +57,12 @@ from litellm.cost.shared.model_resolution import (
     subscription_api_rate_model,
 )
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
+from litellm.cost.shared.ptu import call_is_covered_by_ptu
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ratio
 from litellm.cost.shared.response_costs import (
     breakdown_total,
+    provider_stated_cost_is_overridden,
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
@@ -189,9 +191,12 @@ def _cost_request(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    provider_cost_is_overridden: bool,
 ) -> CostRequest:
     cost_per_token_usage_object: Final[Usage | None] = (
-        without_provider_stated_cost(provider_usage_object) if custom_pricing else provider_usage_object
+        without_provider_stated_cost(provider_usage_object)
+        if custom_pricing and provider_cost_is_overridden
+        else provider_usage_object
     )
     explicit_tier: Final = normalize_service_tier(service_tier)
     billable_service_tier: Final = (
@@ -207,9 +212,7 @@ def _cost_request(
         subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
     )
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
-    caller_set_prices: Final = (
-        explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
-    )
+    caller_set_prices: Final = provider_cost_is_overridden
     custom_priced_request_model: Final = model if custom_pricing is True else None
     base_model_provider: Final = (
         base_model_pricing_provider(
@@ -370,14 +373,19 @@ def completion_cost(
     """
     if cache_hit is True:
         return 0.0
+    if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
+        return 0.0
 
-    caller_passed_prices: Final = (
-        bool(custom_pricing)
-        or custom_cost_per_token is not None
-        or custom_cost_per_second is not None
-        or requested_model_info_override is not None
+    # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
+    provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=custom_cost_per_token,
+        custom_cost_per_second=custom_cost_per_second,
+        requested_model_info_override=requested_model_info_override,
+        router_model_id=router_model_id,
+        call_type=infer_call_type(call_type, completion_response),
     )
-    if not caller_passed_prices:
+    if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
             model=model,
@@ -471,6 +479,7 @@ def completion_cost(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
+        provider_cost_is_overridden=provider_cost_is_overridden,
     )
     match cost_route(request.call_type):
         case A2ARoute():
