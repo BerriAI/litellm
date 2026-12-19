@@ -549,3 +549,13 @@ async def test_from_db_still_never_reads_the_end_user_row():
 
     assert await SpendCounterReseed.from_db(prisma_client=prisma, counter_key="spend:end_user:customer-42") is None
     assert prisma.db.litellm_endusertable.where_clauses == []
+
+
+@pytest.mark.asyncio
+async def test_from_db_reads_no_key_row_for_a_jwt_session_counter():
+    keys: Final = _FakeFindUniqueTable(row=SimpleNamespace(spend=3.0))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_verificationtoken=keys))
+
+    assert await SpendCounterReseed.from_db(prisma, "spend:key:jwt-session-alice") is None
+    assert await SpendCounterReseed.from_db(prisma, "spend:key:cli-session-alice") == 3.0
+    assert keys.where_clauses == [{"token": "cli-session-alice"}]

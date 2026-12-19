@@ -4592,6 +4592,34 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("logged_key", "wired_callbacks"),
+        [
+            pytest.param("jwt-session-alice", None, id="jwt_session_reads_no_key"),
+            pytest.param("cli-session-alice", ["langfuse"], id="cli_session_still_reads_its_key"),
+        ],
+    )
+    async def test_the_proxy_wiring_reads_no_creator_key_for_a_jwt_session(
+        self, monkeypatch, logged_key: str, wired_callbacks: list[str] | None
+    ):
+        key_cache: Final = UserApiKeyCache()
+        key_cache.set_cache(
+            AuthObject.virtual_key(logged_key),
+            UserAPIKeyAuth(
+                token=logged_key,
+                metadata={"logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": {}}]},
+            ),
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", key_cache)
+
+        wiring: Final = await proxy_creator_logging_wiring(
+            _creator_context({**CREATOR_METADATA, "user_api_key": logged_key})
+        )
+
+        assert (None if wiring is None else wiring.success_callbacks) == wired_callbacks
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "key_cache",
         [pytest.param(_StalledKeyCache(), id="stalled"), pytest.param(_DeadlineKeyCache(), id="past_deadline")],
     )
