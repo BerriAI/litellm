@@ -5504,6 +5504,19 @@ class TestHandleLLMApiExceptionDictDetail:
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
+    async def test_an_attribute_error_whose_fallback_has_no_deployment_left_answers_a_retryable_429(self) -> None:
+        cooled_backup: Final = str(
+            RouterRateLimitError(
+                model="backup", cooldown_time=5, enable_pre_call_checks=False, cooldown_list=["backup-1"]
+            )
+        )
+        outcome: Final = format_fallback_outcome_message("primary", ["backup"], cooled_backup)
+        exc: Final = litellm.APIConnectionError(message=f"boom{outcome}", llm_provider="openai", model="gpt-5.6-luna")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "429"
+        assert "x-should-retry" not in proxy_exc.headers
+
     @pytest.mark.parametrize("item", ["Say hi", "", "a"])
     async def test_a_hook_crash_on_a_string_content_item_answers_400_naming_it(self, item: str) -> None:
         content: Final = [{"type": "text", "text": "Hi"}, item]

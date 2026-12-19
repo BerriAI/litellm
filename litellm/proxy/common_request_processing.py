@@ -165,7 +165,14 @@ from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
-from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    ProxyErrorTypes,
+    ProxyException,
+    UserAPIKeyAuth,
+    proxy_exception_status_code,
+)
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
@@ -6192,6 +6199,7 @@ class ProxyBaseLLMRequestProcessing:
                 headers=response_headers,
                 provider_specific_fields=provider_specific_fields,
             )
+        answered_status: Final = int(proxy_exception_status_code(redacted_client_message, str(_code)))
         raise _with_notice_when_created(
             ProxyException(
                 message=redacted_client_message,
@@ -6200,7 +6208,7 @@ class ProxyBaseLLMRequestProcessing:
                 openai_code=getattr(failure, "code", None),
                 code=_code,
                 provider_specific_fields=provider_specific_fields,
-                headers={**response_headers, **no_retry_headers_for_attribute_errors(failure, _code)},
+                headers={**response_headers, **no_retry_headers_for_attribute_errors(failure, answered_status)},
             ),
             e,
             created,
