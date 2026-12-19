@@ -372,8 +372,11 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
 
 
 def _unsent_note(scanned: str, released: str, held: str) -> str:
-    if scanned.startswith(released):
-        return scanned[len(released) :].lstrip()
+    if not released:
+        return scanned
+    position: Final = scanned.find(released)
+    if position >= 0:
+        return scanned[position + len(released) :].removeprefix("\n\n")
     return "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
 
 

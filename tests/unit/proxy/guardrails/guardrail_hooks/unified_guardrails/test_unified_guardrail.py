@@ -2591,6 +2591,11 @@ class _StatelessNoteJoiningGuardrail(_NewestMarkerGuardrail):
         return " ".join(text.split("\n\n"))
 
 
+class _TaggingNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "[reviewed] " + " ".join(text.split("\n\n"))
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3177,7 +3182,17 @@ class TestStreamingScanDedup:
             (
                 _StatelessNoteJoiningGuardrail,
                 ("Fetching.", None, "Still fetching.", "Almost done."),
-                "Fetching.\n\nStill fetching.\n\nAlmost done.",
+                "Fetching.\n\n Still fetching.\n\n Almost done.",
+            ),
+            (
+                _TaggingNoteJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n Still fetching.\n\n Almost done.",
+            ),
+            (
+                _NewestMarkerGuardrail,
+                ("\n\n  Fetching now.", None, "\n    - still\n    - fetching"),
+                "\n\n  Fetching now.\n\n\n    - still\n    - fetching",
             ),
         ],
         ids=[
@@ -3188,6 +3203,8 @@ class TestStreamingScanDedup:
             "sent-note-joined-by-a-later-scan",
             "sent-note-joined-by-a-later-scan-before-a-two-paragraph-note",
             "every-note-joined-again-by-each-scan",
+            "every-note-tagged-and-joined-again-by-each-scan",
+            "notes-starting-with-whitespace-left-as-the-model-wrote-them",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
