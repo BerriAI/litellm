@@ -92,7 +92,7 @@ _AMBIGUOUS: Final = DirectoryError("LDAP member lookup was ambiguous")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
 _FAILED_SEARCH: Final = DirectoryError(_MEMBER_SEARCH_FAILED)
 _MEMBER_READ_FAILED: Final = DirectoryError("LDAP member read did not complete successfully")
-_CONNECTION_LOST: Final = DirectoryError("LDAP member lookup lost its connection")
+_CONNECTION_LOST: Final = DirectoryError("LDAP lookup lost its connection")
 
 
 class _Entry(BaseModel):
@@ -435,8 +435,8 @@ def _lookup(
     )
 
 
-def _read_member(
-    client: LDAPConnection, settings: LDAPSyncSettings, dn: str, stop: Event
+def _read_entry(
+    client: LDAPConnection, settings: LDAPSyncSettings, dn: str, search_filter: str, stop: Event
 ) -> _Entry | DirectoryError | None:
     from ldap3.core.exceptions import LDAPCommunicationError, LDAPNoSuchObjectResult, LDAPOperationResult
 
@@ -444,7 +444,7 @@ def _read_member(
     try:
         _ = client.search(
             search_base=dn,
-            search_filter="(objectClass=*)",
+            search_filter=search_filter,
             search_scope="BASE",
             attributes=_user_attributes(settings),
             time_limit=settings.timeout_seconds,
@@ -460,7 +460,16 @@ def _read_member(
     entries: Final = _entries(client.response)
     if isinstance(entries, DirectoryError):
         return entries
-    return entries[0] if entries and _is_person(entries[0]) else None
+    return entries[0] if entries else None
+
+
+def _read_member(
+    client: LDAPConnection, settings: LDAPSyncSettings, dn: str, stop: Event
+) -> _Entry | DirectoryError | None:
+    read: Final = _read_entry(client, settings, dn, "(objectClass=*)", stop)
+    if not isinstance(read, _Entry) or _is_person(read):
+        return read
+    return _read_entry(client, settings, dn, _PERSON_FILTER, stop)
 
 
 def _settled_reads(reads: Sequence[_Entry | DirectoryError | None]) -> _Entry | DirectoryError | None:
@@ -559,8 +568,7 @@ def _user_attributes(settings: LDAPSyncSettings) -> tuple[str, ...]:
 
 
 def _is_person(entry: _Entry) -> bool:
-    classes: Final = frozenset(value.casefold() for value in _values(entry, "objectClass"))
-    return bool(classes & _PERSON_CLASSES) and not classes & _GROUP_CLASSES
+    return any(value.casefold() in _PERSON_CLASSES for value in _values(entry, "objectClass"))
 
 
 def _is_computer_or_contact(entry: _Entry) -> bool:
@@ -610,7 +618,12 @@ def _uid_member(settings: LDAPSyncSettings, matches: Sequence[_Entry]) -> _Membe
 
 
 def _uid_search(
-    client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], attributes: Sequence[str], stop: Event
+    client: LDAPConnection,
+    settings: LDAPSyncSettings,
+    names: Sequence[str],
+    object_filter: str,
+    attributes: Sequence[str],
+    stop: Event,
 ) -> tuple[_Entry, ...] | DirectoryError:
     lookup: Final = settings.member_lookup_attribute
     return _without_referrals(
@@ -618,7 +631,7 @@ def _uid_search(
             client,
             settings,
             settings.user_search_base,
-            _any_of(f"({lookup}={_escape_filter(name)})" for name in names),
+            f"(&{object_filter}{_any_of(f'({lookup}={_escape_filter(name)})' for name in names)})",
             attributes,
             stop,
         )
@@ -635,7 +648,7 @@ def _lookup_values(
     lookup: Final = settings.member_lookup_attribute
     if all(_values(entry, lookup) for entry in entries):
         return MappingProxyType({entry.dn: _values(entry, lookup) for entry in entries})
-    alone: Final = _uid_search(client, settings, names, (lookup,), stop)
+    alone: Final = _uid_search(client, settings, names, "(objectClass=*)", (lookup,), stop)
     if isinstance(alone, DirectoryError):
         return alone
     return MappingProxyType({entry.dn: _every_value(entry) for entry in alone})
@@ -644,10 +657,15 @@ def _lookup_values(
 def _uid_entries(
     client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
 ) -> tuple[_Entry, ...] | DirectoryError:
-    found: Final = _uid_search(
-        client, settings, names, (*_user_attributes(settings), settings.member_lookup_attribute), stop
-    )
-    return found if isinstance(found, DirectoryError) else tuple(entry for entry in found if _is_person(entry))
+    attributes: Final = (*_user_attributes(settings), settings.member_lookup_attribute)
+    found: Final = _uid_search(client, settings, names, "(objectClass=*)", attributes, stop)
+    if isinstance(found, DirectoryError) or all(_is_person(entry) for entry in found):
+        return found
+    vetted: Final = _uid_search(client, settings, names, _PERSON_FILTER, ("objectClass",), stop)
+    if isinstance(vetted, DirectoryError):
+        return vetted
+    people: Final = frozenset(entry.dn for entry in vetted)
+    return tuple(entry for entry in found if _is_person(entry) or entry.dn in people)
 
 
 def _uid_alone(client: LDAPConnection, settings: LDAPSyncSettings, name: str, stop: Event) -> _Member:
@@ -658,7 +676,15 @@ def _uid_alone(client: LDAPConnection, settings: LDAPSyncSettings, name: str, st
 def _uid_each(
     client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
 ) -> Mapping[str, _Member]:
-    return MappingProxyType({name: _uid_alone(client, settings, name, stop) for name in names})
+    def resolved() -> Iterator[tuple[str, _Member]]:
+        for name in names:
+            yield name, (member := _uid_alone(client, settings, name, stop))
+            if isinstance(member, DirectoryError):
+                return
+
+    found: Final = MappingProxyType(dict(resolved()))
+    failure: Final = next((member for member in found.values() if isinstance(member, DirectoryError)), None)
+    return found if failure is None else MappingProxyType(dict.fromkeys(names, failure))
 
 
 def _uid_batch(
