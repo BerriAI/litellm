@@ -55,6 +55,10 @@ def displayed_to_author(base: AgentSnapshot | None, proposed: AgentSnapshot) -> 
     return _nested({path: leaf.display for path, leaf in leaves(proposed).items() if visible(path)})
 
 
+def _hidden(leaf: Leaf | None) -> bool:
+    return leaf is not None and leaf.hides_something
+
+
 def _same(old: FrozenJsonValue, new: FrozenJsonValue) -> bool:
     return canonical_json_bytes(old) == canonical_json_bytes(new)
 
@@ -99,9 +103,6 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
         # A browser turns 1.0 into 1 and rounds large integers, so it gets the exact text.
         return None if leaf is None else canonical_json_bytes(leaf.display).decode()
 
-    def hidden(leaf: Leaf | None) -> bool:
-        return leaf is not None and leaf.hides_something
-
     changes: Final = _changes(base, proposed)
     old, new = destinations(base), destinations(proposed)
     return MappingProxyType(
@@ -115,13 +116,13 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
                 {
                     "path": name_of(path),
                     "change": "modified"
-                    if hidden(before) and hidden(after)
+                    if _hidden(before) and _hidden(after)
                     else "added"
-                    if hidden(after)
+                    if _hidden(after)
                     else "removed",
                 }
                 for path, before, after in changes
-                if hidden(before) or hidden(after)
+                if _hidden(before) or _hidden(after)
             ),
             "destinations": {
                 field: {
@@ -185,6 +186,6 @@ def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refu
         agent_card_params=card if isinstance(card, Mapping) else None,
         litellm_params=params if isinstance(params, Mapping) else None,
     ).normalized()
-    if any(leaf is not None and leaf.hides_something for _, *pair in _changes(live, candidate) for leaf in pair):
+    if any(_hidden(before) or _hidden(after) for _, before, after in _changes(live, candidate)):
         return Refused("review_required", "Restoring this version would change protected values.")
     return check_destinations(live, candidate) or candidate

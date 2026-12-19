@@ -135,6 +135,4 @@ def _walk(value: FrozenJsonValue, path: Path) -> Iterator[Leaf]:
 
 def leaves(snapshot: AgentSnapshot) -> Mapping[Path, Leaf]:
     """Every setting of an agent by its path. Lists and empty objects are single settings."""
-    return MappingProxyType(
-        {leaf.path: leaf for name, value in snapshot.columns().items() for leaf in _walk(value, (name,))}
-    )
+    return MappingProxyType({leaf.path: leaf for leaf in _walk(snapshot.columns(), ())})

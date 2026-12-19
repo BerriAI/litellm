@@ -153,10 +153,12 @@ def _agent_ids_with_aliases(agents: Sequence[AgentResponse]) -> tuple[str, ...]:
     return tuple(chain.from_iterable(global_agent_registry.ids_for_agent(agent.agent_id) for agent in agents))
 
 
-def _attach_public_flag(agent: AgentResponse) -> None:
+def _with_public_flag(agent: AgentResponse) -> AgentResponse:
+    """A copy that says whether the agent is public, which a configured agent can be too."""
     ids: Final = AGENT_REGISTRY.ids_for_agent(agent.agent_id)
     is_public: Final = litellm.public_agent_groups is not None and not ids.isdisjoint(litellm.public_agent_groups)
-    agent.litellm_params = {**(agent.litellm_params or {}), "is_public": is_public}
+    params: Final = {**(agent.litellm_params or {}), "is_public": is_public}
+    return agent.model_copy(update={"litellm_params": params}, deep=True)
 
 
 def _managed_agent(row: Mapping[str, object]) -> AgentResponse:
@@ -189,6 +191,30 @@ async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -
         return {agent.agent_id: agent for agent in map(_managed_agent, rows)}
     except ValidationError:
         raise HTTPException(503, "Agent configuration could not be loaded.") from None
+
+
+async def _current_agents(
+    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None
+) -> tuple[AgentResponse, ...]:
+    """``visible`` as the database has it now, without agents deleted since this worker last looked."""
+    if prisma_client is None or not visible:
+        return tuple(map(_with_public_flag, visible))
+    stored: Final = await _management_agents(prisma_client, _agent_ids_with_aliases(visible))
+    agents: Final = tuple(
+        _with_public_flag(stored.get(cached.agent_id) or cached)
+        for cached in visible
+        if cached.agent_id in stored or cached.agent_name not in AGENT_REGISTRY.db_agent_names
+    )
+    for agent in agents:
+        matched_spends = tuple(
+            stored[alias_id].spend or 0
+            for alias_id in AGENT_REGISTRY.ids_for_agent(agent.agent_id)
+            if alias_id in stored
+        )
+        if matched_spends:
+            agent.spend = sum(matched_spends)
+    await _attach_keys_to_agents(agents, prisma_client)
+    return agents
 
 
 async def _attach_keys_to_agents(agents: Sequence[AgentResponse], prisma_client: PrismaClient) -> None:
@@ -510,7 +536,7 @@ async def get_agents(
     """
     await check_feature_access_for_user(user_api_key_dict, "agents")
 
-    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.proxy_server import prisma_client
 
     try:
         listing_auth: Final = (
@@ -518,32 +544,9 @@ async def get_agents(
             if is_ui_session_credential(user_api_key_dict) and change_requests_enabled()
             else user_api_key_dict
         )
-        visible: Final = await accessible_agents(listing_auth)
-        from litellm.proxy.proxy_server import prisma_client
-
-        returned_agents: Sequence[AgentResponse]
-        if prisma_client is None or not visible:
-            returned_agents = tuple(agent.model_copy(deep=True) for agent in visible)
-        else:
-            db_agents: Final = await _management_agents(prisma_client, _agent_ids_with_aliases(visible))
-            returned_agents = tuple(
-                db_agents.get(cached.agent_id) or cached.model_copy(deep=True)
-                for cached in visible
-                if cached.agent_id in db_agents or cached.agent_name not in global_agent_registry.db_agent_names
-            )
-            for agent in returned_agents:
-                matched_spends = tuple(
-                    db_agents[alias_id].spend or 0
-                    for alias_id in global_agent_registry.ids_for_agent(agent.agent_id)
-                    if alias_id in db_agents
-                )
-                if matched_spends:
-                    agent.spend = sum(matched_spends)
-            await _attach_keys_to_agents(returned_agents, prisma_client)
-
-        # add is_public field to each agent - we do it this way, to allow setting config agents as public
-        for agent in returned_agents:
-            _attach_public_flag(agent)
+        returned_agents: Sequence[AgentResponse] = await _current_agents(
+            await accessible_agents(listing_auth), prisma_client
+        )
 
         if health_check:
             agents_with_url: Final = [agent for agent in returned_agents if (agent.agent_card_params or {}).get("url")]
@@ -866,13 +869,11 @@ async def get_agent_by_id(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        agent = (await _management_agents(prisma_client, (agent_id,))).get(agent_id)
-        if agent is None:
-            cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
-            if cached is None or cached.agent_name in AGENT_REGISTRY.db_agent_names:
-                raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
-            agent = cached.model_copy(deep=True)
-        _attach_public_flag(agent)
+        stored: Final = (await _management_agents(prisma_client, (agent_id,))).get(agent_id)
+        found: Final = stored or AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        if found is None or (stored is None and found.agent_name in AGENT_REGISTRY.db_agent_names):
+            raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
+        agent = _with_public_flag(found)
 
         await _attach_keys_to_agents([agent], prisma_client)
 

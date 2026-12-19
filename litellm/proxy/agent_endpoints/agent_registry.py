@@ -460,6 +460,9 @@ def _resolved_agent_param_value(
     return _MISSING_AGENT_PARAM
 
 
+_RATE_LIMITS: Final = ("tpm_limit", "rpm_limit", "session_tpm_limit", "session_rpm_limit")
+
+
 def _patched_access_group_ids(agent: PatchAgentRequest) -> Mapping[str, object]:
     if "access_group_ids" not in agent:
         return MappingProxyType({})
@@ -880,6 +883,7 @@ class AgentRegistry:
             update_data: Final[dict[str, object]] = {
                 **_patched_access_group_ids(patch),
                 **_patched_kill_switch(patch, existing_agent.get("kill_switch")),
+                **{name: patch.get(name) for name in _RATE_LIMITS if name in patch},
             }
             if patch.get("agent_name"):
                 update_data["agent_name"] = patch.get("agent_name")
@@ -894,14 +898,6 @@ class AgentRegistry:
             if patch.get("agent_card_params"):
                 update_data["agent_card_params"] = safe_dumps(patch.get("agent_card_params"))
 
-            for rate_field in (
-                "tpm_limit",
-                "rpm_limit",
-                "session_tpm_limit",
-                "session_rpm_limit",
-            ):
-                if rate_field in patch:
-                    update_data[rate_field] = patch.get(rate_field)
             if "static_headers" in patch:
                 headers_value: Final = patch.get("static_headers")
                 update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})

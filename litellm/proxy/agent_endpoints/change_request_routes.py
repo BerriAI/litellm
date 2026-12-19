@@ -75,7 +75,7 @@ async def _caller(
 Caller: TypeAlias = Annotated[_Caller, Depends(_caller)]
 
 
-def _schema(model: type[BaseModel]) -> dict[str, object]:
+def _schema(model: type[BaseModel]) -> dict[str, object]:  # mutable-ok: FastAPI takes only a dict
     return {
         "requestBody": {
             "required": model is not _Withdraw,

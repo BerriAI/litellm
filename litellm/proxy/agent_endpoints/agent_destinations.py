@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.url_utils import (
     is_local_host,
     is_url_destination_allowed_by_host,
 )
-from litellm.proxy.agent_endpoints.agent_fields import Path, leaves
+from litellm.proxy.agent_endpoints.agent_fields import Leaf, Path, leaves
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
@@ -62,9 +62,9 @@ def _origin(url: str) -> tuple[str, str, int] | None:
         port: Final = parts.port
     except ValueError:
         return None
-    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname or parts.username is not None or port == 0:
+    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname or parts.username is not None:
         return None
-    if any(char.isspace() or char in "\\\x00" for char in url):
+    if port == 0 or any(char.isspace() or char in "\\\x00" for char in url):
         return None
     return parts.scheme, parts.hostname.lower().rstrip("."), port or _DEFAULT_PORTS[parts.scheme]
 
@@ -104,6 +104,10 @@ def _strings(value: FrozenJsonValue) -> Iterator[str]:
         yield from chain.from_iterable(map(_strings, value))
 
 
+def _texts(leaf: Leaf) -> Iterator[tuple[Path, str]]:
+    return ((leaf.path, text) for text in _strings(leaf.value))
+
+
 def _sent_credentials(snapshot: AgentSnapshot) -> frozenset[tuple[Path, str]]:
     """What the proxy sends an agent that a reviewer cannot read, with each caller header it forwards."""
     sent: Final = tuple(
@@ -112,7 +116,7 @@ def _sent_credentials(snapshot: AgentSnapshot) -> frozenset[tuple[Path, str]]:
         if leaf.hides_something and leaf.path[0] != "kill_switch" and leaf.path[:2] != ("litellm_params", "identity")
     )
     forwarded: Final = frozenset((("extra_headers",), name.lower()) for name in snapshot.extra_headers or ())
-    return forwarded | frozenset((leaf.path, text) for leaf in sent for text in _strings(leaf.value))
+    return forwarded | frozenset(chain.from_iterable(map(_texts, sent)))
 
 
 def _moved(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Mapping[str, str]:
@@ -146,8 +150,9 @@ def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJs
     provider: Final = params.get("custom_llm_provider")
     if not provider or provider in _PROVIDERS_WITHOUT_KEYS or params.get("api_key"):
         return frozenset()
-    oauth: Final = params.get("databricks_oauth") or params
-    if provider == "databricks" and isinstance(oauth, Mapping) and oauth.get("client_id") and oauth.get("client_secret"):
+    nested: Final = params.get("databricks_oauth")
+    oauth: Final = nested if isinstance(nested, Mapping) and nested else params
+    if provider == "databricks" and oauth.get("client_id") and oauth.get("client_secret"):
         return frozenset()
     # AgentCore takes its address from the model unless the parameters name one.
     unused: Final = "agent_card_params.url" if is_bedrock_agentcore(provider, params.get("model")) else None

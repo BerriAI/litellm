@@ -209,13 +209,13 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
 
 def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
     columns: Final = row.model_dump() if isinstance(row, BaseModel) else row
-    decoded: Final = {
-        name: _STORED_JSON.validate_json(value) if isinstance(value, str) else value
-        for name in _STORED_JSON_COLUMNS
-        for value in (columns.get(name),)
-    }
+
+    def decoded(name: str) -> object:
+        value: Final = columns.get(name)
+        return _STORED_JSON.validate_json(value) if isinstance(value, str) else value
+
     try:
-        return AgentSnapshot.from_mapping({**columns, **decoded}).normalized()
+        return AgentSnapshot.from_mapping({**columns, **{name: decoded(name) for name in _STORED_JSON_COLUMNS}}).normalized()
     except (TypeError, ValueError):
         raise UnreadableRevision("The stored agent configuration has an unexpected shape.") from None
 
