@@ -54,7 +54,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_team_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.ai_tool_identity import blocked_ai_tools
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
@@ -3237,6 +3237,13 @@ def _group_patch_attribute_values(op: SCIMPatchOperation) -> tuple[tuple[str, ob
     )
 
 
+def _validate_sent_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) -> None:
+    written_ops: Final = (op for op in operations if op.op != "remove")
+    for attribute, value in chain.from_iterable(map(_group_patch_attribute_values, written_ops)):
+        if attribute == BLOCKED_AI_TOOLS_METADATA_KEY:
+            validate_blocked_ai_tools(None, {BLOCKED_AI_TOOLS_METADATA_KEY: value})
+
+
 def _sets_member_roster(op: SCIMPatchOperation) -> bool:
     if _removes_every_value(op, "members"):
         return True
@@ -3296,6 +3303,7 @@ async def _process_group_patch_operations(
     key left behind by an earlier path-less op (stored whole under ``""``) is
     dropped.
     """
+    _validate_sent_blocked_ai_tools(patch_ops.Operations)
     update_data: Final[dict[str, object]] = {}
     stored_metadata: Final[dict[str, object] | None] = existing_team.metadata
     existing_metadata: Final = _json_object_fields(stored_metadata) or _NO_FIELDS

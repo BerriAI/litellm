@@ -904,6 +904,46 @@ async def test_default_team_params_organization_id_reaches_sso_created_team(team
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "team_params",
+    [{"blocked_ai_tools": ["copilot"]}, {"metadata": {"blocked_ai_tools": ["copilot"]}}],
+    ids=["field", "metadata"],
+)
+async def test_default_team_params_blocked_ai_tools_reach_sso_created_team(
+    team_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    monkeypatch.setattr(litellm, "default_team_params", team_params)
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_first = AsyncMock(return_value=None)
+    mock_prisma.db.litellm_teamtable.create = AsyncMock()
+    _wire_team_create_tx(mock_prisma)
+    mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    mock_prisma.get_data = AsyncMock(return_value=None)
+    mock_prisma.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
+    sso_caller: Final = UserAPIKeyAuth(token="", key_alias=f"litellm.{MicrosoftSSOHandler.__name__}")
+
+    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
+        await MicrosoftSSOHandler.create_litellm_teams_from_service_principal_team_ids(
+            service_principal_teams=[MicrosoftServicePrincipalTeam(principalId="sso-group-1", principalDisplayName="Dev")]
+        )
+        with pytest.raises(ProxyException) as direct_call:
+            await new_team(
+                data=NewTeamRequest(team_alias="direct", blocked_ai_tools=["copilot"]),
+                http_request=Request(scope={"type": "http", "method": "POST"}),
+                user_api_key_dict=sso_caller,
+            )
+
+    mock_prisma.db.litellm_teamtable.create.assert_called_once()
+    created: Final = mock_prisma.db.litellm_teamtable.create.call_args.kwargs["data"]
+    assert created["team_id"] == "sso-group-1"
+    assert created["metadata"]["blocked_ai_tools"] == ["copilot"]
+    assert direct_call.value.code == "403"
+
+
+@pytest.mark.asyncio
 async def test_create_team_without_default_params():
     """
     Test team creation when litellm.default_team_params is None
