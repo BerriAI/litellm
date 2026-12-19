@@ -300,6 +300,21 @@ def _json_checked_start(messages: Sequence[AllMessageValues], model: str) -> int
     return max(len(messages) - len(trailing) - last_sent_offset, 0)
 
 
+def _has_no_content_or_tool_calls(message: Mapping[str, object]) -> bool:
+    sanitized: Final = {**message}
+    _sanitize_empty_content(sanitized)
+    return _is_bare_assistant_message(sanitized)
+
+
+def _without_trailing_reasoning_only_turns(
+    messages: Sequence[AllMessageValues],
+) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
+    """Databricks 400s a json_object request whose last message has no text containing "json", so an
+    assistant turn that would go last as only a replayed reasoning block is left out."""
+    trailing_count: Final = sum(1 for _ in takewhile(_has_no_content_or_tool_calls, reversed(messages)))
+    return [*messages[: len(messages) - trailing_count]]
+
+
 def _json_object_ready_messages(
     model: str,
     messages: list[AllMessageValues],  # mutable-ok: inherited transform_request contract
@@ -308,10 +323,11 @@ def _json_object_ready_messages(
 ) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
     match response_format:
         case {"type": "json_object"} if "claude" not in model and model.startswith(DATABRICKS_HOSTED_MODEL_PREFIXES):
-            checked_start: Final = _json_checked_start(messages, model)
+            sent: Final = _without_trailing_reasoning_only_turns(messages)
+            checked_start: Final = _json_checked_start(sent, model)
             return [
-                *messages[:checked_start],
-                *(_json_mode_message(message, drop_params) for message in messages[checked_start:]),
+                *sent[:checked_start],
+                *(_json_mode_message(message, drop_params) for message in sent[checked_start:]),
             ]
         case _:
             return messages
