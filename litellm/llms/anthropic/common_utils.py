@@ -20,6 +20,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import in_unsent_transform
+from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
@@ -257,11 +258,8 @@ def tools_without_custom_field(tools: Sequence[object], hoist_defer_loading: boo
 
 
 def selects_mcp_toolsets(betas: Iterable[str]) -> bool:
-    return any(
-        beta.strip().startswith("mcp-client-")
-        and beta.strip() != ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value
-        for beta in betas
-    )
+    mcp_client_betas: Final = frozenset(beta.strip() for beta in betas if beta.strip().startswith("mcp-client-"))
+    return bool(mcp_client_betas) and ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value not in mcp_client_betas
 
 
 def _mcp_toolset(server: Mapping[str, object]) -> Mapping[str, object]:
@@ -1718,8 +1716,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         thinking: AnthropicThinkingParam | None = None,
         is_mid_conversation_tool_change_used: bool = False,
         wif_minted: bool = False,
+        beta_allowlist_provider: str | None = None,
     ) -> dict[str, str]:
         betas: Final[set[str]] = set()
+        forwarded_user_betas: Final = (
+            user_anthropic_beta_headers or ()
+            if beta_allowlist_provider is None
+            else filter_and_transform_beta_headers(user_anthropic_beta_headers or [], beta_allowlist_provider)
+        )
         # Anthropic no longer requires the prompt-caching beta header
         # Prompt caching now works automatically when cache_control is used in messages
         # Reference: https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching
@@ -1730,7 +1734,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if file_id_used:
             betas.add("files-api-2025-04-14")
             betas.add("code-execution-2025-05-22")
-        if mcp_server_used and not selects_mcp_toolsets(user_anthropic_beta_headers or ()):
+        if mcp_server_used and not selects_mcp_toolsets(forwarded_user_betas):
             betas.add(ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
         # Tool search, programmatic tool calling, and input_examples all use the same beta header
         if tool_search_used or programmatic_tool_calling_used or input_examples_used:
@@ -1887,6 +1891,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             is_vertex_request=optional_params.get("is_vertex_request", False),
             user_anthropic_beta_headers=user_anthropic_beta_headers,
             mcp_server_used=mcp_server_used,
+            beta_allowlist_provider=resolve_beta_provider("anthropic", resolved_api_base),
             tool_search_used=tool_search_used,
             programmatic_tool_calling_used=programmatic_tool_calling_used,
             input_examples_used=input_examples_used,

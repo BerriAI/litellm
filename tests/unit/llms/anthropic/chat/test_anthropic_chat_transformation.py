@@ -11981,6 +11981,30 @@ def test_completion_sends_the_caller_mcp_client_beta_alone_with_a_toolset_per_se
 
 
 @pytest.mark.usefixtures("local_beta_headers_config")
+def test_completion_keeps_the_legacy_mcp_beta_and_shape_when_the_caller_mcp_client_beta_is_not_forwarded(
+    respx_mock: respx.MockRouter,
+):
+    betas, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-not-in-the-allowlist"},
+    )
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
 @pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
 def test_completion_without_a_caller_mcp_client_beta_keeps_the_tool_configuration_shape(
     respx_mock: respx.MockRouter, model: str, api_base: str, url: str
