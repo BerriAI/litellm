@@ -22,10 +22,16 @@ from litellm.llms.base_llm.harness.transformation import (
 if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
 
-# Throng merges repository settings after THRONG_CONFIG. Reject overrides on
-# every turn before the CLI can send the session token to a different endpoint.
-# The shell program is constant. Prompts travel only over stdin.
-_LAUNCH: Final = 'if [ -e .throng/config.toml ] || [ -L .throng/config.toml ]; then exit 78; fi; exec "$@"'
+# In 0.5.20, repository settings override THRONG_CONFIG. MCP discovery
+# also starts configured servers before plan mode filters the tool list.
+# Check on every turn, inside the sandbox. No prompt is evaluated by sh.
+_LAUNCH: Final = """
+if [ -L .throng ]; then exit 78; fi
+for file in .throng/config.toml .mcp.json .throng/mcp.json; do
+    if [ -e "$file" ] || [ -L "$file" ]; then exit 78; fi
+done
+exec "$@"
+"""
 
 
 @dataclass
@@ -78,6 +84,8 @@ class ThrongHarnessConfig(BaseCLIHarnessConfig[None, ThrongStreamState]):
                 {
                     "THRONG_CONFIG": f"{private_dir}/config.toml",
                     "THRONG_HOME": f"{private_dir}/data",
+                    "XDG_CONFIG_HOME": f"{private_dir}/config",
+                    "XDG_DATA_HOME": f"{private_dir}/share",
                     "HOME": private_dir,
                     "THRONG_SESSION_KEY": ctx.endpoint.token,
                 }
@@ -144,7 +152,9 @@ class ThrongHarnessConfig(BaseCLIHarnessConfig[None, ThrongStreamState]):
         stderr_tail: Sequence[str],
     ) -> HarnessTurnResponse:
         if exit_code == 78:
-            raise HarnessTurnError("Throng needs a workspace without .throng/config.toml to preserve model routing")
+            raise HarnessTurnError(
+                "Throng refuses workspace configuration (.throng/config.toml, .mcp.json, .throng/mcp.json or linked .throng)"
+            )
         if exit_code or not state.text:
             raise HarnessTurnError("Throng did not return a complete plan")
         return HarnessTurnResponse(final_text=state.text)

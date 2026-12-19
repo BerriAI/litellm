@@ -48,6 +48,8 @@ def test_routing_and_stdin(ctx: SessionContext):
     prompt = "--yes\n$(echo unsafe)"
     request = config.transform_turn_request(ctx, setup, "/private", prompt, None)
     assert request.stdin == prompt
+    assert setup.env["XDG_CONFIG_HOME"] == "/private/config"
+    assert setup.env["XDG_DATA_HOME"] == "/private/share"
     assert prompt not in " ".join(request.argv)
     assert ctx.endpoint.token not in " ".join(request.argv)
     assert request.argv[-2:] == ("-p", "-")
