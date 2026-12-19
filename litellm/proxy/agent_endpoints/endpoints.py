@@ -954,6 +954,7 @@ async def update_agent(
             agent=agent_to_update,
             prisma_client=prisma_client,
             updated_by=updated_by,
+            validate=lambda current: _validate_managed_identity_request(request, current),
         )
 
         return _redact_sensitive_agent_fields(
@@ -1057,6 +1058,7 @@ async def patch_agent(
             agent=patch_payload,
             prisma_client=prisma_client,
             updated_by=updated_by,
+            validate=lambda current: _validate_managed_identity_request(request, current),
         )
 
         return _redact_sensitive_agent_fields(
