@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -102,78 +102,72 @@ class _SamplePayload(BaseModel, frozen=True):
     version: int
 
 
-@pytest.mark.parametrize("gate_mode", ["off", "unreadable", "off_bad_input"])
-@pytest.mark.parametrize(
-    ("method", "path"),
-    [
-        ("POST", "/v1/change_requests"),
-        ("GET", "/v1/change_requests"),
-        ("GET", "/v1/change_requests/cr-1"),
-        ("POST", "/v1/change_requests/cr-1/decide"),
-        ("POST", "/v1/change_requests/cr-1/withdraw"),
-        ("POST", "/v1/agents/agent-1/rollback"),
-    ],
+_ROUTES: Final = (
+    ("POST", "/v1/change_requests"),
+    ("GET", "/v1/change_requests"),
+    ("GET", "/v1/change_requests/cr-1"),
+    ("POST", "/v1/change_requests/cr-1/decide"),
+    ("POST", "/v1/change_requests/cr-1/withdraw"),
+    ("POST", "/v1/agents/agent-1/rollback"),
 )
-def test_gated_route_f_vectors_return_generic_404_with_zero_db_lookups(
-    monkeypatch: pytest.MonkeyPatch, gate_mode: str, method: str, path: str
-) -> None:
-    db_calls: Final[list[str]] = []
 
-    def _feature_db_dep() -> str:
-        db_calls.append("db_lookup")
-        return "row"
 
-    if gate_mode == "unreadable":
+def _client(lookups: list[str]) -> TestClient:
+    """An app with one route per path above. Every request that gets through is added to ``lookups``."""
 
-        def _broken_settings() -> Mapping[str, object]:
-            raise RuntimeError("unreadable")
+    def look_up(request: Request) -> None:
+        lookups.append(request.url.path)
 
-        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", _broken_settings)
-    else:
-        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {})
-
-    test_app: Final = FastAPI()
-    router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
+    router: Final = APIRouter(route_class=ChangeRequestGatedRoute, dependencies=[Depends(look_up)])
 
     @router.post("/v1/change_requests")
-    async def _propose(body: _SamplePayload, _db: str = Depends(_feature_db_dep)) -> dict[str, int]:
-        return {"v": body.version}
+    @router.post("/v1/change_requests/{id}/decide")
+    @router.post("/v1/change_requests/{id}/withdraw")
+    @router.post("/v1/agents/{id}/rollback")
+    async def _write(body: _SamplePayload) -> dict[str, int]:
+        return {"answer": body.version}
 
     @router.get("/v1/change_requests")
-    async def _list(limit: int = 50, _db: str = Depends(_feature_db_dep)) -> dict[str, int]:
-        return {"limit": limit}
-
     @router.get("/v1/change_requests/{id}")
-    async def _get(id: str, _db: str = Depends(_feature_db_dep)) -> dict[str, str]:
-        return {"id": id}
+    async def _read(limit: int = 50) -> dict[str, int]:
+        return {"answer": limit}
 
-    @router.post("/v1/change_requests/{id}/decide")
-    async def _decide(id: str, body: _SamplePayload, _db: str = Depends(_feature_db_dep)) -> dict[str, object]:
-        return {"id": id, "v": body.version}
+    app: Final = FastAPI()
+    app.include_router(router)
+    return TestClient(app)
 
-    @router.post("/v1/change_requests/{id}/withdraw")
-    async def _withdraw(id: str, _db: str = Depends(_feature_db_dep)) -> dict[str, str]:
-        return {"id": id}
 
-    @router.post("/v1/agents/{id}/rollback")
-    async def _rollback(id: str, body: _SamplePayload, _db: str = Depends(_feature_db_dep)) -> dict[str, object]:
-        return {"id": id, "v": body.version}
+def _unreadable_settings() -> Mapping[str, object]:
+    raise RuntimeError("unreadable")
 
-    test_app.include_router(router)
-    client: Final = TestClient(test_app)
 
-    if gate_mode == "off_bad_input":
-        if method == "POST":
-            resp = client.request(method, path, content=b"{not-json", headers={"content-type": "application/json"})
-        else:
-            resp = client.request(method, f"{path}?limit=not-an-int")
-    else:
-        resp = client.request(method, path, json={"version": 1} if method == "POST" else None)
+@pytest.mark.parametrize("settings", [dict, _unreadable_settings])
+@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize(("method", "path"), _ROUTES)
+def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
+    monkeypatch: pytest.MonkeyPatch, settings: Callable[[], Mapping[str, object]], valid: bool, method: str, path: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", settings)
+    lookups: Final[list[str]] = []
+    client: Final = _client(lookups)
+    query: Final = {"limit": "1" if valid else "not-an-int"}
+    body: Final = b'{"version": 1}' if valid else b"{not-json"
+    answer: Final = client.request(method, path, params=query, content=body if method == "POST" else None)
+    unknown: Final = client.request(method, "/v1/does_not_exist_control")
+    assert answer.status_code == unknown.status_code == 404
+    assert answer.json() == unknown.json() == {"detail": "Not Found"}
+    assert lookups == []
 
-    unknown_resp: Final = client.request(method, "/v1/does_not_exist_control")
-    assert resp.status_code == 404
-    assert resp.json() == unknown_resp.json() == {"detail": "Not Found"}
-    assert db_calls == []
+
+@pytest.mark.parametrize(("method", "path"), _ROUTES)
+def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str, path: str) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {"enable_change_requests": True})
+    lookups: Final[list[str]] = []
+    answer: Final = _client(lookups).request(
+        method, path, params={"limit": "7"}, json={"version": 7} if method == "POST" else None
+    )
+    assert (answer.status_code, answer.json()) == (200, {"answer": 7})
+    assert lookups == [path]
 
 
 def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatch) -> None:
