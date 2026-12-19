@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 
@@ -24,8 +25,13 @@ KEYS = {
 }
 
 
+class _Gateway(TestClient):
+    prisma: SimpleNamespace
+    sign_in: Callable[[str], None]
+
+
 @pytest.fixture
-def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def gateway(monkeypatch: pytest.MonkeyPatch) -> _Gateway:
     """A gateway with artifacts on. ``sign_in(name)`` sets whose key the next requests carry."""
     prisma = fake_prisma()
     caller = {"key": KEYS["owner"]}
@@ -34,7 +40,7 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = lambda: caller["key"]
-    client = TestClient(app)
+    client = _Gateway(app)
     client.prisma = prisma
     client.sign_in = lambda name: caller.update(key=KEYS[name])
     return client
@@ -575,7 +581,7 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
 
 
 @pytest.mark.asyncio
-async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_delete(gateway):
+async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_delete(gateway: _Gateway) -> None:
     artifact: Final = await _publish(gateway.prisma, visibility="team", format="markdown", content="Review")
     path: Final = f"/artifact/{artifact.artifact_id}"
     comments: Final = f"{path}/comments"
@@ -590,7 +596,7 @@ async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_del
     gateway.sign_in("mate")
     listed: Final = gateway.get(comments)
     assert listed.headers["cache-control"] == "private, no-store"
-    root, = listed.json()["threads"]
+    (root,) = listed.json()["threads"]
     assert root["thread_id"] == thread and root["anchor"] == anchor
     assert not root["messages"][0]["can_delete"]
     assert gateway.post(comments, json={**request, "parent_id": thread}).status_code == 400
@@ -610,7 +616,7 @@ async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_del
     gateway.sign_in("owner")
     assert gateway.delete(resolve).status_code == 200
     assert gateway.delete(resolve).status_code == 404
-    remaining, = gateway.get(comments).json()["threads"]
+    (remaining,) = gateway.get(comments).json()["threads"]
     assert remaining["thread_id"] == thread and remaining["anchor"] == anchor
     deleted, response = remaining["messages"]
     assert deleted["body"] is None and deleted["author"] is None and not deleted["can_delete"]

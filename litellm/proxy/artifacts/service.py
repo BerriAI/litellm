@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
 from hashlib import sha256
+from itertools import groupby
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -1263,6 +1264,14 @@ class Discussion:
             can_delete=self._can_delete(row),
         )
 
+    @staticmethod
+    def _anchor(root: "prisma_models.LiteLLM_ArtifactCommentTable") -> CommentAnchor | None:
+        if root.content_hash is None:
+            return None
+        return CommentAnchor.model_validate(
+            {"content_hash": root.content_hash, "start": root.quote_start, "end": root.quote_end, "quote": root.quote}
+        )
+
     async def comments(self, *, include_resolved: bool = True) -> ArtifactThreads:
         rows: Final = await self.table.find_many(
             where={"artifact_id": self.artifact_id},
@@ -1270,33 +1279,23 @@ class Discussion:
             order=({"created_at": "asc"}, {"comment_id": "asc"}),
             take=_COMMENT_LIMIT,
         )
-        replies: Final = dict[str, list[ArtifactMessage]]()
-        for row in rows:
-            if row.parent_id:
-                replies.setdefault(row.parent_id, []).append(self._message(row))
-        threads: Final = list[ArtifactThread]()
-        for root in rows:
-            if root.parent_id or (root.resolved and not include_resolved):
-                continue
-            anchor = None
-            if root.content_hash is not None:
-                anchor = CommentAnchor.model_validate(
-                    {
-                        "content_hash": root.content_hash,
-                        "start": root.quote_start,
-                        "end": root.quote_end,
-                        "quote": root.quote,
-                    }
-                )
-            threads.append(
+        by_parent: Final = sorted((row for row in rows if row.parent_id), key=lambda row: row.parent_id or "")
+        replies: Final = {
+            parent: tuple(self._message(row) for row in group)
+            for parent, group in groupby(by_parent, key=lambda row: row.parent_id)
+        }
+        return ArtifactThreads(
+            threads=tuple(
                 ArtifactThread(
                     thread_id=root.comment_id,
-                    anchor=anchor,
+                    anchor=self._anchor(root),
                     resolved=root.resolved,
                     messages=(self._message(root), *replies.get(root.comment_id, ())),
                 )
+                for root in rows
+                if root.parent_id is None and (include_resolved or not root.resolved)
             )
-        return ArtifactThreads(threads=tuple(threads))
+        )
 
     async def add(self, body: str, parent_id: str | None, anchor: CommentAnchor | None) -> str | Refused:
         from prisma.errors import ForeignKeyViolationError

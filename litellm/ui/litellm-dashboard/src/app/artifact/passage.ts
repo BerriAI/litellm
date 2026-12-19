@@ -47,7 +47,6 @@ export function locateAnchor(article: HTMLElement, anchor: Anchor, fingerprint: 
   let { start, end } = anchor;
   const { quote } = anchor;
   if (anchor.content_hash !== fingerprint) {
-    // Only comments have the original quote. Ordinary passage links stay revision-specific.
     const text = article.textContent;
     const before = text.lastIndexOf(quote, start);
     const after = text.indexOf(quote, start);
