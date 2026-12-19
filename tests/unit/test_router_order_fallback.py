@@ -12,6 +12,7 @@ from typing import Final, Optional
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 import litellm
@@ -472,6 +473,52 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
         assert "success from order 2" not in str(exc_info.value)
     finally:
         litellm.callbacks.remove(drop_order_2)
+
+
+@pytest.mark.asyncio
+async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_has_no_matching_deployment():
+    class _RefuseOrder1(CustomLogger):
+        async def async_filter_deployments(
+            self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+        ):
+            if (request_kwargs or {}).get("_target_order") != 2:
+                raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+            return healthy_deployments
+
+    refuse_order_1: Final = _RefuseOrder1()
+    router = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": f"success from {name}",
+                    "order": order,
+                    "tags": [f"provider:{name}"],
+                },
+                "model_info": {"id": name},
+            }
+            for order, name in enumerate(("first", "second"), 1)
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    litellm.callbacks.append(refuse_order_1)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await router.acompletion(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"tags": ["&provider:first"]},
+            )
+    finally:
+        litellm.callbacks.remove(refuse_order_1)
+    assert (exc_info.value.status_code, exc_info.value.detail, exc_info.value.headers) == (
+        429,
+        "capacity_limit",
+        {"Retry-After": "7"},
+    )
 
 
 @pytest.mark.asyncio
