@@ -1,4 +1,8 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -250,6 +254,11 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -1774,6 +1783,42 @@ describe("UsagePage", () => {
       expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
     });
+
+    it.each([
+      { reconciliation: false, promptCaching: false },
+      { reconciliation: true, promptCaching: false },
+      { reconciliation: false, promptCaching: true },
+    ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+      const user = userEvent.setup();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+      expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+        "aria-selected",
+        String(!reconciliation),
+      );
+      expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+      await user.click(screen.getByRole("button", { name: /More|Provider Cost Reconciliation/ }));
+      expect(await screen.findByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.queryAllByRole("menuitem", { name: /Provider Cost Reconciliation/ })).toHaveLength(
+        reconciliation ? 1 : 0,
+      );
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+    });
+
+    it.each([{ promptCaching: true }, { promptCaching: false }])(
+      "shows the low cache hit banner on Overview only under the prompt cache flag: %j",
+      async ({ promptCaching }) => {
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+        renderWithProviders(<UsagePage {...defaultProps} />);
+
+        expect(await screen.findByText("Top Virtual Keys")).toBeInTheDocument();
+        expect(screen.queryAllByText(/Prompt caching alert: 1 model/)).toHaveLength(promptCaching ? 1 : 0);
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+      },
+    );
 
     it("does not render the Wrapped banner on Usage", async () => {
       renderWithProviders(<UsagePage {...defaultProps} />);

@@ -6,9 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+
 from litellm.caching.caching import Cache
-
-
 from litellm.proxy._types import DefaultInternalUserParams, LitellmUserRoles
 from litellm.proxy.proxy_server import app
 from litellm.types.caching import LiteLLMCacheType
@@ -206,9 +205,11 @@ async def test_model_creation_policy_uses_refreshed_settings_with_config_precede
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        model_creation_disabled_for_internal_users, sync_ui_settings_to_general_settings,
+        model_creation_disabled_for_internal_users,
+        sync_ui_settings_to_general_settings,
     )
 
     setting: Final = "disable_model_add_for_internal_users"
@@ -232,9 +233,11 @@ async def test_model_creation_policy_uses_refreshed_settings_with_config_precede
 async def test_model_creation_policy_refresh_retains_last_value_on_failure_and_clears_deleted_flag() -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        model_creation_disabled_for_internal_users, sync_ui_settings_to_general_settings,
+        model_creation_disabled_for_internal_users,
+        sync_ui_settings_to_general_settings,
     )
 
     prisma: Final = MagicMock()
@@ -257,10 +260,13 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-        apply_runtime_general_settings_flags, model_creation_disabled_for_internal_users, update_ui_settings,
+        apply_runtime_general_settings_flags,
+        model_creation_disabled_for_internal_users,
+        update_ui_settings,
     )
 
     setting: Final = "disable_model_add_for_internal_users"
@@ -4330,6 +4336,46 @@ class TestPtuCostAttributionUISetting:
         assert response.json()["values"]["enable_ptu_cost_attribution"] is True
         assert response.json()["source"]["enable_ptu_cost_attribution"] == "config"
 
+    @pytest.mark.parametrize(
+        ("enabled_env_var", "values", "sources"),
+        [
+            (
+                None,
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION",
+                {"enable_spend_reconciliation": True, "enable_prompt_cache_alerts": False},
+                {"enable_spend_reconciliation": "config", "enable_prompt_cache_alerts": "default"},
+            ),
+            (
+                "LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS",
+                {"enable_spend_reconciliation": False, "enable_prompt_cache_alerts": True},
+                {"enable_spend_reconciliation": "default", "enable_prompt_cache_alerts": "config"},
+            ),
+        ],
+    )
+    def test_each_experimental_cost_feature_follows_only_its_own_env_var(
+        self,
+        mock_auth: None,
+        monkeypatch: pytest.MonkeyPatch,
+        enabled_env_var: str | None,
+        values: dict[str, bool],
+        sources: dict[str, str],
+    ) -> None:
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", raising=False)
+        monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
+        if enabled_env_var is not None:
+            monkeypatch.setenv(enabled_env_var, "true")
+        self._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert {key: response.json()["values"][key] for key in values} == values
+        assert {key: response.json()["source"][key] for key in sources} == sources
+
     def test_reported_config_when_secret_manager_enables_the_flag(
         self, mock_auth: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4987,8 +5033,8 @@ class TestSyncUiSettingsToGeneralSettings:
         from litellm.proxy import proxy_server
         from litellm.proxy.config_resolvers import SettingsStore
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
-            TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
             _RUNTIME_GENERAL_SETTINGS_FLAGS,
+            TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
             apply_runtime_general_settings_flags,
         )
 
@@ -5052,6 +5098,7 @@ class TestMoyaiUrlSetting:
     )
     def test_moyai_url_validator_rejects(self, value):
         from pydantic import ValidationError
+
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UISettings
 
         with pytest.raises(ValidationError):
@@ -5066,6 +5113,7 @@ class TestMoyaiUrlSetting:
     async def test_moyai_url_patch_sets_and_clears(self, monkeypatch):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+
         from litellm.proxy import proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
@@ -5115,6 +5163,7 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -5160,6 +5209,7 @@ def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -5188,6 +5238,7 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
     from unittest.mock import AsyncMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -5220,6 +5271,7 @@ def test_ui_setting_reports_config_precedence(
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
+
     from litellm.proxy import proxy_server
     from litellm.proxy.config_resolvers import SettingsStore
 
