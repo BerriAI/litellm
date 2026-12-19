@@ -14,11 +14,11 @@ from litellm.litellm_core_utils import url_utils
 from litellm.litellm_core_utils.url_utils import (
     OutboundDNSResolutionError,
     SSRFError,
-    is_blocked_ip,
     assert_same_origin,
     encode_url_path_segment,
     encode_url_path_segments,
     ensure_api_route,
+    is_blocked_ip,
     is_https_url_with_host,
     is_local_host,
     is_loopback_host,
