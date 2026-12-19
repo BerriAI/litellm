@@ -7,7 +7,7 @@ count them per rule the same delta-vs-base way as the other lint gates. The rule
 OA001  no request body schema (the handler reads ``request.body()`` and never told FastAPI
        what is in it, see ``inline_request_body`` in custom_openapi_spec.py for the fix)
 OA002  no description (the handler has no docstring and the route no ``description=``)
-OA003  neither a 200 nor a 201 response has a schema
+OA003  no 200, 201, or 202 response has a schema
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def _operation_codes(operation: Mapping[str, object]) -> Iterator[str]:
     if not isinstance(description, str) or not description.strip():
         yield "OA002"
     responses: Final = _as_mapping(operation.get("responses"))
-    if not any(_content_schema(responses.get(status)) for status in ("200", "201")):
+    if not any(_content_schema(responses.get(status)) for status in ("200", "201", "202")):
         yield "OA003"
 
 
