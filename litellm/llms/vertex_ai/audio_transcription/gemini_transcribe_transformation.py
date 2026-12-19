@@ -1,5 +1,6 @@
 import base64
 import itertools
+import json
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -62,7 +63,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: BaseAudioTranscriptionConfig signature
-        return ["language", "response_format", "timestamp_granularities"]
+        return ["language", "keywords","response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
@@ -175,7 +176,12 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
-                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                    optional_params.get("language"), optional_params.get("timestamp_granularities"),
+                    custom_vocabulary=(
+                        optional_params["custom_vocabulary"]
+                        if optional_params.get("custom_vocabulary") is not None
+                        else optional_params.get("keywords")
+                    )
                 )
             ),
         )
@@ -233,23 +239,74 @@ def _audio_mime_type(content_type: str) -> str:
         else content_type
     )
 
+def _normalize_custom_vocabulary(custom_vocabulary: object) -> tuple[str, ...]:
+    if custom_vocabulary is None:
+        return ()
+    raw_items: Sequence[object]
+    if isinstance(custom_vocabulary, str):
+        stripped: Final = custom_vocabulary.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                parsed: Final = json.loads(stripped)
+            except json.JSONDecodeError as err:
+                raise VertexAIError(
+                    status_code=400,
+                    message=f"Invalid JSON in custom_vocabulary: {err.msg}",
+                ) from err
+            if not isinstance(parsed, list):
+                raise VertexAIError(
+                    status_code=400,
+                    message="custom_vocabulary must be a list of strings or a comma-separated string.",
+                )
+            raw_items = parsed
+        else:
+            raw_items = stripped.split(",")
+    elif isinstance(custom_vocabulary, (list, tuple)):
+        raw_items = custom_vocabulary
+    else:
+        raise VertexAIError(
+            status_code=400,
+            message="custom_vocabulary must be a list of strings or a comma-separated string.",
+        )
+
+    terms: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise VertexAIError(
+                status_code=400,
+                message="Each entry in custom_vocabulary must be a string.",
+            )
+        cleaned = item.strip()
+        if cleaned:
+            terms.append(cleaned)
+    return tuple(terms)
+
 
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object
+    language: object,
+    timestamp_granularities: object,
+    custom_vocabulary: object = None,
 ) -> VertexGeminiTranscriptionAudioConfig:
-    language_config: Final = (
-        VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
-        if isinstance(language, str) and language
-        else VertexGeminiTranscriptionAudioConfig()
-    )
+    vocabulary: Final = _normalize_custom_vocabulary(custom_vocabulary)
+    base_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+        **(
+            {"languageCodes": (normalize_transcription_language_to_bcp47(language),)}
+            if isinstance(language, str) and language
+            else {}
+        ),
+        **({"customVocabulary": vocabulary} if vocabulary else {}),
+    }
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
-        return language_config
+        return base_config
     word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **language_config,
+        **base_config,
         "wordTimestamp": True,
         "diarization": True,
     }
     return word_timestamp_config
+
 
 
 def _part_words(part: VertexGeminiTranscriptionResponsePart) -> tuple[Mapping[str, str | float], ...]:
