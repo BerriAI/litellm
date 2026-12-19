@@ -146,6 +146,7 @@ def _environment(home: Path) -> dict[str, str]:
         "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         "LITELLM_API_KEY": "",
         "LITELLM_PROXY_URL": "",
+        "CI": "true",
     }
 
 

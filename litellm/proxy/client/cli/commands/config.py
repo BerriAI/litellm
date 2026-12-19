@@ -16,6 +16,7 @@ HIDDEN_COMMANDS_KEY: Final = "hidden_commands"
 CLAUDE_SUBSCRIPTION_KEY: Final = "claude_subscription"
 CODEX_SUBSCRIPTION_KEY: Final = "codex_subscription"
 PKCE_KEY: Final = "pkce"
+AUTO_UPDATE_KEY: Final = "auto_update"
 
 _config_adapter: Final[TypeAdapter[Mapping[str, str]]] = TypeAdapter(Mapping[str, str])
 
@@ -131,6 +132,11 @@ def pkce_default() -> bool:
     return get_config_value(PKCE_KEY) == "true"
 
 
+def auto_update_enabled() -> bool:
+    """Whether `lite` upgrades an unpinned uv tool install in the background, on unless turned off."""
+    return get_config_value(AUTO_UPDATE_KEY) != "false"
+
+
 _NORMALIZERS: Final[Mapping[str, Callable[[str], str]]] = MappingProxyType(
     {
         "base_url": normalize_base_url,
@@ -138,6 +144,7 @@ _NORMALIZERS: Final[Mapping[str, Callable[[str], str]]] = MappingProxyType(
         CLAUDE_SUBSCRIPTION_KEY: _normalize_boolean(CLAUDE_SUBSCRIPTION_KEY),
         CODEX_SUBSCRIPTION_KEY: _normalize_boolean(CODEX_SUBSCRIPTION_KEY),
         PKCE_KEY: _normalize_boolean(PKCE_KEY),
+        AUTO_UPDATE_KEY: _normalize_boolean(AUTO_UPDATE_KEY),
     }
 )
 

@@ -16,6 +16,7 @@ from .commands.auth import (
     keychain_unreadable_notice,
 )
 from .commands.config import get_config_value, hidden_command_names
+from .commands.update import launch_hook
 
 
 class _CliContextObjSlots(Protocol):
@@ -141,6 +142,7 @@ LITE_COMMANDS: Final = LazyCommands(
         "configure": _command_in(".commands.configure", "configure_group"),
         "reconfigure": _command_in(".commands.configure", "reconfigure_group"),
         "unconfigure": _command_in(".commands.configure", "unconfigure_group"),
+        "update": _command_in(".commands.update", "update"),
     }
 )
 
@@ -222,6 +224,8 @@ def cli(ctx: click.Context, show_version: bool, base_url: str | None, api_key: s
     if show_version:
         print_version(base_url, resolved_api_key)
         ctx.exit()
+
+    launch_hook(ctx.invoked_subcommand)
 
     # If no subcommand was invoked, start interactive mode
     if ctx.invoked_subcommand is None:
