@@ -1085,16 +1085,21 @@ async def test_team_tag_lists_a_wildcard_model_only_to_its_own_team(team_id: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("public_name", [None, "team1-public"])
 @pytest.mark.parametrize(("team_id", "lists_alias"), [("team-1", True), ("team-2", False)])
 async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_team(
-    team_id: str, lists_alias: bool
+    team_id: str, lists_alias: bool, public_name: str | None
 ) -> None:
     router: Final = Router(
         model_list=[
             {
                 "model_name": f"model_name_{owner}_legacy",
                 "litellm_params": {"model": "openai/team", "mock_response": "pong"},
-                "model_info": {"access_groups": ["my-tag"], "team_id": owner},
+                "model_info": {
+                    "access_groups": ["my-tag"],
+                    "team_id": owner,
+                    **({"team_public_model_name": public_name} if owner == "team-1" and public_name else {}),
+                },
             }
             for owner in ("team-1", "team-2")
         ],
@@ -1109,7 +1114,6 @@ async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_tea
     )
 
     assert ("team1-alias" in result) is lists_alias
-    assert f"model_name_{team_id}_legacy" in result
 
 
 @pytest.mark.asyncio

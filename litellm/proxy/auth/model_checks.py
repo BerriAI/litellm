@@ -260,30 +260,38 @@ def _deployments_named_any_of(registry: RouterRegistry, names: frozenset[str]) -
     return itertools.chain.from_iterable(registry.deployments(name, source="named") or () for name in names)
 
 
-def _configured_name_groups(
-    deployment: object, team_id: str, team_only_names: frozenset[str]
-) -> tuple[tuple[str, str], ...]:
+@dataclass(frozen=True, slots=True)
+class _OwnNameGroup:
+    name: str
+    group: str
+    has_public_name: bool
+
+
+def _own_name_groups(deployment: object, team_id: str, team_only_names: frozenset[str]) -> tuple[_OwnNameGroup, ...]:
     if not is_str_keyed_mapping(deployment):
         return ()
     name: Final = deployment.get("model_name")
     if not isinstance(name, str) or name not in team_only_names or _deployment_team_id(deployment) != team_id:
         return ()
-    if _model_info_field(deployment, "team_public_model_name"):
-        return ()
     groups: Final = _model_info_field(deployment, "access_groups")
     if not isinstance(groups, list):
         return ()
-    return tuple((name, group) for group in _ACCESS_GROUPS.validate_python(groups) if isinstance(group, str))
+    has_public_name: Final = bool(_model_info_field(deployment, "team_public_model_name"))
+    return tuple(
+        _OwnNameGroup(name, group, has_public_name)
+        for group in _ACCESS_GROUPS.validate_python(groups)
+        if isinstance(group, str)
+    )
 
 
-def _team_configured_name_groups(
+def _team_own_name_groups(
     deployments: Iterable[object], team_id: str | None, team_only_names: frozenset[str]
-) -> frozenset[tuple[str, str]]:
+) -> frozenset[_OwnNameGroup]:
     if team_id is None or not team_only_names:
         return frozenset()
     return frozenset(
         itertools.chain.from_iterable(
-            _configured_name_groups(deployment, team_id, team_only_names) for deployment in deployments
+            _own_name_groups(deployment, team_id, team_only_names) for deployment in deployments
         )
     )
 
@@ -311,9 +319,11 @@ def team_visible_model_access_groups(
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
     access_groups: Final = registry.access_groups()
     team_only_names: Final = frozenset(itertools.chain.from_iterable(access_groups.values())) - shared_names
-    own_configured_names: Final = _team_configured_name_groups(
+    own_name_groups: Final = _team_own_name_groups(
         _deployments_named_any_of(registry, team_only_names), team_id, team_only_names
     )
+    own_configured_names: Final = frozenset((own.name, own.group) for own in own_name_groups if not own.has_public_name)
+    own_alias_target_groups: Final = frozenset((own.name, own.group) for own in own_name_groups)
     own_alias_targets: Final = _alias_targets(registry, team_only_names)
     return {
         group: list(
@@ -324,7 +334,7 @@ def team_visible_model_access_groups(
                         for member in members
                         if member in shared_names
                         or (member, group) in own_configured_names
-                        or (own_alias_targets.get(member), group) in own_configured_names
+                        or (own_alias_targets.get(member), group) in own_alias_target_groups
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
                 )
