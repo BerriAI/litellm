@@ -1280,9 +1280,13 @@ class Discussion:
                 continue
             anchor = None
             if root.content_hash is not None:
-                assert root.quote_start is not None and root.quote_end is not None and root.quote is not None
-                anchor = CommentAnchor(
-                    content_hash=root.content_hash, start=root.quote_start, end=root.quote_end, quote=root.quote
+                anchor = CommentAnchor.model_validate(
+                    {
+                        "content_hash": root.content_hash,
+                        "start": root.quote_start,
+                        "end": root.quote_end,
+                        "quote": root.quote,
+                    }
                 )
             threads.append(
                 ArtifactThread(
