@@ -476,9 +476,10 @@ def test_output_config_forwarded_for_bedrock_chat_invoke_request():
     assert result["max_tokens"] == 100
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_bedrock_chat_invoke_custom_name_keeps_an_effort_level_its_base_model_supports(
-    local_model_cost_map, monkeypatch
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     base_model: Final = next(
         name
