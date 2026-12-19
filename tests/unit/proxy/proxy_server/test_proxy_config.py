@@ -5395,6 +5395,48 @@ async def test_ProxyConfig__update_general_settings_keeps_the_live_cleanup_job_w
         real_scheduler.shutdown(wait=False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing_setting", "stored_value"),
+    [
+        ("alerting_args", {"daily_report_frequency": "soon"}),
+        ("alert_to_webhook_url", {"llm_exceptions": "os.environ/LITELLM_TEST_UNSET_WEBHOOK_URL"}),
+        ("pass_through_endpoints", [{"path": 5, "target": "http://upstream.test"}]),
+    ],
+)
+async def test_ProxyConfig__update_general_settings_applies_every_other_setting_when_one_stored_value_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_setting: str,
+    stored_value: JsonValue,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    slack_alerting: Final = proxy_server.proxy_logging_obj.slack_alerting_instance
+    monkeypatch.delenv("LITELLM_TEST_UNSET_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "alert_types", proxy_server.proxy_logging_obj.alert_types)
+    monkeypatch.setattr(slack_alerting, "alert_types", slack_alerting.alert_types)
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await pc._update_general_settings(
+            {
+                failing_setting: stored_value,
+                "alert_types": ["llm_exceptions"],
+                "store_model_in_db": True,
+                "user_url_allowed_hosts": ["internal.corp"],
+            }
+        )
+
+    assert proxy_server.proxy_logging_obj.alert_types == ["llm_exceptions"]
+    assert proxy_server.store_model_in_db is True
+    assert litellm.user_url_allowed_hosts == ["internal.corp"]
+    assert any(failing_setting in record.getMessage() for record in caplog.records)
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig._update_general_settings
 # ---------------------------------------------------------------------------
@@ -5582,7 +5624,12 @@ async def test_ProxyConfig__update_general_settings_reschedules_after_retention_
 async def test_ProxyConfig__update_general_settings_dispatches_every_side_effect_handler(monkeypatch):
     pc = ProxyConfig()
     handlers: Final = (
-        ("_apply_alerting_settings", AsyncMock()),
+        ("_apply_request_tag_mappings_setting", AsyncMock()),
+        ("_apply_alerting_setting", AsyncMock()),
+        ("_apply_alerting_args_setting", AsyncMock()),
+        ("_apply_alert_types_setting", AsyncMock()),
+        ("_apply_alert_to_webhook_url_setting", AsyncMock()),
+        ("_apply_plugins_setting", AsyncMock()),
         ("_apply_pass_through_settings", AsyncMock()),
         ("_apply_boolean_settings", AsyncMock()),
         ("_apply_store_model_in_db_setting", AsyncMock()),

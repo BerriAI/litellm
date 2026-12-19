@@ -8488,17 +8488,35 @@ class ProxyConfig:
         previous_cleanup_schedule: tuple[object, ...],
     ) -> None:
         effects: Final = (
-            self._apply_request_tag_mappings_setting,
-            self._apply_alerting_settings,
-            self._apply_pass_through_settings,
-            self._apply_boolean_settings,
-            partial(self._apply_cache_size_setting, cache_size_was_db=cache_size_was_db),
-            self._apply_store_model_in_db_setting,
-            partial(self._apply_retention_settings, previous_cleanup_schedule=previous_cleanup_schedule),
-            self._apply_ssrf_settings,
+            ("request_tag_mappings", self._apply_request_tag_mappings_setting),
+            ("alerting", self._apply_alerting_setting),
+            ("alerting_args", self._apply_alerting_args_setting),
+            ("alert_types", self._apply_alert_types_setting),
+            ("alert_to_webhook_url", self._apply_alert_to_webhook_url_setting),
+            ("plugins", self._apply_plugins_setting),
+            ("pass_through_endpoints", self._apply_pass_through_settings),
+            ("boolean flags", self._apply_boolean_settings),
+            (
+                "user_api_key_cache_max_size",
+                partial(self._apply_cache_size_setting, cache_size_was_db=cache_size_was_db),
+            ),
+            ("store_model_in_db", self._apply_store_model_in_db_setting),
+            (
+                "spend log retention",
+                partial(self._apply_retention_settings, previous_cleanup_schedule=previous_cleanup_schedule),
+            ),
+            ("URL validation", self._apply_ssrf_settings),
         )
-        for effect in effects:
-            await effect(db_values)
+        for setting, effect in effects:
+            try:
+                await effect(db_values)
+            except Exception as error:
+                verbose_proxy_logger.exception(
+                    "Could not apply general_settings %s from the DB, the other settings still apply. "
+                    "Fix or remove the stored value: %s",
+                    setting,
+                    error,
+                )
 
     async def _apply_request_tag_mappings_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "request_tag_mappings" not in db_values:
@@ -8513,26 +8531,29 @@ class ProxyConfig:
                 error,
             )
 
-    async def _apply_alerting_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
+    async def _apply_alerting_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         alerting: Final = self.settings.get("alerting")
         if "alerting" in db_values and isinstance(alerting, list):
             proxy_logging_obj.update_values(alerting=alerting)
 
-        alerting_args: Final = self.settings.get("alerting_args")
+    async def _apply_alerting_args_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alerting_args" in db_values and self.settings.source("alerting_args") == "db":
-            proxy_logging_obj.slack_alerting_instance.update_values(alerting_args=alerting_args)
+            proxy_logging_obj.slack_alerting_instance.update_values(alerting_args=self.settings.get("alerting_args"))
 
+    async def _apply_alert_types_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
+        if "alert_types" not in db_values or self.settings.source("alert_types") != "db":
+            return
         alert_types: Final = self.settings.get("alert_types")
-        if "alert_types" in db_values and self.settings.source("alert_types") == "db":
-            proxy_logging_obj.alert_types = alert_types
-            proxy_logging_obj.slack_alerting_instance.update_values(alert_types=alert_types, llm_router=llm_router)
+        proxy_logging_obj.alert_types = alert_types
+        proxy_logging_obj.slack_alerting_instance.update_values(alert_types=alert_types, llm_router=llm_router)
 
-        webhook_url: Final = self.settings.get("alert_to_webhook_url")
+    async def _apply_alert_to_webhook_url_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=webhook_url, llm_router=llm_router
+                alert_to_webhook_url=self.settings.get("alert_to_webhook_url"), llm_router=llm_router
             )
 
+    async def _apply_plugins_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "plugins" in db_values and self.settings.source("plugins") == "db":
             register_plugins_from_config(self.settings)
 
@@ -8632,14 +8653,8 @@ class ProxyConfig:
         )
         if not (baseline != schedule or retry_due or (has_job and not wants_job)):
             return
-        try:
-            await self._reschedule_spend_log_cleanup_job()
-        except Exception as exc:
-            self._cleanup_reschedule_failed = True
-            verbose_proxy_logger.exception(
-                "Spend log cleanup could not be rescheduled, will retry on next sync: %s", exc
-            )
-            return
+        self._cleanup_reschedule_failed = True
+        await self._reschedule_spend_log_cleanup_job()
         self._cleanup_reschedule_failed = False
         self._last_cleanup_schedule_attempt = schedule
 
