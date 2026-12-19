@@ -247,7 +247,7 @@ async def proposals(
     start: Final = len(filters) + 2
     seek: Final = f" AND (created_at, id) < (${start}::timestamptz, ${start + 1})" if after else ""
     position: Final = (after.created_at.isoformat(), after.id) if after else ()
-    # Each kind walks its own index in order, so a page reads at most two pages of rows however long the queue is.
+    # Each kind walks an index in order. One agent with another filter also passes over that agent's other proposals.
     arms: Final = " UNION ALL ".join(
         f"(SELECT {_SUMMARY_COLUMNS} FROM {_TABLE} WHERE kind = '{kind}'{where}{seek} {_QUEUE_ORDER})"
         for kind in PROPOSAL_KINDS

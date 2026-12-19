@@ -92,8 +92,8 @@ def agent_database() -> Iterator[str]:
 
 
 async def _walk(client: PrismaClient, actor: Actor, status: str | None, agent: str | None, limit: int) -> list[str]:
-    seen: list[str] = []
-    cursor: str | None = None
+    seen: list[str] = []  # rebind-ok: grows by one page each time round
+    cursor: str | None = None  # rebind-ok: where the last page ended
     while True:
         filters = Filters(status=status, resource_id=agent, limit=limit, cursor=cursor)
         page = await transaction(client, lambda tx, filters=filters: change_views.page(tx, actor, filters))

@@ -99,12 +99,10 @@ const failure = z.object({ detail: z.object(detailFields) });
 export function changeFailure(error: unknown) {
   const known = error instanceof ApiError ? error : undefined;
   const detail = failure.safeParse(known?.body).data?.detail;
-  const unanswered = !known || known.status >= 500;
+  const unanswered = !known || known.status < 400 || known.status >= 500;
   return {
     detail,
-    // Nobody can tell whether the change was saved.
     uncertain: unanswered && (!detail || detail.code === "store_unavailable"),
-    // What is on screen is no longer the latest.
     outdated: detail?.code === "stale_version" || detail?.code === "already_decided",
   };
 }
@@ -130,8 +128,9 @@ export function useChangeAction(onSuccess: (detail: ChangeDetail) => void) {
     setError(undefined);
     try {
       const { data } = await submit(action);
-      if (!data) throw new Error("Missing write confirmation");
-      if (active.current && sameSession()) onSuccess(data);
+      if (!active.current || !sameSession()) return;
+      if (data) onSuccess(data);
+      else setError(changeFailure(undefined));
     } catch (reason) {
       if (active.current && sameSession()) setError(changeFailure(reason));
     } finally {

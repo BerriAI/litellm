@@ -1,5 +1,6 @@
 import json
 from collections.abc import Mapping
+from functools import reduce
 from typing import Final
 
 import pytest
@@ -273,9 +274,7 @@ def test_a_configuration_may_fill_the_limit_exactly(extra: int, accepted: bool) 
 
 @pytest.mark.parametrize(("levels", "accepted"), [(60, True), (65, False), (400, False)])
 def test_a_deeply_nested_proposal_is_refused_without_a_recursion_error(levels: int, accepted: bool) -> None:
-    nested: object = 1
-    for _ in range(levels):
-        nested = {"n": nested}
+    nested: Final = reduce(lambda inner, _: {"n": inner}, range(levels), 1)
     assert isinstance(_with_params(extra_body={"root": nested}), AgentSnapshot if accepted else Refused)
 
 

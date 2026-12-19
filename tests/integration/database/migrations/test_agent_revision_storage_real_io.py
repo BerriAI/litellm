@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Final, TypeAlias
 
 import psycopg
 import pytest
+from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 from psycopg import sql
 from psycopg.errors import CheckViolation, UniqueViolation
 
@@ -86,7 +86,11 @@ _INVALID: Final[tuple[tuple[str, _Row], ...]] = (
 
 
 def _deploy(schema: Path) -> None:
-    subprocess.run(["prisma", "migrate", "deploy", "--schema", str(schema)], check=True, timeout=120)
+    run_prisma(
+        ["prisma", "migrate", "deploy", "--schema", str(schema)],
+        timeout=prisma_migrate_deploy_timeout(),
+        env=os.environ,
+    )
 
 
 def _insert(connection: _Connection, revision_id: str, agent_id: str, changes: _Row) -> None:

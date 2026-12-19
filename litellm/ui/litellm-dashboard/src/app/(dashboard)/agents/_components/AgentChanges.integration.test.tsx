@@ -196,6 +196,19 @@ describe("agent change requests", () => {
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
   });
 
+  it("keeps the reviewer's note when a decision nobody can confirm is refreshed", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(ui, detail);
+    fireEvent.change(await screen.findByLabelText(/Reviewer note/), { target: { value: "Please revise" } });
+    requested.mockImplementationOnce(() => new Response("<html>", { headers: { "content-type": "text/html" } }));
+    await user.click(screen.getByRole("button", { name: "Reject" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByLabelText(/Reviewer note/)).toHaveValue("Please revise");
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+  });
+
   it("prevents self review even for a full admin and withdraws without a body", async () => {
     const user = userEvent.setup();
     respond({ actions: ["withdraw"] });

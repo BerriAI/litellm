@@ -31,6 +31,7 @@ type ReviewProps = {
 export function ChangeReview(props: ReviewProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const detail = useChangeDetail(props.id);
+  const [note, setNote] = useState("");
   if (detail.isError) {
     return (
       <div role="alert">
@@ -45,7 +46,7 @@ export function ChangeReview(props: ReviewProps) {
   if (props.historyAgent && (detail.data.resource_id !== props.historyAgent || detail.data.status !== "deployed")) {
     return <p role="alert">{t("loadFailed")}</p>;
   }
-  return <ReviewBody {...props} row={detail.data} />;
+  return <ReviewBody {...props} row={detail.data} note={note} setNote={setNote} />;
 }
 
 function ReviewSummary({ row }: { row: ChangeDetail }) {
@@ -73,11 +74,11 @@ function ReviewSummary({ row }: { row: ChangeDetail }) {
   );
 }
 
+type Note = { note: string; setNote: (note: string) => void };
 type Controls = { row: ChangeDetail; blocked: boolean; send: (action: Action) => Promise<void> };
 
-function Decision({ row, blocked, send, canDeploy }: Controls & { canDeploy: boolean }) {
+function Decision({ row, blocked, send, canDeploy, note, setNote }: Controls & Note & { canDeploy: boolean }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [note, setNote] = useState("");
   const tooLong = Array.from(note).length > 2000;
   function decide(deploy: boolean) {
     const decision = { type: "decide", id: row.id, deploy, note } as const;
@@ -129,7 +130,6 @@ function Restore({ row, blocked, send, expected }: Controls & { expected: number
   );
 }
 
-// The proxy decides what this person may do. Only a deleted agent leaves nothing to revise.
 function reviewState(row: ChangeDetail) {
   const deleted = row.made_from !== null && row.current_version === null;
   return {
@@ -149,7 +149,9 @@ function ReviewBody({
   onRevise,
   onRefresh,
   onBusy,
-}: ReviewProps & { row: ChangeDetail }) {
+  note,
+  setNote,
+}: ReviewProps & Note & { row: ChangeDetail }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
@@ -178,7 +180,7 @@ function ReviewBody({
         </details>
       )}
       {action.error && <ChangeError error={action.error} next={{ label: "reload", run: onRefresh }} />}
-      {canDecide && <Decision {...controls} canDeploy={canDeploy && diff.success} />}
+      {canDecide && <Decision {...controls} {...{ note, setNote }} canDeploy={canDeploy && diff.success} />}
       {canWithdraw && (
         <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>
           {t("withdraw")}

@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import uuid
+from functools import reduce
 from typing import Final
 
 import pytest
@@ -106,8 +107,9 @@ def test_a_snapshot_cannot_be_changed_through_itself_or_its_source() -> None:
     assert snapshot.static_headers == {"x-custom": "initial"}
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(snapshot, "agent_name", "other")
+    frozen: Final = snapshot.static_headers or {}
     with pytest.raises(TypeError):
-        snapshot.static_headers["x-custom"] = "changed"  # pyright: ignore[reportIndexIssue, reportOptionalSubscript]
+        frozen["x-custom"] = "changed"  # pyright: ignore[reportIndexIssue]  # the write under test
 
 
 @pytest.mark.parametrize(
@@ -134,9 +136,7 @@ def test_values_that_cannot_be_recorded_are_refused(columns: dict[str, object]) 
 
 @pytest.mark.parametrize(("levels", "accepted"), [(MAX_NESTING_DEPTH, True), (MAX_NESTING_DEPTH + 1, False)])
 def test_nesting_is_bounded_without_a_recursion_error(levels: int, accepted: bool) -> None:
-    nested: object = "leaf"
-    for _ in range(levels):
-        nested = {"n": nested}
+    nested: Final = reduce(lambda inner, _: {"n": inner}, range(levels), "leaf")
     if not accepted:
         with pytest.raises(ValueError, match="maximum depth"):
             AgentSnapshot.from_mapping({"agent_name": "a", "litellm_params": {"root": nested}})

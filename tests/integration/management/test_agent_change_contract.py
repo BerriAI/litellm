@@ -163,15 +163,15 @@ def _propose(world: World, case: Case) -> Seen:
     variation, supplied = case.text("variation"), case.text("supplied")
     name: Final = "proposed-" + uuid.uuid4().hex
     description: Final[dict[str, JsonValue]] = {"agent_card_params": {"description": "proposed"}}
-    change: dict[str, JsonValue] = {"agent_name": name} if create else dict(description)
+    change: dict[str, JsonValue] = {"agent_name": name} if create else dict(description)  # rebind-ok: cases replace it
     body: Final[dict[str, JsonValue]] = {
         "resource_type": "agent",
         "team_id": world.team,
         **({} if create else {"resource_id": world.agent, "made_from": 3}),
     }
-    actor = "owner"
-    site: Site = "on"
-    fault: AbstractContextManager[None] = nullcontext()
+    actor = "owner"  # rebind-ok: cases replace it
+    site: Site = "on"  # rebind-ok: cases replace it
+    fault: AbstractContextManager[None] = nullcontext()  # rebind-ok: cases replace it
     if supplied is not None:
         change[supplied] = name if supplied == "agent_name" else FIELD_VALUES[supplied]
     match variation:
@@ -379,8 +379,8 @@ def _decide(world: World, case: Case) -> Seen:
     def call(site: Site = "on") -> httpx.Response:
         return world.send(actor, "POST", f"{ROOT}/{proposal}/decide", body, site)
 
-    site: Site = "on"
-    fault: AbstractContextManager[object] = nullcontext()
+    site: Site = "on"  # rebind-ok: cases replace it
+    fault: AbstractContextManager[object] = nullcontext()  # rebind-ok: cases replace it
     match variation:
         case None | "note_saved" | "legacy_v0":
             pass
@@ -597,9 +597,9 @@ def _deploy_create(world: World, case: Case) -> Seen:
 
 def _rollback(world: World, case: Case) -> Seen:
     variation: Final = case.text("variation")
-    body: dict[str, JsonValue] = {"version": 2, "expected_version": 3}
-    site: Site = "on"
-    fault: AbstractContextManager[object] = nullcontext()
+    body: dict[str, JsonValue] = {"version": 2, "expected_version": 3}  # rebind-ok: cases replace it
+    site: Site = "on"  # rebind-ok: cases replace it
+    fault: AbstractContextManager[object] = nullcontext()  # rebind-ok: cases replace it
 
     def call() -> httpx.Response:
         return world.send(case.text("actor") or "reviewer", "POST", f"/v1/agents/{world.agent}/rollback", body, site)
