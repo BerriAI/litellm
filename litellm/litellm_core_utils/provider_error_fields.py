@@ -78,17 +78,10 @@ def _scan_balanced_value_end(text: str, start: int) -> int:
     inside a quoted string — only the quote-skip case can occur.
     """
     n: Final = len(text)
-    if start >= n:
-        return -1
     first: Final = text[start]
     if first in ("'", '"'):
         return _scan_quoted_string_end(text, start, first)
-    if first == "[":
-        close = "]"
-    elif first == "{":
-        close = "}"
-    else:
-        return -1
+    close: Final = "]" if first == "[" else "}"
     depth = 0
     i = start
     while i < n:
