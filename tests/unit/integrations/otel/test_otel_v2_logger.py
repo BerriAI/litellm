@@ -1547,7 +1547,7 @@ def test_failure_hook_redacts_prompts_in_provider_fields_while_capturing_content
     from litellm.proxy._types import UserAPIKeyAuth
 
     logger, exporter = _logger_capturing()
-    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     set_request_root_span(server)
     asyncio.run(
         logger.async_post_call_failure_hook(
@@ -1561,7 +1561,7 @@ def test_failure_hook_redacts_prompts_in_provider_fields_while_capturing_content
 
 def test_record_error_attributes_on_span_redacts_prompts_in_provider_fields_while_capturing_content():
     logger, exporter = _logger_capturing()
-    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     logger.record_error_attributes_on_span(server, _proxy_exc_echoing_prompt(), 400)
     server.end()
     (span,) = exporter.get_finished_spans()

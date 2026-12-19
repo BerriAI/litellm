@@ -5370,14 +5370,14 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
         return json.loads(span.attributes[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
 
     def test_server_span_redacts_prompts_in_provider_fields_while_spans_capture_content(self):
-        stored = self._stored_provider_fields(self._run_hook(self._exception_echoing_prompt()))
+        stored: Final = self._stored_provider_fields(self._run_hook(self._exception_echoing_prompt()))
         assert stored == {"innererror": {"code": "ContentFiltered"}, "input": "REDACTED_BY_LITELM"}
 
     def test_client_exception_stamp_redacts_prompts_in_provider_fields(self):
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        server_span = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+        server_span: Final = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
 
         OpenTelemetry().record_error_attributes_on_span(server_span, self._exception_echoing_prompt(), 400)
         server_span.end()
