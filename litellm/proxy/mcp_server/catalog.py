@@ -926,10 +926,7 @@ def _gateway_refused_a_credential(error: BaseException | None) -> bool:
 
     # a dcr bridge listing raises a copy without the challenge, from the original refusal
     refusals: Final = (error, error.__cause__ if error is not None else None)
-    return any(
-        isinstance(refusal, MCPUpstreamAuthError) and refusal.local_challenge and not refusal.credential_missing
-        for refusal in refusals
-    )
+    return any(isinstance(refusal, MCPUpstreamAuthError) and refusal.credential_refused for refusal in refusals)
 
 
 def challenge_rejected_credential(

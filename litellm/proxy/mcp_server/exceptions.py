@@ -56,7 +56,7 @@ class MCPUpstreamAuthError(Exception):
         public_detail: object = None,
         managed_reauth: bool = False,
         local_challenge: bool = False,
-        credential_missing: bool = False,
+        credential_refused: bool = False,
     ) -> None:
         self.status_code = status_code
         self.www_authenticate = www_authenticate
@@ -66,7 +66,7 @@ class MCPUpstreamAuthError(Exception):
         self.public_detail = TOKEN_EXCHANGE_SUBJECT_ERROR if public_detail == TOKEN_EXCHANGE_SUBJECT_ERROR else None
         self.managed_reauth = managed_reauth
         self.local_challenge = local_challenge
-        self.credential_missing = credential_missing
+        self.credential_refused = credential_refused
         super().__init__(f"Upstream MCP server {server_name!r} returned {status_code}")
 
     def to_http_exception(
