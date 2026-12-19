@@ -97,6 +97,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicCodeExecutionTool,
@@ -843,11 +844,18 @@ DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
 DROP_UNSUPPORTED_SPEED_WARNING: Final = (
     "Dropping unsupported `speed` for model=%s (drop_params=True). Fast mode is only supported on select Opus models."
 )
-SERVICE_TIER_PROVIDERS: Final = frozenset({"anthropic", "azure_ai"})
+SERVICE_TIER_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai"}
 
 OPENAI_TO_ANTHROPIC_SERVICE_TIER: Final = MappingProxyType(
     {"auto": "auto", "default": "standard_only", "standard_only": "standard_only"}
 )
+
+ANTHROPIC_TO_OPENAI_SERVICE_TIER: Final = MappingProxyType({"standard_only": "default"})
+
+
+def openai_service_tier(anthropic_tier: str) -> str:
+    return ANTHROPIC_TO_OPENAI_SERVICE_TIER.get(anthropic_tier, anthropic_tier)
+
 
 DROP_UNSUPPORTED_SERVICE_TIER_WARNING: Final = (
     "Dropping unsupported `service_tier` for model=%s (drop_params=True). "
@@ -1092,14 +1100,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def _model_supports_speed_param(model: str, custom_llm_provider: str | None = None) -> bool:
         """Whether the model accepts Anthropic's ``speed`` parameter (fast mode).
 
-        Fast mode is direct Anthropic API-only (not Bedrock, Vertex, or Azure).
+        Fast mode is first-party Claude API-only (not Bedrock, Vertex, or Azure).
         Those providers strip their prefix before this shared transform runs, so a
         bare ``claude-opus-4-8`` would otherwise resolve to the direct-API entry;
-        the routed provider is checked explicitly to keep them out.
+        the routed provider is checked explicitly to keep them out, and each
+        first-party host reads its own entry, since they offer fast mode on different models.
         """
-        if custom_llm_provider is not None and custom_llm_provider != "anthropic":
+        if custom_llm_provider is not None and custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return False
-        return AnthropicModelInfo._get_exact_model_capability(model, "supports_speed") is True
+        return (
+            AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_speed"
+            )
+            is True
+        )
 
     @staticmethod
     def _maybe_drop_speed_param(
@@ -3549,9 +3563,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
+        tool_uses: Final = tuple(filter(None, map(_hosted_web_tool_use, blocks)))
+        tool_use_ids: Final = frozenset(call_id for call_id, _, _ in tool_uses)
         return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
+            *(
+                _hosted_web_call(call_id, str(result_type).removesuffix("_tool_result"), {}, result)
+                for (call_id, result_type), result in results_by_call.items()
+                if call_id not in tool_use_ids
+            ),
+            *(
+                _hosted_web_call(
+                    call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                )
+                for call_id, tool_name, tool_input in tool_uses
+            ),
         ]
 
     def _build_provider_specific_fields(
@@ -3743,6 +3768,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
+        if self.custom_llm_provider == "claude_subscription":
+            _hidden_params["custom_llm_provider"] = self.custom_llm_provider
         model_response.hidden_params = _hidden_params
         return model_response
 

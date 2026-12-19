@@ -4689,6 +4689,29 @@ async def test_bridged_message_without_role_answers_400_before_any_provider_call
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    "messages",
+    [[], [{"role": "user", "content": [{"type": "text", "text": "  "}]}]],
+    ids=["empty_array", "only_blank_text"],
+)
+async def test_chat_bridged_request_without_any_message_content_answers_400_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch, messages: list[object], is_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        "fireworks_ai/accounts/fireworks/models/kimi-k3", messages, is_async=is_async, stream=stream
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.body == {"type": "invalid_request_error", "param": "messages"}
+    assert rejected.llm_provider == "fireworks_ai"
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
 @_BRIDGED_MODELS
 @pytest.mark.parametrize(
     ("message", "param", "error"),
