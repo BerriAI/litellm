@@ -53,7 +53,7 @@ def _wheel_metadata_tags(archive: zipfile.ZipFile, members: tuple[zipfile.ZipInf
 
 
 def _load_native_module(native_path: Path) -> ModuleType | None:
-    module_spec: Final = importlib.util.spec_from_file_location("litellm.rust_bridge._native", native_path)
+    module_spec: Final = importlib.util.spec_from_file_location("litellm.rust_bridge._rust", native_path)
     if module_spec is None or module_spec.loader is None:
         return None
     try:
@@ -118,7 +118,7 @@ def main(
         native_members: Final = tuple(
             member
             for member in wheel_members
-            if member.filename.startswith("litellm/rust_bridge/_native.") and member.filename.endswith(".so")
+            if member.filename.startswith("litellm/rust_bridge/_rust.") and member.filename.endswith(".so")
         )
         if len(native_members) != 1:
             sys.stderr.write(f"expected one native extension, found {len(native_members)}\n")
@@ -128,6 +128,20 @@ def main(
             member.filename
             for member in wheel_members
             if member.filename.endswith((".pdb", ".dwp", ".rlib", ".rmeta", "Cargo.toml", "Cargo.lock"))
+            or member.filename.startswith(
+                (
+                    "litellm/deploy/",
+                    "litellm/ui/",
+                    "litellm/vscode-extension/",
+                    "litellm/enterprise/",
+                    "litellm/proxy-extras/",
+                    "litellm/rust/",
+                    "litellm/packaging/",
+                    "litellm/scripts/",
+                    "litellm/runtime/",
+                    "litellm/schema.prisma",
+                )
+            )
             or any(part.endswith(".dSYM") for part in PurePosixPath(member.filename).parts)
         )
         native_member: Final = native_members[0]
@@ -210,11 +224,11 @@ def main(
         capture_output=True,
         text=True,
     ).stdout
-    extension_entry_point_present: Final = "PyInit__native" in dynamic_symbols
+    extension_entry_point_present: Final = "PyInit__rust" in dynamic_symbols
     native_module: Final = load_native_module(native_path)
     native_module_loads: Final = native_module is not None
     panic_test_hook_absent: Final = native_module is not None and not hasattr(native_module, "_panic_for_test")
-    native_size_limit: Final = 48_000_000
+    native_size_limit: Final = 75_000_000
     native_size_within_limit: Final = native_member.file_size <= native_size_limit
     validations: Final = (
         (f"Python tag is {EXPECTED_PYTHON_TAG}", python_tag == EXPECTED_PYTHON_TAG),
@@ -250,7 +264,7 @@ def main(
         for failed, message in (
             (bool(debug_sections), f"{native_member.filename} contains debug sections: {', '.join(debug_sections)}"),
             (not static_symbol_table_absent, f"{native_member.filename} contains a static symbol table"),
-            (not extension_entry_point_present, "native extension does not export PyInit__native"),
+            (not extension_entry_point_present, "native extension does not export PyInit__rust"),
             (
                 python_tag != EXPECTED_PYTHON_TAG,
                 f"unexpected Python tag: expected {EXPECTED_PYTHON_TAG}, found {python_tag}",

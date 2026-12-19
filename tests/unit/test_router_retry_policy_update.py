@@ -36,11 +36,22 @@ from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import
 from litellm.types.router import RetryPolicy, UpdateRouterConfig
 
 
+_CALLBACK_LISTS: Final = (
+    "callbacks",
+    "input_callback",
+    "success_callback",
+    "failure_callback",
+    "_async_success_callback",
+    "_async_failure_callback",
+)
+
+
 @pytest.fixture(autouse=True)
 def isolate_litellm_callbacks():
-    callbacks_before: Final = litellm.callbacks.copy()
+    lists_before: Final = {name: getattr(litellm, name).copy() for name in _CALLBACK_LISTS}
     yield
-    litellm.callbacks = callbacks_before  # test-quality-ok: required callback-state restoration fixture
+    for name, callbacks in lists_before.items():
+        setattr(litellm, name, callbacks)  # test-quality-ok: required callback-state restoration fixture
 
 
 # ---------------------------------------------------------------------------
@@ -88,9 +99,7 @@ def test_update_router_config_rejects_malformed_model_group_retry_policy():
     """model_group_retry_policy is Dict[str, RetryPolicy], so each per-group
     policy is validated the same way."""
     with pytest.raises(ValidationError):
-        UpdateRouterConfig(
-            model_group_retry_policy={"gpt-4": {"RateLimitErrorRetries": "x"}}
-        )
+        UpdateRouterConfig(model_group_retry_policy={"gpt-4": {"RateLimitErrorRetries": "x"}})
 
 
 # ---------------------------------------------------------------------------
@@ -144,16 +153,6 @@ def test_set_optional_pre_call_checks_reconciles_callback_types():
 
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in (router.optional_callbacks or []))
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in litellm.callbacks)
-
-
-def test_remove_optional_pre_call_check_removes_local_and_global_callbacks():
-    router = _build_router()
-
-    router.set_optional_pre_call_checks(["prompt_caching"])
-    router._remove_optional_callbacks_of_type(PromptCachingDeploymentCheck)
-
-    assert not any(type(callback) is PromptCachingDeploymentCheck for callback in (router.optional_callbacks or []))
-    assert not any(type(callback) is PromptCachingDeploymentCheck for callback in litellm.callbacks)
 
 
 def test_remove_optional_pre_call_check_keeps_global_callback_for_another_router():
@@ -217,6 +216,21 @@ def test_update_settings_clears_omitted_encrypted_content_affinity_check():
 
 
 @pytest.mark.asyncio
+async def test_update_settings_drops_an_omitted_check_from_every_callback_list_a_request_copied_it_into():
+    router = _build_router()
+    router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+    await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hello"}], mock_response="hello")
+
+    router.update_settings(optional_pre_call_checks=[])
+
+    still_listed: Final = {
+        name: [callback for callback in getattr(litellm, name) if isinstance(callback, EncryptedContentAffinityCheck)]
+        for name in _CALLBACK_LISTS
+    }
+    assert still_listed == {name: [] for name in _CALLBACK_LISTS}
+
+
+@pytest.mark.asyncio
 async def test_update_settings_turning_off_encrypted_content_affinity_stops_flagging_requests():
     router = _build_router()
 
@@ -255,10 +269,45 @@ def test_update_settings_keeps_per_group_encrypted_content_affinity_when_global_
     router.update_settings(optional_pre_call_checks=[])
 
     affinity_checks: Final = [
-        callback for callback in (router.optional_callbacks or []) if isinstance(callback, EncryptedContentAffinityCheck)
+        callback
+        for callback in (router.optional_callbacks or [])
+        if isinstance(callback, EncryptedContentAffinityCheck)
     ]
     assert len(affinity_checks) == 1
     assert affinity_checks[0].enable_global_affinity is False
+
+
+def _encrypted_content_affinity_checks(callbacks: list[object] | None) -> list[EncryptedContentAffinityCheck]:
+    return [callback for callback in callbacks or [] if isinstance(callback, EncryptedContentAffinityCheck)]
+
+
+@pytest.mark.parametrize("synced_checks", [[], ["responses_api_deployment_check"]])
+def test_update_settings_reuses_the_per_group_encrypted_content_affinity_check_across_syncs(synced_checks: list[str]):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        optional_pre_call_checks=synced_checks,
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    (built_at_startup,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+
+    router.update_settings(optional_pre_call_checks=synced_checks)
+    router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+    router.update_settings(optional_pre_call_checks=synced_checks)
+
+    (owned_after_syncs,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    (listed_after_syncs,) = _encrypted_content_affinity_checks(litellm.callbacks)
+    assert owned_after_syncs is built_at_startup
+    assert listed_after_syncs is built_at_startup
+    assert built_at_startup.enable_global_affinity is False
 
 
 @pytest.mark.asyncio
@@ -470,11 +519,91 @@ async def test_config_update_persists_and_reads_back_retry_policy(monkeypatch):
 
     read_back = (
         await proxy_server.get_config(
-            user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-9876"
-            )
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-9876")
         )
     )["router_settings"]["retry_policy"]
     assert read_back.BadRequestErrorRetries == 5
     assert read_back.TimeoutErrorRetries == 3
     assert read_back.RateLimitErrorRetries == 7
+
+
+def test_update_settings_keeps_global_encrypted_content_affinity_listed_for_another_router():
+    per_group_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    global_router: Final = _build_router()
+    global_router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+
+    per_group_router.update_settings(optional_pre_call_checks=[])
+
+    assert any(check.enable_global_affinity for check in _encrypted_content_affinity_checks(litellm.callbacks))
+    assert any(
+        check.enable_global_affinity for check in _encrypted_content_affinity_checks(global_router.optional_callbacks)
+    )
+
+
+@pytest.mark.parametrize("per_group_syncs_beside_the_global_router", [1, 2])
+def test_update_settings_lists_only_the_owned_encrypted_content_affinity_check_once_the_global_router_drops_it(
+    per_group_syncs_beside_the_global_router: int,
+):
+    per_group_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    global_router: Final = _build_router()
+    global_router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+
+    for _ in range(per_group_syncs_beside_the_global_router):
+        per_group_router.update_settings(optional_pre_call_checks=[])
+    global_router.update_settings(optional_pre_call_checks=[])
+    per_group_router.update_settings(optional_pre_call_checks=[])
+
+    (owned,) = _encrypted_content_affinity_checks(per_group_router.optional_callbacks)
+    (listed,) = _encrypted_content_affinity_checks(litellm.callbacks)
+    assert listed is owned
+    assert owned.enable_global_affinity is False
+
+
+def test_update_settings_keeps_the_encrypted_content_affinity_check_off_the_global_list_once_request_scoped():
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    (built_at_startup,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    router.observe(request_scoped=True)
+
+    router.update_settings(optional_pre_call_checks=[])
+
+    (owned_after_sync,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    assert owned_after_sync is built_at_startup
+    assert _encrypted_content_affinity_checks(litellm.callbacks) == []

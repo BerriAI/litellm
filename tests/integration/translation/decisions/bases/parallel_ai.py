@@ -141,7 +141,7 @@ DECISION_TEST_CASE: Final = TranslationTestCase(
         "decision_id": "decisions_9fd99def328ed16256c11df297dea899",
     },
     expected_litellm_response={
-        "model": "decision",
+        "model": "parallel_ai/decision",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.6442559258537284},
             {
@@ -232,7 +232,7 @@ DECISION_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "decision_id": "decisions_9fd99def328ed16256c11df297dea899",
     },
     expected_litellm_response={
-        "model": "decision",
+        "model": "parallel_ai/decision",
         "answers": {
             "defect": {"type": "noul", "noul": 0.6442559258537284},
             "severity": {
