@@ -59,7 +59,8 @@ crates/repositories/
 
 ## Tests
 
-- Database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
+- Single-connection database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
+- For routing and concurrent writes, follow the [database fixture guide](../db-testing/AGENTS.md) and run `cargo test -p litellm-repositories --locked --test routing --test contention` with Docker. These tests use the Python host's URL parser and disposable PostgreSQL databases
 - Policy that needs no database (memory tiers, row shaping) is tested inline in the file that holds it, without the database
 - Run the database tests against a database Prisma has migrated:
 

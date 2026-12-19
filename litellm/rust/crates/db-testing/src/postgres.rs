@@ -1,3 +1,5 @@
+//! Isolated migrated databases for tests that need independent connections and real commits.
+
 use std::{fmt::Display, net::IpAddr, path::Path};
 
 use sqlx::{PgPool, migrate::Migrator};
@@ -14,6 +16,20 @@ const POSTGRES_TAG: &str =
 pub(crate) const USER: &str = "postgres";
 pub(crate) const DATABASE: &str = "postgres";
 pub(crate) const PORT: u16 = 5432;
+
+/// Independent databases so a test can keep the reader behind the writer for as long as it needs.
+pub struct DatabasePair {
+    pub writer: MigratedPostgres,
+    pub reader: MigratedPostgres,
+}
+
+impl DatabasePair {
+    pub async fn start() -> Result<Self, Error> {
+        let (writer, reader) =
+            tokio::try_join!(MigratedPostgres::start(), MigratedPostgres::start())?;
+        Ok(Self { writer, reader })
+    }
+}
 
 pub struct MigratedPostgres {
     _container: ContainerAsync<Postgres>,
@@ -50,6 +66,24 @@ impl MigratedPostgres {
             password,
             pool,
         })
+    }
+
+    /// New sessions prefer `"Other Schema"`. Tests choose which public tables to mirror there.
+    pub async fn start_with_shadow_schema() -> Result<Self, Error> {
+        let postgres = Self::start().await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "DDL for a disposable test database"
+        )]
+        sqlx::raw_sql(
+            r#"CREATE SCHEMA "Other Schema";
+               ALTER ROLE postgres IN DATABASE postgres SET search_path = 'Other Schema', public"#,
+        )
+        .execute(postgres.pool())
+        .await?;
+        postgres.pool.close().await;
+        let pool = PgPool::connect(postgres.url()).await?;
+        Ok(Self { pool, ..postgres })
     }
 
     pub fn url(&self) -> &str {
