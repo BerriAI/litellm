@@ -940,6 +940,87 @@ async def test_plain_iterator_stream_keeps_usage_on_its_chunk_when_usage_was_not
     assert chunks[-1].usage.total_tokens == 6
 
 
+def _usage_of(response: object) -> Usage:
+    usage: Final[object] = getattr(response, "usage", None)
+    assert isinstance(usage, Usage)
+    return usage
+
+
+def _zero_out_usage(chunk: ModelResponseStream) -> ModelResponseStream:
+    usage: Final[object] = getattr(chunk, "usage", None)
+    if isinstance(usage, Usage):
+        usage.prompt_tokens = 0
+    return chunk
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_stream_that_sends_usage_builds_its_response_once_and_logs_the_provider_usage(
+    sync_mode: bool,
+) -> None:
+    recorder: Final = _LoggedResponseRecorder()
+    logging_obj: Final = Logging(
+        model="hosted_vllm/m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion" if sync_mode else "acompletion",
+        start_time=datetime.datetime(2026, 12, 18, 12, 0, 0),
+        litellm_call_id="usage-built-once",
+        function_id="usage-built-once",
+        dynamic_success_callbacks=[recorder],
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="hosted_vllm/m",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "usage-built-once"},
+        stream_options={"include_usage": True},
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="c1", choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="ok"))]
+                ),
+                ModelResponseStream(id="c1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+                ModelResponseStream(
+                    id="c1", choices=[], usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6)
+                ),
+            ]
+        ),
+        model="hosted_vllm/m",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    building_threads: Final[list[int]] = []
+
+    def observe(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
+            building_threads.append(threading.get_ident())
+
+    previous: Final = sys.getprofile()
+    previous_for_new_threads: Final = threading.getprofile()
+    sys.setprofile(observe)
+    threading.setprofile(observe)
+    try:
+        received: Final = (
+            [_zero_out_usage(chunk) for chunk in wrapper]
+            if sync_mode
+            else [_zero_out_usage(chunk) async for chunk in wrapper]
+        )
+    finally:
+        threading.setprofile(previous_for_new_threads)
+        sys.setprofile(previous)
+    await drain_logging_tasks()
+
+    assert _usage_of(received[-1]).total_tokens == 6
+    assert await asyncio.to_thread(recorder.logged.wait, 5)
+    assert [_usage_of(response).prompt_tokens for response in recorder.responses] == [5]
+    assert len(building_threads) == 1, f"the finished stream was built {len(building_threads)} times"
+
+
 @pytest.mark.parametrize("sync_mode", [False])
 @pytest.mark.asyncio
 @pytest.mark.flaky(reruns=3)

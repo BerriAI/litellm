@@ -71,6 +71,10 @@ class _FakeStreamWrapper:
         self._records_chunks: Final = records_chunks
         self.chunks: list[ModelResponseStream] = []
         self.logging_obj = MagicMock()
+        self.complete_streaming_response: ModelResponse | None = None
+
+    def retain_complete_streaming_response(self) -> None:
+        pass
 
     def _next_chunk(self) -> ModelResponseStream:
         chunk: Final = self._chunks.pop(0)
@@ -2818,3 +2822,128 @@ async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: 
     ]
     assert len(done_items) == 1
     assert "encrypted_content" not in done_items[0]
+
+
+@pytest.mark.asyncio
+async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop() -> None:
+    import sys
+    import threading
+    from types import FrameType
+
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-finishes-chat-stream",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    provider_usage: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        choices=[],
+        usage=Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14),
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[_chunk("Thurs"), _chunk("day", finish_reason="stop"), provider_usage]
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    building_threads: Final[list[int]] = []
+
+    def observe(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
+            building_threads.append(threading.get_ident())
+
+    previous: Final = sys.getprofile()
+    previous_for_new_threads: Final = threading.getprofile()
+    sys.setprofile(observe)
+    threading.setprofile(observe)
+    try:
+        events: Final = [event async for event in stream]
+    finally:
+        threading.setprofile(previous_for_new_threads)
+        sys.setprofile(previous)
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.output_text == "Thursday"
+    assert completed.response.usage is not None
+    assert (completed.response.usage.input_tokens, completed.response.usage.output_tokens) == (12, 2)
+    assert len(building_threads) == 1, f"the finished chat stream was built {len(building_threads)} times"
+    assert building_threads[0] != threading.get_ident(), "the chat stream was built on the event loop"
+
+
+class _UpstreamReleasedAfterSuccessLog(ModelResponseListIterator):
+    def __init__(self, model_responses: list[ModelResponseStream], logging_obj: Logging) -> None:
+        super().__init__(model_responses=model_responses)
+        self.logging_obj: Final = logging_obj
+
+    async def aclose(self) -> None:
+        await self.logging_obj.stream_success_logged()
+
+
+@pytest.mark.asyncio
+async def test_async_bridge_completes_with_the_streamed_text_when_the_request_redacts_logging() -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-redacted-logging",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {"headers": {"litellm-enable-message-redaction": "true"}}},
+        optional_params={},
+        model="claude-haiku-4-5",
+        custom_llm_provider="anthropic",
+    )
+    provider_usage: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        choices=[],
+        usage=Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14),
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=_UpstreamReleasedAfterSuccessLog(
+                [_chunk("Thurs"), _chunk("day", finish_reason="stop"), provider_usage], logging_obj
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.output_text == "Thursday"

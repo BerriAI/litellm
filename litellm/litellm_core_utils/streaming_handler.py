@@ -662,6 +662,9 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
 
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
+    complete_streaming_response: _CompleteStreamingResponse = None
+    _retains_complete_streaming_response: bool = False
+    _built_before_usage_chunk: _CompleteStreamingResponse = None
     _drains_upstream_on_disconnect: bool = False
     _upstream_iterator: AsyncIterator[object] | None = None
     _upstream_iterator_source: object = None
@@ -3030,10 +3033,16 @@ class CustomStreamWrapper:
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
-                complete_streaming_response: Final = self._build_complete_streaming_response()
+                built_before_usage_chunk: Final = self._built_before_usage_chunk
+                complete_streaming_response: Final = (
+                    built_before_usage_chunk
+                    if built_before_usage_chunk is not None
+                    else self._build_complete_streaming_response()
+                )
                 response = self._new_usage_chunk()
                 logs_stream_end: Final = not self.sent_stream_usage
-                if complete_streaming_response is not None:
+                if complete_streaming_response is not None and built_before_usage_chunk is None:
+                    self.complete_streaming_response = self._retained_copy(complete_streaming_response)
                     self._propagate_usage_cost_to_hidden_params(
                         complete_streaming_response, self.custom_llm_provider, self.chunks
                     )
@@ -3084,8 +3093,7 @@ class CustomStreamWrapper:
                         self._last_returned_hidden_params["usage"] = final_usage
 
                 if self.sent_stream_usage is False and self.send_stream_usage is True:
-                    self.sent_stream_usage = True
-                    return response
+                    return self._send_usage_chunk(response, complete_streaming_response)
                 self.close()
                 raise  # Re-raise StopIteration
             else:
@@ -3266,12 +3274,19 @@ class CustomStreamWrapper:
             await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
+        from litellm.caching.caching_handler import create_cache_write_task
         from litellm.responses.streaming_iterator import spawn_logging_task
 
         if self.sent_last_chunk is True:
-            complete_streaming_response: Final = await self._async_build_complete_streaming_response()
+            built_before_usage_chunk: Final = self._built_before_usage_chunk
+            complete_streaming_response: Final = (
+                built_before_usage_chunk
+                if built_before_usage_chunk is not None
+                else await self._async_build_complete_streaming_response()
+            )
             response: Final = self._new_usage_chunk()
-            if complete_streaming_response is not None:
+            if complete_streaming_response is not None and built_before_usage_chunk is None:
+                self.complete_streaming_response = self._retained_copy(complete_streaming_response)
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
                 )
@@ -3289,8 +3304,8 @@ class CustomStreamWrapper:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
                     _copy = complete_streaming_response.model_copy()
-                asyncio.create_task(
-                    self.async_cache_streaming_response(
+                create_cache_write_task(
+                    lambda: self.async_cache_streaming_response(
                         processed_chunk=_copy,
                         cache_hit=cache_hit,
                     )
@@ -3307,8 +3322,7 @@ class CustomStreamWrapper:
                     self._last_returned_hidden_params["usage"] = final_usage
 
             if self.sent_stream_usage is False and self.send_stream_usage is True:
-                self.sent_stream_usage = True
-                return response
+                return self._send_usage_chunk(response, complete_streaming_response)
 
             _deferred_cb: Final = getattr(
                 self.logging_obj,
@@ -3390,6 +3404,27 @@ class CustomStreamWrapper:
 
     def bill_failure_after_earlier_rounds(self, earlier: "BilledRoundsSpend") -> None:
         self._earlier_rounds_spend = earlier
+
+    def retain_complete_streaming_response(self) -> None:
+        self._retains_complete_streaming_response = True
+
+    def _send_usage_chunk(
+        self, usage_chunk: ModelResponseStream, built: _CompleteStreamingResponse
+    ) -> ModelResponseStream:
+        self.sent_stream_usage = True
+        self._built_before_usage_chunk = built
+        usage: Final[object] = getattr(usage_chunk, "usage", None)
+        if not isinstance(usage, Usage):
+            return usage_chunk
+        return usage_chunk.model_copy(update={"usage": usage.model_copy(deep=True)})
+
+    def _retained_copy(self, response: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
+        if not self._retains_complete_streaming_response or response is None:
+            return None
+        try:
+            return response.model_copy(deep=True)
+        except RuntimeError:
+            return None
 
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (
