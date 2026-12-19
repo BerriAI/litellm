@@ -667,7 +667,7 @@ async def test_the_native_logger_answers_the_python_helpers(
 
 
 @pytest.mark.asyncio
-async def test_stripping_base64_rewrites_the_shared_payload_the_same_way(
+async def test_stripping_base64_uploads_the_stripped_copy_and_keeps_the_shared_payload(
     golden: Golden, bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logger = await _logger(monkeypatch, bucket, {"s3_strip_base64_files": True})
@@ -683,11 +683,12 @@ async def test_stripping_base64_rewrites_the_shared_payload_the_same_way(
             }
         ],
     )
-    rust_payload: Final = copy.deepcopy(original)
-    await _log_native(logger, {"standard_logging_object": rust_payload})
-    assert rust_payload == golden.expected("payload") != original
+    shared_payload: Final = copy.deepcopy(original)
+    await _log_native(logger, {"standard_logging_object": shared_payload})
+    assert shared_payload == original
     await logger.flush_queue()
     _assert_same_puts(golden, bucket, 1)
+    assert json.loads(bucket.puts()[0].body) == golden.expected("payload")
 
 
 @pytest.mark.asyncio

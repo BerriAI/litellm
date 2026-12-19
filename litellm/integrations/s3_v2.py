@@ -384,11 +384,7 @@ class S3Logger(RustLogger):
             _periodic_flush(sink, _flush_interval(settings.get("s3_flush_interval", DEFAULT_S3_FLUSH_INTERVAL_SECONDS)))
         )
         super().__init__(sink.callback(), {Field.deprecated_kwargs: lambda _kwargs: None})
-        self.v2_companion: Final = (
-            S3StripBase64Files(litellm.logging_callback_manager.get_custom_logger_key(self))
-            if sink.strip_base64_files
-            else None
-        )
+        self.v2_companion: Final = None
 
     @on(Hook.attempt_ended, reads=_ATTEMPT_ENDED_READS, awaited=True)
     async def on_attempt_ended(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
@@ -409,8 +405,20 @@ class S3Logger(RustLogger):
             raw: Final = _legacy_kwargs(view)
             details: Final = _excluding_fields(raw)
             logged: Final = _logged_payload(raw, details)
-            if self.sink.strip_base64_files and isinstance(logged, Mapping):
-                _STRIPPER.strip(logged)  # pyright: ignore[reportArgumentType]  # the shared StandardLoggingPayload, stripped in place as S3Logger does
+            if self.sink.strip_base64_files:
+                payload_map: Final = mapping(logged)
+                source: Final = mapping(raw if details is None else details)
+                if payload_map is not None and source is not None:
+                    messages: Final = _payload_messages(payload_map)
+                    stripped: Final[Mapping[str, object]] = (
+                        {**payload_map, "messages": _STRIPPER.stripped(messages)} if messages else payload_map
+                    )
+                    return await super().run_rust(
+                        hook,
+                        reads,
+                        _ExcludedView(view, {**source, "standard_logging_object": stripped}),
+                        ctx,
+                    )
             return await super().run_rust(hook, reads, view if details is None else _ExcludedView(view, details), ctx)
         except Exception as e:  # noqa: BLE001  # S3Logger counts a failure to build the element and moves on
             return self._failed(e)
