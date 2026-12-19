@@ -153,7 +153,7 @@ def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
                 "litellm_params": {"api_key": marker},
                 "static_headers": {"X-Test": marker},
                 "rpm_limit": 500,
-                "object_permission": {"agents": ["granted"]},
+                "object_permission": {"agents": ["granted"], "mcp_tool_permissions": {"server": ["search"]}},
             },
         )
         agent = string_value(created["agent_id"])
@@ -232,6 +232,7 @@ def test_management_reads_return_the_config_and_version_together(review: Review)
         assert row["litellm_params"] == {"api_key": "REDACTED_BY_LITELM", "is_public": False}
         permission: Final = object_value(row["object_permission"])
         assert permission["agents"] == ["granted"]
+        assert permission["mcp_tool_permissions"] == {"server": ["search"]}
         # The response has always carried these empty Prisma relations, and never the ignored column.
         assert {"teams", "verification_tokens"} < permission.keys()
         assert "mcp_auth_profiles" not in permission

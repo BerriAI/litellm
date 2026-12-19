@@ -166,7 +166,7 @@ def _managed_agent(row: Mapping[str, object]) -> AgentResponse | None:
     from prisma.models import LiteLLM_ObjectPermissionTable
 
     stored: Final = row["object_permission"]
-    # Prisma's own model keeps the response shape that the A2A registry serves.
+    # Prisma's own model keeps the response shape that the A2A registry serves. It decodes JSON columns from text.
     try:
         permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
         return AgentResponse.model_validate({**row, "object_permission": permission})
@@ -180,7 +180,8 @@ _AGENT_ROWS: Final = """SELECT a.agent_id, a.version, a.agent_name, a.litellm_pa
                   a.object_permission_id, a.spend, a.identity_managed, a.enabled, a.execution_mode,
                   a.tpm_limit, a.rpm_limit, a.session_tpm_limit, a.session_rpm_limit,
                   a.created_at, a.created_by, a.updated_at, a.updated_by,
-                  to_jsonb(p) AS object_permission,
+                  to_jsonb(p) || jsonb_build_object(
+                    'mcp_tool_permissions', p.mcp_tool_permissions::text) AS object_permission,
                   to_jsonb(i) || jsonb_build_object(
                     'last_authenticated_at', i.last_authenticated_at AT TIME ZONE 'UTC') AS identity
              FROM "LiteLLM_AgentsTable" a
