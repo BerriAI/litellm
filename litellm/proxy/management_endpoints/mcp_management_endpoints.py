@@ -47,7 +47,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 from litellm.proxy.route_metadata import RouteCategory, route_category
@@ -262,6 +262,7 @@ if MCP_AVAILABLE:
         register_client_with_server,
         resolve_ephemeral_dcr_client,
     )
+    from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, StdioLauncher, load_mcp_catalog
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -3540,40 +3541,7 @@ if MCP_AVAILABLE:
 
     # --- MCP Discovery ---
 
-    _MCP_REGISTRY_PATH: Final = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "mcp_registry.json",
-    )
-
-    class _CatalogPreset(TypedDict):
-        name: ReadOnly[str]
-        title: ReadOnly[str]
-        description: ReadOnly[str]
-        category: ReadOnly[str]
-        transport: ReadOnly[str]
-        self_hosted: ReadOnly[NotRequired[bool]]
-
-    class _StdioLauncher(TypedDict):
-        name: ReadOnly[str]
-        command: ReadOnly[NotRequired[str]]
-        args: ReadOnly[Sequence[str]]
-        env_vars: ReadOnly[Sequence[Mapping[str, object]]]
-
-    class _CatalogRegistry(TypedDict):
-        servers: ReadOnly[Sequence[_CatalogPreset]]
-        stdio_launchers: ReadOnly[NotRequired[Sequence[_StdioLauncher]]]
-
-    @functools.lru_cache(maxsize=1)
-    def _load_mcp_registry() -> _CatalogRegistry:
-        try:
-            with open(_MCP_REGISTRY_PATH) as f:
-                registry: Final[_CatalogRegistry] = json.load(f)
-        except (OSError, ValueError) as e:
-            verbose_proxy_logger.warning("Failed to load MCP registry from %s: %s", _MCP_REGISTRY_PATH, e)
-            return {"servers": (), "stdio_launchers": ()}
-        return registry
-
-    def _with_stdio_launcher(server: _CatalogPreset, launcher: _StdioLauncher) -> Mapping[str, object]:
+    def _with_stdio_launcher(server: CatalogPreset, launcher: StdioLauncher) -> Mapping[str, object]:
         if server.get("self_hosted"):
             return {**server, **launcher, "transport": "stdio", "self_hosted": False}
         return {**server, **launcher}
@@ -3602,7 +3570,7 @@ if MCP_AVAILABLE:
                 },
             )
 
-        registry: Final = _load_mcp_registry()
+        registry: Final = load_mcp_catalog()
         stdio_enabled: Final = is_mcp_stdio_enabled()
         launchers: Final = (
             {entry["name"]: entry for entry in registry.get("stdio_launchers", ())} if stdio_enabled else {}
@@ -3612,7 +3580,7 @@ if MCP_AVAILABLE:
         )
         search: Final = (query or "").casefold()
 
-        def matches(server: _CatalogPreset) -> bool:
+        def matches(server: CatalogPreset) -> bool:
             if category and server["category"] != category:
                 return False
             return any(search in value.casefold() for value in (server["name"], server["title"], server["description"]))
