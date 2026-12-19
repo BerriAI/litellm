@@ -3785,18 +3785,20 @@ async def test_first_call_reports_a_missing_tool_for_every_other_listing_fault(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_name", "requested_server_id"),
+    ("registered_as", "tool_name", "requested_server_id"),
     [
-        pytest.param("charge", "billing-id", id="scoped-rest"),
-        pytest.param("billing-charge", None, id="prefixed"),
+        pytest.param("charge", "charge", "billing-id", id="scoped-rest"),
+        pytest.param("charge", "billing-charge", None, id="prefixed"),
+        pytest.param("billing-charge", "billing-charge", None, id="registered-with-its-prefix"),
+        pytest.param("billing-charge", "billing-charge", "billing-id", id="scoped-rest-registered-with-its-prefix"),
     ],
 )
 async def test_a_tool_the_gateway_runs_itself_survives_an_unavailable_listing(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, requested_server_id: str | None
+    monkeypatch: pytest.MonkeyPatch, registered_as: str, tool_name: str, requested_server_id: str | None
 ) -> None:
     manager, server = _cold_rig(monkeypatch, _listing_fault(_INTERNAL_503))
     handler: Final = AsyncMock(return_value="charged")
-    global_mcp_tool_registry.register_tool("charge", "charge", {}, handler)
+    global_mcp_tool_registry.register_tool(registered_as, "charge", {}, handler)
 
     result: Final = await _call_cold_tool(manager, server, tool_name, requested_server_id)
 

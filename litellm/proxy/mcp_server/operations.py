@@ -2490,6 +2490,7 @@ async def _execute_mcp_tool(
         called_server: Final = mcp_server or first_call_target
         if (
             called_server.server_id == first_call_target.server_id
+            and global_mcp_tool_registry.get_tool(name) is None
             and global_mcp_tool_registry.get_tool(original_tool_name) is None
         ):
             raise HTTPException(
