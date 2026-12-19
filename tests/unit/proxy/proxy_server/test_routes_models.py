@@ -26,8 +26,9 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy import utils as proxy_utils
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
 
@@ -800,6 +801,38 @@ async def test_pickers_offer_typesafe_names_once_and_no_bare_name_for_registered
     assert "ticket-router" in listed
     assert listed.count("typesafe/*") == 1
     assert set(listed).isdisjoint({"*", "my-classifier"})
+
+
+@pytest.mark.asyncio
+async def test_model_listing_deduplicates_a_model_name_shared_by_two_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-key"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-key"}},
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    async def _no_available_models(**kwargs: object) -> list[str]:
+        return []
+
+    monkeypatch.setattr(proxy_utils, "get_available_models_for_user", _no_available_models)
+    admin: Final = UserAPIKeyAuth(api_key="test-key", user_id="u", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    listing = await proxy_server._key_model_listing(
+        admin,
+        CallerAliases(team={}, key={}),
+        frozenset(),
+        offered_model_names=router.registry().names(),
+    )
+
+    assert [row["id"] for row in listing.rows] == ["gpt-4o-mini"]
 
 
 @pytest.mark.asyncio
