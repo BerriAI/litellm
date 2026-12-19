@@ -47,7 +47,8 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Optional, Union
+from typing import IO, Final
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from litellm_proxy_extras._logging import logger
 
@@ -85,9 +86,7 @@ def _timeout_from_env(env_var: str, default: float) -> float:
     try:
         seconds = float(raw)
     except ValueError:
-        logger.warning(
-            "%s=%r is not a number, falling back to %ss", env_var, raw, default
-        )
+        logger.warning("%s=%r is not a number, falling back to %ss", env_var, raw, default)
         return default
     if not math.isfinite(seconds) or seconds <= 0:
         logger.warning(
@@ -100,11 +99,113 @@ def _timeout_from_env(env_var: str, default: float) -> float:
     return seconds
 
 
+class PostgresExecutionError(Exception):
+    pass
+
+
+def run_postgres_sql(
+    statement: str,
+    *,
+    database_url: str,
+    schema: str,
+    timeout: float,
+    recover_invalid_index: str | None = None,
+) -> None:
+    """Run SQL on an autocommit connection so CREATE INDEX CONCURRENTLY can execute."""
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        parsed_url: Final = urlsplit(database_url)
+        query_parameters: Final = parse_qsl(parsed_url.query, keep_blank_values=True)
+        url_schema: Final = next(
+            (value for key, value in query_parameters if key == "schema" and value),
+            schema,
+        )
+        if any(key == "sslidentity" for key, _ in query_parameters):
+            raise PostgresExecutionError(
+                "The direct PostgreSQL runner cannot use Prisma's PKCS#12 sslidentity parameter"
+            )
+        prisma_parameters: Final = frozenset(
+            {
+                "connection_limit",
+                "max_idle_connection_lifetime",
+                "pgbouncer",
+                "pool_timeout",
+                "schema",
+                "socket_timeout",
+                "sslaccept",
+                "statement_cache_size",
+            }
+        )
+        ssl_accept: Final = next(
+            (value for key, value in query_parameters if key == "sslaccept"),
+            "accept_invalid_certs",
+        )
+        raw_connection_parameters: Final = tuple(
+            (key, value) for key, value in query_parameters if key not in prisma_parameters
+        )
+        ssl_mode: Final = next(
+            (value for key, value in raw_connection_parameters if key == "sslmode"),
+            "prefer",
+        )
+        connection_parameters: Final = (
+            tuple((key, value) for key, value in raw_connection_parameters if key != "sslmode")
+            + (("sslmode", "verify-full"),)
+            if ssl_accept == "strict" and ssl_mode != "disable"
+            else raw_connection_parameters
+        )
+        connection_url: Final = urlunsplit(
+            (
+                parsed_url.scheme,
+                parsed_url.netloc,
+                parsed_url.path,
+                urlencode(connection_parameters, quote_via=quote),
+                parsed_url.fragment,
+            )
+        )
+        connection_info: Final = conninfo_to_dict(connection_url)
+        connection_options: Final = {
+            **connection_info,
+            "connect_timeout": connection_info.get("connect_timeout", "10"),
+        }
+
+        with psycopg.connect(**connection_options, autocommit=True) as connection:
+            connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(url_schema)))
+            connection.execute("SET lock_timeout = '10s'")
+            connection.execute(
+                "SELECT set_config('statement_timeout', %s, false)",
+                (f"{timeout}s",),
+            )
+            if recover_invalid_index is not None:
+                index_status: Final = connection.execute(
+                    """
+                    SELECT pg_index.indisvalid
+                    FROM pg_catalog.pg_class AS index_class
+                    JOIN pg_catalog.pg_namespace AS index_namespace
+                        ON index_namespace.oid = index_class.relnamespace
+                    JOIN pg_catalog.pg_index
+                        ON pg_index.indexrelid = index_class.oid
+                    WHERE index_namespace.nspname = %s
+                        AND index_class.relname = %s
+                    """,
+                    (url_schema, recover_invalid_index),
+                ).fetchone()
+                if index_status is not None and index_status[0] is False:
+                    connection.execute(
+                        sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(
+                            sql.Identifier(url_schema, recover_invalid_index)
+                        )
+                    )
+            connection.execute(statement)
+    except psycopg.Error as error:
+        raise PostgresExecutionError(f"PostgreSQL migration SQL execution failed: {error}") from error
+
+
 def prisma_command_timeout() -> float:
     """Seconds any single Prisma command may run for."""
-    return _timeout_from_env(
-        PRISMA_COMMAND_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_COMMAND_TIMEOUT
-    )
+    return _timeout_from_env(PRISMA_COMMAND_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_COMMAND_TIMEOUT)
 
 
 def migration_lock_timeout() -> float:
@@ -113,21 +214,17 @@ def migration_lock_timeout() -> float:
 
 def prisma_bootstrap_timeout() -> float:
     """Seconds the one-time Node toolchain install may run for."""
-    return _timeout_from_env(
-        PRISMA_BOOTSTRAP_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_BOOTSTRAP_TIMEOUT
-    )
+    return _timeout_from_env(PRISMA_BOOTSTRAP_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_BOOTSTRAP_TIMEOUT)
 
 
 def prisma_migrate_deploy_timeout() -> float:
     """Seconds one ``prisma migrate deploy`` may run for, however many migrations are pending."""
     if os.getenv(PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR) is not None:
-        return _timeout_from_env(
-            PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT
-        )
+        return _timeout_from_env(PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR, DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT)
     return max(DEFAULT_PRISMA_MIGRATE_DEPLOY_TIMEOUT, prisma_command_timeout())
 
 
-def nodeenv_cache_dir() -> Optional[Path]:
+def nodeenv_cache_dir() -> Path | None:
     """Where Prisma installs its private Node runtime, or None if unknowable."""
     override = os.getenv(NODEENV_CACHE_DIR_ENV_VAR)
     if override:
@@ -140,9 +237,7 @@ def nodeenv_cache_dir() -> Optional[Path]:
     try:
         return Path.home() / ".cache" / "prisma-python" / "nodeenv"
     except RuntimeError:
-        logger.warning(
-            "No resolvable home directory, cannot locate the Prisma nodeenv cache"
-        )
+        logger.warning("No resolvable home directory, cannot locate the Prisma nodeenv cache")
         return None
 
 
@@ -169,8 +264,7 @@ def heal_incomplete_nodeenv_cache() -> bool:
         logger.warning("Could not inspect the Node toolchain at %s: %s", cache_dir, e)
         return False
     logger.warning(
-        "Node toolchain at %s has no %s, so a previous install was interrupted. "
-        "Removing it so it can be reinstalled.",
+        "Node toolchain at %s has no %s, so a previous install was interrupted. Removing it so it can be reinstalled.",
         cache_dir,
         node_binary_path(cache_dir).name,
     )
@@ -219,8 +313,8 @@ def run_prisma(
     *,
     timeout: float,
     env: Mapping[str, str],
-    stdout: Union[IO[str], int, None] = subprocess.PIPE,
-    stderr: Optional[int] = subprocess.PIPE,
+    stdout: IO[str] | int | None = subprocess.PIPE,
+    stderr: int | None = subprocess.PIPE,
 ) -> "subprocess.CompletedProcess[str]":
     """Run one Prisma CLI command in its own process group, bounded by ``timeout``.
 
@@ -247,9 +341,7 @@ def run_prisma(
     return subprocess.CompletedProcess(process.args, process.returncode, out, err)
 
 
-def ensure_prisma_toolchain(
-    prisma_command: str, prisma_env: dict[str, str]
-) -> ToolchainBootstrap:
+def ensure_prisma_toolchain(prisma_command: str, prisma_env: dict[str, str]) -> ToolchainBootstrap:
     """Install whatever the Prisma CLI needs to run, under its own timeout.
 
     Never raises. A toolchain that cannot be prepared is reported so the

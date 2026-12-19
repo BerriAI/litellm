@@ -212,6 +212,8 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
+_GENERATED_KEY_ALIAS_INDEX_MIGRATION: Final = "20261213000000_add_unique_generated_key_alias_index"
+_GENERATED_KEY_ALIAS_INDEX_NAME: Final = "LiteLLM_VerificationToken_generated_key_alias_key"
 
 __all__ = (
     "IAMEndpoint",
@@ -1268,6 +1270,33 @@ class PrismaManager:
             )
 
     @staticmethod
+    def _apply_generated_key_alias_unique_index() -> None:
+        from litellm_proxy_extras.prisma_toolchain import (
+            PostgresExecutionError,
+            prisma_command_timeout,
+            run_postgres_sql,
+        )
+
+        index_sql: Final = (
+            importlib.resources.files("litellm_proxy_extras")
+            / "migrations"
+            / _GENERATED_KEY_ALIAS_INDEX_MIGRATION
+            / "db_push.sql"
+        )
+        if not index_sql.is_file():
+            raise FileNotFoundError(f"Generated key alias index SQL file is missing: {index_sql}")
+        database_url: Final = os.getenv("DATABASE_URL")
+        if database_url is None:
+            raise PostgresExecutionError("DATABASE_URL is required to create the generated key alias index")
+        run_postgres_sql(
+            index_sql.read_text(encoding="utf-8"),
+            database_url=database_url,
+            schema=os.getenv("DATABASE_SCHEMA", "public"),
+            timeout=prisma_command_timeout(),
+            recover_invalid_index=_GENERATED_KEY_ALIAS_INDEX_NAME,
+        )
+
+    @staticmethod
     def _raise_if_partitioned_spend_logs() -> None:
         """`prisma db push` rewrites a doc-partitioned LiteLLM_SpendLogs
         primary key back to ("request_id"), which Postgres rejects. Fail fast
@@ -1305,6 +1334,9 @@ class PrismaManager:
             try:
                 if use_migrate:
                     try:
+                        from litellm_proxy_extras.prisma_toolchain import (
+                            PostgresExecutionError,
+                        )
                         from litellm_proxy_extras.utils import ProxyExtrasDBManager
                     except ImportError as e:
                         verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
@@ -1319,6 +1351,7 @@ class PrismaManager:
                 else:
                     try:
                         from litellm_proxy_extras.prisma_toolchain import (
+                            PostgresExecutionError,
                             prisma_command_timeout,
                             run_prisma,
                         )
@@ -1345,12 +1378,13 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+                    PrismaManager._apply_generated_key_alias_unique_index()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
                 verbose_proxy_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
                 time.sleep(random.randrange(5, 15))
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, PostgresExecutionError) as e:
                 attempts_left = 3 - attempt
                 retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
                 verbose_proxy_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)

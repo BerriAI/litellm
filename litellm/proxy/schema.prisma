@@ -723,6 +723,7 @@ model LiteLLM_VerificationToken {
     token      String   @id
     key_name   String?
     key_alias   String?
+    key_alias_generated Boolean @default(false) // Internal marker for the generated-alias unique index.
     soft_budget_cooldown Boolean @default(false) // key-level state on if budget alerts need to be cooled down
     spend      Float    @default(0.0)
     total_spend Float   @default(0.0)

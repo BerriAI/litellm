@@ -8,14 +8,13 @@ import sys
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
+from importlib.machinery import ModuleSpec
+from types import ModuleType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import time_machine
-from fastapi.testclient import TestClient
-
-
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.prisma_client import (
@@ -30,8 +29,16 @@ from litellm.proxy.db.prisma_client import (
 @pytest.fixture(autouse=True)
 def mock_prisma_binary():
     """Mock prisma.Prisma to avoid requiring generated Prisma binaries for unit tests."""
-    mock_module = MagicMock()
-    with patch.dict(sys.modules, {"prisma": mock_module}):
+    import prisma as installed_prisma
+
+    mock_module = ModuleType("prisma")
+    mock_module.__spec__ = ModuleSpec("prisma", loader=None, is_package=True)
+    mock_module.__path__ = list(installed_prisma.__path__)
+    setattr(mock_module, "Prisma", MagicMock())
+    mock_types_module = ModuleType("prisma.types")
+    mock_types_module.__spec__ = ModuleSpec("prisma.types", loader=None)
+    setattr(mock_types_module, "DatasourceOverride", MagicMock())
+    with patch.dict(sys.modules, {"prisma": mock_module, "prisma.types": mock_types_module}):
         yield mock_module
 
 
@@ -39,22 +46,22 @@ def test_should_update_prisma_schema(monkeypatch):
     # CASE 1: Environment variable behavior
     # When DISABLE_SCHEMA_UPDATE is not set -> should update
     monkeypatch.setenv("DISABLE_SCHEMA_UPDATE", None)
-    assert should_update_prisma_schema() == True
+    assert should_update_prisma_schema()
 
     # When DISABLE_SCHEMA_UPDATE="true" -> should not update
     monkeypatch.setenv("DISABLE_SCHEMA_UPDATE", "true")
-    assert should_update_prisma_schema() == False
+    assert not should_update_prisma_schema()
 
     # When DISABLE_SCHEMA_UPDATE="false" -> should update
     monkeypatch.setenv("DISABLE_SCHEMA_UPDATE", "false")
-    assert should_update_prisma_schema() == True
+    assert should_update_prisma_schema()
 
     # CASE 2: Explicit parameter behavior (overrides env var)
     monkeypatch.setenv("DISABLE_SCHEMA_UPDATE", None)
-    assert should_update_prisma_schema(True) == False  # Param True -> should not update
+    assert not should_update_prisma_schema(True)  # Param True -> should not update
 
     monkeypatch.setenv("DISABLE_SCHEMA_UPDATE", None)  # Set env var opposite to param
-    assert should_update_prisma_schema(False) == True  # Param False -> should update
+    assert should_update_prisma_schema(False)  # Param False -> should update
 
 
 @pytest.mark.asyncio
@@ -178,22 +185,16 @@ async def test_recreate_prisma_client_handles_missing_engine_pid(
 def test_get_engine_pid_returns_zero_for_disconnected_client(disconnected_prisma):
     """A disconnected client must read as "no engine" instead of raising,
     otherwise the reconnect path can never recover."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     assert wrapper._get_engine_pid() == 0
 
 
 @pytest.mark.asyncio
-async def test_recreate_prisma_client_recovers_from_disconnected_client(
-    mock_prisma_binary, disconnected_prisma
-):
+async def test_recreate_prisma_client_recovers_from_disconnected_client(mock_prisma_binary, disconnected_prisma):
     """recreate_prisma_client must still build a replacement client when the
     current one is disconnected."""
-    wrapper = PrismaWrapper(
-        original_prisma=disconnected_prisma, iam_token_db_auth=False
-    )
+    wrapper = PrismaWrapper(original_prisma=disconnected_prisma, iam_token_db_auth=False)
 
     mock_new_prisma = AsyncMock()
     mock_prisma_binary.Prisma.return_value = mock_new_prisma
@@ -223,12 +224,155 @@ ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
 ]
 
 
-def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
+@pytest.fixture
+def fake_postgres_connection(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    import psycopg
+
+    connection_context = MagicMock()
+    connection_context.__enter__.return_value.execute.return_value.fetchone.return_value = None
+    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/litellm")
+    monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=connection_context))
+    return connection_context
+
+
+def test_run_postgres_sql_uses_autocommit_and_prisma_connection_options():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        connection = mock_connect.return_value.__enter__.return_value
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY generated_alias_idx ON tokens (key_alias)",
+            database_url=(
+                "postgresql://localhost/litellm?schema=tenant&connection_limit=5&pool_timeout=10"
+                "&max_idle_connection_lifetime=300&sslmode=require"
+                "&options=-c%20statement_timeout%3D600000%20-c%20lock_timeout%3D10000"
+            ),
+            schema="fallback",
+            timeout=45.0,
+        )
+
+    assert mock_connect.call_args.kwargs["autocommit"] is True
+    assert mock_connect.call_args.kwargs["host"] == "localhost"
+    assert mock_connect.call_args.kwargs["dbname"] == "litellm"
+    assert mock_connect.call_args.kwargs["sslmode"] == "require"
+    assert mock_connect.call_args.kwargs["options"] == ("-c statement_timeout=600000 -c lock_timeout=10000")
+    assert mock_connect.call_args.kwargs["connect_timeout"] == "10"
+    assert "schema" not in mock_connect.call_args.kwargs
+    assert "connection_limit" not in mock_connect.call_args.kwargs
+    assert "pool_timeout" not in mock_connect.call_args.kwargs
+    assert "max_idle_connection_lifetime" not in mock_connect.call_args.kwargs
+    execute_calls = connection.execute.call_args_list
+    assert len(execute_calls) == 4
+    assert execute_calls[0].args[0].as_string(None) == 'SET search_path TO "tenant"'
+    assert execute_calls[1].args == ("SET lock_timeout = '10s'",)
+    assert execute_calls[2].args == (
+        "SELECT set_config('statement_timeout', %s, false)",
+        ("45.0s",),
+    )
+    assert execute_calls[3].args == ("CREATE UNIQUE INDEX CONCURRENTLY generated_alias_idx ON tokens (key_alias)",)
+
+
+def test_run_postgres_sql_maps_strict_ssl_validation_to_libpq():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        run_postgres_sql(
+            "SELECT 1",
+            database_url="postgresql://localhost/litellm?sslmode=require&sslaccept=strict",
+            schema="public",
+            timeout=45.0,
+        )
+
+    assert mock_connect.call_args.kwargs["sslmode"] == "verify-full"
+
+
+def test_run_postgres_sql_rejects_prisma_pkcs12_ssl_identity():
+    from litellm_proxy_extras.prisma_toolchain import (
+        PostgresExecutionError,
+        run_postgres_sql,
+    )
+
+    with pytest.raises(PostgresExecutionError, match="sslidentity"):
+        run_postgres_sql(
+            "SELECT 1",
+            database_url="postgresql://localhost/litellm?sslidentity=client.p12",
+            schema="public",
+            timeout=45.0,
+        )
+
+
+def test_run_postgres_sql_wraps_psycopg_errors():
+    import psycopg
+    from litellm_proxy_extras.prisma_toolchain import (
+        PostgresExecutionError,
+        run_postgres_sql,
+    )
+
+    with (
+        patch("psycopg.connect", side_effect=psycopg.OperationalError("connection failed")),
+        pytest.raises(PostgresExecutionError),
+    ):
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY generated_alias_idx ON tokens (key_alias)",
+            database_url="postgresql://localhost/litellm",
+            schema="public",
+            timeout=45.0,
+        )
+
+
+def test_run_postgres_sql_recovers_an_invalid_concurrent_index():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        connection = mock_connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = (False,)
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+            database_url="postgresql://localhost/litellm?schema=tenant",
+            schema="public",
+            timeout=45.0,
+            recover_invalid_index="generated_alias_idx",
+        )
+
+    execute_calls = connection.execute.call_args_list
+    assert execute_calls[3].args[0].strip().startswith("SELECT pg_index.indisvalid")
+    assert execute_calls[3].args[1] == ("tenant", "generated_alias_idx")
+    assert execute_calls[4].args[0].as_string(None) == (
+        'DROP INDEX CONCURRENTLY IF EXISTS "tenant"."generated_alias_idx"'
+    )
+    assert execute_calls[5].args == (
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+    )
+
+
+def test_run_postgres_sql_keeps_a_valid_existing_index():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        connection = mock_connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = (True,)
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+            database_url="postgresql://localhost/litellm",
+            schema="public",
+            timeout=45.0,
+            recover_invalid_index="generated_alias_idx",
+        )
+
+    execute_calls = connection.execute.call_args_list
+    assert len(execute_calls) == 5
+    assert execute_calls[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
+
+
+def test_db_push_applies_replica_identity_full_when_requested(
+    monkeypatch, fake_prisma_cli, unset_database_url, fake_postgres_connection
+):
     """`prisma db push` bypasses litellm-proxy-extras, so it needs its own call
     into the opt-in REPLICA IDENTITY FULL step."""
-    from litellm.proxy.db.prisma_client import PrismaManager
     from litellm_proxy_extras.replica_identity import REPLICA_IDENTITY_FULL_ENV_VAR
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
+
+    from litellm.proxy.db.prisma_client import PrismaManager
 
     monkeypatch.setenv(REPLICA_IDENTITY_FULL_ENV_VAR, "true")
     applied = []
@@ -240,7 +384,12 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [
+        DB_PUSH_ARGV,
+        ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+    ]
+    executed_sql = fake_postgres_connection.__enter__.return_value.execute.call_args_list
+    assert executed_sql[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
     assert applied == [True]
 
 
@@ -248,15 +397,14 @@ def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_pr
     """A doc-partitioned LiteLLM_SpendLogs makes `prisma db push` rewrite the
     primary key back to ("request_id"), which Postgres rejects; the guard must
     fail fast with guidance instead of running the push."""
-    from litellm.proxy.db.prisma_client import PrismaManager
     from litellm_proxy_extras.utils import (
         PARTITIONED_SPEND_LOGS_PUSH_ERROR,
         ProxyExtrasDBManager,
     )
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True)
-    )
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: True))
     with pytest.raises(RuntimeError) as err:
         PrismaManager.setup_database(use_migrate=False)
 
@@ -264,16 +412,22 @@ def test_db_push_is_rejected_when_spend_logs_is_partitioned(monkeypatch, fake_pr
     assert fake_prisma_cli.calls == []
 
 
-def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_prisma_cli, unset_database_url):
-    from litellm.proxy.db.prisma_client import PrismaManager
+def test_db_push_proceeds_when_spend_logs_is_not_partitioned(
+    monkeypatch, fake_prisma_cli, unset_database_url, fake_postgres_connection
+):
     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
-    monkeypatch.setattr(
-        ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False)
-    )
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    monkeypatch.setattr(ProxyExtrasDBManager, "spend_logs_is_partitioned", staticmethod(lambda: False))
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [
+        DB_PUSH_ARGV,
+        ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+    ]
+    executed_sql = fake_postgres_connection.__enter__.return_value.execute.call_args_list
+    assert executed_sql[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -444,10 +598,14 @@ async def test_respawned_worker_connecting_logs_no_expired_token_warning(
     monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
     wrapper: Final = _azure_wrapper(_entra_jwt(3600))
     wrapper._original_prisma.is_connected = Mock(return_value=False)
+    wrapper._original_prisma.connect = AsyncMock()
     _record_db_url_at_connect(wrapper)
     client.db = wrapper
 
-    with _capturing_proxy_logs(caplog, logging.WARNING):
+    with (
+        patch("litellm.proxy.db.prisma_engine.initialize_query_engine"),
+        _capturing_proxy_logs(caplog, logging.WARNING),
+    ):
         await client.connect()
         await asyncio.sleep(0)
 
@@ -754,7 +912,9 @@ def test_minting_without_the_database_env_vars_names_them(azure_env, monkeypatch
 
 
 @pytest.mark.timeout(45)
-def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_database_url, monkeypatch):
+def test_db_push_timeout_takes_its_process_tree_with_it(
+    fake_prisma_cli, unset_database_url, monkeypatch, fake_postgres_connection
+):
     """
     A timed-out `db push` used to leave Node and the schema engine writing the schema,
     so the next attempt pushed into a database the abandoned one was still mutating.
@@ -763,8 +923,44 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [
+        DB_PUSH_ARGV,
+        DB_PUSH_ARGV,
+        ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+    ]
+    executed_sql = fake_postgres_connection.__enter__.return_value.execute.call_args_list
+    assert executed_sql[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
+
+
+def test_db_push_retries_when_generated_alias_index_creation_fails(
+    fake_prisma_cli,
+    unset_database_url,
+    monkeypatch,
+    fake_postgres_connection,
+):
+    import psycopg
+
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    connect_calls: list[dict[str, object]] = []
+
+    def fail_once(*args: object, **kwargs: object) -> MagicMock:
+        if args:
+            return fake_postgres_connection
+        connect_calls.append(kwargs)
+        if len(connect_calls) == 1:
+            raise psycopg.OperationalError("connection failed")
+        return fake_postgres_connection
+
+    monkeypatch.setattr(psycopg, "connect", fail_once)
+    monkeypatch.setattr("litellm.proxy.db.prisma_client.time.sleep", lambda _: None)
+    monkeypatch.setenv("LITELLM_PRISMA_COMMAND_TIMEOUT", "10")
+
+    assert PrismaManager.setup_database(use_migrate=False) is True
+    assert len(connect_calls) == 2
+    executed_sql = fake_postgres_connection.__enter__.return_value.execute.call_args_list
+    assert executed_sql[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
 
 
 def test_db_push_without_the_prisma_runner_fails_the_migration_instead_of_crashing_boot(
