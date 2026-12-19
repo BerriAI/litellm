@@ -210,6 +210,9 @@ if MCP_AVAILABLE:
         MCPConnectorImportSkipped,
         convert_connector_entries,
     )
+    from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
+    from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
+    from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
@@ -260,6 +263,11 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
+    )
+    from litellm.proxy.mcp_server.oauth_utils import (
+        ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        stamp_admin_oauth_url_trust,
+        strip_admin_oauth_url_trust,
     )
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
@@ -707,7 +715,7 @@ if MCP_AVAILABLE:
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
-                    **(redacted_server.mcp_info or {}),
+                    **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
                 }
@@ -1658,6 +1666,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
+        payload.mcp_info = strip_admin_oauth_url_trust(payload.mcp_info)  # rebind-ok: stamp before save
 
         try:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
@@ -2094,6 +2103,9 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
+        payload.mcp_info = stamp_admin_oauth_url_trust(  # rebind-ok: stamp before save
+            payload.mcp_info, payload=payload
+        )
 
         # The database write is the commit point: if it fails nothing was
         # persisted and the request is a genuine failure.
@@ -2611,6 +2623,23 @@ if MCP_AVAILABLE:
                 client_application_type=client_application_type,
             )
 
+    def _identifiers_only_this_server_answers_to(server: LiteLLM_MCPServerTable) -> tuple[str, ...]:
+        """Access groups may list a server by id, alias or name, and a name shared with another server stays."""
+        manager: Final = global_mcp_server_manager
+        others: Final = manager.with_artifacts_fallback(
+            manager.with_lens_fallback(
+                manager.config_mcp_servers
+                | {key: other for key, other in manager.registry.items() if key != server.server_id}
+            )
+        )
+        claimed: Final = frozenset(
+            chain.from_iterable(
+                (other.server_id, other.alias, other.server_name, other.name) for other in others.values()
+            )
+        )
+        candidates: Final = (server.server_id, server.alias, server.server_name)
+        return tuple(dict.fromkeys(name for name in candidates if name and name not in claimed))
+
     @router.delete(
         "/server/{server_id}",
         description="Allows deleting mcp serves in the db",
@@ -2662,8 +2691,20 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # try to delete the mcp server
-        mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
+        touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
+
+        async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
+            nonlocal touched_access_group_ids
+            touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
+                tx, _identifiers_only_this_server_answers_to(deleted)
+            )
+
+        mcp_server_record_deleted: Final = await delete_mcp_server(
+            prisma_client,
+            server_id,
+            drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+        )
+        await invalidate_access_group_caches(touched_access_group_ids)
 
         if mcp_server_record_deleted is None:
             raise HTTPException(
@@ -3369,12 +3410,22 @@ if MCP_AVAILABLE:
                     },
                 )
 
+        cred_url_keys_updated: Final = (
+            "credentials" in payload_fields_set
+            and isinstance(payload.credentials, Mapping)
+            and bool({"token_exchange_endpoint", "id_jag_resource_token_endpoint"} & payload.credentials.keys())
+        )
+        url_fields_updated: Final = cred_url_keys_updated or any(
+            f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
+        )
+
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):

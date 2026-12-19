@@ -177,6 +177,69 @@ def test_redaction_reuses_message_rules_for_request_body_and_provider_fields(sha
     assert result == original_result and params == original_params
 
 
+@pytest.mark.parametrize("shape", ["object", "stream_object", "dict_message", "dict_delta"])
+def test_redaction_drops_citation_annotations(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 6,
+            "title": SECRET,
+            "url": f"https://intranet.example.com/{SECRET}",
+        },
+    }
+    body: Final = {"role": "assistant", "content": SECRET, "annotations": [annotation]}
+    result: Final = (
+        ModelResponse(choices=[{"index": 0, "message": body}])
+        if shape == "object"
+        else ModelResponseStream(choices=[{"index": 0, "delta": body}])
+        if shape == "stream_object"
+        else ModelResponse(choices=[{"index": 0, "message": body}]).model_dump()
+        if shape == "dict_message"
+        else {"choices": [{"index": 0, "delta": copy.deepcopy(body)}]}
+    )
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({"litellm_params": _request_params({})}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_drops_citation_annotations_in_responses_api_output(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 6,
+        "title": SECRET,
+        "url": f"https://intranet.example.com/{SECRET}",
+    }
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="us.amazon.nova-2-lite-v1:0",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [annotation]}],
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
 def _reasoning_items() -> list[dict[str, object]]:
     return [{"type": "reasoning", "id": "rs_redaction", "summary": [{"type": "summary_text", "text": SECRET}]}]
 
@@ -432,6 +495,46 @@ def test_per_callback_redaction_leaves_shared_request_body_and_hidden_params() -
     perform_redaction(details, None, redact_streaming_responses=False)
 
     assert details["litellm_params"] == original_params
+
+
+def _hidden_web_search_fields() -> dict[str, object]:
+    return {
+        "web_search_calls": [{"id": "ws_1", "type": "web_search_call", "action": {"type": "search", "query": SECRET}}],
+        "server_tool_calls": [
+            {
+                "id": "srvtoolu_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps({"query": SECRET})},
+            }
+        ],
+        "web_search_results": [{"title": SECRET, "url": "https://example.com"}],
+    }
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_the_response_hidden_params() -> None:
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": "answer"}}])
+    response._hidden_params = {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+
+    assert isinstance(redacted, ModelResponse)
+    assert SECRET not in str(redacted._hidden_params), redacted._hidden_params
+    assert redacted._hidden_params["model_id"] == "deployment"
+    assert SECRET in str(response._hidden_params), "the caller's response must keep its fields"
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_its_metadata_hidden_params() -> None:
+    metadata: Final[dict[str, object]] = {
+        "hidden_params": {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+    }
+    details: Final[dict[str, object]] = {"litellm_params": _request_params(metadata)}
+    shared: Final = copy.deepcopy(details)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+
+    assert SECRET not in str(redacted["litellm_params"]["metadata"]["hidden_params"]), redacted
+    assert redacted["litellm_params"]["metadata"]["hidden_params"]["model_id"] == "deployment"
+    assert details == shared, "the spend log and the other callbacks read the shared details"
 
 
 def test_logger_level_redaction_redacts_its_copy_of_the_request_body() -> None:
@@ -2286,8 +2389,21 @@ async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_pr
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "echoed",
+    [
+        pytest.param({}, id="no_tool_choice"),
+        pytest.param(
+            {
+                "output": [],
+                "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "f"}]},
+            },
+            id="allowed_tools_tool_choice",
+        ),
+    ],
+)
 async def test_responses_api_reply_without_output_still_reaches_callbacks_when_message_logging_is_off(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, echoed: dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     recorder: Final = TestCustomLogger()
@@ -2319,6 +2435,7 @@ async def test_responses_api_reply_without_output_still_reaches_callbacks_when_m
                 "object": "response",
                 "status": "completed",
                 "usage": {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17},
+                **echoed,
             },
         ),
         logging_obj=logging_obj,
