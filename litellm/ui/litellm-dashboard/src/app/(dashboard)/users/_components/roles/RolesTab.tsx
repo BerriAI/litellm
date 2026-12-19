@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Plus, Trash2 } from "lucide-react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 
 import { useDeleteRole, useRoles, type Role } from "@/app/(dashboard)/hooks/roles/useRoles";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
@@ -16,10 +16,11 @@ import { RoleEditor } from "./RoleEditor";
 interface RoleRowProps {
   readonly role: Role;
   readonly trusted: ReadonlySet<string>;
+  readonly onEdit: () => void;
   readonly onDelete: () => void;
 }
 
-const RoleRow = ({ role, trusted, onDelete }: RoleRowProps) => {
+const RoleRow = ({ role, trusted, onEdit, onDelete }: RoleRowProps) => {
   const { t } = useTranslation();
   return (
     <TableRow>
@@ -46,6 +47,14 @@ const RoleRow = ({ role, trusted, onDelete }: RoleRowProps) => {
             <Button
               variant="ghost"
               size="icon-sm"
+              aria-label={t("users.roles.edit", { name: role.name })}
+              onClick={onEdit}
+            >
+              <Pencil />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
               aria-label={t("users.roles.delete", { name: role.name })}
               onClick={onDelete}
             >
@@ -62,7 +71,7 @@ export const RolesTab = () => {
   const { t } = useTranslation();
   const { data, error, refetch } = useRoles();
   const remove = useDeleteRole();
-  const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<{ readonly role: Role | null } | null>(null);
   const [deleting, setDeleting] = useState<Role | null>(null);
 
   if (error && data === undefined) return <ErrorState message={error.message} onRetry={() => void refetch()} />;
@@ -84,7 +93,7 @@ export const RolesTab = () => {
         <p className="max-w-prose text-sm text-muted-foreground">
           {t("users.roles.intro")} {t("users.roles.trustedHint")}
         </p>
-        <Button onClick={() => setCreating(true)}>
+        <Button onClick={() => setEditing({ role: null })}>
           <Plus />
           {t("users.roles.create")}
         </Button>
@@ -99,11 +108,17 @@ export const RolesTab = () => {
         </TableHeader>
         <TableBody>
           {data.roles.map((role) => (
-            <RoleRow key={role.role_id} role={role} trusted={trusted} onDelete={() => setDeleting(role)} />
+            <RoleRow
+              key={role.role_id}
+              role={role}
+              trusted={trusted}
+              onEdit={() => setEditing({ role })}
+              onDelete={() => setDeleting(role)}
+            />
           ))}
         </TableBody>
       </Table>
-      {creating && <RoleEditor options={data.permissions} onClose={() => setCreating(false)} />}
+      {editing && <RoleEditor role={editing.role} options={data.permissions} onClose={() => setEditing(null)} />}
       <DeleteResourceModal
         isOpen={deleting !== null}
         title={t("users.roles.deleteModal.title")}

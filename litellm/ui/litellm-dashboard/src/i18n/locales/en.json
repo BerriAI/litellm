@@ -22371,6 +22371,7 @@
       "loading": "Loading roles",
       "create": "Create role",
       "builtIn": "Built in",
+      "edit": "Edit {{name}}",
       "delete": "Delete {{name}}",
       "columns": {
         "role": "Role",
@@ -22379,11 +22380,14 @@
       },
       "editor": {
         "createTitle": "Create role",
+        "editTitle": "Edit role",
         "name": "Name",
         "description": "Description",
         "permissions": "Permissions",
         "nameRequired": "Enter a name",
+        "deleted": "This role was deleted",
         "permissionsRequired": "Choose at least one permission",
+        "reload": "Reload role",
         "cancel": "Cancel",
         "save": "Save"
       },

@@ -21960,6 +21960,7 @@
       "loading": "正在加载角色",
       "create": "创建角色",
       "builtIn": "内置",
+      "edit": "编辑 {{name}}",
       "delete": "删除 {{name}}",
       "columns": {
         "role": "角色",
@@ -21968,11 +21969,14 @@
       },
       "editor": {
         "createTitle": "创建角色",
+        "editTitle": "编辑角色",
         "name": "名称",
         "description": "描述",
         "permissions": "权限",
         "nameRequired": "请输入名称",
+        "deleted": "此角色已被删除",
         "permissionsRequired": "请至少选择一项权限",
+        "reload": "重新加载角色",
         "cancel": "取消",
         "save": "保存"
       },

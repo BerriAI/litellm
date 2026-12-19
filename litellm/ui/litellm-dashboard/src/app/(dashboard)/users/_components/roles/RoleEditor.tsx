@@ -1,8 +1,8 @@
-import type { ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 
-import { useSaveRole, type PermissionOption } from "@/app/(dashboard)/hooks/roles/useRoles";
+import { useRoles, useSaveRole, type PermissionOption, type Role } from "@/app/(dashboard)/hooks/roles/useRoles";
 import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { FormField } from "@/components/shared/form/FormField";
 import { Badge } from "@/components/ui/badge";
@@ -12,10 +12,25 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 
 const MAX_NAME_LENGTH = 100;
 const MAX_DESCRIPTION_LENGTH = 500;
+
+const problemSchema = z.object({ type: z.string() });
+
+const isStale = (error: unknown): boolean => {
+  if (!(error instanceof ApiError)) return false;
+  const problem = problemSchema.safeParse(error.body);
+  return problem.success && problem.data.type.endsWith("role-changed");
+};
+
+const toFormValues = (role: Role | null) => ({
+  name: role?.name ?? "",
+  description: role?.description ?? "",
+  permissions: [...(role?.permissions ?? [])],
+});
 
 interface PermissionPickerProps extends Pick<ComponentProps<"div">, "id" | "aria-invalid" | "aria-describedby"> {
   readonly options: readonly PermissionOption[];
@@ -61,23 +76,47 @@ const PermissionPicker = ({ options, value, onChange, ...group }: PermissionPick
 };
 
 interface RoleEditorProps {
+  readonly role: Role | null;
   readonly options: readonly PermissionOption[];
   readonly onClose: () => void;
 }
 
-export const RoleEditor = ({ options, onClose }: RoleEditorProps) => {
+export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
   const { t } = useTranslation();
+  const [loaded, setLoaded] = useState(role);
+  const { refetch } = useRoles();
   const save = useSaveRole();
+  const unknown = loaded?.unknown_permissions ?? [];
   const schema = z.object({
     name: z.string().trim().min(1, t("users.roles.editor.nameRequired")).max(MAX_NAME_LENGTH),
     description: z.string().max(MAX_DESCRIPTION_LENGTH),
-    permissions: z.array(z.string()).min(1, t("users.roles.editor.permissionsRequired")),
+    permissions: z.array(z.string()).min(unknown.length > 0 ? 0 : 1, t("users.roles.editor.permissionsRequired")),
   });
-  const form = useZodForm(schema, { defaultValues: { name: "", description: "", permissions: [] } });
+  const form = useZodForm(schema, { defaultValues: toFormValues(role) });
+
+  const reload = async () => {
+    const { data, error } = await refetch();
+    if (error) {
+      toast.fromError(error);
+      return;
+    }
+    const current = data?.roles.find(({ role_id }) => role_id === loaded?.role_id);
+    if (current === undefined) {
+      toast.error(t("users.roles.editor.deleted"));
+      onClose();
+      return;
+    }
+    setLoaded(current);
+    form.reset(toFormValues(current));
+    save.reset();
+  };
 
   const submit = form.handleSubmit((values) => {
+    // Permissions from a newer release are not listed, so they are carried over rather than dropped.
+    const fields = { ...values, permissions: [...values.permissions, ...unknown] };
+    const editing = loaded === null ? undefined : { roleId: loaded.role_id, version: loaded.version ?? 0 };
     save.mutate(
-      { fields: values },
+      { fields, editing },
       {
         onSuccess: () => {
           toast.success(t("users.roles.toasts.saved", { name: values.name }));
@@ -91,12 +130,25 @@ export const RoleEditor = ({ options, onClose }: RoleEditorProps) => {
     <Dialog open onOpenChange={(open) => !open && !save.isPending && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{t("users.roles.editor.createTitle")}</DialogTitle>
+          <DialogTitle>
+            {t(loaded === null ? "users.roles.editor.createTitle" : "users.roles.editor.editTitle")}
+          </DialogTitle>
         </DialogHeader>
         <form onSubmit={(event) => void submit(event)} className="space-y-4">
           {save.error && (
             <Alert variant="error">
               <AlertDescription>{save.error.message}</AlertDescription>
+              {isStale(save.error) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="mt-2 justify-self-start"
+                  onClick={() => void reload()}
+                >
+                  {t("users.roles.editor.reload")}
+                </Button>
+              )}
             </Alert>
           )}
           <FieldGroup>
@@ -128,7 +180,7 @@ export const RoleEditor = ({ options, onClose }: RoleEditorProps) => {
             <Button type="button" variant="outline" disabled={save.isPending} onClick={onClose}>
               {t("users.roles.editor.cancel")}
             </Button>
-            <Button type="submit" disabled={save.isPending} aria-busy={save.isPending}>
+            <Button type="submit" disabled={save.isPending || isStale(save.error)} aria-busy={save.isPending}>
               {t("users.roles.editor.save")}
             </Button>
           </DialogFooter>

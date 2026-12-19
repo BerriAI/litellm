@@ -14,6 +14,7 @@ type RoleFields = components["schemas"]["CreateRoleRequest"];
 
 export interface SaveRoleVariables {
   readonly fields: RoleFields;
+  readonly editing?: { readonly roleId: string; readonly version: number };
 }
 
 interface UserRoleVariables {
@@ -31,8 +32,15 @@ const fetchRoles = async (): Promise<RoleList> => {
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });
 
-const saveRole = async ({ fields }: SaveRoleVariables): Promise<void> => {
-  await backgroundFetchClient.POST("/management/v1/roles", { body: fields });
+const saveRole = async ({ fields, editing }: SaveRoleVariables): Promise<void> => {
+  if (editing === undefined) {
+    await backgroundFetchClient.POST("/management/v1/roles", { body: fields });
+    return;
+  }
+  await backgroundFetchClient.PUT("/management/v1/roles/{role_id}", {
+    params: { path: { role_id: editing.roleId } },
+    body: { ...fields, version: editing.version },
+  });
 };
 
 export const useSaveRole = () => {
