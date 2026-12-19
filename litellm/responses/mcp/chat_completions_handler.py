@@ -11,18 +11,26 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict, Unpack
 
 from litellm._internal_context import internal_sub_call
+from litellm.litellm_core_utils.agentic_loop_settings import validated_max_agentic_loops
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_kept_on_follow_up,
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
+    is_allowed_tools_tool_choice,
     raise_if_mcp_tool_choice_forces_a_gateway_server,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    served_from_cache,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.chat_stream_round_billing import ChatStreamRoundBilling, engaged_round_billing
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
     MCPToolResult,
 )
+from litellm.responses.mcp.mcp_streaming_iterator import MAX_MCP_TOOL_CALL_ROUNDS
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
 from litellm.responses.mcp.round_billing import (
     billed_for_every_round,
@@ -123,7 +131,7 @@ async def acompletion_with_mcp(
     2. Transform them to OpenAI format
     3. Call acompletion with the transformed tools
     4. If require_approval="never" and tool calls are returned, automatically execute them
-    5. Make a follow-up call with the tool results
+    5. Continue with the tool results up to the configured round limit
     """
     from litellm import acompletion as litellm_acompletion
 
@@ -198,7 +206,8 @@ async def acompletion_with_mcp(
     }
 
     # If not auto-executing, just make the call with transformed tools
-    if not should_auto_execute:
+    choice: Final = kwargs.get("tool_choice")
+    if not should_auto_execute or choice == "none":
         response = await litellm_acompletion(**base_call_args)
         if isinstance(response, (ModelResponse, CustomStreamWrapper)):
             _add_mcp_metadata_to_response(
@@ -207,7 +216,24 @@ async def acompletion_with_mcp(
             )
         return response
 
-    # For auto-execute: handle streaming vs non-streaming differently
+    configured_rounds: Final = validated_max_agentic_loops(
+        kwargs.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
+    )
+    # A forced choice would require the same tool on every follow-up. Only
+    # allowed_tools already relaxes its mode to auto while retaining the list.
+    ceiling: Final = MAX_MCP_TOOL_CALL_ROUNDS if configured_rounds is None else configured_rounds
+    max_rounds: Final = ceiling if choice in (None, "auto") or is_allowed_tools_tool_choice(choice) else 1
+
+    def gateway_calls(answer: ModelResponse) -> Sequence[object]:
+        calls: Final = LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
+            LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_chat_response(response=answer),
+            choice,
+            gateway,
+        )
+        if any(LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(call)[0] not in tool_server_map for call in calls):
+            return ()
+        return calls
+
     stream: Final[object] = kwargs.get("stream", False)
     mock_tool_calls: Final = base_call_args.pop("mock_tool_calls", None)
 
@@ -271,7 +297,7 @@ async def acompletion_with_mcp(
                 self.tool_results: list[MCPToolResult] | None = None
                 self.complete_response: ModelResponse | None = None
                 self.stream_exhausted = False
-                self.tool_execution_done = False
+                self.tool_round = 0
                 self.follow_up_stream = None
                 self.follow_up_iterator = None
                 self.follow_up_exhausted = False
@@ -348,25 +374,25 @@ async def acompletion_with_mcp(
 
                 return chunk
 
-            async def _drain_inner_stream(self) -> tuple[ModelResponseStream, ...]:
+            async def _drain_inner_stream(self, stream: CustomStreamWrapper) -> tuple[ModelResponseStream, ...]:
                 try:
-                    return tuple([chunk async for chunk in initial_stream])
+                    return tuple([chunk async for chunk in stream])
                 except Exception:
                     logging.getLogger("LiteLLM").exception(
                         "Error draining inner MCP stream after final chunk; spend logging may be incomplete"
                     )
                     return ()
 
-            async def _complete_first_round(self) -> ModelResponseStream | None:
-                drained: Final = await self._drain_inner_stream()
+            async def _complete_round(self, stream: CustomStreamWrapper) -> ModelResponseStream | None:
+                drained: Final = await self._drain_inner_stream(stream)
                 if self._round_billing is not None:
-                    self._round_billing.complete_first_round()
+                    self._round_billing.complete_round()
                 usage_chunks: Final = tuple(
                     chunk for chunk in drained if isinstance(getattr(chunk, "usage", None), Usage)
                 )
                 return usage_chunks[-1] if usage_chunks else None
 
-            async def _follow_up_or_release_first_round(self, usage_chunk: ModelResponseStream | None) -> None:
+            async def _follow_up_or_release(self, usage_chunk: ModelResponseStream | None) -> None:
                 if self.tool_results and self.complete_response:
                     await self._prepare_follow_up_call()
                 if self.follow_up_stream is not None:
@@ -427,22 +453,24 @@ async def acompletion_with_mcp(
 
                         if is_final:
                             self.stream_exhausted = True
-                            usage_chunk: Final = await self._complete_first_round()
+                            usage_chunk: Final = await self._complete_round(self.stream_wrapper)
+                            self._collect_tool_calls()
                             await self._process_tool_calls()
                             chunk = self._add_mcp_tool_metadata_to_final_chunk(chunk)
-                            await self._follow_up_or_release_first_round(usage_chunk)
+                            await self._follow_up_or_release(usage_chunk)
 
                         return chunk
                     except StopAsyncIteration:
                         self.stream_exhausted = True
-                        drained_usage_chunk: Final = await self._complete_first_round()
+                        drained_usage_chunk: Final = await self._complete_round(self.stream_wrapper)
                         # Process tool calls after stream is exhausted
+                        self._collect_tool_calls()
                         await self._process_tool_calls()
                         # If we have chunks, yield the final one with metadata
                         if self.collected_chunks:
                             final_chunk = self.collected_chunks[-1]
                             final_chunk = self._add_mcp_tool_metadata_to_final_chunk(final_chunk)
-                            await self._follow_up_or_release_first_round(drained_usage_chunk)
+                            await self._follow_up_or_release(drained_usage_chunk)
                             return final_chunk
 
                 # Phase 2: Yield follow-up stream chunks if available
@@ -465,6 +493,14 @@ async def acompletion_with_mcp(
                         verbose_logger.debug("Follow-up stream exhausted")
                         # After follow-up stream is exhausted, check if we need to raise StopAsyncIteration
                         raise StopAsyncIteration
+                    if self._follow_up_has_calls(chunk):
+                        usage: Final = await self._complete_round(self.follow_up_stream)
+                        self.follow_up_stream = None
+                        self.follow_up_iterator = None
+                        await self._process_tool_calls()
+                        self._add_mcp_tool_metadata_to_final_chunk(chunk)
+                        await self._follow_up_or_release(usage)
+                        return chunk
                     client_chunk: Final = (
                         chunk if self._round_billing is None else self._round_billing.client_chunk(chunk)
                     )
@@ -487,47 +523,42 @@ async def acompletion_with_mcp(
                 self._unsent_usage_chunk = None
                 return unsent_usage_chunk
 
-            async def _process_tool_calls(self):
-                """Process tool calls after streaming completes."""
-                if self.tool_execution_done:
-                    return
+            def _follow_up_has_calls(self, chunk: ModelResponseStream) -> bool:
+                if self.tool_round >= max_rounds:
+                    return False
+                self.collected_chunks.append(chunk)
+                if not chunk.choices or getattr(chunk.choices[0], "finish_reason", None) is None:
+                    return False
+                if not any(any(c.delta.tool_calls for c in part.choices) for part in self.collected_chunks):
+                    return False
+                self._collect_tool_calls()
+                return bool(self.tool_calls)
 
-                self.tool_execution_done = True
-
+            def _collect_tool_calls(self) -> None:
                 if not self.collected_chunks:
                     return
+                answer: Final = stream_chunk_builder(chunks=self.collected_chunks, messages=self.messages)
+                if isinstance(answer, ModelResponse):
+                    self.complete_response = answer
+                    self.tool_calls = gateway_calls(answer)
 
-                # Build complete response from chunks
-                complete_response: Final = stream_chunk_builder(
-                    chunks=self.collected_chunks,
-                    messages=self.messages,
-                )
-
-                if isinstance(complete_response, ModelResponse):
-                    self.complete_response = complete_response
-                    # Extract tool calls from complete response
-                    self.tool_calls = LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
-                        LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_chat_response(response=complete_response),
-                        kwargs.get("tool_choice"),
-                        gateway,
+            async def _process_tool_calls(self) -> None:
+                if self.tool_calls:
+                    # Execute tool calls
+                    self.tool_results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+                        tool_server_map=self.tool_server_map,
+                        served_tools=deduplicated_mcp_tools,
+                        tool_calls=self.tool_calls,
+                        user_api_key_auth=self.user_api_key_auth,
+                        mcp_auth_header=self.mcp_auth_header,
+                        mcp_server_auth_headers=self.mcp_server_auth_headers,
+                        oauth2_headers=self.oauth2_headers,
+                        raw_headers=self.raw_headers,
+                        litellm_call_id=self.litellm_call_id,
+                        litellm_trace_id=self.litellm_trace_id,
+                        request_tags=self.request_tags,
+                        guardrail_context=context.guardrail_context,
                     )
-
-                    if self.tool_calls:
-                        # Execute tool calls
-                        self.tool_results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
-                            tool_server_map=self.tool_server_map,
-                            served_tools=deduplicated_mcp_tools,
-                            tool_calls=self.tool_calls,
-                            user_api_key_auth=self.user_api_key_auth,
-                            mcp_auth_header=self.mcp_auth_header,
-                            mcp_server_auth_headers=self.mcp_server_auth_headers,
-                            oauth2_headers=self.oauth2_headers,
-                            raw_headers=self.raw_headers,
-                            litellm_call_id=self.litellm_call_id,
-                            litellm_trace_id=self.litellm_trace_id,
-                            request_tags=self.request_tags,
-                            guardrail_context=context.guardrail_context,
-                        )
 
             async def _prepare_follow_up_call(self):
                 """Prepare and initiate follow-up call with tool results."""
@@ -567,6 +598,12 @@ async def acompletion_with_mcp(
                     follow_up_response.messages = follow_up_messages
                     if self._round_billing is not None:
                         self._round_billing.follow_up_started(follow_up_response.partial_response)
+                    self.messages = list(follow_up_messages)
+                    self.collected_chunks = []
+                    self.tool_calls = None
+                    self.tool_results = None
+                    self.complete_response = None
+                    self.tool_round += 1
                     self.follow_up_stream = follow_up_response
                     from litellm._logging import verbose_logger
 
@@ -685,83 +722,59 @@ async def acompletion_with_mcp(
         logging_obj.carry_failed_attempt_usage()
     with internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None):
         initial_response: Final = await litellm_acompletion(**initial_call_args)
-    first_round_breakdown: Final = logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
-
     if not isinstance(initial_response, ModelResponse):
         return initial_response
 
-    tool_calls: Final = LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
-        LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_chat_response(response=initial_response),
-        kwargs.get("tool_choice"),
-        gateway,
-    )
-
-    if not tool_calls:
-        _add_mcp_metadata_to_response(
-            response=initial_response,
-            openai_tools=openai_tools,
-        )
-        return initial_response
-
-    with first_round_billed_on_failure(logging_obj, initial_response):
-        tool_results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
-            tool_server_map=tool_server_map,
-            tool_calls=tool_calls,
-            served_tools=deduplicated_mcp_tools,
-            user_api_key_auth=user_api_key_auth,
-            mcp_auth_header=mcp_auth_header,
-            mcp_server_auth_headers=mcp_server_auth_headers,
-            oauth2_headers=oauth2_headers,
-            raw_headers=raw_headers,
-            litellm_call_id=context.litellm_call_id,
-            litellm_trace_id=context.litellm_trace_id,
-            request_tags=request_tags,
-            guardrail_context=context.guardrail_context,
-        )
-
-        if not tool_results:
-            _add_mcp_metadata_to_response(
-                response=initial_response,
-                openai_tools=openai_tools,
-                tool_calls=tool_calls,
+    current = initial_response  # rebind-ok: carries the response and usage through each round
+    history: Sequence[Mapping[str, object]] | None = None  # rebind-ok: grows by one turn per tool round
+    all_calls: tuple[object, ...] = ()  # rebind-ok: append each completed batch
+    all_results: tuple[MCPToolResult, ...] = ()  # rebind-ok: append each completed batch
+    for _ in range(max_rounds):
+        calls = gateway_calls(current)
+        if not calls:
+            break
+        prior_cost = logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
+        with first_round_billed_on_failure(logging_obj, current):
+            results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+                tool_server_map=tool_server_map,
+                tool_calls=calls,
+                served_tools=deduplicated_mcp_tools,
+                user_api_key_auth=user_api_key_auth,
+                mcp_auth_header=mcp_auth_header,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                oauth2_headers=oauth2_headers,
+                raw_headers=raw_headers,
+                litellm_call_id=context.litellm_call_id,
+                litellm_trace_id=context.litellm_trace_id,
+                request_tags=request_tags,
+                guardrail_context=context.guardrail_context,
             )
-            return initial_response
+            all_calls = (*all_calls, *calls)
+            if not results:
+                break
+            all_results = (*all_results, *results)
+            history = LiteLLM_Proxy_MCP_Handler.create_follow_up_messages_for_chat(
+                original_messages=messages if history is None else history,
+                response=current,
+                tool_results=results,
+            )
+            follow_up_call_args = {
+                **base_call_args,
+                **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
+                "messages": history,
+                "stream": stream,
+            }
+            with internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None):
+                following = await litellm_acompletion(**follow_up_call_args)
+        if not isinstance(following, ModelResponse):
+            return following
+        new_cost = logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
+        if isinstance(logging_obj, LiteLLMLoggingObj):
+            logging_obj.cost_breakdown = summed_cost_breakdown(current, prior_cost, following, new_cost)
+        billed = billed_for_every_round(current, prior_cost, following, new_cost)
+        if not served_from_cache(current) and served_from_cache(following):
+            set_hidden_param(billed, "cache_hit", False)
+        current = billed
 
-        follow_up_messages: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_messages_for_chat(
-            original_messages=messages,
-            response=initial_response,
-            tool_results=tool_results,
-        )
-
-        follow_up_call_args: Final = {
-            **base_call_args,
-            **allowed_tools_tool_choice_kept_on_follow_up(base_call_args.get("tool_choice")),
-            "messages": follow_up_messages,
-            "stream": stream,
-        }
-
-        with internal_sub_call(logging_obj.litellm_call_id if isinstance(logging_obj, LiteLLMLoggingObj) else None):
-            final_response: Final = await litellm_acompletion(**follow_up_call_args)
-
-    if not isinstance(final_response, ModelResponse):
-        return final_response
-    _add_mcp_metadata_to_response(
-        response=final_response,
-        openai_tools=openai_tools,
-        tool_calls=tool_calls,
-        tool_results=tool_results,
-    )
-    final_round_breakdown: Final = logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
-    if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.cost_breakdown = summed_cost_breakdown(
-            first=initial_response,
-            first_breakdown=first_round_breakdown,
-            final=final_response,
-            final_breakdown=final_round_breakdown,
-        )
-    return billed_for_every_round(
-        first=initial_response,
-        first_breakdown=first_round_breakdown,
-        final=final_response,
-        final_breakdown=final_round_breakdown,
-    )
+    _add_mcp_metadata_to_response(current, openai_tools, list(all_calls), list(all_results))
+    return current

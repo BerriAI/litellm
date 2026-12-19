@@ -3359,3 +3359,122 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param({}, 2, id="default"),
+        pytest.param({"tool_choice": "auto"}, 2, id="auto"),
+        pytest.param({"tool_choice": _choice_of({"type": "function", "name": "echo"})}, 2, id="allow-list"),
+        pytest.param(
+            {"tool_choice": {**_choice_of({"type": "function", "name": "echo"}), "mode": "required"}},
+            2,
+            id="allow-list initially required",
+        ),
+        pytest.param({"max_agentic_loops": 1}, 1, id="one round cap"),
+        pytest.param({"tool_choice": "required"}, 1, id="required"),
+        pytest.param({"tool_choice": {"type": "function", "function": {"name": "echo"}}}, 1, id="named tool"),
+    ],
+)
+async def test_chat_mcp_chains_dependent_lookups_within_the_deployment_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    options: Mapping[str, object],
+    expected: int,
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    second: Final = {**_chat_round_one_ending("tool_calls", '{"value":"record-42"}'), "id": "chatcmpl-lookup"}
+    rounds: Final = (_CHAT_ROUND_ONE, second, _CHAT_ROUND_TWO)
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) if stream else _ok(body) for body in rounds))
+    lookup: Final = AsyncMock(
+        side_effect=[CallToolResult(content=[TextContent(type="text", text=text)]) for text in ("record-42", "PING")]
+    )
+    _served_by_a_recording_mcp_server(monkeypatch, lookup)
+    recorder: Final = _ChatRoundRecorder()
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Look up the record for PING, then get its details."}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+        api_key="test",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+        stream_options={"include_usage": True} if stream else None,
+        litellm_logging_obj=_chat_rounds_logging_obj(recorder, "mcp-dependent-lookups", stream),
+        **options,
+    )
+    chunks: Final = await _read_all(response) if isinstance(response, CustomStreamWrapper) else ()
+    calls: Final = tuple(json.loads(call.request.content) for call in respx_mock.calls)
+    assert len(calls) == expected + 1
+    assert [call.kwargs["arguments"]["value"] for call in lookup.await_args_list] == ["PING", "record-42"][:expected]
+    assert calls[1]["messages"][-1]["content"] == "record-42"
+    if expected == 2 and isinstance(options.get("tool_choice"), Mapping):
+        for follow_up in calls[1:]:
+            assert follow_up["tool_choice"]["allowed_tools"] == {
+                "mode": "auto",
+                "tools": [{"type": "function", "function": {"name": "echo"}}],
+            }
+    assert [(m["tool_call_id"], m["content"]) for m in calls[-1]["messages"] if m["role"] == "tool"] == [
+        ("call_echo", "record-42"),
+        ("call_echo_0", "PING"),
+    ][:expected]
+    if isinstance(response, CustomStreamWrapper):
+        assert [c.choices[0].finish_reason for c in chunks if c.choices and c.choices[0].finish_reason][-1] == (
+            "tool_calls" if expected == 1 else "stop"
+        )
+        fields: Final = tuple(c.choices[0].delta.provider_specific_fields or {} for c in chunks if c.choices)
+        usage: Final = _streamed_usage(chunks)
+    else:
+        assert isinstance(response, ModelResponse)
+        assert response.choices[0].finish_reason == ("tool_calls" if expected == 1 else "stop")
+        fields = (response.choices[0].message.provider_specific_fields,)
+        usage = response.usage
+    assert [r["result"] for f in fields for r in f.get("mcp_call_results", ())] == ["record-42", "PING"][:expected]
+    await recorder.settled(logged=1)
+    assert len(recorder.logged) == 1
+    assert usage.total_tokens == recorder.logged[0]["total_tokens"] == (180 if expected == 1 else 334)
+    cost: Final = sum(_chat_round_cost(body) for body in rounds[: expected + 1]) - expected * _FIXED_MARGIN
+    assert recorder.logged[0]["response_cost"] == pytest.approx(cost)
+    assert recorder.logged[0]["cost_breakdown"]["total_cost"] == pytest.approx(cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["mixed", "manual", "none"])
+async def test_chat_mcp_returns_unapproved_or_mixed_calls_intact(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, case: str
+) -> None:
+    mixed: Final = json.loads(json.dumps(_chat_round_one_ending("tool_calls", _ECHO_ARGUMENTS, "{}"), default=dict))
+    mixed["choices"][0]["message"]["tool_calls"][1]["function"]["name"] = "client_lookup"
+    rounds: Final = (_CHAT_ROUND_ONE, mixed) if case == "mixed" else (_CHAT_ROUND_ONE,)
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) if stream else _ok(body) for body in rounds))
+    lookup: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="record-42")]))
+    _served_by_a_recording_mcp_server(monkeypatch, lookup)
+    second_tool: Final = (
+        {"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "always"}
+        if case == "manual"
+        else {"type": "function", "function": {"name": "client_lookup", "parameters": {"type": "object"}}}
+    )
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Look up the details."}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}, second_tool],
+        api_key="test",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+        stream=stream,
+        tool_choice="none" if case == "none" else "auto",
+    )
+    if isinstance(response, CustomStreamWrapper):
+        chunks: Final = await _read_all(response)
+        calls: Final = [c.choices[0].delta.tool_calls for c in chunks if c.choices and c.choices[0].delta.tool_calls][
+            -1
+        ]
+    else:
+        assert isinstance(response, ModelResponse)
+        calls = response.choices[0].message.tool_calls
+    assert [call.function.name for call in calls] == (["echo", "client_lookup"] if case == "mixed" else ["echo"])
+    assert lookup.await_count == (1 if case == "mixed" else 0)
+    assert len(respx_mock.calls) == len(rounds)

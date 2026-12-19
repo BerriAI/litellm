@@ -122,11 +122,23 @@ class ChatStreamRoundBilling:
             if armed and self._peek_parked() is None:
                 self._disarm()
 
-    def complete_first_round(self) -> None:
+    def complete_round(self) -> None:
         assembled: Final = _assembled_round(self._peek_parked())
-        if assembled is not None:
-            self._first = _FirstRound(self._priced(assembled), assembled.parked, assembled.parked)
+        if assembled is None or self._first_round_held_alone() is not None:
+            return
+        priced: Final = self._priced(assembled)
+        if self._first is None:
+            self._first = _FirstRound(priced, assembled.parked, assembled.parked)
             setattr(self._logging_obj, HELD_ROUND_SPEND, self._held_round_one_spend)
+            return
+        billed, cache_hit = self._billed_for_both_rounds(self._first.priced, priced)
+        price: Final = UncachedPrice(_billed_cost(billed), self._logging_obj.cost_breakdown)
+        usage: Final = merged_chat_usage(self._first.priced.usage, priced.usage)
+        subtotal: Final = _PricedRound(billed, usage, price, cache_hit)
+        parked: Final = (billed, cache_hit)
+        self._first = _FirstRound(subtotal, parked, parked)
+        self._partial_follow_up = None
+        setattr(self._logging_obj, PARKED_DISPATCH, parked)
 
     def bank_first_round(self) -> BilledRoundsSpend | None:
         self._bank_apart_from_the_follow_up()
