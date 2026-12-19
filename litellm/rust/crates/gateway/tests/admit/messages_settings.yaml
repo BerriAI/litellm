@@ -14,6 +14,26 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
         request_timeout: 0
+    - model_name: claude-numeric-timeout
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        request_timeout: 2.5
+    - model_name: claude-quoted-timeout
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        request_timeout: "2.5"
+    - model_name: claude-invalid-timeout
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        request_timeout: "soon"
+    - model_name: claude-null-timeout
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        request_timeout: null
   litellm_settings:
     reasoning_auto_summary: "false"
     include_cost_in_streaming_usage: true
@@ -48,3 +68,30 @@ requests:
     expect: python
     reason: model
     over: model_list.litellm_params.request_timeout
+
+  - name: a deployment with a numeric timeout
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-numeric-timeout, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment with a quoted timeout
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-quoted-timeout, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a streamed call with a quoted timeout
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-quoted-timeout, max_tokens: 16, messages: [], stream: true}
+    expect: rust
+
+  - name: a deployment with an invalid quoted timeout
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-invalid-timeout, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.request_timeout
+
+  - name: a deployment with a null timeout
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-null-timeout, max_tokens: 16, messages: []}
+    expect: rust
