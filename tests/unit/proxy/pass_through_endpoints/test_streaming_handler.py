@@ -1,13 +1,14 @@
 import asyncio
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -403,3 +404,151 @@ async def test_a_streamed_non_anthropic_passthrough_call_keeps_provider_headers_
     details: Final = await asyncio.wait_for(logged_details.get(), timeout=5)
 
     assert "response_headers" not in details
+
+
+GEMINI_STREAM_URL: Final = (
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+)
+
+
+class _EventsThenConnectionLost(httpx.AsyncByteStream):
+    def __init__(self, events: tuple[bytes, ...]) -> None:
+        self.events: Final = events
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield event
+        raise httpx.ReadError("Response payload is not completed")
+
+
+def _gemini_candidates_event(*finish_reasons: str | None) -> bytes:
+    candidates: Final = [
+        {"content": {"role": "model", "parts": [{"text": "hi"}]}, "index": index, "finishReason": finish_reason}
+        for index, finish_reason in enumerate(finish_reasons)
+    ]
+    return f"data: {json.dumps({'candidates': candidates})}\r\n\r\n".encode()
+
+
+def _gemini_stream_logging_obj() -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="5f0c2d8e-3b1a-4c7e-9d26-8a4f1e7b0c93",
+        function_id="gemini-stream",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown", user="unknown", optional_params={}, litellm_params={}, call_type="pass_through_endpoint"
+    )
+    return logging_obj
+
+
+async def _relay_gemini_stream_cut_after(
+    endpoint_type: EndpointType, events: tuple[bytes, ...], logged: list[bytes]
+) -> list[bytes]:
+    async def _record_success(*, raw_bytes: Sequence[bytes], **_: object) -> None:
+        logged.append(b"".join(raw_bytes))
+
+    stream: Final = PassThroughStreamingHandler.chunk_processor(
+        response=httpx.Response(
+            200, request=httpx.Request("POST", GEMINI_STREAM_URL), stream=_EventsThenConnectionLost(events)
+        ),
+        request_body={},
+        litellm_logging_obj=_gemini_stream_logging_obj(),
+        endpoint_type=endpoint_type,
+        start_time=datetime.now(),
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=GEMINI_STREAM_URL,
+        route_streaming_logging=_record_success,
+    )
+    return [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_type", (EndpointType.GEMINI, EndpointType.VERTEX_AI))
+@pytest.mark.parametrize(
+    "events",
+    (
+        pytest.param((_gemini_candidates_event(None), _gemini_candidates_event("STOP")), id="one-candidate"),
+        pytest.param(
+            (_gemini_candidates_event(None, None), _gemini_candidates_event("STOP", "MAX_TOKENS")),
+            id="two-candidates",
+        ),
+    ),
+)
+async def test_gemini_pass_through_stream_cut_after_every_candidate_finishes_ends_normally_and_logs_success(
+    endpoint_type: EndpointType, events: tuple[bytes, ...]
+) -> None:
+    logged: Final[list[bytes]] = []
+
+    relayed: Final = await _relay_gemini_stream_cut_after(endpoint_type, events, logged)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert relayed == list(events)
+    assert logged == [b"".join(events)]
+
+
+_GEMINI_JSON_TEXT_ITEM: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "index": 0}]}
+_GEMINI_JSON_FINISH_ITEM: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "!"}]}, "finishReason": "STOP", "index": 0}]
+}
+_GEMINI_JSON_ARRAY_OPEN: Final = f"[{json.dumps(_GEMINI_JSON_TEXT_ITEM, indent=2)}".encode()
+_GEMINI_JSON_ARRAY_FINISH: Final = f"\n,\r\n{json.dumps(_GEMINI_JSON_FINISH_ITEM, indent=2)}".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_type", (EndpointType.GEMINI, EndpointType.VERTEX_AI))
+@pytest.mark.parametrize(
+    "events",
+    (
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH), id="cut-before-closing-bracket"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b"\n]"), id="cut-after-closing-bracket"),
+    ),
+)
+async def test_gemini_json_array_pass_through_stream_cut_after_its_finish_ends_with_a_complete_array(
+    endpoint_type: EndpointType, events: tuple[bytes, ...]
+) -> None:
+    logged: Final[list[bytes]] = []
+
+    relayed: Final = await _relay_gemini_stream_cut_after(endpoint_type, events, logged)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    body: Final = b"".join(relayed)
+    assert body.startswith(b"".join(events))
+    assert TypeAdapter(list[object]).validate_json(body) == [_GEMINI_JSON_TEXT_ITEM, _GEMINI_JSON_FINISH_ITEM]
+    assert logged == [body]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_type", (EndpointType.GEMINI, EndpointType.VERTEX_AI))
+@pytest.mark.parametrize(
+    "events",
+    (
+        pytest.param((_gemini_candidates_event(None),), id="before-any-finish"),
+        pytest.param((_gemini_candidates_event(None, None), _gemini_candidates_event("STOP", None)), id="second-open"),
+        pytest.param((_gemini_candidates_event(None), _gemini_candidates_event("STOP")[:-2]), id="finish-unterminated"),
+        pytest.param((_gemini_candidates_event("STOP"), b'data: {"candidates": ['), id="cut-inside-later-event"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN,), id="json-array-before-any-finish"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH[:-3]), id="json-array-finish-item-cut"),
+        pytest.param(
+            (_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b"\n,"), id="json-array-cut-after-separator"
+        ),
+        pytest.param(
+            (_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b'\n,\r\n{"candidates": ['),
+            id="json-array-cut-inside-later-item",
+        ),
+    ),
+)
+async def test_gemini_pass_through_stream_cut_before_it_can_end_cleanly_still_raises(
+    endpoint_type: EndpointType, events: tuple[bytes, ...]
+) -> None:
+    logged: Final[list[bytes]] = []
+
+    with pytest.raises(httpx.ReadError):
+        _ = await _relay_gemini_stream_cut_after(endpoint_type, events, logged)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert logged == []
+
