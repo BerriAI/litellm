@@ -9,6 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias
+from urllib.parse import urlparse
 
 from pydantic import Field, TypeAdapter
 
@@ -35,6 +36,7 @@ _API_KEY_ENV_ADAPTER: Final[TypeAdapter[str | tuple[str, ...]]] = TypeAdapter(
 
 _VERSION_PLACEHOLDER: Final = "{version}"
 _PYTHON_PLACEHOLDER: Final = "{python}"
+_LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _matching_model_key(keys: Collection[str], name: str) -> str | None:
@@ -193,6 +195,8 @@ class JSONProviderRegistry:
     @classmethod
     def get_by_base_url(cls, base_url: str) -> SimpleProviderConfig | None:
         """Get a provider configuration by its default base url"""
+        if urlparse(base_url).hostname in _LOOPBACK_HOSTS:
+            return None
         return next((provider for provider in cls._providers.values() if provider.base_url == base_url), None)
 
     @classmethod
