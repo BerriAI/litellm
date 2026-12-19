@@ -42,6 +42,7 @@ def _locked_row(table: str, column: str, start: str = "e.budget_period_start", e
 
 
 _UNCHARGED_CUSTOMER: Final = "e.budget_period_start IS NULL AND e.budget_id IS NULL AND e.spend = 0"
+_NEVER_RESET_CUSTOMER: Final = "e.spend_reset_window IS NULL"
 
 _CLOCKED_TABLES: Final = (
     _locked_row("LiteLLM_OrganizationTable", "organization_id"),
@@ -51,7 +52,11 @@ _CLOCKED_TABLES: Final = (
         "user_id",
         f"CASE WHEN {_without_rollover_credit('e')} THEN e.budget_period_start END",
     ),
-    _locked_row("LiteLLM_EndUserTable", "user_id", extra=f", {_UNCHARGED_CUSTOMER} AS uncharged"),
+    _locked_row(
+        "LiteLLM_EndUserTable",
+        "user_id",
+        extra=f", {_UNCHARGED_CUSTOMER} AS uncharged, {_NEVER_RESET_CUSTOMER} AS never_reset",
+    ),
     _ClockedTable(
         "LiteLLM_TeamMembership",
         ("team_id", "user_id"),
@@ -95,7 +100,7 @@ ORDER BY created.user_id COLLATE "C"
 ON CONFLICT (user_id) DO UPDATE SET budget_period_start = CASE
     WHEN {_UNCHARGED_CUSTOMER} THEN EXCLUDED.budget_period_start ELSE e.budget_period_start
 END
-RETURNING e.user_id AS k0, e.budget_period_start
+RETURNING e.user_id AS k0, e.budget_period_start, {_NEVER_RESET_CUSTOMER} AS never_reset
 """
 
 _WINDOW_TABLE: Final = "LiteLLM_BudgetWindowSpend"
@@ -128,6 +133,7 @@ class _LockedRow(BaseModel):
     k1: str | None = None
     budget_period_start: datetime | None = None
     uncharged: bool = False
+    never_reset: bool = False
 
 
 _LOCKED_ROWS: Final = TypeAdapter(tuple[_LockedRow, ...])
@@ -158,6 +164,18 @@ _DURATION_MS: Final = TypeAdapter(float)
 class ProjectedDelivery:
     served_at: datetime | None
     contributions: tuple[Contribution, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PeriodStarts:
+    """When the current budget period of each charged row started, and the customers whose rows no budget reset has
+    written yet, so no reset dropped their spend counters either."""
+
+    entities: Mapping[EntityKey, datetime]
+    never_reset_customers: frozenset[str] = frozenset()
+
+
+_NO_PERIOD_STARTS: Final = PeriodStarts(MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,17 +294,21 @@ async def _table_period_starts(
     keys: tuple[tuple[str, ...], ...],
     projected: Sequence[ProjectedDelivery],
     default_customer_budget_id: str | None,
-) -> tuple[tuple[EntityKey, datetime], ...]:
+) -> PeriodStarts:
     async with db_span("lock_budget_period_rows", table.table):
         rows: Final = _LOCKED_ROWS.validate_python(
             await transaction.query_raw(table.lock_sql, *(list(column) for column in zip(*keys)))
         )
     if table.table != _END_USER_TABLE:
-        return _row_starts(table, rows)
+        return PeriodStarts(MappingProxyType(dict(_row_starts(table, rows))))
     created: Final = await _created_customer_rows(
         transaction, projected, frozenset(row.k0 for row in rows if not row.uncharged), default_customer_budget_id
     )
-    return _row_starts(table, (*rows, *created))
+    customers: Final = (*rows, *created)
+    return PeriodStarts(
+        MappingProxyType(dict(_row_starts(table, customers))),
+        frozenset(row.k0 for row in customers if row.never_reset),
+    )
 
 
 async def current_period_starts(
@@ -294,14 +316,14 @@ async def current_period_starts(
     projected: Sequence[ProjectedDelivery],
     carries_overage: bool,
     default_customer_budget_id: str | None,
-) -> Mapping[EntityKey, datetime]:
+) -> PeriodStarts:
     """Locks every charged row that carries a budget, in the order the spend writer locks them, and reads when each
     one's current budget period started from the locked row, which every budget reset that zeroes or lowers its
     spend records. A reset that commits while the lock waits is read with it. With rollover on, every reset carries
     over the spend the closed period ended with, so no period start is read and late charges keep counting as they
     always have."""
     if carries_overage:
-        return MappingProxyType({})
+        return _NO_PERIOD_STARTS
     contributions: Final = tuple(chain.from_iterable(delivery.contributions for delivery in projected))
     tables: Final = tuple((table, _keys_of(table, contributions)) for table in _CLOCKED_TABLES)
     starts: Final = tuple(
@@ -311,7 +333,10 @@ async def current_period_starts(
             if keys
         ]
     )
-    return MappingProxyType(dict(chain.from_iterable(starts)))
+    return PeriodStarts(
+        MappingProxyType(dict(chain.from_iterable(item.entities.items() for item in starts))),
+        frozenset(chain.from_iterable(item.never_reset_customers for item in starts)),
+    )
 
 
 def _closed_part(item: Contribution, served: datetime | None, starts: Mapping[EntityKey, datetime]) -> bool:
@@ -337,8 +362,9 @@ def split_closed_periods(projected: Iterable[ProjectedDelivery], starts: Mapping
     )
 
 
-def closed_customers(charges: PeriodCharges) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(dict(item.key)["user_id"] for item in charges.closed if item.table == _END_USER_TABLE))
+def closed_customers(charges: PeriodCharges, never_reset: frozenset[str]) -> tuple[str, ...]:
+    customers: Final = (dict(item.key)["user_id"] for item in charges.closed if item.table == _END_USER_TABLE)
+    return tuple(customer for customer in dict.fromkeys(customers) if customer in never_reset)
 
 
 async def current_window_starts(

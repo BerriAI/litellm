@@ -74,7 +74,10 @@ def _transaction(
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if statement.lstrip().startswith("INSERT"):
             created: Final = TypeAdapter(tuple[dict[str, str], ...]).validate_json(str(args[0]))
-            return tuple({"k0": row["user_id"], "budget_period_start": row["budget_period_start"]} for row in created)
+            return tuple(
+                {"k0": row["user_id"], "budget_period_start": row["budget_period_start"], "never_reset": True}
+                for row in created
+            )
         if "AS charge(user_id, token)" in statement:
             return tiers
         first_table: Final = re.search(r'"(LiteLLM_\w+)"', statement)
@@ -215,7 +218,7 @@ async def test_a_period_starts_where_the_locked_row_records_its_last_reset(
 
     starts: Final = await current_period_starts(transaction, (_delivery(None, 0.25),), False, None)
 
-    assert starts == ({_KEY: _PERIOD_START, _TEAM: team_start} if team_start else {_KEY: _PERIOD_START})
+    assert starts.entities == ({_KEY: _PERIOD_START, _TEAM: team_start} if team_start else {_KEY: _PERIOD_START})
 
 
 @pytest.mark.asyncio
@@ -227,7 +230,7 @@ async def test_with_rollover_on_a_charge_served_before_the_recorded_reset_still_
 
     starts: Final = await current_period_starts(transaction, (delivery,), True, None)
 
-    assert _spend(split_closed_periods((delivery,), starts).current)[_KEY] == 0.25
+    assert _spend(split_closed_periods((delivery,), starts.entities).current)[_KEY] == 0.25
 
 
 
@@ -262,14 +265,14 @@ async def test_a_customer_with_no_row_is_created_in_the_latest_period_of_the_tie
     )
 
     starts: Final = await current_period_starts(transaction, deliveries, False, None)
-    charges: Final = split_closed_periods(deliveries, starts)
+    charges: Final = split_closed_periods(deliveries, starts.entities)
 
-    assert starts[_CUSTOMER] == _PERIOD_START
+    assert starts.entities[_CUSTOMER] == _PERIOD_START
     assert _created_customers(transaction) == [
         [{"user_id": "customer", "budget_period_start": _PERIOD_START.replace(tzinfo=None).isoformat()}]
     ]
     assert sum(float(dict(item.increments)["spend"]) for item in charges.current if item.table == _CUSTOMER[0]) == 0.5
-    assert closed_customers(charges) == ("customer",)
+    assert closed_customers(charges, starts.never_reset_customers) == ("customer",)
 
 
 @pytest.mark.parametrize(
@@ -291,12 +294,12 @@ async def test_a_late_customer_charge_counts_when_neither_its_row_nor_a_new_rows
     delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
 
     starts: Final = await current_period_starts(transaction, (delivery,), False, "default")
-    charges: Final = split_closed_periods((delivery,), starts)
+    charges: Final = split_closed_periods((delivery,), starts.entities)
 
-    assert _CUSTOMER not in starts
+    assert _CUSTOMER not in starts.entities
     assert _created_customers(transaction) == []
     assert _spend(charges.current)[_CUSTOMER] == 0.25
-    assert closed_customers(charges) == ()
+    assert closed_customers(charges, starts.never_reset_customers) == ()
 
 
 @pytest.mark.asyncio
@@ -310,15 +313,42 @@ async def test_a_customer_an_admin_created_that_nothing_has_charged_starts_in_it
     delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
 
     starts: Final = await current_period_starts(transaction, (delivery,), False, None)
-    charges: Final = split_closed_periods((delivery,), starts)
+    charges: Final = split_closed_periods((delivery,), starts.entities)
 
-    assert starts[_CUSTOMER] == _PERIOD_START
+    assert starts.entities[_CUSTOMER] == _PERIOD_START
     assert _created_customers(transaction) == [
         [{"user_id": "customer", "budget_period_start": _PERIOD_START.replace(tzinfo=None).isoformat()}]
     ]
     assert _spend(charges.current)[_CUSTOMER] == 0
-    assert closed_customers(charges) == ("customer",)
+    assert closed_customers(charges, starts.never_reset_customers) == ("customer",)
 
+
+
+@pytest.mark.parametrize(
+    ("never_reset", "dropped"),
+    [(False, ()), (True, ("customer",))],
+    ids=["row-a-reset-wrote", "row-created-after-the-reset"],
+)
+@pytest.mark.asyncio
+async def test_only_a_customer_whose_row_no_reset_wrote_has_its_counter_dropped_for_a_charge_kept_out_of_its_period(
+    never_reset: bool, dropped: tuple[str, ...]
+) -> None:
+    """A reset dropped the counter of every row it wrote, so that counter holds only charges served after it, which
+    a late charge from the closed period must not take with it."""
+    transaction: Final = _transaction(
+        {
+            "LiteLLM_EndUserTable": (
+                {"k0": "customer", "budget_period_start": _PERIOD_START, "uncharged": False, "never_reset": never_reset},
+            )
+        }
+    )
+    delivery: Final = _delivery(_PERIOD_START - timedelta(hours=1), 0.25)
+
+    starts: Final = await current_period_starts(transaction, (delivery,), False, None)
+    charges: Final = split_closed_periods((delivery,), starts.entities)
+
+    assert _spend(charges.current)[_CUSTOMER] == 0
+    assert closed_customers(charges, starts.never_reset_customers) == dropped
 
 
 @pytest.mark.asyncio

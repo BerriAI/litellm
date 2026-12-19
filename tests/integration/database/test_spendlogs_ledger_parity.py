@@ -1255,6 +1255,56 @@ async def test_a_customer_created_before_its_first_request_is_reset_by_the_key_t
             await database.aclose()
 
 
+@pytest.mark.asyncio
+async def test_a_late_charge_from_the_closed_period_leaves_the_newer_counted_spend_of_a_customer_its_reset_wrote(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reset starts the customer's new period and drops its counter, and a request served after it is counted
+    there while its delivery is held. The closed period's charge, delivered then, stays out of the new period and
+    leaves that newer request counted, so the customer is still over its budget."""
+    from litellm.proxy._types import LitellmUserRoles, NewCustomerRequest
+    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+    from litellm.proxy.utils import ProxyUpdateSpend
+
+    reset_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    counter: Final = end_user_counter("end-user")
+    with psycopg.connect(parity_database, autocommit=True) as connection:
+        connection.execute('DELETE FROM "LiteLLM_EndUserTable"')
+        connection.execute(
+            "UPDATE \"LiteLLM_BudgetTable\" SET max_budget=0.6, budget_duration='1d', budget_reset_at=%s",
+            (reset_at,),
+        )
+        connection.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET metadata=%s::jsonb', (json.dumps({"end_user_budget_id": "budget"}),)
+        )
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        monkeypatch.setattr(litellm, "max_end_user_budget_id", None)
+        database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+        try:
+            await new_end_user(
+                NewCustomerRequest(user_id="end-user"),
+                UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+            writer: Final = DBSpendUpdateWriter()
+            await _record_call(writer, "closed-request", end_user="end-user", served=reset_at - timedelta(hours=1), cost=0.7)
+            rows: Final = _wire(client.spend_log_transactions)
+            client.spend_log_transactions = []
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, proxy_server.proxy_logging_obj, rows)
+            await ResetBudgetJob(
+                proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
+            ).reset_budget_for_litellm_budget_table()
+            await proxy_server.spend_counter_store.set(counter, 0.7)
+
+            assert await _end_user_after_delivery(client, writer, parity_database) == (
+                (0.0, reset_at.replace(tzinfo=None)),
+                "refused",
+            )
+        finally:
+            await proxy_server.spend_counter_store.delete((counter,))
+            await database.aclose()
+
+
 def _key_tier_due_two_hours_ago(parity_database: str, customers_ahead: int) -> datetime:
     reset_at: Final = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
     with psycopg.connect(parity_database, autocommit=True) as connection:

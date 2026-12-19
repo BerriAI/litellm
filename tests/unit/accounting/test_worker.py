@@ -120,10 +120,14 @@ def _deferred_total() -> float:
 
 
 def _transaction_over(
-    ledger: _LedgerSQL, leader: str | None = None, customer_starts: Mapping[str, datetime] = MappingProxyType({})
+    ledger: _LedgerSQL,
+    leader: str | None = None,
+    customer_starts: Mapping[str, datetime] = MappingProxyType({}),
+    reset_customers: frozenset[str] = frozenset(),
 ) -> MagicMock:
     """A transaction on a database where ``leader`` holds the drain lock, or nobody does yet, and where only the
-    customers in ``customer_starts`` have rows, each in a period that started then."""
+    customers in ``customer_starts`` have rows, each in a period that started then, written by a reset for the
+    ``reset_customers``."""
 
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
@@ -131,7 +135,10 @@ def _transaction_over(
         if "set_config('statement_timeout'" in statement:
             return ({"set_config": args[0]},)
         if '"LiteLLM_EndUserTable" e' in statement and "AS budget_period_start" in statement:
-            return tuple({"k0": customer, "budget_period_start": start} for customer, start in customer_starts.items())
+            return tuple(
+                {"k0": customer, "budget_period_start": start, "never_reset": customer not in reset_customers}
+                for customer, start in customer_starts.items()
+            )
         if "AS budget_period_start" in statement:
             return ()
         return await ledger.query(statement, *args)
@@ -143,9 +150,12 @@ def _transaction_over(
 
 
 def _database_over(
-    ledger: _FakeLedger, leader: str | None = None, customer_starts: Mapping[str, datetime] = MappingProxyType({})
+    ledger: _FakeLedger,
+    leader: str | None = None,
+    customer_starts: Mapping[str, datetime] = MappingProxyType({}),
+    reset_customers: frozenset[str] = frozenset(),
 ) -> PrismaClient:
-    transaction: Final = _transaction_over(ledger, leader, customer_starts)
+    transaction: Final = _transaction_over(ledger, leader, customer_starts, reset_customers)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
@@ -194,13 +204,18 @@ _CUSTOMER_PERIOD_START: Final = datetime(2026, 2, 1, tzinfo=timezone.utc)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("served", "counted"),
-    [(_CUSTOMER_PERIOD_START - timedelta(hours=1), None), (_CUSTOMER_PERIOD_START + timedelta(hours=1), 0.7)],
-    ids=["charge-from-the-closed-period", "charge-from-the-current-period"],
+    ("served", "reset_customers", "counted"),
+    [
+        (_CUSTOMER_PERIOD_START - timedelta(hours=1), frozenset(), None),
+        (_CUSTOMER_PERIOD_START - timedelta(hours=1), frozenset({"returning-customer"}), 0.7),
+        (_CUSTOMER_PERIOD_START + timedelta(hours=1), frozenset(), 0.7),
+    ],
+    ids=["closed-charge-of-a-row-no-reset-wrote", "closed-charge-of-a-row-a-reset-wrote", "current-period-charge"],
 )
-async def test_a_customer_charge_kept_out_of_the_new_period_drops_the_spend_its_counter_still_holds(
-    served: datetime, counted: float | None, monkeypatch: pytest.MonkeyPatch
+async def test_a_customer_charge_kept_out_of_the_new_period_drops_its_counter_only_where_no_reset_dropped_it(
+    served: datetime, reset_customers: frozenset[str], counted: float | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A reset dropped the counter of a row it wrote, so what that counter holds now was served after the reset."""
     store: Final = SpendCounterStore(connect(None).spend_counters())
     monkeypatch.setattr(proxy_server, "spend_counter_store", store)
     counter: Final = end_user_counter("returning-customer")
@@ -221,7 +236,9 @@ async def test_a_customer_charge_kept_out_of_the_new_period_drops_the_spend_its_
 
     await flush_accounting_deliveries(
         DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
-        _database_over(ledger, customer_starts={"returning-customer": _CUSTOMER_PERIOD_START}),
+        _database_over(
+            ledger, customer_starts={"returning-customer": _CUSTOMER_PERIOD_START}, reset_customers=reset_customers
+        ),
         ProxyLogging(user_api_key_cache=UserApiKeyCache()),
     )
 

@@ -37,9 +37,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class AppliedDeliveries:
-    """``closed_customers`` are the customers this batch kept a charge from a closed period out of the spend of. A
-    customer whose row was created after that period closed was never seen by its reset, so its spend counter may
-    still hold the charge."""
+    """``closed_customers`` are the customers this batch kept a charge from a closed period out of the spend of whose
+    rows no budget reset has written, so no reset dropped the counter that may still hold the charge."""
 
     contributions: tuple[Contribution, ...] = ()
     windows: tuple[CommittedWindowSpend, ...] = ()
@@ -64,7 +63,7 @@ async def apply_deliveries(
     starts: Final = await current_period_starts(
         transaction, projected, litellm.budget_rollover is True, litellm.max_end_user_budget_id
     )
-    charges: Final = split_closed_periods(projected, starts)
+    charges: Final = split_closed_periods(projected, starts.entities)
     contributions: Final = sum_contributions(charges.current)
     await writer.apply_accounting_entities(
         prisma_client, proxy_logging_obj, transaction, entity_transactions(contributions)
@@ -110,7 +109,7 @@ async def apply_deliveries(
     return AppliedDeliveries(
         (*(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend"), *windows),
         committed,
-        closed_customers(charges),
+        closed_customers(charges, starts.never_reset_customers),
     )
 
 

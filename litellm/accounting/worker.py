@@ -57,9 +57,9 @@ def _progressed(result: DeliveryBatchResult[object]) -> bool:
 
 async def _forget_closed_customer_spend(customers: tuple[str, ...]) -> None:
     """A request is counted in its customer's spend counter before its delivery, and a tier reset drops the counters
-    of the rows it starts a new period on, so a row created after the reset, by that delivery or a management route,
-    still counts the closed period's charge there. Once a delivery kept that charge out of the new period, the
-    counter is dropped so the next request reseeds from the row."""
+    of the rows it writes, so a customer whose row no reset has written, created after the reset by that delivery or
+    a management route, still counts the closed period's charge there. Once a delivery kept that charge out of the
+    new period, that counter is dropped as the reset would have, so the next request reseeds from the row."""
     if not customers:
         return
     from litellm.proxy.proxy_server import invalidate_spend_counter, spend_counter_store
