@@ -257,14 +257,13 @@ def get_provider_name(provider: str) -> str:
     Returns:
         Canonical provider name
     """
-    return _beta_provider_name(provider, _load_beta_headers_config())
+    return _beta_provider_name(provider, _beta_column("provider_aliases"))
 
 
-def _beta_provider_name(provider: str, config: Mapping[str, object]) -> str:
+def _beta_provider_name(provider: str, aliases: str | Mapping[str, str | None] | None) -> str:
     # Subscription deployments always use Anthropic, including with older remote beta tables.
     if provider == "claude_subscription":
         return "anthropic"
-    aliases: Final = config.get("provider_aliases")
     alias: Final = aliases.get(provider) if isinstance(aliases, Mapping) else None
     return alias if isinstance(alias, str) else provider
 
@@ -296,7 +295,7 @@ def get_header_only_betas(provider: str) -> frozenset[str]:
 
 def has_beta_headers_config(provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    canonical_provider: Final = _beta_provider_name(provider, config)
+    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     return canonical_provider in config
 
 
@@ -376,7 +375,7 @@ def is_beta_header_supported(
 
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    canonical_provider: Final = _beta_provider_name(provider, config)
+    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     provider_mapping: Final = config.get(canonical_provider, {})
     return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
 
