@@ -1659,7 +1659,8 @@ def run_server(
         except LocalModeError as err:
             raise click.ClickException(str(err)) from None
 
-        port = ProxyInitializationHelpers.serving_port(port)  # rebind-ok: resolve serving port before writing rendezvous
+        resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
+        port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
         if ProxyInitializationHelpers.is_port_in_use(port):
             raise click.ClickException(f"Port {port} is already in use.")
 

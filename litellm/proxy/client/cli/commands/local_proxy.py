@@ -216,7 +216,7 @@ def ensure_local_proxy(
         if explicit_api_key and explicit_api_key.strip()
         else os.environ.get("LITELLM_MASTER_KEY", "").strip() or None
     )
-    spawn_env: Final[dict[str, str] | None] = (
+    spawn_env: Final[Mapping[str, str] | None] = (
         {**os.environ, "LITELLM_MASTER_KEY": configured_token} if configured_token is not None else None
     )
     cmd: Final = [sys.executable, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
