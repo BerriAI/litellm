@@ -18,6 +18,7 @@ vi.mock("@/components/networking", () => ({
   deleteMCPServer: vi.fn(),
   fetchDiscoverableMCPServers: vi.fn(),
   installMCPServers: vi.fn(),
+  updateMCPServer: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   fetchMCPClientIp: vi.fn().mockResolvedValue(null),
@@ -449,7 +450,8 @@ describe("MCPServers URL state", () => {
   );
 });
 
-describe("MCPServers catalog install", () => {
+describe("MCPServers catalog install and vendor clients", () => {
+  const needsClient = { ...urlServers[0], auth_type: "oauth2", needs_oauth_client: "github" };
   const notion = {
     name: "notion",
     title: "Notion",
@@ -463,11 +465,18 @@ describe("MCPServers catalog install", () => {
     vi.clearAllMocks();
     stubUiConfig({});
     window.sessionStorage.clear();
-    vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[0]]);
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([needsClient]);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
     vi.mocked(networking.fetchDiscoverableMCPServers).mockResolvedValue({ servers: [notion], categories: [] });
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it("opens the vendor's setup from the card", async () => {
+    renderPage("");
+    await userEvent.click(await screen.findByRole("button", { name: "Add client ID" }));
+    expect(await screen.findByRole("dialog", { name: "Add a GitHub client ID" })).toBeInTheDocument();
+    expect(screen.getByText("Used by: Alpha")).toBeInTheDocument();
+  });
 
   it("shows newly added servers without a reload", async () => {
     vi.mocked(networking.installMCPServers).mockResolvedValue({
@@ -476,7 +485,7 @@ describe("MCPServers catalog install", () => {
       errors: [],
     });
     renderPage("");
-    expect(await screen.findByText("Alpha")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Add client ID" });
     await userEvent.click(screen.getByRole("button", { name: /Add New MCP Server/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: "Notion" }));
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);

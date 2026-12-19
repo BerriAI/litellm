@@ -38,3 +38,17 @@ export const productNames = {
   python: "Python",
   curl: "cURL",
 } as const;
+
+export const mcpVendorNames: Record<string, string> = {
+  github: "GitHub",
+  slack: "Slack",
+  google: "Google",
+  microsoft: "Microsoft",
+  hubspot: "HubSpot",
+  asana: "Asana",
+  box: "Box",
+  salesforce: "Salesforce",
+  dropbox: "Dropbox",
+  zoom: "Zoom",
+  docusign: "Docusign",
+};

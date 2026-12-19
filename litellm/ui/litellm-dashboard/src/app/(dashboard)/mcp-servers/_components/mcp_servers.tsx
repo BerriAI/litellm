@@ -46,6 +46,7 @@ import type {
   Team,
 } from "@/components/mcp_tools/types";
 import MCPDiscovery from "./mcp_discovery";
+import { VendorClientSetup } from "./VendorClient/VendorClientSetup";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import UserEnvVarsModal from "./UserEnvVarsModal";
 import { listMCPUserEnvVarStatus } from "@/components/networking";
@@ -173,6 +174,9 @@ const TAB_LABELS: Record<McpPageTab, ParseKeys> = {
   "network-settings": "mcpServers.servers.tabs.networkSettings",
 };
 
+const canEditVendorClients = (access: { isAdmin: boolean; isViewOnly: boolean; isControlPlane: boolean }) =>
+  access.isAdmin && !access.isViewOnly && !access.isControlPlane;
+
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
@@ -234,6 +238,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     void setPreset(null);
   };
   const [isImportVisible, setImportVisible] = useState(false);
+  const [clientVendor, setClientVendor] = useState<string | null>(null);
   const [prefillData, setPrefillData] = useState<DiscoverableMCPServer | null>(null);
   const [isDeletingServer, setIsDeletingServer] = useState(false);
   const [byokModalServer, setByokModalServer] = useState<MCPServer | null>(null);
@@ -490,6 +495,21 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     );
   };
 
+  const canAddVendorClient = canEditVendorClients({ isAdmin, isViewOnly, isControlPlane: controlPlane !== null });
+
+  const renderVendorClientSetup = () => {
+    if (!canAddVendorClient) return null;
+    return (
+      <VendorClientSetup
+        accessToken={accessToken}
+        servers={mcpServers ?? []}
+        vendor={clientVendor}
+        onSaved={refetch}
+        onClose={() => setClientVendor(null)}
+      />
+    );
+  };
+
   const availableTabs = controlPlane ? (["servers", "connect", "toolsets"] as const) : visibleTabs;
 
   return (
@@ -686,6 +706,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
                           onDelete={isAdmin && !isViewOnly ? () => handleDelete(server.server_id) : undefined}
+                          onAddOAuthClient={canAddVendorClient ? setClientVendor : undefined}
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
@@ -717,6 +738,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
         )}
 
         {/* Per-user env-var fill modal — backed by /v1/mcp/server/{id}/user-env-vars */}
+        {renderVendorClientSetup()}
         <UserEnvVarsModal
           server={activeEnvVarsServer}
           open={!!activeEnvVarsServer}
