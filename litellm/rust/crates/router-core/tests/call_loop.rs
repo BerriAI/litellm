@@ -913,6 +913,49 @@ async fn a_pre_routed_group_whose_attempt_fails_falls_back_by_the_chain_of(
 }
 
 #[rstest]
+#[case::the_first_target_serves(vec![("primary", vec![server_error()])], "unused", 1)]
+#[case::the_second_target_serves(
+    vec![("primary", vec![server_error()]), ("unused", vec![server_error()])],
+    "backup",
+    2
+)]
+#[case::the_last_target_serves(
+    vec![
+        ("primary", vec![server_error()]),
+        ("unused", vec![server_error()]),
+        ("backup", vec![server_error()]),
+    ],
+    "context",
+    3
+)]
+#[tokio::test]
+async fn a_response_counts_every_target_of_the_chain_tried_before_it(
+    #[values(
+        json!([{"primary": ["unused", "backup", "context"]}]),
+        json!([{"primary": ["unused"]}, {"unused": ["backup"]}, {"backup": ["context"]}])
+    )]
+    fallbacks: Value,
+    #[case] failing: Vec<(&str, Vec<AttemptError>)>,
+    #[case] served_by: &str,
+    #[case] tried: u32,
+) {
+    let host = Arc::new(ScriptedHost::scripted(failing));
+    let router = router(
+        tiers(false),
+        json!({"num_retries": 0, "fallbacks": fallbacks}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(
+        (response.model_group.as_str(), response.attempted_fallbacks),
+        (served_by, tried)
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_bad_request_falls_back_without_retrying(config: RouterConfig) {
     let host = Arc::new(ScriptedHost::failing(

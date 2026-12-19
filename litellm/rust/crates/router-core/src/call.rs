@@ -765,6 +765,7 @@ impl<H: RouterHost> Call<'_, H> {
                     Next::Failover(_, excluded) => excluded.clone(),
                     _ => target.excluded.clone(),
                 };
+                let failover = matches!(next, Next::Failover(..));
                 let next = Target {
                     group: group.clone(),
                     order,
@@ -808,7 +809,11 @@ impl<H: RouterHost> Call<'_, H> {
                 });
                 match result {
                     Ok(mut response) => {
-                        response.attempted_fallbacks = hop;
+                        response.attempted_fallbacks = if failover {
+                            hop
+                        } else {
+                            response.attempted_fallbacks.max(hop)
+                        };
                         return Ok(response);
                     }
                     Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
