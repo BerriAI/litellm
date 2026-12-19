@@ -885,6 +885,10 @@ class AttemptCall:
     # `_embedding`'s batch-size refusal, raised by the driver in place of the host call.
     refused: Exception | None = None
     ignored_cache_controls: tuple[str, ...] = ()
+    # The deployment id and the `litellm_params.model` the call was built from, read before any pre-call check
+    # is handed the deployment: every report of the attempt names these, whatever a check edits.
+    deployment_id: str | None = None
+    served_model: str | None = None
 
 
 def reports_own_success(call: AttemptCall) -> bool:
@@ -1037,7 +1041,14 @@ def attempt_call(
         requested=requested,
         fallback_model_group=fallback_model_group,
     )
-    return dataclasses.replace(call, ignored_cache_controls=ignored) if ignored else call
+    deployment_id: Final = as_dict(deployment.get("model_info")).get("id")
+    served_model: Final = params.get("model")
+    return dataclasses.replace(
+        call,
+        ignored_cache_controls=ignored,
+        deployment_id=deployment_id if isinstance(deployment_id, str) else None,
+        served_model=served_model if isinstance(served_model, str) else None,
+    )
 
 
 def _attempt_call(
@@ -1491,20 +1502,24 @@ async def log_refused_call(call: AttemptCall, refused: Exception) -> None:
 
 
 def stamp_error(
-    plan: Plan, error: BaseException, deployment: Mapping[str, object], kwargs: Mapping[str, object]
+    plan: Plan,
+    error: BaseException,
+    deployment: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    served_model: str | None,
 ) -> None:
-    """What each attempt helper stamps on the error it raises."""
+    """What each attempt helper stamps on the error it raises; ``served_model`` is the model the attempt sent."""
     match plan.stamp:
         case "deployment":
             stamp_deployment_num_retries(error, deployment)
-            stamp_failed_deployment_id(error, kwargs.get("model_info") or deployment.get("model_info"))
+            stamp_failed_deployment_id(error, kwargs.get("model_info") or deployment.get("model_info"), served_model)
         case "retry_skip":
             stamp_retry_skip_deployment_id(error, kwargs)
         case "none":
             pass
     if plan.stamp != "deployment" and plan.stamps_failed_deployment:
         # `_stamp_failed_attempt`: the deployment `_update_kwargs_with_deployment` put on the kwargs.
-        stamp_failed_deployment_id(error, kwargs.get("model_info"))
+        stamp_failed_deployment_id(error, kwargs.get("model_info"), served_model)
 
 
 # --- silent experiments ---------------------------------------------------------------------

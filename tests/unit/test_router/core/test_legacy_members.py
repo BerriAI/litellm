@@ -34,7 +34,7 @@ from tests.unit.test_router.core.gaps_l11100_helpers import (
     registered_tags,
 )
 from tests.unit.test_router.core.registry_helpers import MESSAGES, MakeCore, team_deployment
-from tests.unit.test_router.core.retries_health_helpers import cooled_down
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, model_scope
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     completion_response,
@@ -390,6 +390,137 @@ async def test_a_rate_limited_async_pre_call_check_cools_down_and_logs_the_failu
     assert logging_obj.dispatched[0]["exception"] is raised.value
     assert logging_obj.dispatched[0]["prefer_async_handlers"] is True
     assert set(cooled_down(core, ["a", "b"])) == {"a"}
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_async_pre_call_check_cools_a_wildcard_deployment_for_its_model_alone(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.lists["callbacks"].append(Gate(rate_limit(message="gate says no")))
+    core: Final = make_core(
+        model_list=[
+            deployment("anthropic/*", "w1", "anthropic/*", weight=1),
+            deployment("anthropic/*", "w2", "anthropic/*", weight=0),
+        ]
+    )
+    picked: Final = await core.select("anthropic/claude-a", {})  # pyright: ignore[reportAttributeAccessIssue]  # every core serves select
+
+    with pytest.raises(litellm.RateLimitError, match="gate says no"):
+        await core.async_routing_strategy_pre_call_checks(  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
+            deployment=dict(picked), parent_otel_span=None, logging_obj=RecordingLogging()
+        )
+    await asyncio.sleep(0)
+
+    scope: Final = model_scope("w1", "anthropic/claude-a")
+    assert list(cooled_down(core, ["w1", scope, "w2"])) == [scope]
+
+
+class RenamesTheDeploymentThenRefuses(CustomLogger):
+    """Changes the id of the deployment its check is handed to w2, then refuses it, as a check that edits the
+    deployment it gets can."""
+
+    async def async_pre_call_check(self, deployment: dict[str, dict[str, object]], parent_otel_span: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]  # mutable-ok: the dict the router hands the check
+        deployment["model_info"]["id"] = "w2"
+        raise rate_limit(message="gate says no")
+
+
+@pytest.mark.asyncio
+async def test_an_async_pre_call_check_that_renames_the_deployment_never_moves_its_cooldown(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.lists["callbacks"].append(RenamesTheDeploymentThenRefuses())
+    core: Final = make_core(
+        model_list=[
+            deployment("anthropic/*", "w1", "anthropic/*", weight=1),
+            deployment("anthropic/*", "w2", "anthropic/*", weight=0),
+        ]
+    )
+    picked: Final = await core.select("anthropic/claude-a", {})  # pyright: ignore[reportAttributeAccessIssue]  # every core serves select
+
+    with pytest.raises(litellm.RateLimitError, match="gate says no"):
+        await core.async_routing_strategy_pre_call_checks(  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
+            deployment=dict(picked), parent_otel_span=None, logging_obj=RecordingLogging()
+        )
+    await asyncio.sleep(0)
+
+    checked: Final = model_scope("w1", "anthropic/claude-a")
+    each_scope: Final = ["w1", checked, "w2", model_scope("w2", "anthropic/claude-a")]
+    assert list(cooled_down(core, each_scope)) == [checked]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_name", "configured", "requested", "scoped"),
+    [("chat", "openai/gpt-4o", "chat", False), ("anthropic/*", "anthropic/*", "anthropic/claude-a", True)],
+    ids=["named", "wildcard"],
+)
+@pytest.mark.parametrize("dumped", [False, True], ids=["typed-fields", "dumped-fields"])
+async def test_a_rate_limited_async_pre_call_check_cools_a_deployment_handed_with_typed_fields(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    model_name: str,
+    configured: str,
+    requested: str,
+    scoped: bool,
+    dumped: bool,
+) -> None:
+    host.lists["callbacks"].append(Gate(rate_limit(message="gate says no")))
+    core: Final = make_core(
+        model_list=[
+            deployment(model_name, "w1", configured, weight=1),
+            deployment(model_name, "w2", configured, weight=0),
+        ]
+    )
+    picked: Final = Deployment.model_validate(await core.select(requested, {}))  # pyright: ignore[reportAttributeAccessIssue]  # every core serves select
+
+    with pytest.raises(litellm.RateLimitError, match="gate says no"):
+        await core.async_routing_strategy_pre_call_checks(  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
+            deployment=picked.model_dump() if dumped else dict(picked),
+            parent_otel_span=None,
+            logging_obj=RecordingLogging(),
+        )
+    await asyncio.sleep(0)
+
+    model: Final = model_scope("w1", requested)
+    assert list(cooled_down(core, ["w1", model, "w2"])) == [model if scoped else "w1"]
+    assert (await core.select(requested, {}))["model_info"]["id"] == "w2"  # pyright: ignore[reportAttributeAccessIssue, reportIndexIssue]  # see above
+
+
+async def _refused_before_the_call(core: RouterCore, model: str) -> None:
+    picked: Final = await core.select(model, {})  # pyright: ignore[reportAttributeAccessIssue]  # every core serves select
+    with pytest.raises(litellm.RateLimitError, match="gate says no"):
+        await core.async_routing_strategy_pre_call_checks(  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
+            deployment=dict(picked), parent_otel_span=None, logging_obj=RecordingLogging()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refused", "cooled"),
+    [
+        (("anthropic/claude-b",), False),
+        (("anthropic/claude-a", "anthropic/claude-b"), False),
+        (("anthropic/claude-b", "anthropic/claude-b"), True),
+    ],
+    ids=["its-one-refusal", "another-models-refusal-then-its-own", "its-two-refusals"],
+)
+async def test_a_wildcard_models_pre_call_refusals_count_against_its_own_allowed_fails(
+    make_core: MakeCore, host: ScriptedHost, refused: tuple[str, ...], cooled: bool
+) -> None:
+    host.lists["callbacks"].append(Gate(rate_limit(message="gate says no")))
+    core: Final = make_core(
+        model_list=[
+            deployment("anthropic/*", "w1", "anthropic/*", weight=1),
+            deployment("anthropic/*", "w2", "anthropic/*", weight=0),
+        ],
+        allowed_fails=1,
+    )
+    for model in refused:
+        await _refused_before_the_call(core, model)
+    await asyncio.sleep(0)
+
+    expected: Final = [model_scope("w1", "anthropic/claude-b")] if cooled else []
+    assert list(cooled_down(core, ["w1", model_scope("w1", "anthropic/claude-b")])) == expected
 
 
 @pytest.mark.asyncio

@@ -5134,6 +5134,7 @@ dependencies = [
  "litellm-python-compat",
  "litellm-redis-client",
  "litellm-redis-testing",
+ "litellm-router-types",
  "litellm-secret-value",
  "litellm-tracing",
  "parking_lot",

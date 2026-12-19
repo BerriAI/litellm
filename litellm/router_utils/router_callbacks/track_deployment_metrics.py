@@ -9,11 +9,13 @@ get_deployment_failures_for_current_minute
 get_deployment_successes_for_current_minute
 """
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
 from litellm.router_deprecated import renamed_router_param
+from litellm.router_utils.cooldown_cache import CooldownId, ModelCooldownId
 
 if TYPE_CHECKING:
     from litellm.router_api import RoutingContext
@@ -51,14 +53,22 @@ async def count_before_callbacks(
         raise
 
 
-def deployment_successes_key(deployment_id: str) -> str:
-    return f"{deployment_id}:successes"
+def _outcome_key(deployment_id: CooldownId, outcome: str) -> str:
+    if isinstance(deployment_id, ModelCooldownId):
+        identity: Final = [deployment_id.deployment_id, deployment_id.model, "batch-calls"][: 2 + deployment_id.batch]
+        encoded: Final = json.dumps(identity, separators=(",", ":"), ensure_ascii=True)
+        return f"model-outcome:{encoded}:{outcome}:model"
+    return f"{deployment_id}:{outcome}"
+
+
+def deployment_successes_key(deployment_id: CooldownId) -> str:
+    return _outcome_key(deployment_id, "successes")
 
 
 @renamed_router_param("litellm_router_instance")
 def increment_deployment_successes_for_current_minute(
     ctx: "RoutingContext",
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> str:
     """
     In-Memory: Increments the number of successes for the current minute for a deployment_id
@@ -76,12 +86,12 @@ def increment_deployment_successes_for_current_minute(
 @renamed_router_param("litellm_router_instance")
 def increment_deployment_failures_for_current_minute(
     ctx: "RoutingContext",
-    deployment_id: str,
+    deployment_id: CooldownId,
 ):
     """
     In-Memory: Increments the number of failures for the current minute for a deployment_id
     """
-    key: Final = f"{deployment_id}:fails"
+    key: Final = _outcome_key(deployment_id, "fails")
     ctx.health().store.increment_cache(
         local_only=True,
         key=key,
@@ -93,7 +103,7 @@ def increment_deployment_failures_for_current_minute(
 @renamed_router_param("litellm_router_instance")
 def get_deployment_successes_for_current_minute(
     ctx: "RoutingContext",
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> int:
     """
     Returns the number of successes for the current minute for a deployment_id
@@ -113,14 +123,14 @@ def get_deployment_successes_for_current_minute(
 @renamed_router_param("litellm_router_instance")
 def get_deployment_failures_for_current_minute(
     ctx: "RoutingContext",
-    deployment_id: str,
+    deployment_id: CooldownId,
 ) -> int:
     """
     Returns the number of fails for the current minute for a deployment_id
 
     Returns 0 if no value found
     """
-    key: Final = f"{deployment_id}:fails"
+    key: Final = _outcome_key(deployment_id, "fails")
     return (
         ctx.health().store.get_cache(
             local_only=True,

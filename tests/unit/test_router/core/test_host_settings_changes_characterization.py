@@ -23,7 +23,7 @@ from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.kubernetes_pod_discovery import KubernetesPodDiscovery
 from litellm.types.router import Deployment, RouterGeneralSettings
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
-from tests.unit.test_router.core.retries_health_helpers import cooled_down
+from tests.unit.test_router.core.retries_health_helpers import cooled_down, model_scope
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit
 from tests.unit.test_router.core.selection_helpers import ids_of
 from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts
@@ -313,29 +313,44 @@ async def test_an_assigned_provider_default_deployment_never_cools_down(
     assert sorted(cooled_down(core, ["a", "b"])) == cooled
 
 
-async def test_wildcard_deployments_never_cool_down(make_core: MakeCore, host: ScriptedHost) -> None:
-    """Each is a provider default deployment, which the cooldown check skips."""
+async def _rate_limited_twice_then_another_model(core: RouterCore) -> Mapping[str, object]:
+    """Two calls for ``openai/x``, each rate limited, then one for ``openai/y``: the cooldowns left."""
+    for _ in range(2):
+        with pytest.raises(litellm.RateLimitError):
+            await core.call("acompletion", {"model": "openai/x", "messages": MESSAGES})
+    _ = await core.call("acompletion", {"model": "openai/y", "messages": MESSAGES})
+    return cooled_down(
+        core,
+        ["w", "w2", model_scope("w", "openai/x"), model_scope("w2", "openai/x"), model_scope("w", "openai/y")],
+    )
+
+
+async def test_wildcard_deployments_cool_for_the_failed_model_alone(make_core: MakeCore, host: ScriptedHost) -> None:
+    """Each is a provider default deployment, which never cools for every model it serves."""
     host.answer("openai/x", rate_limit())
     core: Final = make_core(
         model_list=[deployment("openai/*", "w", model="openai/*"), deployment("openai/*", "w2", model="openai/*")],
         num_retries=0,
     )
-    for _ in range(3):
-        with pytest.raises(litellm.RateLimitError):
-            await core.call("acompletion", {"model": "openai/x", "messages": MESSAGES})
-    assert cooled_down(core, ["w", "w2"]) == {}
-    assert len(host.calls) == 3
+    assert set(await _rate_limited_twice_then_another_model(core)) == {
+        model_scope("w2", "openai/x"),
+        model_scope("w", "openai/x"),
+    }
+    assert [call.model for call in host.calls] == ["openai/x", "openai/x", "openai/y"]
 
 
-async def test_an_added_wildcard_deployment_never_cools_down(make_core: MakeCore, host: ScriptedHost) -> None:
+async def test_an_added_wildcard_deployment_cools_for_the_failed_model_alone(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
     host.answer("openai/x", rate_limit())
     core: Final = make_core(model_list=[deployment("openai/*", "w", model="openai/*")], num_retries=0)
     _ = core.apply(ChangeSet(upsert=[Deployment.model_validate(deployment("openai/*", "w2", model="openai/*"))]))
     assert core.settings().provider_default_deployment_ids == ["w", "w2"]
-    for _ in range(3):
-        with pytest.raises(litellm.RateLimitError):
-            await core.call("acompletion", {"model": "openai/x", "messages": MESSAGES})
-    assert cooled_down(core, ["w", "w2"]) == {}
+    assert set(await _rate_limited_twice_then_another_model(core)) == {
+        model_scope("w2", "openai/x"),
+        model_scope("w", "openai/x"),
+    }
+    assert [call.model for call in host.calls] == ["openai/x", "openai/x", "openai/y"]
 
 
 # --- Kubernetes pod discovery -------------------------------------------------------------------

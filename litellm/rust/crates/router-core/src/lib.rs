@@ -292,7 +292,7 @@ pub struct FailureReport {
     /// (`async_deployment_callback_on_failure`).
     pub counts_request: bool,
     /// The model the request's usage is keyed by (metadata's `deployment`, which a wildcard route
-    /// fills), when it is not the deployment's own.
+    /// fills), when it is not the deployment's own. A wildcard deployment cools for that model alone.
     pub usage_model: Option<String>,
     /// The failure callbacks of a logged failure; a report no callback makes keeps the default.
     pub callbacks: OutcomeCallbacks,
@@ -321,12 +321,19 @@ impl Core {
         id: &str,
         failure: &AttemptError,
         report: &FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<(std::time::Duration, Option<String>)>, Error> {
         let health = Health::new(cache, self.clock.clone());
+        let deployment = snapshot.registry.deployment(id);
         if !report.uncounted && !failure.outside_deployment {
-            health.count_failure(id).await?;
+            let scope = deployment.as_deref().map_or_else(
+                || litellm_router_types::CooldownId::from(id),
+                |deployment| {
+                    crate::health::cooldown_scope(deployment, report.usage_model.as_deref(), false)
+                },
+            );
+            health.count_failure_in(id, &scope).await?;
         }
-        let Some(deployment) = snapshot.registry.deployment(id) else {
+        let Some(deployment) = deployment else {
             return Ok(None);
         };
         if report.counts_request {
@@ -381,9 +388,20 @@ impl Core {
                 })
                 && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
         });
-        health
-            .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
-            .await
+        let served_model =
+            crate::health::wildcard_model(&deployment, report.usage_model.as_deref())
+                .map(str::to_owned);
+        Ok(health
+            .cool_down_after(
+                &snapshot.settings,
+                &deployment,
+                report.usage_model.as_deref(),
+                shape,
+                failure,
+                cooldown,
+            )
+            .await?
+            .map(|applied| (applied, served_model)))
     }
 }
 
@@ -514,7 +532,10 @@ impl Router {
             .await?;
         // An empty candidate list names what the request could route to before the cooldown filter.
         if candidates.healthy.is_empty() && !candidates.kind.is_single() {
-            return Err(candidates.none_healthy(&snapshot.registry));
+            return Err(candidates.none_healthy(
+                &snapshot.registry,
+                request.batch_api || request.batch_create,
+            ));
         }
         call.pick(&snapshot, op, request, &candidates).await
     }
@@ -540,7 +561,10 @@ impl Router {
             .await?;
         // `_core_async_get_healthy_deployments` raises when nothing is left.
         if candidates.healthy.is_empty() {
-            return Err(candidates.none_healthy(&snapshot.registry));
+            return Err(candidates.none_healthy(
+                &snapshot.registry,
+                request.batch_api || request.batch_create,
+            ));
         }
         Ok(candidates)
     }
@@ -631,7 +655,13 @@ impl Router {
             )
             .await;
         let health = self.health(cache);
-        health.count_success(id).await?;
+        health
+            .count_success(&crate::health::cooldown_scope(
+                &deployment,
+                report.usage_model.as_deref(),
+                false,
+            ))
+            .await?;
         if !report
             .tracks_usage
             .unwrap_or_else(|| deployment.tracks_usage())
@@ -648,17 +678,27 @@ impl Router {
             .await
     }
 
-    /// `sync_deployment_callback_on_success`: count a success against `id`, configured or not.
-    /// Returns whether it counted one.
+    /// `sync_deployment_callback_on_success`: count a success against `id`, configured or not, for
+    /// the model it served (`usage_model`) when that is not the deployment's own. Returns whether
+    /// it counted one.
     pub async fn count_success<C: RouterCache>(
         &self,
         cache: &C,
         id: &str,
+        usage_model: Option<&str>,
         callbacks: OutcomeCallbacks,
     ) -> Result<bool, Error> {
+        let snapshot = self.core.snapshot.load_full();
+        let scope = snapshot.registry.deployment(id).map_or_else(
+            || litellm_router_types::CooldownId::from(id),
+            |deployment| crate::health::cooldown_scope(&deployment, usage_model, false),
+        );
         callbacks
             .record(OutcomeWrite::Success, async {
-                self.health(cache).count_success(id).await.map(|()| true)
+                self.health(cache)
+                    .count_success(&scope)
+                    .await
+                    .map(|()| true)
             })
             .await
     }
@@ -672,7 +712,7 @@ impl Router {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<(std::time::Duration, Option<String>)>, Error> {
         report
             .callbacks
             .record(
