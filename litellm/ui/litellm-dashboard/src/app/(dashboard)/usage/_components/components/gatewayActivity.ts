@@ -50,15 +50,23 @@ export const fetchedRangeKey = (
 export const selectForRange = <T>(fetched: FetchedForRange<T> | null, currentRangeKey: string): T | null =>
   fetched != null && fetched.rangeKey === currentRangeKey ? fetched.value : null;
 
+export const hasGatewayRequests = (activity: GatewayActivity | null): activity is GatewayActivity =>
+  activity !== null && activity.total_successful_requests + activity.total_failed_requests > 0;
+
 /**
- * As `selectForRange`, and additionally withholds the counts from a non-admin:
- * they are deployment-wide, so they are not a non-admin's to read.
+ * As `selectForRange`, and additionally withholds the counts from a non-admin
+ * (they are deployment-wide) or when no gateway requests were recorded for the
+ * range so callers fall back to the spend aggregate.
  */
 export const selectGatewayActivity = (
   isAdmin: boolean,
   fetched: FetchedGatewayActivity | null,
   currentRangeKey: string,
-): GatewayActivity | null => (isAdmin ? selectForRange(fetched, currentRangeKey) : null);
+): GatewayActivity | null => {
+  if (!isAdmin) return null;
+  const selected = selectForRange(fetched, currentRangeKey);
+  return hasGatewayRequests(selected) ? selected : null;
+};
 
 /**
  * Bars for the endpoint breakdown chart, capped so a deployment exercising many
