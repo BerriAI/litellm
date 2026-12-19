@@ -1053,12 +1053,35 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     )
 
 
+def _billed_responses_cut_partial(cut_logging: "LiteLLMLogging") -> "ContinuedPartial | None":
+    """What a cut Responses stream already billed on its own log, plus any partial it inherited, priced at the
+    cut deployment, so the fallback's success log bills it once."""
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
+    from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuedPartial
+
+    details: Final = cut_logging.model_call_details
+    legs: Final = (
+        (details.get("combined_usage_object"), details.get("response_cost")),
+        (details.get("continued_partial_usage"), details.get("continued_partial_cost")),
+    )
+    billed: Final = tuple(
+        (usage, float(cost) if isinstance(cost, (int, float)) else 0.0)
+        for usage, cost in legs
+        if isinstance(usage, Usage)
+    )
+    if not billed:
+        return None
+    return ContinuedPartial(
+        usage=BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in billed]),
+        response_cost=sum((cost for _, cost in billed), 0.0),
+        response_id=None,
+    )
+
+
 def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "ContinuedPartial | None") -> None:
     """Bill what the cut legs consumed on the continuation's success log."""
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-
-    fallback_logging: Final = getattr(fallback_response, "logging_obj", None)
-    if cut_partial is None or not isinstance(fallback_logging, LiteLLMLogging):
+    fallback_logging: Final = _stream_logging(fallback_response)
+    if cut_partial is None or fallback_logging is None:
         return
     fallback_logging.record_continued_partial(
         usage=cut_partial.usage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
@@ -2906,6 +2929,10 @@ async def _responses_fallback_attempt(
     continued: Final = _responses_continuation_request(attempt, e, source_iterator)
     seam: Final = ResponsesContinuationSeam(e.generated_content if continued is not None else "")
     partial_usage: Final = _extract_partial_responses_usage(source_iterator)
+    cut_logging: Final = _stream_logging(source_iterator)
+    cut_partial: Final = _billed_responses_cut_partial(cut_logging) if cut_logging is not None else None
+    if cut_logging is not None and cut_partial is not None:
+        cut_logging.mark_stash_billed_by_continuation()
     trigger: Final = _fallback_trigger(
         e, (litellm_exceptions.ContentPolicyViolationError, litellm_exceptions.ContextWindowExceededError)
     )
@@ -2920,6 +2947,7 @@ async def _responses_fallback_attempt(
             hop.explain_failure = None
         prepared: Final = _adopt_responses_fallback_headers(wrapper_ref, fallback_response)
         if hasattr(fallback_response, "__aiter__"):
+            _carry_partial_spend_to_fallback(fallback_response, cut_partial)
             spliced: Final = cast(  # cast-ok: the fallback's events
                 "AsyncIterator[object]",
                 seam.splice(fallback_response),  # pyright: ignore[reportArgumentType]  # an async stream

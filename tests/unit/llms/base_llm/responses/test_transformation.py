@@ -13,6 +13,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm import Router
 from pydantic import BaseModel, ConfigDict
 from litellm.constants import STREAM_SSE_DONE_STRING
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -1529,3 +1530,126 @@ async def test_responses_fallback_takes_over_a_stream_that_failed_before_any_out
     ]
     assert getattr(getattr(events[0], "response"), "model") == "fallback-model"
     assert _requested_models(route) == ["primary-model", "fallback-model"]
+
+
+_CUT_PRIMARY_PRICES: Final = (1e-6, 4e-6)
+_FALLBACK_PRICES: Final = (3e-6, 12e-6)
+_FALLBACK_USAGE: Final = (40, 5)
+_CUT_PRIMARY_REPORTED_USAGE: Final = (12, 7)
+
+
+@pytest.fixture
+def priced_cut_and_fallback() -> tuple[str, str]:
+    primary: Final = "openai/primary-model"
+    fallback: Final = "openai/fallback-model"
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "responses",
+                "input_cost_per_token": input_price,
+                "output_cost_per_token": output_price,
+            }
+            for model, (input_price, output_price) in ((primary, _CUT_PRIMARY_PRICES), (fallback, _FALLBACK_PRICES))
+        },
+        persist_across_reloads=False,
+    )
+    litellm.get_model_info.cache_clear()
+    return primary, fallback
+
+
+class _SuccessPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: list[Mapping[str, Any]] = []
+        self.logged = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.payloads.append(kwargs["standard_logging_object"])
+        self.logged.set()
+
+
+def _cut_primary_failure(reported_usage: bool) -> Mapping[str, object]:
+    usage: Final = (
+        {"usage": {
+            "input_tokens": _CUT_PRIMARY_REPORTED_USAGE[0],
+            "output_tokens": _CUT_PRIMARY_REPORTED_USAGE[1],
+            "total_tokens": sum(_CUT_PRIMARY_REPORTED_USAGE),
+        }}
+        if reported_usage
+        else {}
+    )
+    return {
+        "type": "response.failed",
+        "response": {**_openai_response("primary-model", "failed"), "error": _INTERRUPTED, **usage},
+    }
+
+
+def _text_delta(text: str) -> Mapping[str, object]:
+    return {
+        "type": "response.output_text.delta", "item_id": "msg_primary", "output_index": 0, "content_index": 0,
+        "delta": text,
+    }
+
+
+def _priced(tokens: tuple[int, int], prices: tuple[float, float]) -> float:
+    return tokens[0] * prices[0] + tokens[1] * prices[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_usage", [False, True], ids=["estimated_partial", "provider_reported_partial"])
+async def test_responses_fallback_success_bills_the_cut_primary_partial_once(
+    reported_usage: bool,
+    priced_cut_and_fallback: tuple[str, str],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model: Final = json.loads(request.content)["model"]
+        if model == "primary-model":
+            return _sse(*(
+                {**event, "sequence_number": index}
+                for index, event in enumerate((
+                    _openai_created(model),
+                    _text_delta("Every evening, Mara"),
+                    _text_delta(" climbed the tower"),
+                    _cut_primary_failure(reported_usage),
+                ))
+            ))
+        completed: Final = _openai_completed(model)
+        return _sse(_openai_created(model), {
+            **completed,
+            "response": {**completed["response"], "usage": {
+                "input_tokens": _FALLBACK_USAGE[0],
+                "output_tokens": _FALLBACK_USAGE[1],
+                "total_tokens": sum(_FALLBACK_USAGE),
+            }},
+        })
+
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
+    router: Final = _openai_primary_with_fallback()
+    try:
+        stream: Final = await router.aresponses(
+            model="primary", input="Write a short story about a lighthouse keeper.", stream=True
+        )
+        events: Final = [event async for event in stream]
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        router.retire()
+
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    assert len(recorder.payloads) == 1
+    payload: Final = recorder.payloads[0]
+    partial_tokens: Final = (
+        payload["prompt_tokens"] - _FALLBACK_USAGE[0],
+        payload["completion_tokens"] - _FALLBACK_USAGE[1],
+    )
+    assert partial_tokens == _CUT_PRIMARY_REPORTED_USAGE if reported_usage else min(partial_tokens) > 0
+    partial_cost: Final = payload["cost_breakdown"]["additional_costs"]["mid_stream_partial_cost"]
+    assert partial_cost == pytest.approx(_priced(partial_tokens, _CUT_PRIMARY_PRICES))
+    assert payload["response_cost"] == pytest.approx(_priced(_FALLBACK_USAGE, _FALLBACK_PRICES) + partial_cost)
+

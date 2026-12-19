@@ -4199,18 +4199,18 @@ class Logging(LiteLLMLoggingBaseClass):
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 
-    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str) -> None:
-        """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw."""
+    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str | None) -> None:
+        """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw
+        when the continuation keeps the cut stream's id."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
-        self.model_call_details["continued_response_id"] = response_id
+        if response_id is not None:
+            self.model_call_details["continued_response_id"] = response_id
 
     def _add_continued_partial_spend(self, response: object) -> Usage | None:
         partial_usage: Final = self.model_call_details.get("continued_partial_usage")
         partial_cost: Final = self.model_call_details.get("continued_partial_cost")
-        own_usage: Final = (
-            _image_usage(response.usage) if isinstance(response, ImageResponse) else getattr(response, "usage", None)
-        )
+        own_usage: Final = _billed_usage(response)
         own_cost: Final = self.model_call_details.get("response_cost")
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
             return own_usage if isinstance(own_usage, Usage) else None
