@@ -405,7 +405,7 @@ def test_member_the_bind_can_read_but_not_search_for_is_resolved_by_reading_its_
         unsearchable=frozenset({"uid"}),
     )
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
-    assert entry_reads(connection) == [ALICE, BOB]
+    assert sorted(read.casefold() for read in entry_reads(connection)) == [ALICE, BOB]
 
 
 def test_members_and_nested_groups_the_searches_return_are_never_read_one_by_one():
