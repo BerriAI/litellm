@@ -12,9 +12,12 @@ from typing import Final
 
 import pytest
 from ldap3.core.exceptions import (
+    LDAPAdminLimitExceededResult,
+    LDAPCommunicationError,
     LDAPInsufficientAccessRightsResult,
     LDAPNoSuchObjectResult,
     LDAPOperationsErrorResult,
+    LDAPSocketOpenError,
     LDAPSocketReceiveError,
 )
 from pydantic import TypeAdapter, ValidationError
@@ -107,11 +110,12 @@ def _unescape(value: str) -> str:
 
 
 def _server_form(value: str) -> str:
-    """How OpenLDAP 2.4.57 compares caseIgnore values: NFKC, each character lowercased on its own, and spaces trimmed
-    and collapsed, so ß stays apart from ss, a final sigma from a medial one and a tab from a space, while ſ matches s
-    and a no-break space matches a space. Measured on 2026-12-18 by adding entries whose cn differs by one such
-    character to osixia/openldap:1.5.0 and seeing which adds it refused as already existing."""
-    return "".join(char.lower() for char in _exact_form(value))
+    """How OpenLDAP 2.4.57 compares caseIgnore values: NFKC, each character mapped to its simple lowercase on its
+    own, and spaces trimmed and collapsed, so ß stays apart from ss, a final sigma from a medial one and a tab from a
+    space, while ſ matches s, a no-break space matches a space and İ matches a plain i (str.lower adds a combining
+    dot). Measured on 2026-12-18 by adding entries whose cn differs by one such character to osixia/openldap:1.5.0 and
+    seeing which adds it refused as already existing, and on 2026-12-19 by seeing (uid=ilker) return uid=İlker."""
+    return "".join("i" if char == "\u0130" else char.lower() for char in _exact_form(value))
 
 
 def _exact_form(value: str) -> str:
@@ -173,9 +177,10 @@ def _parse(
 ) -> tuple[Predicate, str]:
     """Just enough of RFC 4515 for the filters the reader builds: &, |, !, equality and presence, evaluated with
     RFC 4511 three-valued logic. Like OpenLDAP, an objectClass outside the schema is Undefined (None), and so is any
-    assertion on an attribute in `hidden`, which the bind has no search access to. Attributes in `exact` compare
-    case-sensitively, as caseExactMatch does. Equality assertion values are stripped with str.strip() before sending,
-    as ldap3 2.9.1 does in operation/search.py."""
+    assertion on an attribute in `hidden`, which the bind has no search access to, except (objectClass=*), which
+    OpenLDAP 2.4.57 holds True for every entry even when the bind may not search objectClass (seen on 2026-12-19 under
+    an =rd objectClass ACL). Attributes in `exact` compare case-sensitively, as caseExactMatch does. Equality assertion
+    values are stripped with str.strip() before sending, as ldap3 2.9.1 does in operation/search.py."""
     if text[1] in "&|":
         children, rest = _children(text[2:], schema, exact, hidden)
         combine: Final = _every if text[1] == "&" else _some
@@ -185,6 +190,8 @@ def _parse(
         return (lambda attributes: _negated(negated(attributes))), rest[1:]
     end: Final = text.index(")")
     name, _, value = text[1:end].partition("=")
+    if name.lower() == "objectclass" and value == "*":
+        return (lambda _: True), text[end + 1 :]
     if name.lower() in hidden:
         return (lambda _: None), text[end + 1 :]
     if value == "*":
@@ -207,7 +214,10 @@ class Connection:
     requested attributes. An attribute named by one of its `aliases` is filtered and returned under its primary name,
     attributes in `case_exact` compare case-sensitively, attributes in `unreadable` match filters but are never
     returned, and attributes in `unsearchable` are returned but any filter on them is Undefined. A `failing` key
-    that names a DN answers BASE reads of that DN."""
+    that names a DN answers BASE reads of that DN. A paged search asking for pages larger than `max_page` fails with
+    adminLimitExceeded, as OpenLDAP's size.pr does, and a member search matching more than `size_limit` entries ends
+    with sizeLimitExceeded and the first ones, which ldap3 2.9.1 returns without raising. After a communication error
+    the session's socket is closed, so every later search on it fails as ldap3's do on a closed socket."""
 
     def __init__(
         self,
@@ -224,8 +234,13 @@ class Connection:
         case_exact: frozenset[str] = frozenset(),
         unreadable: frozenset[str] = frozenset(),
         unsearchable: frozenset[str] = frozenset(),
+        max_page: int | None = None,
+        size_limit: int | None = None,
     ) -> None:
         self.selected = selected
+        self.max_page = max_page
+        self.size_limit = size_limit
+        self.lost = False
         self.references = references
         self.aliases = aliases
         self.case_exact = case_exact
@@ -275,6 +290,8 @@ class Connection:
         return self.tls_ok
 
     def _answer(self, answer: Answer) -> Sequence[Entry]:
+        if isinstance(answer, LDAPCommunicationError):
+            self.lost = True
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, int):
@@ -304,7 +321,11 @@ class Connection:
         time_limit: int,
         generator: bool,
     ) -> object:
+        if self.lost:
+            raise LDAPSocketOpenError("unable to send message, socket is not open")
         self.searches.append((search_base, search_filter, search_scope))
+        if self.max_page is not None and paged_size > self.max_page:
+            raise LDAPAdminLimitExceededResult(result=11)
         if search_filter == SETTINGS.group_filter:
             self.result = {"result": self.result_code}
             return (_project(item, attributes) for item in self.selected)
@@ -327,6 +348,8 @@ class Connection:
             if _server_form(str(item["dn"])).endswith(_server_form(search_base))
             and matches(_ATTRIBUTES.validate_python(item["attributes"])) is True
         )
+        if self.size_limit is not None and len(found) > self.size_limit:
+            return self._answer(Partial(4, found[: self.size_limit]))
         return self._answer((*found, *({"type": "searchResRef", "uri": [uri]} for uri in self.references)))
 
     def search(
@@ -338,6 +361,8 @@ class Connection:
         attributes: Sequence[str],
         time_limit: int,
     ) -> bool:
+        if self.lost:
+            raise LDAPSocketOpenError("unable to send message, socket is not open")
         self.searches.append((search_base, search_filter, search_scope))
         if self.stop_after_search is not None:
             self.stop_after_search.set()
@@ -606,17 +631,54 @@ def test_failed_member_search_fails_only_the_groups_that_needed_it(failure: Answ
     assert result[1:] == (team("project-b", "bob"), team("project-c"))
 
 
-def test_connection_failure_during_member_search_fails_only_the_group_being_read():
+@pytest.mark.parametrize(
+    ("member_attribute", "members", "failing", "expected"),
+    [
+        ("member", [ALICE], {"(uid=alice)": LDAPSocketReceiveError("timed out")}, team("project-a", "alice")),
+        (
+            "memberUid",
+            ["alice", "bob"],
+            {"(uid=alice)(uid=bob)": LDAPSocketReceiveError("timed out")},
+            team("project-a", "alice", "bob"),
+        ),
+        (
+            "member",
+            [ALICE],
+            {"(uid=alice)": LDAPSocketReceiveError("timed out"), ALICE: LDAPSocketReceiveError("timed out")},
+            DirectoryError("LDAP member lookup lost its connection", group_dn("project-a")),
+        ),
+    ],
+    ids=["member_entry_read_on_a_fresh_connection", "member_uid_names_searched_alone", "fresh_connection_lost_too"],
+)
+def test_connection_lost_during_member_search_rereads_only_that_group_on_a_fresh_connection(
+    member_attribute: str, members: list[str], failing: Mapping[str, Answer], expected: DirectoryGroup | DirectoryError
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
     connection: Final = Connection(
-        [group("project-a", member=[ALICE]), group("project-b")],
-        [person("alice")],
-        failing={"(uid=alice)": LDAPSocketReceiveError("connection lost")},
+        [group("project-a", **{member_attribute: members}), group("project-b")],
+        [person("alice"), person("bob")],
+        failing=failing,
     )
-    assert read_directory(SETTINGS, connection) == (
-        DirectoryError("LDAP read failed (LDAPSocketReceiveError)", group_dn("project-a")),
-        team("project-b"),
-    )
+    assert read_directory(settings, connection) == (expected, team("project-b"))
     assert connection.closed
+
+
+def test_directory_that_limits_paged_searches_to_500_entries_per_page_still_syncs():
+    connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), person("bob")], max_page=500)
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
+
+
+@pytest.mark.parametrize(("member_attribute", "members"), [("member", [ALICE, BOB]), ("memberUid", ["alice", "bob"])])
+def test_members_the_bind_can_read_but_not_search_by_object_class_still_resolve(
+    member_attribute: str, members: list[str]
+):
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": member_attribute})
+    connection: Final = Connection(
+        [group(**{member_attribute: members})],
+        [person("alice"), person("bob")],
+        unsearchable=frozenset({"objectclass"}),
+    )
+    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
 
 
 @pytest.mark.parametrize("membership", [[], ()])
@@ -1133,6 +1195,39 @@ def test_member_uid_names_resolve_to_the_entries_the_server_matched(names: list[
     settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
     connection: Final = Connection([group(memberUid=names)], [person(uid) for uid in uids])
     assert read_directory(settings, connection) == (team("project-a", *uids),)
+
+
+def test_member_uid_batch_over_the_bind_size_limit_falls_back_to_one_search_per_name():
+    uids: Final = tuple(f"u{index:02d}" for index in range(1, 31))
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=list(uids))], [person(uid) for uid in uids], size_limit=20)
+    assert read_directory(settings, connection) == (team("project-a", *uids),)
+    assert len(member_searches(connection)) == 1 + len(uids)
+
+
+def test_member_uid_search_that_fails_after_a_failed_batch_still_fails_the_group():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection(
+        [group(memberUid=["alice", "bob"])],
+        [person("alice"), person("bob")],
+        failing={"(uid=bob)": LDAPOperationsErrorResult(result=1)},
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryError("LDAP member search did not complete successfully", group_dn("project-a")),
+    )
+
+
+def test_member_uid_the_server_matches_by_a_case_mapping_the_client_lacks_stays_in_a_multi_name_group():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    connection: Final = Connection([group(memberUid=["alice", "ilker"])], [person("alice"), person("\u0130lker")])
+    assert read_directory(settings, connection) == (team("project-a", "alice", "\u0130lker"),)
+
+
+def test_member_uid_matched_only_by_an_entry_that_is_not_a_user_is_not_a_member():
+    settings: Final = SETTINGS.model_copy(update={"member_attribute": "memberUid"})
+    service: Final = entry(f"uid=svc,{PEOPLE}", uid=["svc"], mail=["svc@example.org"], objectClass=["account"])
+    connection: Final = Connection([group(memberUid=["alice", "svc"])], [person("alice"), service])
+    assert read_directory(settings, connection) == (team("project-a", "alice", ignored=("svc",)),)
 
 
 def test_member_uid_lookup_attribute_the_server_returns_under_its_primary_name_still_resolves_members():
