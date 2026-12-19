@@ -374,6 +374,8 @@
   },
   "agents": {
     "discovery": {
+      "title": "已发现",
+      "registered": "已注册",
       "source": "来源",
       "all": "所有来源",
       "status": "状态",

@@ -1,9 +1,21 @@
 import React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { renderWithProviders as render } from "@/../tests/test-utils";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
 import * as networking from "@/components/networking";
+
+const uiConfig = vi.hoisted(() => ({ agent_discovery_enabled: false }));
+vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
+  useUIConfig: () => ({ data: uiConfig }),
+}));
+
+vi.mock("./DiscoveredAgents", () => ({
+  DiscoveredAgents: ({ canWrite }: { canWrite: boolean }) => (
+    <div>{canWrite ? "Cloud inventory" : "Read-only cloud inventory"}</div>
+  ),
+}));
 
 vi.mock("@/components/networking", () => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
@@ -20,9 +32,52 @@ vi.mock("./agent_info", () => ({
 
 describe("AgentsPanel", () => {
   beforeEach(() => {
+    uiConfig.agent_discovery_enabled = false;
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
+  });
+
+  it.each([
+    ["proxy_admin", false, "Cloud inventory"],
+    ["Admin", true, "Read-only cloud inventory"],
+  ])(
+    "switches %s (view only: %s) between registered and discovered agents",
+    async (userRole, isViewOnly, inventory) => {
+      uiConfig.agent_discovery_enabled = true;
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole={userRole} isViewOnly={isViewOnly} />);
+      await user.click(await screen.findByRole("button", { name: "Discovered" }));
+      expect(await screen.findByText(inventory)).toBeVisible();
+      expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Registered" }));
+      expect(await screen.findByRole("switch")).toBeVisible();
+    },
+  );
+
+  it("returns to the agent list after leaving an open agent for the discovered view", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    vi.mocked(networking.getAgentsList).mockResolvedValue({
+      agents: [{ agent_id: "agent-1", agent_name: "Billing", litellm_params: { model: "gpt-4" }, spend: 0, keys: [] }],
+    });
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    await user.click(await screen.findByRole("button", { name: "agent-1" }));
+    expect(await screen.findByTestId("agent-info")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Discovered" }));
+    await user.click(await screen.findByRole("button", { name: "Registered" }));
+    expect(await screen.findByRole("table")).toBeVisible();
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["the flag is off", false, "proxy_admin"],
+    ["the user is not an administrator", true, "internal_user"],
+  ])("hides discovery when %s", async (_, enabled, userRole) => {
+    uiConfig.agent_discovery_enabled = enabled;
+    render(<AgentsPanel accessToken="test-token" userRole={userRole} />, { searchParams: "?discovered=true" });
+    expect(await screen.findByRole("switch")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Discovered|Registered/ })).not.toBeInTheDocument();
   });
 
   it("should render the Agents panel title", () => {
