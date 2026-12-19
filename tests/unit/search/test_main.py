@@ -665,3 +665,17 @@ def test_catalog_missing_an_exa_mode_uses_the_shipped_mode_estimate(
         mode_price,
         0.0,
     )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_exa_estimate_uses_the_catalog_surcharges_for_deep_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    generic: Final = litellm.model_cost["exa_ai/search"]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "exa_ai/search",
+        {**generic, "cost_per_additional_result": 0.002, "output_cost_per_billable_unit": 0.003},
+    )
+    base: Final = litellm.model_cost["exa_ai/search-deep"]["input_cost_per_query"]
+    assert search_provider_cost_per_query(
+        "exa_ai/search", "exa_ai", optional_params={"type": "deep", "max_results": 12, "contents": {"summary": {}}}
+    ) == pytest.approx((base + 2 * 0.002 + 12 * 0.003, 0))

@@ -426,3 +426,30 @@ def test_costing_an_exa_reply_directly_returns_the_cost_exa_reports(
 
     assert completion_cost == pytest.approx(EXA_REPORTED_COST)
     assert per_token == pytest.approx((EXA_REPORTED_COST, 0.0))
+
+
+@pytest.mark.usefixtures("exa_api_key")
+@pytest.mark.parametrize("receipt", [{}, {"costDollars": {"total": -1}}])
+def test_serialized_exa_reply_retains_only_fallback_pricing_inputs(
+    respx_mock: respx.MockRouter, receipt: dict[str, object]
+) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json={"results": [], **receipt})
+    response: Final = litellm.search(
+        query="topic",
+        search_provider="exa_ai",
+        type="deep",
+        numResults=25,
+        contents={"summary": {"query": "private instructions"}},
+    )
+    payload: Final = json.loads(response.model_dump_json())
+    expected: Final = response.hidden_params["response_cost"]
+    assert litellm.completion_cost(
+        completion_response=payload, model="exa_ai/search", custom_llm_provider="exa_ai", call_type="search"
+    ) == pytest.approx(expected)
+    assert litellm.cost_per_token(
+        response=response.model_dump(), model="exa_ai/search", custom_llm_provider="exa_ai", call_type="search"
+    ) == pytest.approx((expected, 0.0))
+    assert payload["provider_metadata"] == {
+        **receipt,
+        "litellm_search_pricing": {"type": "deep", "max_results": 25, "contents": {"summary": True}},
+    }

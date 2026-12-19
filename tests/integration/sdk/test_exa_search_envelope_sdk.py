@@ -220,3 +220,31 @@ def test_remote_catalog_prices_cover_unmodified_exa_search_modes(
         finally:
             patch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
             litellm.get_model_cost_map(url=url)
+
+
+@pytest.mark.parametrize(
+    ("provider", "mode_param", "mode"),
+    [("tavily", "search_depth", "advanced"), ("linkup", "depth", "deep"), ("seltz", "tier", "base")],
+)
+def test_remote_generic_price_preserves_other_providers_mode_prices(
+    monkeypatch: pytest.MonkeyPatch, provider: str, mode_param: str, mode: str
+) -> None:
+    catalog: Final = GetModelCostMap.load_local_model_cost_map()
+    model: Final = f"{provider}/search"
+    generic: Final = catalog[model]
+    mode_row: Final = catalog[f"{model}-{mode}"]
+    assert isinstance(generic, dict) and isinstance(mode_row, dict)
+    document: Final = json.dumps({**catalog, model: {**generic, "input_cost_per_query": 0.321}}).encode()
+    with wire_server(lambda _: Reply(body=document)) as wire, monkeypatch.context() as patch:
+        url: Final = f"{wire.url}/map.json"
+        patch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+        try:
+            patch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=url, max_attempts=1))
+            assert get_model_cost_map_source_info()["source"] == "remote"
+            assert calculator.search_provider_cost_per_query(model, provider, optional_params={mode_param: mode}) == (
+                mode_row["input_cost_per_query"],
+                0.0,
+            )
+        finally:
+            patch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+            litellm.get_model_cost_map(url=url)

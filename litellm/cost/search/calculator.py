@@ -6,19 +6,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import verbose_logger
 from litellm.constants import DEFAULT_MODEL_COST_MAP_URL
-from litellm.cost.search.providers.exa_ai import exa_ai_list_price, exa_ai_reported_cost, exa_ai_requested_results
+from litellm.cost.search.providers.exa_ai import (
+    EXA_AI_PRICING_CONTEXT,
+    exa_ai_list_price,
+    exa_ai_metadata,
+    exa_ai_reported_cost,
+    exa_ai_requested_results,
+)
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.model_resolution import configured_search_cost_per_query, raw_cost_map_entry
 from litellm.cost.shared.response_costs import adjusted_stored_cost, model_is_none_error
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    attribute_or_none,
+    require_attributes,
+)
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, get_model_cost_map_source_info
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -50,13 +61,13 @@ def _provider_usage(
 
 
 class _QueryTier(TypedDict):
-    max_results_range: tuple[int, int]
-    input_cost_per_query: float
+    max_results_range: ReadOnly[tuple[int, int]]
+    input_cost_per_query: ReadOnly[float]
 
 
 class _QueryPrice(TypedDict, total=False):
-    input_cost_per_query: float | None
-    tiered_pricing: list[_QueryTier] | None
+    input_cost_per_query: ReadOnly[float | None]
+    tiered_pricing: ReadOnly[list[_QueryTier] | None]
 
 
 _QUERY_PRICE: Final = TypeAdapter(_QueryPrice)
@@ -72,7 +83,7 @@ def _operator_price_fields(model: str) -> frozenset[str]:
     source: Final = get_model_cost_map_source_info()
     baseline: Final = (
         get_bundled_model_cost_map()
-        if source["source"] == "remote" and source["url"] != DEFAULT_MODEL_COST_MAP_URL
+        if model.startswith("exa_ai/") and source["source"] == "remote" and source["url"] != DEFAULT_MODEL_COST_MAP_URL
         else GetModelCostMap.loaded_model_cost_map()
     )
     reference: Final = baseline.get(model, {})
@@ -167,23 +178,25 @@ def search_provider_cost_per_query(
 
         return (litellm_proxy_search_cost(optional_params), 0.0)
 
-    params: Final = optional_params or EMPTY_OPTIONAL_PARAMS
+    is_exa: Final = custom_llm_provider == "exa_ai"
+    metadata: Final = exa_ai_metadata(search_response) if is_exa else EMPTY_OPTIONAL_PARAMS
+    context: Final = as_str_mapping(metadata.get(EXA_AI_PRICING_CONTEXT))
+    params: Final = {**context, **(optional_params or {})} if context else optional_params or EMPTY_OPTIONAL_PARAMS
     pricing_model: Final = _pricing_model(model, custom_llm_provider, params, search_response)
     price_fields: Final = _operator_price_fields(pricing_model)
-    is_exa: Final = custom_llm_provider == "exa_ai"
     if is_exa and not price_fields:
-        reported: Final = exa_ai_reported_cost(search_response)
+        reported: Final = exa_ai_reported_cost(metadata)
         if reported is not None:
             return (reported, 0.0)
         row: Final = raw_cost_map_entry(pricing_model) or EMPTY_OPTIONAL_PARAMS
-        base_price: Final = row.get("input_cost_per_query")
-        if isinstance(base_price, (int, float)):
-            return (exa_ai_list_price(base_price, params), 0.0)
         # An older remote catalog can have only the legacy tiers.
         bundled: Final = get_bundled_model_cost_map()
-        mode_row: Final = bundled.get(pricing_model, bundled["exa_ai/search"])
-        shipped: Final = _QUERY_PRICE.validate_python(mode_row)
-        return (exa_ai_list_price(shipped.get("input_cost_per_query") or 0.0, params), 0.0)
+        generic: Final = bundled["exa_ai/search"]
+        base_price: Final = row.get("input_cost_per_query", bundled.get(pricing_model, generic)["input_cost_per_query"])
+        rates: Final = {**generic, **(raw_cost_map_entry("exa_ai/search") or {})}
+        if not isinstance(base_price, (int, float)):
+            raise ValueError("Exa search requires a numeric base price")
+        return (exa_ai_list_price(base_price, params, rates), 0.0)
 
     live_price: Final = raw_cost_map_entry(pricing_model) if price_fields else None
     model_info: Final = (
@@ -215,8 +228,8 @@ def search_provider_cost_per_query(
 
 
 def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:
-    query: Final = optional_params.get("query") if optional_params is not None else None
-    return len(cast("list[object]", query)) if isinstance(query, list) else 1
+    queries: Final = as_object_list(optional_params.get("query")) if optional_params is not None else None
+    return len(queries) if queries is not None else 1
 
 
 def _hidden_region_name(hidden_params: object, region_name: str | None) -> str | None:

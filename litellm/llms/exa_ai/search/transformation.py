@@ -10,6 +10,7 @@ from typing import Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.cost.search.providers.exa_ai import EXA_AI_PRICING_CONTEXT, exa_ai_pricing_context, exa_ai_reported_cost
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -168,6 +169,11 @@ class ExaAISearchConfig(BaseSearchConfig):
             SearchResponse with standardized format
         """
         response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
+        params: Final = _JSON_OBJECT.validate_python(kwargs.get("optional_params") or {})
+        metadata: Final = {key: value for key, value in response_json.items() if key in _RESPONSE_METADATA_FIELDS}
+        pricing: Final = exa_ai_pricing_context(params)
+        if pricing and exa_ai_reported_cost(metadata) is None:
+            metadata[EXA_AI_PRICING_CONTEXT] = pricing
         response: Final = SearchResponse.model_validate(
             {
                 "results": [
@@ -175,15 +181,10 @@ class ExaAISearchConfig(BaseSearchConfig):
                     for value in _JSON_VALUES.validate_python(response_json.get("results") or [])
                 ],
                 "object": "search",
-                "provider_metadata": {
-                    key: value for key, value in response_json.items() if key in _RESPONSE_METADATA_FIELDS
-                },
+                "provider_metadata": metadata,
             }
         )
-        params: Final = _JSON_OBJECT.validate_python(kwargs.get("optional_params") or {})
-        set_hidden_params(
-            response, {key: params[key] for key in ("type", "max_results", "numResults", "contents") if key in params}
-        )
+        set_hidden_params(response, dict(pricing))
         return response
 
 
