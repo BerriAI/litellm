@@ -12,7 +12,7 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
+        protocol::{Role, WebSocketConfig},
     },
 };
 
@@ -23,18 +23,46 @@ use crate::{
 
 pub type UpstreamWebSocket = WebSocketStream<reqwest::Upgraded>;
 
+/// How large a message the peer may send
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageLimit {
+    /// tungstenite's own message and frame limits
+    #[default]
+    Transport,
+    /// No limit on a message or on any frame of it, as Python `websockets` with `max_size=None`
+    Unlimited,
+    /// At most this many bytes in a message and in any frame of it, as Python `websockets` `max_size`
+    Bytes(usize),
+}
+
+impl MessageLimit {
+    fn config(self) -> Option<WebSocketConfig> {
+        let bytes = match self {
+            Self::Transport => return None,
+            Self::Unlimited => None,
+            Self::Bytes(bytes) => Some(bytes),
+        };
+        Some(WebSocketConfig {
+            max_message_size: bytes,
+            max_frame_size: bytes,
+            ..WebSocketConfig::default()
+        })
+    }
+}
+
 #[tracing::instrument(name = "litellm.websocket.handshake", level = "debug", skip_all)]
 pub async fn connect(
     client: &Client,
     url: &str,
     headers: HeaderMap,
     timeout: Option<Duration>,
+    limit: MessageLimit,
 ) -> Result<UpstreamWebSocket, Error> {
     match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, handshake(client, url, headers))
+        Some(timeout) => tokio::time::timeout(timeout, handshake(client, url, headers, limit))
             .await
             .map_err(Repr::HandshakeTimeout)?,
-        None => handshake(client, url, headers).await,
+        None => handshake(client, url, headers, limit).await,
     }
 }
 
@@ -42,6 +70,7 @@ async fn handshake(
     client: &Client,
     url: &str,
     headers: HeaderMap,
+    limit: MessageLimit,
 ) -> Result<UpstreamWebSocket, Error> {
     let offered_protocols = headers.get(SEC_WEBSOCKET_PROTOCOL).cloned();
     let key = generate_key();
@@ -68,7 +97,7 @@ async fn handshake(
     }
     validate_response_headers(response.headers(), offered_protocols.as_ref())?;
     let upgraded = response.upgrade().await?;
-    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)
+    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, limit.config()).await)
 }
 
 fn validate_response_headers(
