@@ -395,7 +395,7 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None)
+    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
     return redacted
 
 
