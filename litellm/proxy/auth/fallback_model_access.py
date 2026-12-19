@@ -12,7 +12,7 @@ key, team and user search tool grants instead, the same check /search runs on th
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import ValidationError
 
@@ -24,7 +24,7 @@ from litellm.proxy.auth.auth_checks import (
     check_customer_model_access,
     dashboard_model_billing_auth,
 )
-from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline, request_fallback_model_names
 from litellm.proxy.litellm_pre_call_utils import global_then_key_alias_target
 from litellm.router_api import RegistryReader, RoutingContext
 from litellm.search import asearch
@@ -35,8 +35,11 @@ class _RequestMetadata(LiteLLMBaseModel):
     user_api_key_auth: UserAPIKeyAuth | None = None
 
 
+EnforceFallbackModelAccessMode = bool | Literal["client_only"]
+
+
 class _FallbackAccessSettings(LiteLLMBaseModel):
-    enforce_fallback_model_access: bool = True
+    enforce_fallback_model_access: EnforceFallbackModelAccessMode = True
 
 
 async def is_model_authorized_for_token(*, model: str, valid_token: UserAPIKeyAuth, llm_router: RegistryReader) -> bool:
@@ -91,10 +94,27 @@ def _user_api_key_auth_from_request(request_kwargs: Mapping[str, object]) -> Use
     )
 
 
-def _enforced_by_general_settings() -> bool:
+def _enforced_by_general_settings() -> EnforceFallbackModelAccessMode:
     from litellm.proxy.proxy_server import general_settings
 
     return _FallbackAccessSettings.model_validate(general_settings).enforce_fallback_model_access
+
+
+def _is_client_requested_fallback(
+    *, model: str, request_kwargs: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: RegistryReader
+) -> bool:
+    client_names: Final = request_fallback_model_names(request_kwargs)
+    if not client_names:
+        return False
+    if model in client_names:
+        return True
+    registry: Final = llm_router.registry()
+    for name in client_names:
+        aliased = global_then_key_alias_target(name, valid_token)
+        resolved = registry.resolve(aliased, kind="alias") or aliased
+        if model in (aliased, resolved):
+            return True
+    return False
 
 
 def _dashboard_model_group(model: str, auth: UserAPIKeyAuth, llm_router: RegistryReader) -> str:
@@ -126,7 +146,7 @@ class RouterFallbackAccessCheck:
     no request falls back to a model name holding a newline, which no key could have requested directly.
     """
 
-    is_enforced: Callable[[], bool]
+    is_enforced: Callable[[], EnforceFallbackModelAccessMode]
 
     async def __call__(self, *, model: str, request_kwargs: Mapping[str, object], ctx: RoutingContext) -> bool:
         if model_name_holds_a_newline(model):
@@ -136,10 +156,21 @@ class RouterFallbackAccessCheck:
             return True
         if _is_search_request(request_kwargs):
             return await is_search_tool_authorized_for_token(search_tool_name=model, valid_token=valid_token)
-        enforced: Final = self.is_enforced()
-        if enforced and not await is_model_authorized_for_token(model=model, valid_token=valid_token, llm_router=ctx):
+        mode: Final = self.is_enforced()
+        should_check: Final = (
+            mode is True
+            or (
+                mode == "client_only"
+                and _is_client_requested_fallback(
+                    model=model, request_kwargs=request_kwargs, valid_token=valid_token, llm_router=ctx
+                )
+            )
+        )
+        if should_check and not await is_model_authorized_for_token(
+            model=model, valid_token=valid_token, llm_router=ctx
+        ):
             return False
-        if not enforced:
+        if not should_check:
             try:
                 check_customer_model_access(model=model, valid_token=valid_token, llm_router=ctx)
             except ProxyException:
