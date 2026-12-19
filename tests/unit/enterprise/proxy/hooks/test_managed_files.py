@@ -7551,3 +7551,153 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     )
 
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
+
+
+_STORED_PDF: Final = b"%PDF-1.4 kept only in the storage backend"
+_STORAGE_URL: Final = "https://account.blob.core.windows.net/files/report.pdf"
+
+
+def _inlined_bytes(file_part: Mapping[str, str]) -> bytes:
+    _, _, payload = file_part["file_data"].partition(";base64,")
+    return base64.b64decode(payload)
+
+
+class _InMemoryStorageBackend:
+    def __init__(self, objects: Mapping[str, bytes]) -> None:
+        self.objects: Final = objects
+        self.downloads: Final[list[str]] = []
+
+    async def download_file(self, storage_url: str) -> bytes:
+        self.downloads.append(storage_url)
+        return self.objects[storage_url]
+
+
+class _UnreachableStorageBackend:
+    async def download_file(self, storage_url: str) -> bytes:
+        raise ConnectionError("storage is unreachable")
+
+
+def _storage_backed_file(*, stored_in_backend: bool = True) -> tuple[str, LiteLLM_ManagedFileTable]:
+    raw: Final = (
+        "litellm_proxy:application/pdf;unified_id,5c0e8a52-3b1f-4d7a-9c64-1e2f3a4b5c6d;target_model_names,gpt-4.1;"
+        "llm_output_file_id,file-0123456789abcdef01234567;llm_output_file_model_id,deployment-1"
+    )
+    unified_file_id: Final = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return unified_file_id, LiteLLM_ManagedFileTable(
+        unified_file_id=unified_file_id,
+        file_object=OpenAIFileObject(
+            id=unified_file_id,
+            object="file",
+            bytes=len(_STORED_PDF),
+            created_at=1,
+            filename="report.pdf",
+            purpose="user_data",
+            status="processed",
+        ),
+        model_mappings={"deployment-1": "file-0123456789abcdef01234567"},
+        flat_model_file_ids=["file-0123456789abcdef01234567"],
+        created_by="user_a",
+        team_id="team_a",
+        storage_backend="azure_storage" if stored_in_backend else None,
+        storage_url=_STORAGE_URL if stored_in_backend else None,
+    )
+
+
+def _chat_request_with_file(model: str, role: str, file_id: str) -> dict[str, object]:
+    return {
+        "model": model,
+        "messages": [
+            {
+                "role": role,
+                "content": [
+                    {"type": "text", "text": "Summarise the attached report."},
+                    {"type": "file", "file": {"file_id": file_id}},
+                ],
+            }
+        ],
+    }
+
+
+async def _run_chat_hook(managed_files: PROXY_LiteLLMManagedFiles, request: dict[str, object]) -> Mapping[str, object]:
+    result: Final = await managed_files.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock()),
+        cache=MagicMock(),
+        data=request,
+        call_type="acompletion",
+    )
+    assert isinstance(result, dict), result
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemini-2.5-pro", "gpt-4.1", "claude-sonnet-4-5", "my-vertex-chat-model"])
+async def test_chat_inlines_a_storage_backed_file_whatever_the_model_is_named(model: str) -> None:
+    unified_file_id, row = _storage_backed_file()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    backend: Final = _InMemoryStorageBackend({_STORAGE_URL: _STORED_PDF})
+
+    with patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=backend):
+        result: Final = await _run_chat_hook(managed_files, _chat_request_with_file(model, "user", unified_file_id))
+
+    sent_file: Final = result["messages"][0]["content"][1]["file"]
+    assert _inlined_bytes(sent_file) == _STORED_PDF
+    assert "file_id" not in sent_file
+    assert backend.downloads == [_STORAGE_URL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["system", "developer"])
+async def test_chat_inlines_a_storage_backed_file_in_a_message_that_is_not_from_the_user(role: str) -> None:
+    unified_file_id, row = _storage_backed_file()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    backend: Final = _InMemoryStorageBackend({_STORAGE_URL: _STORED_PDF})
+
+    with patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=backend):
+        result: Final = await _run_chat_hook(managed_files, _chat_request_with_file("gpt-4.1", role, unified_file_id))
+
+    sent_file: Final = result["messages"][0]["content"][1]["file"]
+    assert _inlined_bytes(sent_file) == _STORED_PDF
+    assert "file_id" not in sent_file
+
+
+@pytest.mark.asyncio
+async def test_chat_leaves_a_file_that_is_not_in_a_storage_backend_as_an_id() -> None:
+    unified_file_id, row = _storage_backed_file(stored_in_backend=False)
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    backend: Final = _InMemoryStorageBackend({})
+
+    with patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=backend):
+        result: Final = await _run_chat_hook(managed_files, _chat_request_with_file("gpt-4.1", "user", unified_file_id))
+
+    assert result["messages"][0]["content"][1]["file"] == {"file_id": unified_file_id}
+    assert backend.downloads == []
+
+
+@pytest.mark.asyncio
+async def test_chat_rejects_a_storage_backed_file_it_cannot_read() -> None:
+    unified_file_id, row = _storage_backed_file()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+
+    with patch(
+        "litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=_UnreachableStorageBackend()
+    ):
+        with pytest.raises(HTTPException) as rejection:
+            await _run_chat_hook(managed_files, _chat_request_with_file("gpt-4.1", "user", unified_file_id))
+
+    assert rejection.value.status_code == 502
+    assert unified_file_id in str(rejection.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_chat_rejects_a_storage_backed_file_whose_backend_is_not_configured() -> None:
+    unified_file_id, row = _storage_backed_file()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+
+    with patch(
+        "litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", side_effect=ValueError("not configured")
+    ):
+        with pytest.raises(HTTPException) as rejection:
+            await _run_chat_hook(managed_files, _chat_request_with_file("gpt-4.1", "user", unified_file_id))
+
+    assert rejection.value.status_code == 400
+    assert unified_file_id in str(rejection.value.detail)
