@@ -8119,6 +8119,75 @@ class TestMCPServerManager:
             active_mcp_request_ctx_var.reset(token)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dcr_bridge", "expected_challenge"),
+        [
+            (False, b'Bearer error="invalid_token"'),
+            (
+                True,
+                b'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/test-server"',
+            ),
+        ],
+    )
+    async def test_passthrough_tool_call_upstream_401_becomes_an_http_401_challenge(
+        self, dcr_bridge: bool, expected_challenge: bytes
+    ):
+        """An expired client-forwarded token must reach the client as HTTP 401, not a 200 isError (#59227).
+        A dcr_bridge server points the client at the gateway's metadata, never the upstream's."""
+        import asyncio
+
+        from mcp.server.context import ServerRequestContext
+        from starlette.requests import Request
+
+        from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+
+        auth = self._unrestricted_auth()
+        manager, logging = self._manager_ready_for_call_tool(
+            [MCPTool(name="test_tool", inputSchema={"type": "object"})],
+            caller=ListedToolsCaller(user_api_key_auth=auth),
+        )
+        manager.registry["test-server"] = manager.registry["test-server"].model_copy(
+            update={"auth_type": MCPAuth.true_passthrough, "dcr_bridge": dcr_bridge}
+        )
+        request = httpx.Request("POST", "http://test-server.com")
+        manager.create_mcp_client.return_value.call_tool.side_effect = httpx.HTTPStatusError(
+            "HTTP 401",
+            request=request,
+            response=httpx.Response(401, headers={"www-authenticate": 'Bearer error="invalid_token"'}, request=request),
+        )
+        send = AsyncMock()
+        gate = OAuthScopeResponse(send, "https://gateway.example", "/mcp/test-server")
+        context = ServerRequestContext(
+            session=MagicMock(),
+            lifespan_context={},
+            protocol_version="2025-11-25",
+            method="tools/call",
+            request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}),
+        )
+        token = active_mcp_request_ctx_var.set(context)
+        headers: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        try:
+            with pytest.raises(MCPUpstreamAuthError) as raised:
+                await manager.call_tool(
+                    server_name="test-server",
+                    name="test_tool",
+                    arguments={},
+                    user_api_key_auth=auth,
+                    proxy_logging_obj=logging,
+                    raw_headers={"authorization": "Bearer expired-upstream-token"},
+                )
+            assert gate.pending
+            gate.deny(raised.value)
+        finally:
+            gate.allow()
+            await asyncio.wait_for(headers, 1)
+            active_mcp_request_ctx_var.reset(token)
+        start = send.await_args_list[0].args[0]
+        assert start["status"] == 401
+        assert dict(start["headers"])[b"www-authenticate"] == expected_challenge
+
+    @pytest.mark.asyncio
     async def test_call_tool_hands_listed_tool_description_and_schema_to_pre_call_hooks(self):
         schema = {"type": "object", "properties": {"param": {"type": "string"}}, "required": ["param"]}
         listed = [MCPTool(name="test_tool", description="Runs the test tool", inputSchema=schema)]

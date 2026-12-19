@@ -7662,8 +7662,9 @@ class MCPServerManager:
                         _, www_authenticate = auth_info
                         raise MCPUpstreamAuthError(
                             status_code=401,
-                            www_authenticate=www_authenticate,
+                            www_authenticate=None if mcp_server.is_dcr_bridge else www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8073,8 +8074,7 @@ class MCPServerManager:
         scope_response: Final = get_scope_response()
         if scope_response is not None and not (
             (
-                mcp_server.is_gateway_managed_oauth2
-                and mcp_server.needs_user_oauth_token
+                mcp_server.reauthorizes_in_client
                 and not mcp_server.spec_path
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
