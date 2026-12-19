@@ -3334,10 +3334,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             if not decoded_unified_file_id:
                 continue
 
-            # Check database for storage backend info
-            # IMPORTANT: The database stores the base64 encoded unified_file_id (not the decoded version)
-            # So we query with the original file_id (which is base64 encoded)
-            db_file = await _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
+            db_file = await self.get_unified_file_id(file_id, litellm_parent_otel_span)
 
             if not db_file or not db_file.storage_backend or not db_file.storage_url:
                 continue
@@ -3359,7 +3356,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 file_content = await storage_backend.download_file(storage_url)
 
                 # Determine content type from file object
-                content_type = self._get_content_type_from_file_object(db_file.file_object)
+                content_type = self._get_content_type_from_file_object(
+                    db_file.file_object.model_dump() if db_file.file_object else None
+                )
 
                 # Convert to base64
                 base64_data = base64.b64encode(file_content).decode("utf-8")
