@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.spend_tracking.cost_finalization import finalize_response_cost
 from litellm.proxy.spend_tracking.customer_cost_margin import apply_callback_customer_cost_margin
@@ -645,6 +645,157 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
     assert counters.get_local("spend:team:completed-team") == pytest.approx(2.0 + guardrail_cost)
 
     assert counters.get_local("spend:tag:User-Agent: budget-client") == pytest.approx(2.0 + guardrail_cost)
+
+
+_REJECTION_MODEL: Final = "unpriced-rejection-header-model-52517"
+
+
+def _observed_rejection_logging(cost: float | None) -> tuple[Logging, ModelResponse]:
+    from datetime import timedelta
+
+    logging_obj: Final = Logging(
+        model=_REJECTION_MODEL,
+        messages=[{"role": "user", "content": "Synthetic accounting test"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=NOW,
+        litellm_call_id="post-call-rejection",
+        function_id="post-call-rejection",
+    )
+    logging_obj.update_environment_variables(
+        model=_REJECTION_MODEL, custom_llm_provider="openai", litellm_params={}, optional_params={}
+    )
+    response: Final = ModelResponse(
+        id="observed-provider-response",
+        model=_REJECTION_MODEL,
+        choices=[
+            {"index": 0, "message": {"role": "assistant", "content": "Synthetic result"}, "finish_reason": "stop"}
+        ],
+        usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+    )
+    response._hidden_params["response_cost"] = cost
+    logging_obj.model_call_details["standard_logging_object"] = logging_obj._process_hidden_params_and_response_cost(
+        response, NOW, NOW + timedelta(seconds=1), publish_logging_payload=False
+    )
+    return logging_obj, response
+
+
+async def _reject_observed_response(logging_obj: Logging, status_code: int, detail: str) -> tuple[ProxyException, dict]:
+    from fastapi import HTTPException
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={
+            "model": _REJECTION_MODEL,
+            "litellm_call_id": "post-call-rejection",
+            "litellm_logging_obj": logging_obj,
+            "proxy_server_request": {"headers": {}, "url": "http://localhost/v1/chat/completions"},
+        }
+    )
+    auth: Final = UserAPIKeyAuth(api_key="rejection-key", spend=1.0, request_route="/v1/chat/completions")
+    with pytest.raises(ProxyException) as error:
+        await processor.handle_llm_api_exception(
+            e=HTTPException(status_code=status_code, detail=detail),
+            user_api_key_dict=auth,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            version="unit",
+        )
+    return error.value, processor.data
+
+
+@pytest.mark.asyncio
+async def test_post_call_rejection_preserves_known_cost_usage_and_budget_header() -> None:
+    logging_obj, _ = _observed_rejection_logging(0.125)
+    error, request_data = await _reject_observed_response(logging_obj, 502, "Synthetic post-call rejection")
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert int(error.code) == 502
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(0.125)
+    assert payload["response_cost"] == pytest.approx(0.125)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (1000, 200, 1200)
+    assert float(error.headers["x-litellm-response-cost"]) == pytest.approx(0.125)
+    assert float(error.headers["x-litellm-key-spend"]) == pytest.approx(1.125)
+    assert isinstance(request_data["combined_usage_object"], Usage)
+    assert request_data["combined_usage_object"].total_tokens == 1200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepared_unpriced", [False, True], ids=["direct_none", "prepare_unpriced"])
+async def test_unknown_cost_is_not_published_as_measured_zero(prepared_unpriced: bool) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+
+    logging_obj, response = _observed_rejection_logging(None)
+    if prepared_unpriced:
+        assert logging_obj.prepare_response_cost(response, NOW) is None
+    error, request_data = await _reject_observed_response(logging_obj, 502, "Synthetic post-call rejection")
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert "x-litellm-response-cost" not in error.headers
+    assert logging_obj.model_call_details["response_cost"] is None
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (1000, 200, 1200)
+    assert float(error.headers["x-litellm-key-spend"]) == pytest.approx(1.0)
+    assert failure_row_response_cost(request_data) == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("non_finite_cost", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("prepared_unpriced", [False, True], ids=["direct", "prepare"])
+async def test_non_finite_cost_is_not_published_as_measured_zero(
+    non_finite_cost: float, prepared_unpriced: bool
+) -> None:
+    from litellm.proxy.common_request_processing import finite_cost
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+
+    logging_obj, response = _observed_rejection_logging(non_finite_cost)
+    if prepared_unpriced:
+        logging_obj.prepare_response_cost(response, NOW)
+    error, request_data = await _reject_observed_response(logging_obj, 502, "Synthetic post-call rejection")
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert "x-litellm-response-cost" not in error.headers
+    assert finite_cost(logging_obj.model_call_details["response_cost"]) is None
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (1000, 200, 1200)
+    assert float(error.headers["x-litellm-key-spend"]) == pytest.approx(1.0)
+    assert failure_row_response_cost(request_data) == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_post_call_rejection_with_explicit_zero_keeps_zero_header_and_spend() -> None:
+    logging_obj, _ = _observed_rejection_logging(0.0)
+    error, request_data = await _reject_observed_response(logging_obj, 502, "Synthetic post-call rejection")
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert float(error.headers["x-litellm-response-cost"]) == pytest.approx(0.0)
+    assert float(error.headers["x-litellm-key-spend"]) == pytest.approx(1.0)
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(0.0)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (1000, 200, 1200)
+    assert request_data["response_cost"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_pre_provider_failure_keeps_zero_cost_and_zero_usage() -> None:
+    logging_obj: Final = Logging(
+        model=_REJECTION_MODEL,
+        messages=[{"role": "user", "content": "Synthetic accounting test"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=NOW,
+        litellm_call_id="pre-provider-failure",
+        function_id="pre-provider-failure",
+    )
+    logging_obj.update_environment_variables(
+        model=_REJECTION_MODEL, custom_llm_provider="openai", litellm_params={}, optional_params={}
+    )
+    error, _ = await _reject_observed_response(logging_obj, 429, "Synthetic pre-provider rejection")
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+
+    assert int(error.code) == 429
+    assert logging_obj.model_call_details["response_cost"] == 0
+    assert payload["response_cost"] == pytest.approx(0.0)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
+    assert float(error.headers["x-litellm-response-cost"]) == pytest.approx(0.0)
+    assert float(error.headers["x-litellm-key-spend"]) == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio
