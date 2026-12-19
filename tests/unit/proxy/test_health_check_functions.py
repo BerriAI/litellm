@@ -1,7 +1,10 @@
 import asyncio
+import json
+import runpy
 import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,6 +39,39 @@ from litellm.proxy.health_endpoints._health_endpoints import (
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.types.utils import StandardLoggingPayload
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("probe_status", [200, 503])
+def test_health_check_client_exit_status(
+    json_output: bool, probe_status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_url: Final = "https://proxy.example.invalid"
+    monkeypatch.setenv("LITELLM_BASE_URL", base_url)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("LITELLM_API_KEY", "test-key")
+    monkeypatch.setenv("LITELLM_JSON_OUTPUT", str(json_output).lower())
+    monkeypatch.delenv("LITELLM_MODELS_YAML", raising=False)
+    monkeypatch.delenv("LITELLM_MODELS_ONLY", raising=False)
+    script: Final = Path(__file__).resolve().parents[3] / "litellm/scripts/health_check/health_check_client.py"
+
+    with respx.mock as proxy:
+        proxy.get(f"{base_url}/v1/models").respond(200, json={"data": [{"id": "test-chat"}]})
+        proxy.post(f"{base_url}/v1/chat/completions").respond(
+            probe_status, json={"choices": [{"message": {"content": "ok"}}]}
+        )
+        with pytest.raises(SystemExit) as exit_status:
+            runpy.run_path(str(script), run_name="__main__")
+
+    healthy: Final = probe_status == 200
+    output: Final = capsys.readouterr()
+    assert exit_status.value.code == int(not healthy)
+    if json_output:
+        assert json.loads(output.out)["test-chat"]["healthy"] is healthy
+    else:
+        assert f"Unhealthy: {int(not healthy)}" in output.err
 
 
 @pytest.fixture
