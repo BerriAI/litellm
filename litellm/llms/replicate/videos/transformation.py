@@ -39,6 +39,7 @@ from litellm.types.videos.main import CharacterObject, VideoCreateOptionalReques
 from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider
 
 _REPLICATE_PROVIDER: Final[str] = LlmProviders.REPLICATE.value
+_RESOLUTION_INPUT_KEYS: Final[tuple[str, ...]] = ("resolution", "quality")
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
         "starting": "queued",
@@ -122,7 +123,10 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, object]:
 
 def _usage_from_input(prediction_input: Mapping[str, object]) -> _VideoParams:
     duration: Final = prediction_input.get("duration")
-    resolution: Final = prediction_input.get("resolution")
+    resolution: Final = next(
+        (value for value in map(prediction_input.get, _RESOLUTION_INPUT_KEYS) if isinstance(value, str)),
+        None,
+    )
     return {
         key: value
         for key, value in (
@@ -130,7 +134,7 @@ def _usage_from_input(prediction_input: Mapping[str, object]) -> _VideoParams:
                 "duration_seconds",
                 float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None,
             ),
-            ("video_resolution", resolution if isinstance(resolution, str) else None),
+            ("video_resolution", resolution),
         )
         if value is not None
     }
