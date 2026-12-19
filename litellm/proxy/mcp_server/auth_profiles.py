@@ -76,6 +76,7 @@ def _is_valid_token_url(value: str) -> bool:
         parts: Final = urlsplit(value)
         port: Final = parts.port
         parsed: Final = httpx.URL(value)
+        host: Final = parsed.host
     except (httpx.InvalidURL, ValueError):
         return False
     return (
@@ -85,7 +86,7 @@ def _is_valid_token_url(value: str) -> bool:
         and parts.username is None
         and parts.password is None
         and parsed.scheme in ("http", "https")
-        and bool(parsed.host)
+        and bool(host)
         and not parsed.userinfo
     )
 
