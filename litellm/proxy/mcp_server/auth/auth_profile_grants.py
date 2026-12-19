@@ -14,7 +14,7 @@ from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, Unreadab
 
 @dataclass(frozen=True, slots=True)
 class OmittedCustomAuthGrants(UnreadableGrants):
-    """Custom auth named a permission that has no stored row, and stated no profile grants of its own."""
+    """Custom auth named a permission that has no stored row, and stated no profile grants under that id."""
 
     other_carriers: tuple[ProfileGrants, ...]
 
@@ -133,7 +133,7 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         readable: Final = tuple(grant for grant in grants if not isinstance(grant, UnreadableGrants))
         if len(readable) != len(grants):
             return UnreadableGrants()
-        return OmittedCustomAuthGrants(other_carriers=readable) if custom_link and key is None else readable
+        return OmittedCustomAuthGrants(other_carriers=readable) if _is_unreadable(custom_link, key) else readable
     except Exception as exc:  # noqa: BLE001  # store and cache backends can raise different read failures
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)
