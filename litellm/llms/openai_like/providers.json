@@ -395,6 +395,9 @@
       "supports_reasoning": true
     }
   },
+  "verda": {
+    "base_url": "https://inference.verda.com/v1",
+    "api_key_env": "VERDA_INFERENCE_API_KEY"
   "lyceum": {
     "base_url": "https://api.lyceum.technology/openai/v1",
     "api_key_env": "LYCEUM_API_KEY",
