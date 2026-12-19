@@ -215,6 +215,35 @@ async def test_proxy_config_keeps_database_models_and_deletes_stale_models(
     assert router.get_model_ids() == ["kept-deployment"]
 
 
+@pytest.mark.asyncio
+async def test_proxy_config_db_sync_keeps_a_config_model_whose_model_info_is_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "null-info", "litellm_params": {"model": "openai/gpt-3.5-turbo"}},
+            _deployment("stale-deployment", "stale-model").to_json(exclude_none=True),
+        ]
+    )
+    null_info_ids: Final = tuple(deployment.model_info.id for deployment in _deployments_named(router, "null-info"))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(
+        "model_list:\n  - model_name: null-info\n    litellm_params:\n      model: openai/gpt-3.5-turbo\n"
+        "    model_info: null\n"
+    )
+    monkeypatch.setattr(proxy_server, "user_config_file_path", str(config_path))
+
+    desired = await ProxyConfig()._delete_deployment(db_models=[])
+
+    assert len(null_info_ids) == 1
+    assert desired == frozenset(null_info_ids)
+    assert router.registry().names(kind="ids") == list(null_info_ids)
+
+
 from tests._master_key import MASTER_KEY
 
 
