@@ -1140,10 +1140,52 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _served_stream: CustomStreamWrapper | None = None
+    _own_chunks: list[ModelResponseStream]  # mutable-ok: the parent's chunks type, appended to
+    _own_model: object
+    _own_custom_llm_provider: str | None
+    _own_messages: object
 
     @property
     def finish_evidence(self) -> FinishEvidence:
-        return self._source_stream.finish_evidence
+        served: Final = self._served_stream
+        return served.finish_evidence if served is not None else self._source_stream.finish_evidence
+
+    @property
+    def chunks(self) -> list[ModelResponseStream]:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream  # mutable-ok: same list type as the parent's chunks
+        served: Final = self._served_stream
+        return served.chunks if served is not None else self._own_chunks
+
+    @chunks.setter
+    def chunks(self, value: list[ModelResponseStream]) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]  # the parent's plain attribute  # mutable-ok: same list type as the parent's chunks
+        self._own_chunks = value
+
+    @property
+    def model(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.model if served is not None else self._own_model  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the parent leaves model untyped
+
+    @model.setter
+    def model(self, value: object) -> None:
+        self._own_model = value
+
+    @property
+    def custom_llm_provider(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.custom_llm_provider if served is not None else self._own_custom_llm_provider
+
+    @custom_llm_provider.setter
+    def custom_llm_provider(self, value: str | None) -> None:
+        self._own_custom_llm_provider = value
+
+    @property
+    def messages(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.messages if served is not None else self._own_messages
+
+    @messages.setter
+    def messages(self, value: object) -> None:
+        self._own_messages = value
 
     def adopt_fallback_response_headers(
         self,
@@ -1157,6 +1199,8 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         if fallback_hidden_params:
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
+        if isinstance(fallback_response, CustomStreamWrapper) and fallback_response is not self:
+            self._served_stream = fallback_response
         self.fallback_headers_adopted = True
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
