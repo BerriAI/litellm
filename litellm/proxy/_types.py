@@ -943,6 +943,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
