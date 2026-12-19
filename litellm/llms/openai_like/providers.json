@@ -395,6 +395,12 @@
       "supports_reasoning": true
     }
   },
+  "tensorgrid": {
+    "base_url": "https://api.tensorgrid.space/v1",
+    "api_key_env": "TENSORGRID_API_KEY",
+    "api_base_env": "TENSORGRID_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/images/generations"]
+  },
   "lyceum": {
     "base_url": "https://api.lyceum.technology/openai/v1",
     "api_key_env": "LYCEUM_API_KEY",
