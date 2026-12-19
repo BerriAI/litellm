@@ -9,8 +9,9 @@ import asyncio
 import json
 import os
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Mapping
 from datetime import datetime
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -39,6 +40,7 @@ from litellm.main import stream_chunk_builder
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
+    MCP_GUARDRAIL_CALL_TYPES,
     CallTypes,
     CallTypesLiteral,
     GuardrailStatus,
@@ -90,6 +92,10 @@ class NomaBlockedMessage(HTTPException):
         return result_obj.get("result") is True
 
 
+# a listing scans every tool at once, so without a limit a large server floods Noma
+_MAX_BACKGROUND_TOOL_LIST_SCANS: Final = 8
+
+
 class NomaGuardrail(CustomGuardrail):
     """
     Noma Security Guardrail for LiteLLM
@@ -133,6 +139,7 @@ class NomaGuardrail(CustomGuardrail):
 
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
         self._responses_transform_handler = LiteLLMResponsesTransformationHandler()
+        self._tool_list_scans: Final = asyncio.Semaphore(_MAX_BACKGROUND_TOOL_LIST_SCANS)
         self.api_key = api_key or os.environ.get("NOMA_API_KEY")
         self.api_base = api_base or os.environ.get("NOMA_API_BASE", NomaGuardrail._DEFAULT_API_BASE)
         self.application_id = application_id or os.environ.get("NOMA_APPLICATION_ID")
@@ -169,8 +176,9 @@ class NomaGuardrail(CustomGuardrail):
     async def _process_user_message_check(
         self,
         request_data: dict,
-        user_auth: UserAPIKeyAuth,
+        user_auth: UserAPIKeyAuth | None,
         event_type: GuardrailEventHooks | None = None,
+        call_type: CallTypesLiteral | None = None,
     ) -> str | None:
         """Shared logic for processing user message checks"""
         start_time: Final = datetime.now()
@@ -229,8 +237,8 @@ class NomaGuardrail(CustomGuardrail):
             return json.dumps(input_items)
 
         verdict: Final = require_get(response_json)
-        # Check if we should anonymize content
-        if self._should_anonymize(verdict, USER_ROLE):
+        # tools/list serves the original description, so masking messages would not hide it
+        if call_type != CallTypes.list_mcp_tools.value and self._should_anonymize(verdict, USER_ROLE):
             anonymized_content: Final = self._extract_anonymized_content(
                 verdict,  # pyright: ignore[reportArgumentType]  # main passed the raw JSON
                 USER_ROLE,
@@ -526,13 +534,17 @@ class NomaGuardrail(CustomGuardrail):
     async def _check_user_message_background(
         self,
         request_data: dict[str, object],
-        user_auth: UserAPIKeyAuth,
+        user_auth: UserAPIKeyAuth | None,
     ) -> None:
         """Check user message in background for monitor mode - non-blocking"""
         try:
             await self._process_user_message_check(request_data, user_auth)
         except Exception as e:
             verbose_proxy_logger.error("Noma background user message check failed: %s", e)
+
+    async def _run_in_tool_list_slot(self, start_check: Callable[[], Coroutine[object, object, None]]) -> None:
+        async with self._tool_list_scans:
+            await start_check()
 
     async def _check_llm_response_background(
         self,
@@ -570,7 +582,7 @@ class NomaGuardrail(CustomGuardrail):
 
     async def async_pre_call_hook(
         self,
-        user_api_key_dict: UserAPIKeyAuth,
+        user_api_key_dict: UserAPIKeyAuth | None,
         cache: DualCache,
         data: dict[str, object],
         call_type: CallTypesLiteral,
@@ -578,22 +590,31 @@ class NomaGuardrail(CustomGuardrail):
         verbose_proxy_logger.debug("Running Noma pre-call hook")
 
         event_type = GuardrailEventHooks.pre_call
-        if call_type == CallTypes.call_mcp_tool.value:
+        if call_type in MCP_GUARDRAIL_CALL_TYPES:
             event_type = GuardrailEventHooks.pre_mcp_call
 
-        if self.should_run_guardrail(data=data, event_type=event_type) is False:
+        # a policy pipeline runs its pre_call steps on tool descriptions without filtering by mode first
+        event_types: Final = (
+            (GuardrailEventHooks.pre_call, event_type) if call_type == CallTypes.list_mcp_tools.value else (event_type,)
+        )
+        if not any(self.should_run_guardrail(data=data, event_type=hook) for hook in event_types):
             return data
 
         # In monitor mode, run Noma check in background and return immediately
         if self.monitor_mode:
             try:
-                self._create_background_noma_check(self._check_user_message_background(data, user_api_key_dict))
+                start_check: Final = partial(self._check_user_message_background, data, user_api_key_dict)
+                self._create_background_noma_check(
+                    self._run_in_tool_list_slot(start_check)
+                    if call_type == CallTypes.list_mcp_tools.value
+                    else start_check()
+                )
             except Exception as e:
                 verbose_proxy_logger.error("Failed to start background Noma pre-call check: %s", e)
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.pre_call)
+            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.pre_call, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -622,11 +643,11 @@ class NomaGuardrail(CustomGuardrail):
     async def async_moderation_hook(
         self,
         data: dict[str, object],
-        user_api_key_dict: UserAPIKeyAuth,
+        user_api_key_dict: UserAPIKeyAuth | None,
         call_type: CallTypesLiteral,
     ) -> Exception | str | dict[str, object] | None:
         event_type: GuardrailEventHooks = GuardrailEventHooks.during_call
-        if call_type == CallTypes.call_mcp_tool.value:
+        if call_type in MCP_GUARDRAIL_CALL_TYPES:
             event_type = GuardrailEventHooks.pre_mcp_call
 
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
@@ -641,7 +662,7 @@ class NomaGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.during_call)
+            return await self._check_user_message(data, user_api_key_dict, GuardrailEventHooks.during_call, call_type)
         except NomaBlockedMessage:
             # Blocked requests were already logged in _process_user_message_check with "blocked" status
             raise
@@ -716,11 +737,12 @@ class NomaGuardrail(CustomGuardrail):
     async def _check_user_message(
         self,
         request_data: dict[str, object],
-        user_auth: UserAPIKeyAuth,
+        user_auth: UserAPIKeyAuth | None,
         event_type: GuardrailEventHooks | None = None,
+        call_type: CallTypesLiteral | None = None,
     ) -> Exception | str | dict[str, object] | None:
         """Check user message for policy violations"""
-        user_message: Final = await self._process_user_message_check(request_data, user_auth, event_type)
+        user_message: Final = await self._process_user_message_check(request_data, user_auth, event_type, call_type)
         if not user_message:
             return request_data
 
@@ -745,7 +767,7 @@ class NomaGuardrail(CustomGuardrail):
         payload: Mapping[str, object],
         llm_request_id: str | None,
         request_data: dict,
-        user_auth: UserAPIKeyAuth,
+        user_auth: UserAPIKeyAuth | None,
         extra_data: Mapping[str, object],
     ) -> object:
         call_id: Final = request_data.get("litellm_call_id")
@@ -764,10 +786,14 @@ class NomaGuardrail(CustomGuardrail):
                     "applicationId": extra_data.get("application_id")
                     or request_data.get("metadata", {}).get("headers", {}).get("x-noma-application-id")
                     or self.application_id
-                    or user_auth.key_alias
+                    or (user_auth.key_alias if user_auth is not None else None)
                     or self.default_application_id,
                     "ipAddress": request_data.get("metadata", {}).get("requester_ip_address", None),
-                    "userId": (user_auth.user_email if user_auth.user_email else user_auth.user_id),
+                    "userId": (
+                        (user_auth.user_email if user_auth.user_email else user_auth.user_id)
+                        if user_auth is not None
+                        else None
+                    ),
                     "sessionId": call_id,
                     "requestId": llm_request_id,
                 },
