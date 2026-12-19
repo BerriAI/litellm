@@ -1923,7 +1923,11 @@ class RealTimeStreaming:
         return (
             not self._is_transcription_session
             and not self._is_translation_session
-            and self._has_audio_transcription_guardrails()
+            and (
+                self._session_gate_sent
+                or self._guardrail_turn_detection_update_sent
+                or self._has_audio_transcription_guardrails()
+            )
         )
 
     def _refuses_unscreened_audio(self, msg_type: object) -> bool:

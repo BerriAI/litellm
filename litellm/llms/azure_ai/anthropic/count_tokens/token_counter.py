@@ -158,8 +158,8 @@ class AzureAIAnthropicTokenCounter(BaseTokenCounter):
         api_base: Final = (
             optional_str(litellm_params.get("api_base"))
             or os.getenv("AZURE_AI_API_BASE")
-            or os.getenv("AZURE_API_BASE")
             or litellm.api_base
+            or os.getenv("AZURE_API_BASE")
         )
 
         if not api_base:
