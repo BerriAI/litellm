@@ -5535,6 +5535,10 @@ def _on_a_new_line(
             return later
 
 
+def _mixes_search_results(content: Sequence[BedrockToolResultContentBlock]) -> bool:
+    return len({"searchResult" in part for part in content}) > 1
+
+
 def _fold_repeated_bedrock_tool_results(
     tool_content: Sequence[BedrockContentBlock],
     answered: dict[str, _AnsweredBedrockToolResult],  # mutable-ok: records the result answering each ID across calls
@@ -5551,6 +5555,13 @@ def _fold_repeated_bedrock_tool_results(
             kept.append(block)
             continue
         if tool_result["content"] in first.outputs:
+            continue
+        if _mixes_search_results([*first.sent["content"], *tool_result["content"]]):
+            verbose_logger.warning(
+                "Bedrock Converse: dropping repeated toolResult for toolUseId=%s, search results cannot share a "
+                "toolResult with other content.",
+                tool_result["toolUseId"],
+            )
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",

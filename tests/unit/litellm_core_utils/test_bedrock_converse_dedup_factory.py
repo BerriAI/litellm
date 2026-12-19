@@ -668,3 +668,20 @@ async def test_bedrock_converse_content_ordering_sync_async_parity():
     sync_result = _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
     async_result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
     assert sync_result == async_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("search_first", [False, True])
+async def test_bedrock_converse_never_mixes_search_results_with_other_content_in_one_tool_result(
+    use_async: bool, search_first: bool
+):
+    search_result = {"source": "https://example.com/foo", "title": "foo", "content": [{"text": "B"}]}
+    history = _one_call_two_outputs()
+    text_output, search_output = history[2], {**history[3], "content": "", "search_results": [search_result]}
+    outputs = [search_output, text_output] if search_first else [text_output, search_output]
+
+    result = await _converse_messages([*history[:2], *outputs], use_async)
+
+    expected = [{"searchResult": search_result}] if search_first else [{"text": "A"}]
+    assert [block["toolResult"]["content"] for block in result[-1]["content"]] == [expected]
