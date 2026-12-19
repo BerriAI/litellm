@@ -2076,6 +2076,26 @@ async def test_task_methods_echo_a_null_request_id():
     assert body["error"]["code"] == -32001
 
 
+@pytest.mark.skipif(importlib.util.find_spec("a2a") is None, reason="needs the optional a2a-sdk")
+@pytest.mark.asyncio
+async def test_message_stream_echoes_a_null_request_id_in_every_event():
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
+
+    response: Final = await _handle_stream_message(
+        api_base=None,
+        request_id=None,
+        params=dict(_HELLO_MESSAGE_PARAMS),
+        litellm_params={"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"},
+        agent_id="agent-1",
+        agent_name="test-agent",
+    )
+    events: Final = [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+
+    assert events
+    assert [event.get("error") for event in events] == [None] * len(events)
+    assert all("id" in event and event["id"] is None for event in events), events
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pascal_method,expected_wire_method",

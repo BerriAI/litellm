@@ -602,7 +602,7 @@ async def _forward_jsonrpc_sse(
 
 async def _handle_stream_message(
     api_base: str | None,
-    request_id: str | int,
+    request_id: str | int | None,
     params: object,
     litellm_params: dict[str, object] | None = None,
     agent_id: str | None = None,
@@ -667,13 +667,13 @@ async def _handle_stream_message(
     def _sse_chunk(chunk: object) -> str:
         obj = _to_jsonrpc_object(chunk)
         if isinstance(obj, dict):
-            obj = normalize_stream_event(obj, served_version, request_id=request_id)
+            obj = _with_request_id(normalize_stream_event(obj, served_version, request_id=request_id), request_id)
         return _sse_event(obj)
 
     async def stream_response():
         try:
             a2a_request: Final = SendStreamingMessageRequest(
-                id=request_id,
+                id=request_id if request_id is not None else "",
                 params=message_send_params,
             )
             a2a_stream: Final = asend_message_streaming(
@@ -1150,7 +1150,7 @@ async def invoke_agent_a2a(
         elif method == "message/stream":
             return await _handle_stream_message(
                 api_base=agent_url,
-                request_id=request_id if request_id is not None else "",
+                request_id=request_id,
                 params=params,
                 litellm_params=forwarded_litellm_params,
                 agent_id=agent.agent_id,
