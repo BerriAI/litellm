@@ -876,9 +876,13 @@ def _is_token_id_only_chunk(chunk: object) -> bool:
     return bool(choices) and all(_choice_carries_only_token_ids(choice) for choice in choices)
 
 
+def _survives_token_id_drop(choice: object) -> bool:
+    return stream_item_field(choice, "index") == 0 or not _choice_carries_only_token_ids(choice)
+
+
 def _without_token_id_only_choices(chunk: object) -> object:
     choices: Final = stream_item_items(chunk, "choices")
-    kept: Final = [choice for choice in choices if not _choice_carries_only_token_ids(choice)] or list(choices[:1])
+    kept: Final = [choice for choice in choices if _survives_token_id_drop(choice)] or list(choices[:1])
     if len(kept) == len(choices) or not isinstance(chunk, BaseModel):
         return chunk
     return chunk.model_copy(update={"choices": kept})

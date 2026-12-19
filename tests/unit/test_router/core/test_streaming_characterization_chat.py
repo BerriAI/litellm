@@ -257,6 +257,13 @@ def packed_chat_stream(
     return answer
 
 
+def two_choice_answer() -> Callable[..., CustomStreamWrapper]:
+    return packed_chat_stream(
+        *([{"index": index, "delta": {"role": "assistant", "content": "B"}}] for index in (0, 1)),
+        *([{"index": index, "delta": {}, "finish_reason": "stop"}] for index in (0, 1)),
+    )
+
+
 async def test_a_mid_stream_fallback_after_a_packed_token_id_chunk_gives_each_choice_its_role_once(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -270,19 +277,34 @@ async def test_a_mid_stream_fallback_after_a_packed_token_id_chunk_gives_each_ch
             error=rate_limit(),
         ),
     )
-    host.answer(
-        "openai/b",
-        packed_chat_stream(
-            *([{"index": index, "delta": {"role": "assistant", "content": "B"}}] for index in (0, 1)),
-            *([{"index": index, "delta": {}, "finish_reason": "stop"}] for index in (0, 1)),
-        ),
-    )
+    host.answer("openai/b", two_choice_answer())
     stream = await open_stream(build(make_core), n=2)
 
     served: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
     choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in served))
     assert sorted(choice.index for choice in choices if choice.delta.role == "assistant") == [0, 1], served
     assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_mid_stream_error_after_a_packed_choice_finishes_raises_instead_of_sending_that_finish_again(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a",
+        packed_chat_stream(
+            [{"index": 0, "delta": {}, "token_ids": [1]}, {"index": 1, "delta": {}, "finish_reason": "length"}],
+            error=rate_limit(message="cut after a finish"),
+        ),
+    )
+    host.answer("openai/b", two_choice_answer())
+    stream = await open_stream(build(make_core), n=2)
+
+    received: list[object] = []
+    with pytest.raises(litellm.RateLimitError, match="cut after a finish"):
+        await drain_into(stream, received)
+    choices: Final = tuple(chain.from_iterable(getattr(chunk, "choices") for chunk in received))
+    assert [choice.finish_reason for choice in choices if choice.index == 1 and choice.finish_reason] == ["length"]
+    assert host.deployments_called() == ["a"]
 
 
 async def test_a_mid_stream_error_before_content_does_not_retry_the_same_group(
