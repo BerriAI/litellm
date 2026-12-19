@@ -1011,3 +1011,481 @@ async def test_managed_reauth_denial_replaces_the_pending_tool_response_with_the
         'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"'
     )
     assert body["body"] == b'{"detail":"Unauthorized"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_path", "upstream_challenge", "expected_challenge"),
+    [
+        pytest.param(
+            "/mcp/docs",
+            'Bearer error="invalid_token", resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"',
+            'Bearer error="invalid_token", resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"',
+            id="preserves-upstream-challenge",
+        ),
+        pytest.param(
+            "/mcp/docs",
+            None,
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs"',
+            id="fabricates-standard-gateway-challenge",
+        ),
+        pytest.param(
+            "/docs/mcp",
+            None,
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"',
+            id="fabricates-legacy-gateway-challenge",
+        ),
+    ],
+)
+async def test_client_reauth_denial_replaces_pending_tool_response_with_401(
+    request_path: str,
+    upstream_challenge: str | None,
+    expected_challenge: str,
+) -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", request_path)
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny(
+        MCPUpstreamAuthError(
+            401,
+            upstream_challenge,
+            "docs",
+            server_id="docs-id",
+            client_reauth=True,
+        )
+    )
+    await asyncio.wait_for(started, 1)
+
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == expected_challenge
+    assert body["body"] == b'{"detail":"Unauthorized"}'
+
+
+@pytest.mark.asyncio
+async def test_client_reauth_denial_ignores_plain_403_and_already_sent_headers() -> None:
+    send_403: Final = AsyncMock()
+    gate_403: Final = OAuthScopeResponse(send_403, "https://gateway.example", "/mcp/docs")
+    started_403: Final = await _pending_listing_response(gate_403, send_403)
+    gate_403.deny(MCPUpstreamAuthError(403, None, "docs", client_reauth=True))
+    assert gate_403.pending
+    gate_403.allow()
+    await asyncio.wait_for(started_403, 1)
+    assert send_403.await_args_list[0].args[0]["status"] == 200
+
+    send_late: Final = AsyncMock()
+    gate_late: Final = OAuthScopeResponse(send_late, "https://gateway.example", "/mcp/docs")
+    started_late: Final = await _pending_listing_response(gate_late, send_late)
+    gate_late.allow()
+    await asyncio.wait_for(started_late, 1)
+    gate_late.deny(MCPUpstreamAuthError(401, 'Bearer realm="api"', "docs", client_reauth=True))
+    await gate_late({"type": "http.response.body", "body": b"late-error"})
+    assert send_late.await_args_list[0].args[0]["status"] == 200
+    assert send_late.await_args_list[1].args[0]["body"] == b"late-error"
+
+
+async def _post_streamable_tool_call(
+    *,
+    server: MCPServer,
+    upstream_handler,
+    request_path: str,
+    authorization: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    cold_worker: bool = False,
+    mcp_servers: tuple[str, ...] | None = None,
+    tool_name: str = "docs-ping",
+):
+    import httpx2
+    from mcp.server.lowlevel import Server
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+    from litellm.proxy.mcp_server.scope_challenge import (
+        SCOPE_RESPONSE_KEY,
+        OAuthScopeResponse,
+        finish_scope_response,
+    )
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream_handler))
+    manager.registry = {server.server_id: server}
+    manager.config_mcp_servers = {server.server_id: server}
+    if not cold_worker:
+        manager._create_prefixed_tools([MCPTool(name="ping", inputSchema={"type": "object"})], server)
+        manager.tool_name_to_mcp_server_name_mapping["ping"] = server.name
+        manager.tool_name_to_mcp_server_name_mapping[tool_name] = server.name
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", None)
+    monkeypatch.setattr(proxy_server, "proxy_config", None)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+
+    async def on_call_tool(context, params):
+        token: Final = active_mcp_request_ctx_var.set(context)
+        try:
+            caller: Final = None if server.is_true_passthrough else UserAPIKeyAuth(user_id="caller-1")
+            auth_headers: Final = {"Authorization": authorization} if authorization else None
+            raw_headers: Final = (
+                {
+                    "authorization": authorization,
+                    **({"x-litellm-api-key": "gateway-caller-key"} if server.is_oauth_delegate else {}),
+                }
+                if authorization
+                else None
+            )
+            op_context: Final = mcp_operations.prepare_context(
+                user_api_key_auth=caller,
+                mcp_servers=mcp_servers,
+                oauth2_headers=auth_headers,
+                raw_headers=raw_headers,
+            )
+            return await mcp_operations._execute_mcp_server_tool_call(op_context, params)
+        finally:
+            active_mcp_request_ctx_var.reset(token)
+
+    lowlevel: Final = Server("streamable-reauth-test", on_call_tool=on_call_tool)
+    lowlevel.middleware.append(finish_scope_response)
+    session_manager: Final = StreamableHTTPSessionManager(lowlevel, stateless=True)
+
+    async def app(scope, receive, send):
+        gate: Final = OAuthScopeResponse(send, "https://gateway.example", request_path)
+        scope[SCOPE_RESPONSE_KEY] = gate
+        await session_manager.handle_request(scope, receive, gate)
+
+    async with session_manager.run(), httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client:
+        return await asyncio.wait_for(
+            client.post(
+                f"https://gateway.example{request_path}",
+                headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": {}},
+                },
+            ),
+            5,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_type", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
+@pytest.mark.parametrize(
+    ("request_path", "dcr_bridge", "upstream_www_auth", "expected_www_auth"),
+    [
+        pytest.param(
+            "/mcp/docs",
+            False,
+            'Bearer error="invalid_token", resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"',
+            'Bearer error="invalid_token", resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"',
+            id="upstream-challenge-relayed",
+        ),
+        pytest.param(
+            "/mcp/docs",
+            False,
+            None,
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs"',
+            id="missing-challenge-fabricated-standard",
+        ),
+        pytest.param(
+            "/docs/mcp",
+            False,
+            None,
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"',
+            id="missing-challenge-fabricated-legacy",
+        ),
+        pytest.param(
+            "/mcp/docs",
+            True,
+            'Bearer resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"',
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs"',
+            id="dcr-bridge-suppresses-upstream-challenge",
+        ),
+    ],
+)
+async def test_streamable_http_client_forwarded_tools_call_returns_401_and_recovers_after_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuth,
+    request_path: str,
+    dcr_bridge: bool,
+    upstream_www_auth: str | None,
+    expected_www_auth: str,
+) -> None:
+    import json
+
+    import httpx2
+
+    scheme: Final = "Bearer"
+    expired_header: Final = f"{scheme} expired-upstream-cred"
+    refreshed_header: Final = f"{scheme} fresh-upstream-cred"
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        method: Final = payload.get("method")
+        if method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                        "capabilities": {"tools": {}},
+                    },
+                },
+            )
+        if method == "notifications/initialized":
+            return httpx2.Response(202)
+        if request.headers.get("authorization") != refreshed_header:
+            headers: Final = {"www-authenticate": upstream_www_auth} if upstream_www_auth else {}
+            return httpx2.Response(401, headers=headers, json={"error": "token_expired"})
+        if method == "tools/list":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": "pong"}], "isError": False},
+            },
+        )
+
+    server: Final = MCPServer(
+        server_id="docs-id",
+        name="docs_internal",
+        alias="docs",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        dcr_bridge=dcr_bridge if dcr_bridge else None,
+        allow_all_keys=True,
+    )
+
+    first: Final = await _post_streamable_tool_call(
+        server=server,
+        upstream_handler=upstream,
+        request_path=request_path,
+        authorization=expired_header,
+        monkeypatch=monkeypatch,
+        mcp_servers=("docs",),
+    )
+    assert first.status_code == 401
+    assert first.headers["www-authenticate"] == expected_www_auth
+    assert first.json() == {"detail": "Unauthorized"}
+
+    retried: Final = await _post_streamable_tool_call(
+        server=server,
+        upstream_handler=upstream,
+        request_path=request_path,
+        authorization=refreshed_header,
+        monkeypatch=monkeypatch,
+        mcp_servers=("docs",),
+    )
+    assert retried.status_code == 200
+    assert '"text":"pong"' in retried.text
+    assert "www-authenticate" not in retried.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "extra"),
+    [
+        pytest.param(MCPAuth.none, {}, id="none"),
+        pytest.param(MCPAuth.api_key, {"authentication_token": "static-key"}, id="api-key"),
+        pytest.param(MCPAuth.bearer_token, {"authentication_token": "static-token"}, id="bearer-token"),
+        pytest.param(MCPAuth.basic, {"authentication_token": "user:pass"}, id="basic"),
+        pytest.param(
+            MCPAuth.oauth2,
+            {
+                "oauth2_flow": "client_credentials",
+                "token_url": "https://idp.example/token",
+                "client_id": "cid",
+                "client_secret": "csec",
+            },
+            id="client-credentials",
+        ),
+    ],
+)
+async def test_streamable_http_static_auth_tools_call_401_stays_200_is_error(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuth,
+    extra: dict[str, object],
+) -> None:
+    import json
+
+    import httpx2
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if payload.get("method") == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                        "capabilities": {"tools": {}},
+                    },
+                },
+            )
+        if payload.get("method") == "notifications/initialized":
+            return httpx2.Response(202)
+        return httpx2.Response(401, headers={"www-authenticate": 'Bearer realm="upstream"'})
+
+    server: Final = MCPServer(
+        server_id="docs-id",
+        name="docs",
+        alias="docs",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        allow_all_keys=True,
+        **extra,
+    )
+    if auth_type == MCPAuth.oauth2:
+        from litellm.proxy.mcp_server.outbound_credentials import Ok
+        from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import StaticHeaderAuth
+        from litellm.proxy.mcp_server.outbound_credentials.types import AuthResolution, ResolvedCredential
+
+        scheme: Final = "Bearer"
+        monkeypatch.setattr(
+            "litellm.proxy.mcp_server.upstream.resolve_credentials_with_source",
+            AsyncMock(
+                return_value=Ok(
+                    ResolvedCredential(
+                        auth=StaticHeaderAuth(f"{scheme} m2m-cred"),
+                        source=AuthResolution.client_credentials,
+                    )
+                )
+            ),
+        )
+
+    response: Final = await _post_streamable_tool_call(
+        server=server,
+        upstream_handler=upstream,
+        request_path="/mcp/docs",
+        authorization=None,
+        monkeypatch=monkeypatch,
+        mcp_servers=("docs",),
+    )
+    assert response.status_code == 200
+    assert "www-authenticate" not in response.headers
+    assert '"isError":true' in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_type", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
+async def test_streamable_http_client_forwarded_tools_call_plain_403_stays_200_is_error(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuth,
+) -> None:
+    import json
+
+    import httpx2
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if payload.get("method") == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                        "capabilities": {"tools": {}},
+                    },
+                },
+            )
+        if payload.get("method") == "notifications/initialized":
+            return httpx2.Response(202)
+        return httpx2.Response(403, json={"error": "forbidden"})
+
+    server: Final = MCPServer(
+        server_id="docs-id",
+        name="docs",
+        alias="docs",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        allow_all_keys=True,
+    )
+    scheme: Final = "Bearer"
+    response: Final = await _post_streamable_tool_call(
+        server=server,
+        upstream_handler=upstream,
+        request_path="/mcp/docs",
+        authorization=f"{scheme} valid-but-forbidden",
+        monkeypatch=monkeypatch,
+        mcp_servers=("docs",),
+    )
+    assert response.status_code == 200
+    assert "www-authenticate" not in response.headers
+    assert '"isError":true' in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "expected_status"),
+    [
+        pytest.param(MCPAuth.true_passthrough, 401, id="true-passthrough"),
+        pytest.param(MCPAuth.oauth_delegate, 401, id="oauth-delegate"),
+        pytest.param(MCPAuth.none, 200, id="none-stays-is-error"),
+    ],
+)
+async def test_streamable_http_cold_worker_tools_call_401_challenges_client_forwarded_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_type: MCPAuth,
+    expected_status: int,
+) -> None:
+    import httpx2
+
+    def upstream(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, headers={"www-authenticate": 'Bearer realm="upstream"'})
+
+    server: Final = MCPServer(
+        server_id="docs-id",
+        name="docs",
+        alias="docs",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        allow_all_keys=True,
+    )
+    scheme: Final = "Bearer"
+    response: Final = await _post_streamable_tool_call(
+        server=server,
+        upstream_handler=upstream,
+        request_path="/mcp/docs",
+        authorization=f"{scheme} expired-upstream-cred",
+        monkeypatch=monkeypatch,
+        cold_worker=True,
+        mcp_servers=("docs",),
+    )
+    assert response.status_code == expected_status
+    if expected_status == 401:
+        assert response.headers["www-authenticate"] == (
+            'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/mcp/docs"'
+        )
+    else:
+        assert "www-authenticate" not in response.headers
+        assert '"isError":true' in response.text

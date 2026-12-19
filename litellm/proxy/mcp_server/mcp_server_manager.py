@@ -6884,11 +6884,15 @@ class MCPServerManager:
             handler_result: Final = await tool.handler(**arguments)
             return complete_call_tool_result(handler_outcome(handler_result), wire_compat)
 
-        except MCPUpstreamAuthError:
-            # The caller must re-authenticate upstream, so this keeps its type all the way to the
-            # renderers: the streamable path turns it into an isError result naming the status, and
-            # the REST path relays a real 401 with the upstream's WWW-Authenticate. Flattening it
-            # into the generic message below would lose both.
+        except MCPUpstreamAuthError as e:
+            if server.is_dcr_bridge and e.www_authenticate is not None:
+                raise MCPUpstreamAuthError(
+                    status_code=e.status_code,
+                    www_authenticate=None,
+                    server_name=server.alias or e.server_name,
+                    server_id=server.server_id,
+                    client_reauth=e.client_reauth,
+                ) from e
             raise
         except Exception as e:
             error_msg = f"Error calling OpenAPI tool {tool_name}: {e}"
@@ -7662,8 +7666,10 @@ class MCPServerManager:
                         _, www_authenticate = auth_info
                         raise MCPUpstreamAuthError(
                             status_code=401,
-                            www_authenticate=www_authenticate,
-                            server_name=server_label,
+                            www_authenticate=None if mcp_server.is_dcr_bridge else www_authenticate,
+                            server_name=mcp_server.alias or server_label,
+                            server_id=mcp_server.server_id,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8073,11 +8079,11 @@ class MCPServerManager:
         scope_response: Final = get_scope_response()
         if scope_response is not None and not (
             (
-                mcp_server.is_gateway_managed_oauth2
-                and mcp_server.needs_user_oauth_token
+                mcp_server.reauthorizes_in_client
                 and not mcp_server.spec_path
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
+            or (mcp_server.is_client_forwarded_token and bool(mcp_server.spec_path))
             or checks_forwarded_token(mcp_server)
         ):
             scope_response.allow()
@@ -8113,7 +8119,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not mcp_server.is_client_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():

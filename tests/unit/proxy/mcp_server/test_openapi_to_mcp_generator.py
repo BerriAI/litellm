@@ -1569,6 +1569,7 @@ class TestUpstreamStatusIsClassified:
         assert exc.value.status_code == 401
         assert exc.value.www_authenticate == 'Bearer realm="x"'
         assert exc.value.server_name == "report_api"
+        assert exc.value.client_reauth is True
 
     @pytest.mark.asyncio
     async def test_401_on_a_non_forwarding_server_is_not_a_reauth_signal(self):

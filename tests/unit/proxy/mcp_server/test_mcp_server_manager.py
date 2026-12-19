@@ -2688,7 +2688,30 @@ class TestMCPServerManager:
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.www_authenticate == challenge
+        assert exc_info.value.client_reauth is True
         assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("auth_type", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
+    async def test_call_suppresses_upstream_challenge_on_dcr_bridge_401(self, auth_type):
+        server = self._passthrough_call_server(auth_type).model_copy(update={"alias": "pt-alias", "dcr_bridge": True})
+        manager = MCPServerManager()
+        mock_client = AsyncMock()
+        mock_client.call_tool = AsyncMock(
+            side_effect=self._upstream_status_error(
+                401, 'Bearer resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"'
+            )
+        )
+        manager.create_mcp_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(MCPUpstreamAuthError) as exc_info:
+            await self._run_call_regular(manager, server)
+
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.www_authenticate is None
+        assert exc_info.value.server_name == "pt-alias"
+        assert exc_info.value.server_id == server.server_id
+        assert exc_info.value.client_reauth is True
 
     @pytest.mark.asyncio
     async def test_managed_scope_challenge_requires_reauthorization_without_retry(self):
@@ -8116,6 +8139,149 @@ class TestMCPServerManager:
         finally:
             gate.allow()
             await asyncio.wait_for(asyncio.gather(headers, progress), 1)
+            active_mcp_request_ctx_var.reset(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_type", "extra", "should_hold"),
+        [
+            pytest.param(MCPAuth.true_passthrough, {}, True, id="true-passthrough"),
+            pytest.param(MCPAuth.oauth_delegate, {}, True, id="oauth-delegate"),
+            pytest.param(MCPAuth.oauth2, {"oauth2_flow": "authorization_code"}, True, id="managed-oauth2"),
+            pytest.param(MCPAuth.none, {}, False, id="none"),
+            pytest.param(MCPAuth.api_key, {"authentication_token": "static-key"}, False, id="static-api-key"),
+            pytest.param(MCPAuth.bearer_token, {"authentication_token": "static-token"}, False, id="static-bearer"),
+            pytest.param(MCPAuth.oauth2, {"oauth2_flow": "client_credentials"}, False, id="m2m-client-credentials"),
+        ],
+    )
+    async def test_tool_response_holds_headers_only_for_reauthorizable_servers(
+        self, auth_type: MCPAuth, extra: dict[str, object], should_hold: bool
+    ) -> None:
+        import asyncio
+
+        from mcp.server.context import ServerRequestContext
+        from starlette.requests import Request
+
+        from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+
+        auth: Final = self._unrestricted_auth()
+        manager, logging = self._manager_ready_for_call_tool(
+            [MCPTool(name="test_tool", inputSchema={"type": "object"})],
+            caller=ListedToolsCaller(user_api_key_auth=auth),
+        )
+        manager.registry["test-server"] = manager.registry["test-server"].model_copy(
+            update={"auth_type": auth_type, **extra}
+        )
+        send: Final = AsyncMock()
+        gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/mcp/test-server")
+        context: Final = ServerRequestContext(
+            session=MagicMock(),
+            lifespan_context={},
+            protocol_version="2025-11-25",
+            method="tools/call",
+            request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}),
+        )
+        token: Final = active_mcp_request_ctx_var.set(context)
+        headers: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        progress: Final = asyncio.create_task(
+            gate({"type": "http.response.body", "body": b"progress", "more_body": True})
+        )
+
+        async def upstream_call(*args, **kwargs):
+            await asyncio.sleep(0)
+            assert send.await_count == (0 if should_hold else 2)
+            return CallToolResult(content=[], is_error=False)
+
+        manager.create_mcp_client.return_value.call_tool.side_effect = upstream_call
+        try:
+            result: Final = await manager.call_tool(
+                server_name="test-server",
+                name="test_tool",
+                arguments={},
+                user_api_key_auth=auth,
+                proxy_logging_obj=logging,
+            )
+            assert not result.is_error
+        finally:
+            gate.allow()
+            await asyncio.wait_for(asyncio.gather(headers, progress), 1)
+            active_mcp_request_ctx_var.reset(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dcr_bridge", [False, True])
+    async def test_openapi_client_forwarded_call_holds_headers_and_relays_401(self, dcr_bridge: bool) -> None:
+        import asyncio
+
+        from mcp.server.context import ServerRequestContext
+        from starlette.requests import Request
+
+        from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+        auth: Final = self._unrestricted_auth()
+        manager, logging = self._manager_ready_for_call_tool(
+            [MCPTool(name="test_tool", inputSchema={"type": "object"})],
+            caller=ListedToolsCaller(user_api_key_auth=auth),
+        )
+        manager.registry["test-server"] = manager.registry["test-server"].model_copy(
+            update={
+                "alias": "api-alias",
+                "auth_type": MCPAuth.true_passthrough,
+                "spec_path": "https://api.example/openapi.json",
+                "dcr_bridge": True if dcr_bridge else None,
+            }
+        )
+        send: Final = AsyncMock()
+        gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/mcp/api-alias")
+        context: Final = ServerRequestContext(
+            session=MagicMock(),
+            lifespan_context={},
+            protocol_version="2025-11-25",
+            method="tools/call",
+            request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}),
+        )
+        token: Final = active_mcp_request_ctx_var.set(context)
+        headers: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+        saved_tools: Final = dict(global_mcp_tool_registry.published_tools)
+
+        async def openapi_handler(**_kwargs: object) -> str:
+            await asyncio.sleep(0)
+            assert gate.pending is True
+            raise MCPUpstreamAuthError(
+                status_code=401,
+                www_authenticate='Bearer realm="upstream-api"',
+                server_name="test-server",
+                client_reauth=True,
+            )
+
+        try:
+            global_mcp_tool_registry.register_tool(
+                name="api-alias-test_tool",
+                description="test",
+                input_schema={"type": "object"},
+                handler=openapi_handler,
+                server_id="test-server",
+            )
+            with pytest.raises(MCPUpstreamAuthError) as exc_info:
+                await manager.call_tool(
+                    server_name="test-server",
+                    name="test_tool",
+                    arguments={},
+                    user_api_key_auth=auth,
+                    proxy_logging_obj=logging,
+                )
+            assert exc_info.value.status_code == 401
+            assert exc_info.value.client_reauth is True
+            assert exc_info.value.www_authenticate == (None if dcr_bridge else 'Bearer realm="upstream-api"')
+            if dcr_bridge:
+                assert exc_info.value.server_name == "api-alias"
+                assert exc_info.value.server_id == "test-server"
+        finally:
+            global_mcp_tool_registry.published_tools = saved_tools
+            gate.allow()
+            await asyncio.wait_for(headers, 1)
             active_mcp_request_ctx_var.reset(token)
 
     @pytest.mark.asyncio
