@@ -333,7 +333,7 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
   });
 
-  it("offers the hint once and accepts the keyboard shortcut for a page comment", async () => {
+  it("keeps an unsent comment when returning to the page, then accepts the keyboard shortcut", async () => {
     const user = userEvent.setup();
     localStorage.removeItem("artifact-comments-tip-dismissed");
     answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
@@ -342,6 +342,11 @@ describe("Artifact viewer page", () => {
     renderWithProviders(<ArtifactPage />);
     await user.click(await screen.findByRole("button", { name: "Add a comment" }));
     await user.type(await screen.findByRole("textbox"), "Check the numbers");
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Comments" }));
+    expect(await screen.findByRole("textbox")).toHaveValue("Check the numbers");
+    await user.click(screen.getByRole("textbox"));
     await user.keyboard("{Control>}{Enter}{/Control}");
     await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
     await user.click(screen.getByRole("button", { name: "Close comments" }));

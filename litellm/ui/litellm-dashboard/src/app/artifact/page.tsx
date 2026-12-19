@@ -3,7 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ArtifactShareDialog } from "@/app/(dashboard)/artifacts/_components/ArtifactShareDialog";
@@ -113,8 +113,12 @@ function ArtifactFrameView({
 
   const article = useRef<HTMLElement>(null);
   const [discussion, setDiscussion] = useState<{ selection: string; article: HTMLElement | null }>();
-  const openDiscussion = useCallback((selection: string) => setDiscussion({ selection, article: article.current }), []);
-  const showComments = signedIn && discussion !== undefined;
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const openDiscussion = useCallback((selection: string) => {
+    setDiscussion({ selection, article: article.current });
+    setCommentsOpen(true);
+  }, []);
+  const showComments = signedIn && commentsOpen;
   const share = (
     <>
       {signedIn && (
@@ -125,7 +129,7 @@ function ArtifactFrameView({
           fingerprint={artifact.content_hash}
           markdown={artifact.source.format === "markdown"}
           open={showComments}
-          toggle={() => (showComments ? setDiscussion(undefined) : openDiscussion(""))}
+          toggle={() => (discussion ? setCommentsOpen(!showComments) : openDiscussion(""))}
         />
       )}
       {artifact.can_edit && (
@@ -177,14 +181,16 @@ function ArtifactFrameView({
       <div className={showComments ? "md:me-96" : undefined}>
         {viewers[artifact.source.format](artifact.source.content)}
       </div>
-      {showComments && (
-        <Comments
-          id={artifact.artifact_id}
-          fingerprint={artifact.content_hash}
-          scope={scope}
-          discussion={discussion}
-          close={() => setDiscussion(undefined)}
-        />
+      {signedIn && discussion && (
+        <Activity mode={showComments ? "visible" : "hidden"}>
+          <Comments
+            id={artifact.artifact_id}
+            fingerprint={artifact.content_hash}
+            scope={scope}
+            discussion={discussion}
+            close={() => setCommentsOpen(false)}
+          />
+        </Activity>
       )}
       {destination && (
         <Dialog
