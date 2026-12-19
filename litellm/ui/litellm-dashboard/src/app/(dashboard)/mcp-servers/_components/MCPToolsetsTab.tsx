@@ -48,7 +48,8 @@ const TOOLSET_TABLE_STATE: UrlTableStateOptions<never> = {
 
 interface MCPToolsetsTabProps {
   accessToken: string | null;
-  userRole: string | null;
+  canWrite: boolean;
+  managesServers?: boolean;
 }
 
 const buildToolsetSchema = (t: TFunction) =>
@@ -262,6 +263,7 @@ interface CreateToolsetModalProps {
   onClose: () => void;
   onSave: (name: string, description: string | undefined, tools: MCPToolsetTool[]) => Promise<void>;
   initialToolset?: MCPToolset;
+  managesServers: boolean;
 }
 
 const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
@@ -269,7 +271,7 @@ const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
   description: toolset?.description || "",
 });
 
-function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToolsetModalProps) {
+function CreateToolsetModal({ open, onClose, onSave, initialToolset, managesServers }: CreateToolsetModalProps) {
   const { t } = useTranslation();
   const toolsetSchema = React.useMemo(() => buildToolsetSchema(t), [t]);
   const form = useZodForm(toolsetSchema, { defaultValues: toolsetFormDefaults(initialToolset) });
@@ -285,7 +287,7 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
     () => serversToFetch(open, searching, serverIds, expandedServerIds),
     [open, searching, serverIds, expandedServerIds],
   );
-  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds);
+  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds, managesServers);
   const serverPrefixById = React.useMemo(
     () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
     [mcpServers],
@@ -587,7 +589,7 @@ function ToolsetUsageGuide() {
   );
 }
 
-export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
+export function MCPToolsetsTab({ accessToken, canWrite, managesServers = false }: MCPToolsetsTabProps) {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
@@ -598,7 +600,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const isAdmin = !controlPlane && (userRole === "Admin" || userRole === "proxy_admin");
+  const canEditToolsets = canWrite && !controlPlane;
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;
@@ -635,14 +637,14 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const { sorting, onSortingChange, pagination, onPaginationChange } = useUrlTableState(TOOLSET_TABLE_STATE);
   const columns = React.useMemo(() => {
     const deps = {
-      isAdmin,
+      isAdmin: canEditToolsets,
       serverPrefixById,
       onEditClick: setEditToolset,
       onDeleteClick: setDeleteId,
       t,
     };
     return getMCPToolsetTableColumns(deps);
-  }, [isAdmin, serverPrefixById, t]);
+  }, [canEditToolsets, serverPrefixById, t]);
 
   return (
     <div className="mt-4">
@@ -651,7 +653,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           <h3 className="text-lg font-medium text-foreground">{t("mcpServers.toolsetsTab.header.title")}</h3>
           <p className="text-muted-foreground text-sm">{t("mcpServers.toolsetsTab.header.description")}</p>
         </div>
-        {isAdmin && (
+        {canEditToolsets && (
           <Button onClick={() => setCreateOpen(true)}>
             <Plus />
             {t("mcpServers.toolsetsTab.header.newToolset")}
@@ -677,7 +679,12 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
         size="compact"
       />
 
-      <CreateToolsetModal open={createOpen} onClose={() => setCreateOpen(false)} onSave={handleCreate} />
+      <CreateToolsetModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onSave={handleCreate}
+        managesServers={managesServers}
+      />
 
       {editToolset && (
         <CreateToolsetModal
@@ -685,6 +692,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           onClose={() => setEditToolset(null)}
           onSave={handleUpdate}
           initialToolset={editToolset}
+          managesServers={managesServers}
         />
       )}
 

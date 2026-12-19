@@ -1,29 +1,35 @@
 import MCPSemanticFilterSettings from "@/components/Settings/AdminSettings/MCPSemanticFilterSettings/MCPSemanticFilterSettings";
 import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings";
 import { TabsContent } from "@/components/ui/tabs";
-import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isProxyAdminRole } from "@/utils/roles";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
+import type { McpPageAccess } from "./mcpAccess";
 import MCPConnect from "./mcp_connect";
 
 interface MCPManagementTabPanelsProps {
   accessToken: string;
   userRole: string;
   isViewOnly: boolean;
+  access: McpPageAccess;
 }
 
-export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly }: MCPManagementTabPanelsProps) {
+export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly, access }: MCPManagementTabPanelsProps) {
   return (
     <>
       <TabsContent value="toolsets" keepMounted>
-        <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
+        <MCPToolsetsTab
+          accessToken={accessToken}
+          canWrite={access.canWriteToolsets}
+          managesServers={access.canReadServers}
+        />
       </TabsContent>
       <TabsContent value="connect" keepMounted>
         <MCPConnect accessToken={accessToken} />
       </TabsContent>
-      {isAdminRole(userRole) && (
+      {access.isAdmin && (
         <>
           <TabsContent value="semantic-filter" keepMounted>
             <MCPSemanticFilterSettings accessToken={accessToken} />
@@ -39,7 +45,7 @@ export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly }: MC
           </TabsContent>
         </>
       )}
-      {isProxyAdminTierRole(userRole) && (
+      {access.canViewLiveConnections && (
         <TabsContent value="connections">
           <MCPGatewaySessionsTab accessToken={accessToken} canTerminate={isProxyAdminRole(userRole) && !isViewOnly} />
         </TabsContent>

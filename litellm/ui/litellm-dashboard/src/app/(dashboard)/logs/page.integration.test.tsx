@@ -110,6 +110,21 @@ describe("LogsPage network access by role", () => {
     await waitFor(() => expect(requestedUrls().some((url) => url.includes("/audit"))).toBe(true));
   });
 
+  it("opens the audit logs to a user whose role may read MCP changes", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(async (input: string | Request) => {
+      const url = input instanceof Request ? input.url : input;
+      if (url.includes("/users/me/permissions")) return Response.json({ permissions: ["mcp.audit.read"] });
+      return url.includes("/audit") ? jsonResponse(emptyAuditLogs) : jsonResponse({ keys: [], total_count: 0 });
+    });
+    renderAs("Internal User");
+
+    await user.click(await screen.findByRole("tab", { name: "Audit Logs" }));
+
+    await waitFor(() => expect(requestedUrls().some((url) => url.includes("/audit"))).toBe(true));
+    expect(screen.queryByRole("tab", { name: "Deleted Teams" })).not.toBeInTheDocument();
+  });
+
   it("leaves the audit request unsent when an admin selects a tab after Audit Logs", async () => {
     const user = userEvent.setup();
     renderAs("Admin");

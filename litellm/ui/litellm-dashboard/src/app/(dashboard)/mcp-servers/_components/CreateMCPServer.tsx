@@ -53,11 +53,12 @@ import MCPConnectionStatus from "./mcp_connection_status";
 import MCPToolConfiguration from "./mcp_tool_configuration";
 import StdioConfiguration from "./StdioConfiguration";
 import { StdioDisabledBanner, TransportSelectItems } from "./StdioAvailability";
+import { EditableGroupsProvider } from "./LockableSection";
+import { canChooseAuthType, EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import MCPPermissionManagement from "./MCPPermissionManagement";
 import OpenAPIFormSection, { OpenAPIKeyTool } from "./OpenAPIFormSection";
 import MCPLogoSelector from "./MCPLogoSelector";
 import EnvVarsSection from "./EnvVarsSection";
-import { isAdminRole } from "@/utils/roles";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -80,7 +81,8 @@ import mcpLogo from "../../../../../public/assets/logos/mcp_logo.png";
 export const mcpLogoImg = mcpLogo.src;
 
 interface CreateMCPServerProps {
-  userRole: string;
+  addsDirectly: boolean;
+  editable?: ReadonlySet<EditGroup>;
   userID?: string | null;
   accessToken: string | null;
   onCreateSuccess: (newMcpServer: MCPServer) => void;
@@ -104,9 +106,10 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
   }
 };
 
-const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
+const CreateServerForm: React.FC<CreateMCPServerProps> = ({
   userID,
-  userRole,
+  addsDirectly,
+  editable = EVERY_GROUP,
   accessToken,
   onCreateSuccess,
   isModalVisible,
@@ -462,7 +465,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     setIsLoading(true);
     try {
       if (accessToken != null) {
-        const response = isAdmin
+        const response = addsDirectly
           ? await createMCPServer(accessToken, payload)
           : await registerMCPServer(accessToken, payload);
 
@@ -496,7 +499,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
           }
         }
 
-        if (isAdmin) {
+        if (addsDirectly) {
           toast.success(t("mcpServers.createMcpServer.toasts.created"));
         } else {
           toast.success(t("mcpServers.createMcpServer.toasts.submittedForReview"), {
@@ -516,7 +519,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } catch (error) {
       const reason = mcpSubmitErrorReason(error);
       toast.fromError(
-        isAdmin
+        addsDirectly
           ? t("mcpServers.createMcpServer.toasts.createFailed", { reason })
           : t("mcpServers.createMcpServer.toasts.submitFailed", { reason }),
       );
@@ -599,8 +602,6 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     }
   }, [isModalVisible, form, clearTools, resetOAuthFlow]);
 
-  const isAdmin = isAdminRole(userRole);
-
   const handleFormValuesChange = (changedValues: Record<string, unknown>, allValues: Record<string, unknown>) => {
     // Any change to a mint-relevant field (url, auth_type, oauth_flow_type, client creds/scopes, or the
     // authorization/token/registration endpoints — see getOAuthAuthorizationIdentity) makes a held token
@@ -664,7 +665,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
             )}
             <img src={mcpLogoImg} alt={t("mcpServers.createMcpServer.logoAlt")} className="size-5 object-contain" />
             <DialogTitle className="text-xl font-semibold">
-              {isAdmin
+              {addsDirectly
                 ? t("mcpServers.createMcpServer.title.admin")
                 : t("mcpServers.createMcpServer.title.submitForReview")}
             </DialogTitle>
@@ -675,7 +676,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
           <McpFormProvider form={form} registerValidation={registerValidation}>
             <MountedFormProvider value={{ control: form.control, registry }}>
               <form onSubmit={handleSubmit} className="space-y-6">
-                {!isAdmin && (
+                {!addsDirectly && (
                   <div className="rounded-md bg-info/10 border border-info/20 px-4 py-3 text-sm text-info">
                     {t("mcpServers.createMcpServer.reviewNotice")}
                   </div>
@@ -904,7 +905,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                               </SelectTrigger>
                               <SelectContent>
                                 {authTypeItems.map((item) => (
-                                  <SelectItem key={item.value} value={item.value}>
+                                  <SelectItem
+                                    key={item.value}
+                                    value={item.value}
+                                    disabled={!canChooseAuthType(item.value, editable)}
+                                  >
                                     {item.label}
                                   </SelectItem>
                                 ))}
@@ -1038,14 +1043,16 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 )}
 
                 {/* Cost Configuration Section */}
-                <div className="mt-6">
-                  <MCPServerCostConfig
-                    value={costConfig}
-                    onChange={setCostConfig}
-                    tools={tools.filter((tool) => allowedTools.includes(tool.name))}
-                    disabled={false}
-                  />
-                </div>
+                {editable.has("proxy_admin") && (
+                  <div className="mt-6">
+                    <MCPServerCostConfig
+                      value={costConfig}
+                      onChange={setCostConfig}
+                      tools={tools.filter((tool) => allowedTools.includes(tool.name))}
+                      disabled={false}
+                    />
+                  </div>
+                )}
 
                 <div className="flex items-center justify-end space-x-3 pt-6 border-t border-border">
                   <Button variant="secondary" onClick={handleCancel}>
@@ -1066,5 +1073,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     </Dialog>
   );
 };
+
+const CreateMCPServer: React.FC<CreateMCPServerProps> = (props) => (
+  <EditableGroupsProvider value={props.editable ?? EVERY_GROUP}>
+    <CreateServerForm {...props} />
+  </EditableGroupsProvider>
+);
 
 export default CreateMCPServer;

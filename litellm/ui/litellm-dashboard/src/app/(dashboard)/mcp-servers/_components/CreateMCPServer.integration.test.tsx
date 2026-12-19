@@ -99,7 +99,7 @@ vi.mock("./StdioConfiguration", () => ({
 }));
 
 const defaultProps = {
-  userRole: "Admin",
+  addsDirectly: true,
   accessToken: "test-token",
   onCreateSuccess: vi.fn(),
   isModalVisible: true,
@@ -127,7 +127,7 @@ describe("CreateMCPServer", () => {
   // The assertion this replaced only checked that the admin title was absent, which passed for the
   // wrong reason and left the whole non-admin submission path uncovered.
   it("routes a non-admin submission to the review endpoint instead of creating the server", async () => {
-    render(<CreateMCPServer {...defaultProps} userRole="Internal User" />);
+    render(<CreateMCPServer {...defaultProps} addsDirectly={false} />);
 
     expect(screen.getByText("Submit MCP Server for Review")).toBeInTheDocument();
     expect(screen.queryByText("Add New MCP Server")).not.toBeInTheDocument();

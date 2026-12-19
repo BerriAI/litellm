@@ -6,7 +6,7 @@ import type { MCPServer } from "@/components/mcp_tools/types";
 import { TOOLS_OAUTH_UI_STATE_KEY } from "@/hooks/mcpOAuthUtils";
 import { setSecureItem } from "@/utils/secureStorage";
 import {
-  type McpPageAccess,
+  type McpTabAccess,
   resolveVisibleTab,
   useMcpServerTab,
   useMcpServersUrlState,
@@ -18,8 +18,14 @@ const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
 vi.mock("./mcp_server_edit", () => ({ EDIT_OAUTH_UI_STATE_KEY: "litellm-mcp-oauth-edit-state" }));
 
-const ADMIN: McpPageAccess = { isAdmin: true, canViewLiveConnections: true };
-const ROLE_LOADING: McpPageAccess = { isAdmin: false, canViewLiveConnections: false };
+const ADMIN: McpTabAccess = {
+  isAdmin: true,
+  canViewLiveConnections: true,
+};
+const ROLE_LOADING: McpTabAccess = {
+  isAdmin: false,
+  canViewLiveConnections: false,
+};
 
 const server = (server_id: string): MCPServer => ({
   server_id,
@@ -47,7 +53,7 @@ const wrapperFor = (searchParams: string, onUrlUpdate: OnUrlUpdateFunction) =>
 
 const renderPageState = (
   searchParams: string,
-  initial: { access: McpPageAccess; servers?: readonly MCPServer[]; loaded?: boolean } = { access: ADMIN },
+  initial: { access: McpTabAccess; servers?: readonly MCPServer[]; loaded?: boolean } = { access: ADMIN },
 ) => {
   const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
   const hook = renderHook(({ access, servers, loaded }) => useMcpServersUrlState(access, servers, loaded), {

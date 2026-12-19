@@ -6,6 +6,7 @@ import { clearStorage, TOOLS_OAUTH_UI_STATE_KEY } from "@/hooks/mcpOAuthUtils";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import { getSecureItem } from "@/utils/secureStorage";
 import { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
+import type { McpPageAccess } from "./mcpAccess";
 
 export const MCP_SERVER_SORT_KEYS = ["created_desc", "updated_desc", "name_asc", "health"] as const;
 export type McpServerSortKey = (typeof MCP_SERVER_SORT_KEYS)[number];
@@ -25,10 +26,7 @@ export type McpPageTab = (typeof PAGE_TABS)[number];
 export const SERVER_TABS = ["overview", "tools", "settings", "user-credentials"] as const;
 export type McpServerTab = (typeof SERVER_TABS)[number];
 
-export interface McpPageAccess {
-  isAdmin: boolean;
-  canViewLiveConnections: boolean;
-}
+export type McpTabAccess = Pick<McpPageAccess, "isAdmin" | "canViewLiveConnections">;
 
 export interface McpServerAccess {
   canViewSettings: boolean;
@@ -36,7 +34,7 @@ export interface McpServerAccess {
   canViewTools?: boolean;
 }
 
-const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
+const PAGE_TAB_GATES: Record<McpPageTab, (access: McpTabAccess) => boolean> = {
   servers: () => true,
   toolsets: () => true,
   connect: () => true,
@@ -54,7 +52,7 @@ const SERVER_TAB_GATES: Record<McpServerTab, (access: McpServerAccess) => boolea
   "user-credentials": ({ canViewUserCredentials }) => canViewUserCredentials,
 };
 
-export const visiblePageTabs = (access: McpPageAccess): readonly McpPageTab[] =>
+export const visiblePageTabs = (access: McpTabAccess): readonly McpPageTab[] =>
   PAGE_TABS.filter((tab) => PAGE_TAB_GATES[tab](access));
 
 export const visibleServerTabs = (access: McpServerAccess): readonly McpServerTab[] =>
@@ -113,7 +111,7 @@ const readOAuthRestore = (): OAuthRestore | null => {
 const toSortKey = (value: string | null): McpServerSortKey | null =>
   MCP_SERVER_SORT_KEYS.find((key) => key === value) ?? null;
 
-export function useMcpServersUrlState(access: McpPageAccess, servers: readonly MCPServer[], serversLoaded: boolean) {
+export function useMcpServersUrlState(access: McpTabAccess, servers: readonly MCPServer[], serversLoaded: boolean) {
   const [requestedTab, setTab] = useUrlTab(PAGE_TABS, "servers");
   const tab = resolveVisibleTab(requestedTab, visiblePageTabs(access), "servers");
   const [filters, setFilters] = useQueryStates(listParsers);

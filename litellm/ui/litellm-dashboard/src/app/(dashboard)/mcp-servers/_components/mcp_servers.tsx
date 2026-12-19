@@ -1,4 +1,3 @@
-import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { PageContent } from "@/components/shared/Page";
@@ -28,6 +27,7 @@ import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers"
 import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerHealth";
 import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
 import { Alert, AlertTitle } from "@/components/shared/Alert";
+import { hasPermission, type Permissions } from "@/utils/permissions";
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
 import { MCPManagementTabPanels } from "./MCPManagementTabPanels";
@@ -35,6 +35,7 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPServerCard from "./MCPServerCard";
+import { groupsForNewServer, mcpPageAccess } from "./mcpAccess";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -158,10 +159,8 @@ function DeleteServerDialog({
   );
 }
 
-const roleAccess = (role: string | null) => ({
-  isAdmin: role !== null && isAdminRole(role),
-  canViewLiveConnections: role !== null && isProxyAdminTierRole(role),
-});
+const mayDeleteServers = (isAdmin: boolean, isViewOnly: boolean, permissions: Permissions): boolean =>
+  (isAdmin && !isViewOnly) || hasPermission(permissions, "mcp.server.delete");
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
@@ -193,8 +192,10 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     });
   }, [mcpServers, healthStatuses]);
 
-  const { isAdmin, canViewLiveConnections } = roleAccess(userRole);
   const { permissions, isError: permissionsUnavailable } = useMyPermissions();
+  const access = mcpPageAccess(userRole, permissions);
+  const { isAdmin } = access;
+  const canDeleteServer = mayDeleteServers(isAdmin, isViewOnly, permissions);
   const {
     tab,
     setTab,
@@ -213,7 +214,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     closeServer,
     envVarsDeepLinkId,
     clearEnvVarsDeepLink,
-  } = useMcpServersUrlState({ isAdmin, canViewLiveConnections }, serversWithHealth, mcpServers !== undefined);
+  } = useMcpServersUrlState(access, serversWithHealth, mcpServers !== undefined);
   const [serverIdToDelete, setServerToDelete] = useState<string | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isModalVisible, setModalVisible] = useState(false);
@@ -400,7 +401,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             {t("mcpServers.servers.header.myConnections")}
           </Link>
         )}
-        {isAdmin || controlPlane ? (
+        {access.canAddServer || controlPlane ? (
           <>
             <ControlPlaneActionTooltip
               reason={writeDenied ? t("controlPlane.requiresScope", { scope: "proxy:write" }) : undefined}
@@ -471,13 +472,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           <TabsTrigger value="network-settings" className="flex-none rounded-none px-4 py-2">
             {t("mcpServers.servers.tabs.networkSettings")}
           </TabsTrigger>
-
           <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
             {t("mcpServers.servers.tabs.submitted")}
           </TabsTrigger>
         </>
       )}
-      {canViewLiveConnections && !controlPlane && (
+      {access.canViewLiveConnections && !controlPlane && (
         <TabsTrigger value="connections" className="flex-none rounded-none px-4 py-2">
           {t("mcpServers.servers.tabs.liveConnections")}
         </TabsTrigger>
@@ -496,7 +496,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onConfirm={confirmDelete}
         />
         <CreateMCPServer
-          userRole={userRole}
+          addsDirectly={access.canAddServer}
+          editable={groupsForNewServer(access)}
           userID={userID}
           accessToken={accessToken}
           onCreateSuccess={handleCreateSuccess}
@@ -702,7 +703,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           }
                           onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
-                          onDelete={isAdmin && !isViewOnly ? () => handleDelete(server.server_id) : undefined}
+                          onDelete={canDeleteServer ? () => handleDelete(server.server_id) : undefined}
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
@@ -714,10 +715,15 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           </TabsContent>
           {controlPlane ? (
             <TabsContent value="toolsets">
-              <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
+              <MCPToolsetsTab accessToken={accessToken} canWrite={access.canWriteToolsets} />
             </TabsContent>
           ) : (
-            <MCPManagementTabPanels accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />
+            <MCPManagementTabPanels
+              accessToken={accessToken}
+              userRole={userRole}
+              isViewOnly={isViewOnly}
+              access={access}
+            />
           )}
         </Tabs>
 

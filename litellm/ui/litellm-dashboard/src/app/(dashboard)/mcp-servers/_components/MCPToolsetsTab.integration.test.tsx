@@ -1,7 +1,7 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
@@ -10,6 +10,7 @@ import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolset
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { mcpServerToolKeys } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerTools";
 import { MCPToolset } from "@/components/mcp_tools/types";
+import { registerBaseUrlGetter } from "@/lib/http/runtime";
 
 vi.mock("@/components/networking", () => ({
   createMCPToolset: vi.fn(),
@@ -26,11 +27,16 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ acce
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 
-const renderInProviders = (queryClient: QueryClient, searchParams = "", onUrlUpdate?: OnUrlUpdateFunction) =>
+const renderInProviders = (
+  queryClient: QueryClient,
+  searchParams = "",
+  onUrlUpdate?: OnUrlUpdateFunction,
+  managesServers = false,
+) =>
   render(
     <NuqsTestingAdapter searchParams={searchParams} onUrlUpdate={onUrlUpdate} hasMemory>
       <QueryClientProvider client={queryClient}>
-        <MCPToolsetsTab accessToken="sk-test" userRole="Admin" />
+        <MCPToolsetsTab accessToken="sk-test" canWrite managesServers={managesServers} />
       </QueryClientProvider>
     </NuqsTestingAdapter>,
   );
@@ -224,7 +230,7 @@ describe("MCPToolsetsTab tool search and bulk selection", () => {
     ],
   };
 
-  const renderWithServers = (toolsets: MCPToolset[] = []) => {
+  const renderWithServers = (toolsets: MCPToolset[] = [], managesServers = false) => {
     vi.mocked(useMCPToolsets).mockReturnValue({
       data: toolsets,
       isLoading: false,
@@ -233,7 +239,7 @@ describe("MCPToolsetsTab tool search and bulk selection", () => {
       typeof useMCPServers
     >);
     const queryClient = newQueryClient();
-    renderInProviders(queryClient);
+    renderInProviders(queryClient, "", undefined, managesServers);
     return queryClient;
   };
 
@@ -288,6 +294,21 @@ describe("MCPToolsetsTab tool search and bulk selection", () => {
         ],
       });
     });
+  });
+
+  it("lists the tools of a server a role may see but the person was not granted", async () => {
+    const refused = { tools: [], error: "forbidden", message: "no", status: 403 };
+    vi.mocked(networking.listMCPTools).mockResolvedValue(refused);
+    registerBaseUrlGetter(() => "http://gateway.test");
+    vi.stubGlobal("fetch", async () => Response.json({ tools: [{ name: "seen_by_role" }] }));
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const user = setup();
+    renderWithServers([], true);
+
+    await openCreate(user);
+    await user.type(screen.getByRole("textbox", { name: "Search tools or servers" }), "seen");
+
+    expect(await screen.findAllByRole("checkbox", { name: /^seen_by_role/ })).toHaveLength(servers.length);
   });
 
   it("deselecting all matches keeps selected tools the search hides", async () => {

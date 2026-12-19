@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Activity } from "lucide-react";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useCan from "@/app/(dashboard)/hooks/useCan";
+import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
 import DeletedKeysPage from "@/components/DeletedKeysPage/DeletedKeysPage";
 import DeletedTeamsPage from "@/components/DeletedTeamsPage/DeletedTeamsPage";
 import AuditLogsPanel from "@/components/logs/audit/AuditLogsPanel";
@@ -12,6 +13,7 @@ import RequestLogsPanel from "@/components/logs/request/RequestLogsPanel";
 import { PageContent, PageTabs, PageTabsList, PageTabsTrigger, PageTabsContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
+import { hasPermission } from "@/utils/permissions";
 
 type LogsTab = "request logs" | "audit logs" | "deleted keys" | "deleted teams";
 
@@ -19,7 +21,9 @@ export default function LogsPage() {
   const { t } = useTranslation();
   const { accessToken, userRole, userId, token, premiumUser } = useAuthorized();
   const [activeTab, setActiveTab] = useState<LogsTab>("request logs");
-  const canViewAuditLogs = useCan("viewAuditLogs");
+  const viewsAllAuditLogs = useCan("viewAuditLogs");
+  const { permissions } = useMyPermissions();
+  const canViewAuditLogs = viewsAllAuditLogs || hasPermission(permissions, "mcp.audit.read");
   const canViewDeletedTeams = useCan("viewDeletedTeams");
 
   const credentialsPending = !accessToken || !token;

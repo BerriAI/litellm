@@ -1,5 +1,7 @@
 import { AUTH_TYPE, TRANSPORT } from "@/components/mcp_tools/types";
 import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+
 export type EditGroup = "limits" | "metadata" | "connection" | "proxy_admin";
 
 export const EVERY_GROUP: ReadonlySet<EditGroup> = new Set(["limits", "metadata", "connection", "proxy_admin"]);
@@ -10,6 +12,8 @@ const GROUP_PERMISSIONS: readonly (readonly [EditGroup, readonly PermissionName[
   ["metadata", ["mcp.server.metadata.update"]],
   ["connection", ["mcp.server.connection.update", "mcp.server.read", "mcp.server.config.read"]],
 ];
+
+const ROLE_GROUPS: ReadonlySet<EditGroup> = new Set(GROUP_PERMISSIONS.map(([group]) => group));
 
 /** Transports that run a program or read a file on the gateway, which no role may choose. */
 export const PROXY_ADMIN_TRANSPORTS: ReadonlySet<string> = new Set([TRANSPORT.STDIO, TRANSPORT.OPENAPI]);
@@ -68,3 +72,24 @@ export const editableGroups = (managesEverything: boolean, permissions: Permissi
           ([group]) => group,
         ),
       );
+
+export const mcpPageAccess = (role: string | null, permissions: Permissions) => {
+  const userRole = role ?? "";
+  const isAdmin = isAdminRole(userRole);
+  return {
+    isAdmin,
+    canViewLiveConnections: isProxyAdminTierRole(userRole),
+    canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
+    canAddServer: isAdmin || hasPermission(permissions, "mcp.server.create"),
+    canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),
+  } as const;
+};
+
+export type McpPageAccess = ReturnType<typeof mcpPageAccess>;
+
+// A submission keeps every choice, since a proxy admin reviews it.
+export const groupsForNewServer = ({
+  isAdmin,
+  canAddServer,
+}: Pick<McpPageAccess, "isAdmin" | "canAddServer">): ReadonlySet<EditGroup> =>
+  canAddServer && !isAdmin ? ROLE_GROUPS : EVERY_GROUP;

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as networking from "@/components/networking";
 import CreateMCPServer from "./CreateMCPServer";
+import type { EditGroup } from "./mcpAccess";
 import { selectOption } from "./testUtils";
 
 vi.mock("@/components/networking", () => ({
@@ -48,7 +49,7 @@ vi.mock("./StdioConfiguration", () => ({
 }));
 
 const defaultProps = {
-  userRole: "Admin",
+  addsDirectly: true,
   accessToken: "test-token",
   onCreateSuccess: vi.fn(),
   isModalVisible: true,
@@ -161,5 +162,33 @@ describe("CreateMCPServer permission toggles reaching the payload", () => {
     const payload = await submitAndReadPayload();
 
     expect(payload.delegate_auth_to_upstream).toBe(false);
+  });
+});
+
+describe("CreateMCPServer for a role that adds servers", () => {
+  const forRole = { ...defaultProps, editable: new Set<EditGroup>(["limits", "metadata", "connection"]) };
+  const openSelect = async (label: string) => {
+    await userEvent.setup({ delay: null }).click(screen.getByLabelText(label));
+    return screen.findAllByRole("option");
+  };
+
+  it("offers only the transports and sign-in methods a role may save", async () => {
+    render(<CreateMCPServer {...forRole} />);
+    await openSelect("Transport Type");
+    expect(screen.getByRole("option", { name: /stdio/ })).toHaveAttribute("data-disabled");
+    expect(screen.getByRole("option", { name: /OpenAPI/ })).toHaveAttribute("data-disabled");
+    await userEvent.setup({ delay: null }).click(screen.getByRole("option", { name: /Streamable HTTP/ }));
+
+    await screen.findByPlaceholderText("https://your-mcp-server.com");
+    await openSelect("Authentication");
+    expect(screen.getByRole("option", { name: /AWS/ })).toHaveAttribute("data-disabled");
+    expect(screen.getByRole("option", { name: "API Key" })).not.toHaveAttribute("data-disabled");
+  });
+
+  it("hides the costs, which only a proxy admin may set", () => {
+    const { rerender } = render(<CreateMCPServer {...forRole} />);
+    expect(screen.queryByTestId("mcp-cost-config")).not.toBeInTheDocument();
+    rerender(<CreateMCPServer {...defaultProps} />);
+    expect(screen.getByTestId("mcp-cost-config")).toBeInTheDocument();
   });
 });
