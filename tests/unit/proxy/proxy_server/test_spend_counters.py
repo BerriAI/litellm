@@ -50,6 +50,7 @@ from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
+from litellm.proxy.spend_tracking.spend_counter_batch import spend_counter_batch_scope
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -87,6 +88,19 @@ async def test_get_current_spend_reads_redis_first(monkeypatch):
 
     assert result == 42.5
     assert spend.commands == ["GET spend:key:abc"]
+
+
+@pytest.mark.asyncio
+async def test_get_current_spend_inside_the_batch_scope_reads_an_integral_counter_as_a_float(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch, redis={"spend:key:abc": 1})
+
+    with spend_counter_batch_scope(spend.store(), frozenset({"spend:key:abc"})):
+        result: Final = await ps.get_current_spend(counter_key="spend:key:abc", fallback_spend=0.0)
+
+    assert spend.commands == ["MGET spend:key:abc"]
+    assert f"Current cost: {result}" == "Current cost: 1.0"
 
 
 @pytest.mark.asyncio
