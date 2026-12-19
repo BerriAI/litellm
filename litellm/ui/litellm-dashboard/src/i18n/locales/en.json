@@ -15558,13 +15558,28 @@
     "vendorClient": {
       "title": "Add a {{vendor}} client ID",
       "appliesTo": "Used by: {{servers}}",
+      "callbackUrl": "Callback URL",
+      "copyCallback": "Copy callback URL",
+      "setupGuide": "Open the setup guide",
+      "setupGuideFor": "Open the setup guide for {{servers}}",
+      "scopes": "Scopes to allow on it: {{scopes}}",
       "clientId": "Client ID",
       "clientSecret": "Client secret",
       "cancel": "Cancel",
       "save": "Save",
       "saving": "Saving...",
       "saved": "{{vendor}} client ID saved",
-      "saveFailed": "Not saved for: {{servers}}. Save again to retry."
+      "saveFailed": "Not saved for: {{servers}}. Save again to retry.",
+      "slack": {
+        "description": "Opens Slack with the app already filled in. Create it, then paste its client ID and secret here.",
+        "create": "Create Slack app",
+        "httpsNeeded": "Slack accepts only an HTTPS callback URL. Set PROXY_BASE_URL to the HTTPS URL your users open first."
+      },
+      "microsoft": {
+        "description": "Run this in Azure Cloud Shell as a tenant administrator. It creates one app and prints the tenant ID, client ID, and secret to paste here.",
+        "tenantId": "Tenant ID",
+        "copy": "Copy script"
+      }
     }
   },
   "mcpTools": {
