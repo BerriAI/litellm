@@ -86,6 +86,7 @@ from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
     LookupDegraded,
     ResolvedGrants,
+    UserDeactivated,
     UserGone,
     UserLookup,
     raise_public,
@@ -375,7 +376,7 @@ class PythonAuthHost:
             case LookupDegraded(error=error):
                 verbose_proxy_logger.debug("Session token grants not refreshed, keeping minted grants: %s", error)
                 return key
-            case UserGone():
+            case UserGone() | UserDeactivated():
                 with refusals_fail_authentication():
                     raise_public(outcome)
             case _:
