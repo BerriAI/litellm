@@ -4906,6 +4906,10 @@ def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
     return landed_key.startswith("arn:") and key != landed_key
 
 
+def _is_plain_row_of_routed_name(key: str, landing_key: str, custom_llm_provider: str | None) -> bool:
+    return landing_key != key and _strip_api_routing_prefix(key, custom_llm_provider) != key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4917,7 +4921,11 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
         key, builtin_model_info["key"]
     ):
         return Landing(
-            key=builtin_model_info["key"],
+            key=(
+                key
+                if _is_plain_row_of_routed_name(key, builtin_model_info["key"], custom_llm_provider)
+                else builtin_model_info["key"]
+            ),
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )
@@ -7602,18 +7610,25 @@ def get_max_tokens(model: str) -> int | None:
     try:
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
+        routed_model: Final = model
+        plain_model: Final = _strip_api_routing_prefix(routed_model, None)
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
         if custom_llm_provider == "huggingface":
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return max_tokens
-        if model in litellm.model_cost:  # check if extracted model is in model_list
-            if "max_output_tokens" in litellm.model_cost[model]:
-                return litellm.model_cost[model]["max_output_tokens"]
-        else:
+        registered_models: Final = tuple(
+            name
+            for name in (model, plain_model, _strip_api_routing_prefix(model, custom_llm_provider))
+            if name in litellm.model_cost and (name != routed_model or name == model)
+        )
+        if not registered_models:
             raise Exception()
-        return None
+        limited_model: Final = next(
+            (name for name in registered_models if "max_output_tokens" in litellm.model_cost[name]), None
+        )
+        return None if limited_model is None else litellm.model_cost[limited_model]["max_output_tokens"]
     except Exception:
         raise Exception(
             f"Model {model} isn't mapped yet. Add it here - https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json"
@@ -7803,6 +7818,21 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
+_RESPONSES_ROUTING_PREFIX: Final = "responses/"
+_PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX: Final = frozenset(("openai", "azure"))
+
+
+def _strip_api_routing_prefix(model: str, custom_llm_provider: str | None) -> str:
+    if _RESPONSES_ROUTING_PREFIX not in model:
+        return model
+    provider: Final = custom_llm_provider or model.split("/", 1)[0]
+    if provider not in _PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX:
+        return model
+    provider_prefix: Final = f"{provider}/" if model.startswith(f"{provider}/") else ""
+    provider_local_model: Final = model[len(provider_prefix) :]
+    return provider_prefix + provider_local_model.removeprefix(_RESPONSES_ROUTING_PREFIX)
+
+
 def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:
     entry: Final = _first_registered_match(candidates, custom_llm_provider)[1]
     return entry is not None and any(
@@ -7810,7 +7840,7 @@ def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | 
     )
 
 
-def _model_cost_lookup_order(
+def _exact_model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
     return (
@@ -7824,16 +7854,36 @@ def _model_cost_lookup_order(
     )
 
 
-def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
+def _model_cost_lookup_order(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider, custom_llm_provider: str | None
+) -> tuple[str, ...]:
+    routed_names: Final = _exact_model_cost_lookup_order(model, potential_model_names)
+    plain_model: Final = _strip_api_routing_prefix(model, potential_model_names["custom_llm_provider"] or None)
+    if plain_model == model:
+        return routed_names
+    return routed_names + _exact_model_cost_lookup_order(
+        plain_model, get_potential_model_names(plain_model, custom_llm_provider)
+    )
+
+
+def _plain_model_lookup_order_and_provider(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider, requested_provider: str | None
+) -> tuple[tuple[str, ...], str | None]:
+    plain_model: Final = _strip_api_routing_prefix(model, potential_model_names["custom_llm_provider"] or None)
+    if plain_model == model:
+        return (), None
+    plain_model_names: Final = get_potential_model_names(plain_model, requested_provider)
+    return _exact_model_cost_lookup_order(plain_model, plain_model_names), plain_model_names["custom_llm_provider"]
+
+
+def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
     return _model_cost_lookup_order(
-        model, get_potential_model_names(model=model, custom_llm_provider=custom_llm_provider)
+        model, get_potential_model_names(model=model, custom_llm_provider=custom_llm_provider), custom_llm_provider
     )
 
 
 def _get_model_info_from_generalization(
-    model: str,
-    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
-    custom_llm_provider: str | None,
+    candidates: tuple[str, ...], custom_llm_provider: str | None
 ) -> tuple[str, dict[str, object]] | None:
     """Resolve an unmapped model via the declarative capability generalization rules.
 
@@ -7848,7 +7898,6 @@ def _get_model_info_from_generalization(
     still had a priced exact name to try. O(number of rules); only call after the
     exact lookups have missed.
     """
-    candidates: Final = _model_cost_lookup_order(model, potential_model_names)
     if any(get_model_cost_key(candidate) is not None for candidate in candidates):
         return None
     for candidate in candidates:
@@ -7863,9 +7912,7 @@ def _get_model_info_from_generalization(
 
 def unmapped_model_generalization(model: str, custom_llm_provider: str | None) -> Mapping[str, object] | None:
     generalization: Final = _get_model_info_from_generalization(
-        model=model,
-        potential_model_names=get_potential_model_names(model, custom_llm_provider),
-        custom_llm_provider=custom_llm_provider,
+        potential_model_names_in_lookup_order(model, custom_llm_provider), custom_llm_provider
     )
     return generalization[1] if generalization is not None else None
 
@@ -8120,9 +8167,8 @@ def _look_up_model_info(
             ):
                 model = model + "@latest"
         ##########################
-        potential_model_names: Final = get_potential_model_names(
-            model=model, custom_llm_provider=custom_llm_provider or declared_authenticating_provider(model)
-        )
+        requested_provider: Final = custom_llm_provider or declared_authenticating_provider(model)
+        potential_model_names: Final = get_potential_model_names(model=model, custom_llm_provider=requested_provider)
 
         custom_llm_provider = potential_model_names["custom_llm_provider"]
         model_cost_custom_llm_provider: Final = custom_llm_provider
@@ -8158,7 +8204,7 @@ def _look_up_model_info(
             not catalog_only
             and custom_llm_provider == "huggingface"
             and not _has_registered_price(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+                _exact_model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
             )
         ):
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
@@ -8200,11 +8246,19 @@ def _look_up_model_info(
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             """
 
-            lookup: Final = (
+            lookup_order: Final = _model_cost_lookup_order(model, potential_model_names, requested_provider)
+            routed_lookup: Final = (
                 (model, _get_model_info_from_model_cost(key=model))
                 if exact_key
                 else _first_registered_match(
-                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+                    _exact_model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+                )
+            )
+            lookup: Final = (
+                routed_lookup
+                if exact_key or routed_lookup[1] is not None
+                else _first_registered_match(
+                    *_plain_model_lookup_order_and_provider(model, potential_model_names, requested_provider)
                 )
             )
             key: str | None = lookup[0]
@@ -8220,11 +8274,7 @@ def _look_up_model_info(
                 )
 
             if _model_info is None:
-                generalization: Final = _get_model_info_from_generalization(
-                    model=model,
-                    potential_model_names=potential_model_names,
-                    custom_llm_provider=custom_llm_provider,
-                )
+                generalization: Final = _get_model_info_from_generalization(lookup_order, custom_llm_provider)
                 if generalization is not None:
                     key, _model_info = generalization
 
