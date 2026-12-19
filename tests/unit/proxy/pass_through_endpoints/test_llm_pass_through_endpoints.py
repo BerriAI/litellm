@@ -3005,6 +3005,55 @@ class TestVLLMProxyRoute:
         assert result == "factory_success"
         mock_factory_route.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("status_code", [429, 503])
+    @patch(  # test-quality-ok: patching litellm internal for unit test isolation
+        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_passthrough_request_using_router_model",
+        return_value=True,
+    )
+    @patch(
+        "litellm.proxy.proxy_server.general_settings", {}
+    )  # test-quality-ok: the proxy config surface for always_include_stream_usage
+    @patch(
+        "litellm.proxy.proxy_server.llm_router"
+    )  # test-quality-ok: patching litellm internal for unit test isolation
+    async def test_vllm_proxy_route_relays_the_provider_error_status(
+        self, mock_llm_router, mock_is_router, status_code, stream
+    ):
+        """A deployment's error status (e.g. 503) must reach the client unchanged instead of becoming a 500."""
+        upstream_body = b'{"error":{"message":"unavailable","type":"service_unavailable"}}'
+        error = _status_error(
+            status_code,
+            upstream_body,
+            {"content-type": "application/json", "retry-after": "7"},
+            "http://vllm-upstream.test:8090/v1/chat/completions",
+            raise_for_provider_status,
+        )
+        body = {"model": "router-model", "messages": [{"role": "user", "content": "Hi"}], "stream": stream}
+        mock_request = MagicMock(spec=Request)
+        mock_request.method = "POST"
+        mock_request.headers = {"content-type": "application/json"}
+        mock_request.query_params = {}
+        mock_llm_router.resolved_litellm_models = MagicMock(return_value=("hosted_vllm/Qwen/Qwen2.5-0.5B-Instruct",))
+        mock_llm_router.allm_passthrough_route = AsyncMock(side_effect=error)
+
+        with patch(  # test-quality-ok: patching litellm internal for unit test isolation
+            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.get_request_body",
+            return_value=body,
+        ):
+            result = await vllm_proxy_route(
+                endpoint="/chat/completions",
+                request=mock_request,
+                fastapi_response=MagicMock(spec=Response),
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+            )
+
+        assert result.status_code == status_code
+        assert result.body == upstream_body
+        assert result.headers["retry-after"] == "7"
+        assert result.headers["content-type"] == "application/json"
+
 
 @pytest.mark.parametrize(
     ("vllm_api_base", "request_path"),
