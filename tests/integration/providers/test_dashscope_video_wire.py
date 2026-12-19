@@ -459,13 +459,16 @@ def test_storage_refusing_the_download_reaches_the_caller_as_an_error_and_the_pr
         ]
 
 
-def test_the_proxy_has_no_video_delete_route_so_a_dashscope_task_is_never_touched(gateway: Gateway) -> None:
+def test_the_delete_route_reaches_dashscope_and_its_unsupported_delete_touches_nothing_upstream(
+    gateway: Gateway,
+) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
         model: Final = deployed(gateway, scenario, model=f"dashscope/{MODEL}", api_base=wire.url, api_key=API_KEY)
         video_id: Final = created_id(create(gateway, {"model": model, "seconds": "5", "size": "1280x720"}))
         wire.drain()
         response: Final = gateway.request("DELETE", f"/v1/videos/{video_id}")
-        assert response.status_code == 405, response.text
+        assert response.status_code >= 400, response.text
+        assert "Video delete is not supported by DashScope" in error_message(response)
         assert wire.drain() == ()
         assert gateway.get(f"/v1/videos/{video_id}")["status"] == "completed"
 
@@ -497,7 +500,9 @@ def test_drop_params_drops_malformed_fields_and_unpriced_tiers_instead_of_answer
     gateway: Gateway, level: str
 ) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
-        model: Final = deployed(gateway, scenario, 
+        model: Final = deployed(
+            gateway,
+            scenario,
             model="dashscope/wan2.7-t2v",
             api_base=wire.url,
             api_key=API_KEY,
@@ -527,9 +532,7 @@ def test_drop_params_drops_malformed_fields_and_unpriced_tiers_instead_of_answer
         settled_spend(key, expected)
 
 
-@pytest.mark.parametrize(
-    "parameters", [{}, None, "missing"], ids=["empty-object", "null", "missing"]
-)
+@pytest.mark.parametrize("parameters", [{}, None, "missing"], ids=["empty-object", "null", "missing"])
 def test_empty_null_and_missing_parameters_send_the_same_task_body(gateway: Gateway, parameters: JsonValue) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
         model: Final = deployed(gateway, scenario, model=f"dashscope/{MODEL}", api_base=wire.url, api_key=API_KEY)

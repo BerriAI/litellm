@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from math import log
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
+from urllib.parse import unquote
 
 import httpx
 from httpx._types import RequestFiles
@@ -906,14 +907,16 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
-        raise NotImplementedError("Video delete is not supported by Volcengine.")
+        """Ark cancels a queued task and deletes a terminal task record with the same request."""
+        return self._task_url(video_id, api_base), _EMPTY_PARAMS
 
     def transform_video_delete_response(
         self,
         raw_response: httpx.Response,
         logging_obj: "Logging",
     ) -> VideoObject:
-        raise NotImplementedError("Video delete is not supported by Volcengine.")
+        task_id: Final = unquote(raw_response.request.url.raw_path.decode().rstrip("/").rsplit("/", 1)[-1])
+        return VideoObject(id=task_id, object="video", status="deleted")
 
     def get_error_class(
         self,
