@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -43,8 +44,9 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 				}, false),
 			},
 			"max_budget_in_team": {
-				Type:     schema.TypeFloat,
-				Optional: true,
+				Type:         schema.TypeString,
+				Optional:     true,
+				ValidateFunc: validateTeamMemberBudget,
 			},
 		},
 	}
@@ -52,7 +54,10 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 
 func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
-	maxBudget := configuredKeyFloat(d, "max_budget_in_team")
+	maxBudget, err := teamMemberBudget(d)
+	if err != nil {
+		return err
+	}
 
 	memberData := map[string]interface{}{
 		"member": []map[string]interface{}{
@@ -104,6 +109,25 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 	return resourceLiteLLMTeamMemberRead(d, m)
 }
 
+func validateTeamMemberBudget(v interface{}, k string) ([]string, []error) {
+	if _, err := strconv.ParseFloat(v.(string), 64); err != nil {
+		return nil, []error{fmt.Errorf("%s must be a number, got %q", k, v)}
+	}
+	return nil, nil
+}
+
+func teamMemberBudget(d *schema.ResourceData) (*float64, error) {
+	raw := d.Get("max_budget_in_team").(string)
+	if raw == "" {
+		return nil, nil
+	}
+	budget, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return nil, fmt.Errorf("max_budget_in_team must be a number, got %q", raw)
+	}
+	return &budget, nil
+}
+
 func memberAddCreatedMembership(body io.Reader) bool {
 	var added struct {
 		UpdatedTeamMemberships []json.RawMessage `json:"updated_team_memberships"`
@@ -128,7 +152,11 @@ func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) erro
 		"team_id":    d.Get("team_id").(string),
 		"role":       d.Get("role").(string),
 	}
-	if maxBudget := configuredKeyFloat(d, "max_budget_in_team"); maxBudget != nil {
+	maxBudget, err := teamMemberBudget(d)
+	if err != nil {
+		return err
+	}
+	if maxBudget != nil {
 		updateData["max_budget_in_team"] = *maxBudget
 	} else if d.HasChange("max_budget_in_team") {
 		updateData["max_budget_in_team"] = nil
