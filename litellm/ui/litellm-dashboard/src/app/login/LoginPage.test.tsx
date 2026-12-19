@@ -34,6 +34,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
   return {
     ...actual,
     getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
+    getServingProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
     exchangeLoginCode: vi.fn(),
   };
 });
@@ -60,7 +61,7 @@ vi.mock("@/hooks/useWorker", () => ({
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import { getCookieFromDocument } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
-import { exchangeLoginCode } from "@/components/networking";
+import { exchangeLoginCode, getProxyBaseUrl } from "@/components/networking";
 
 const createQueryClient = () =>
   new QueryClient({
@@ -77,6 +78,7 @@ describe("LoginPage", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
     mockPush.mockClear();
     mockReplace.mockClear();
     mockMutate.mockReset();
@@ -142,31 +144,40 @@ describe("LoginPage", () => {
     });
   });
 
-  it("should call router.push to SSO when jwt is invalid and auto_redirect_to_sso is true", async () => {
-    const invalidToken = "invalid-token";
-    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
-      data: {
-        auto_redirect_to_sso: true,
-        server_root_path: "/",
-        proxy_base_url: null,
-        sso_configured: true,
-      },
-      isLoading: false,
-    });
-    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(invalidToken);
-    (isJwtExpired as ReturnType<typeof vi.fn>).mockReturnValue(true);
+  it.each([null, "/ui/?page=usage"])(
+    "navigates the document to SSO automatically with return URL %s",
+    async (returnUrl) => {
+      if (returnUrl) {
+        document.cookie = `litellm_return_url=${encodeURIComponent(returnUrl)}; Path=/`;
+      }
+      const invalidToken = "invalid-token";
+      (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+        data: {
+          auto_redirect_to_sso: true,
+          server_root_path: "/",
+          proxy_base_url: null,
+          sso_configured: true,
+        },
+        isLoading: false,
+      });
+      (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(invalidToken);
+      (isJwtExpired as ReturnType<typeof vi.fn>).mockReturnValue(true);
 
-    const queryClient = createQueryClient();
-    render(
-      <QueryClientProvider client={queryClient}>
-        <LoginPage />
-      </QueryClientProvider>,
-    );
+      const queryClient = createQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
 
-    await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith("http://localhost:4000/sso/key/generate");
-    });
-  });
+      await waitFor(() => {
+        expect(mockAssignDocument).toHaveBeenCalledWith(
+          `http://localhost:4000/sso/key/generate${returnUrl ? `?redirect_to=${encodeURIComponent(returnUrl)}` : ""}`,
+        );
+      });
+      expect(mockPush).not.toHaveBeenCalled();
+    },
+  );
 
   it("should not call router when jwt is invalid and auto_redirect_to_sso is false", async () => {
     const invalidToken = "invalid-token";
@@ -253,6 +264,70 @@ describe("LoginPage", () => {
     expect(mockReplace).not.toHaveBeenCalled();
   });
 
+  it("loads the logo from the proxy so a custom UI_LOGO_PATH logo is shown", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: { auto_redirect_to_sso: false, server_root_path: "/", proxy_base_url: null, sso_configured: false },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    expect(lightLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
+    expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
+  });
+
+  it("loads the logo from the proxy that served the page, even when a worker is selected", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        auto_redirect_to_sso: false,
+        server_root_path: "/",
+        proxy_base_url: null,
+        sso_configured: false,
+        is_control_plane: true,
+      },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://worker.example:4000");
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    expect(lightLogo).toHaveAttribute("src", "http://localhost:4000/get_image");
+    expect(darkLogo).toHaveAttribute("src", "http://localhost:4000/get_image?theme=dark");
+  });
+
+  it("falls back to the bundled logo when the proxy logo fails to load", async () => {
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: { auto_redirect_to_sso: false, server_root_path: "/", proxy_base_url: null, sso_configured: false },
+      isLoading: false,
+    });
+    (getCookieFromDocument as ReturnType<typeof vi.fn>).mockReturnValue(null);
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <LoginPage />
+      </QueryClientProvider>,
+    );
+
+    const [lightLogo, darkLogo] = await screen.findAllByAltText("LiteLLM");
+    fireEvent.error(lightLogo);
+    fireEvent.error(darkLogo);
+
+    expect(lightLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo\.png$/));
+    expect(darkLogo).toHaveAttribute("src", expect.stringMatching(/assets\/logos\/litellm_logo_dark\.png$/));
+  });
+
   it("should show Login with SSO button when sso_configured is true", async () => {
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {
@@ -278,6 +353,11 @@ describe("LoginPage", () => {
     });
 
     expect(screen.getByRole("button", { name: "Login with SSO" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Login with SSO" }));
+    expect(mockAssignDocument).toHaveBeenCalledWith(
+      `http://localhost:4000/sso/key/generate?return_to=${encodeURIComponent(`${window.location.origin}/ui/login/`)}`,
+    );
+    expect(mockPush).not.toHaveBeenCalled();
   });
 
   it("should show disabled Login with SSO button with popover when sso_configured is false", async () => {

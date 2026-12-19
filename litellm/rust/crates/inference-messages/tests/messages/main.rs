@@ -19,9 +19,11 @@ use wiremock::ResponseTemplate;
 mod support;
 use support::*;
 
+mod conformance;
 mod gateway;
 mod host;
 mod pre_request;
+mod pricing;
 mod request;
 mod response;
 mod retry;
@@ -112,7 +114,7 @@ async fn run_with(
     call: MessagesCall,
 ) -> Result<MessagesOutput, Error> {
     let host = LocalMessagesHost::new(call);
-    litellm_host_native::in_process::run_hosted(machine(secrets)(host.request()?), host.runtime())
+    litellm_host_rust::in_process::run_hosted(machine(secrets)(host.request()?), host.runtime())
         .await
 }
 
@@ -146,11 +148,8 @@ async fn run_hosted_with(
             ))),
         },
     );
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 /// Runs the route with a secret source that knows nothing, so no environment leaks in.
@@ -164,7 +163,7 @@ async fn run_message(call: MessagesCall) -> MessagesResponse {
             MessagesBody::Message(message) => *message,
             MessagesBody::Unchecked(_) => panic!("a call returned no message"),
         },
-        MessagesOutput::StreamEnded | MessagesOutput::Detached => {
+        MessagesOutput::StreamEnded | MessagesOutput::Detached | MessagesOutput::HandedOver => {
             panic!("a non-streaming call returned a stream")
         }
     }
@@ -190,8 +189,8 @@ impl LocalMessagesHost {
             .take()
             .ok_or(litellm_llms::Error::MissingField("messages request").into())
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, ()> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, ()> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: &(),
