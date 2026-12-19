@@ -1587,6 +1587,26 @@ class TestXecGuardErrorHandling:
             assert result == {"texts": []}
 
     @pytest.mark.asyncio
+    async def test_non_dict_200_response_raises_when_block_on_error_is_false(
+        self, mock_request_data
+    ):
+        from pydantic import ValidationError
+
+        guardrail = XecGuardGuardrail(
+            api_base="https://api.test.xecguard.local",
+            api_key="xgs_test",
+            block_on_error=False,
+        )
+        resp = _make_response(["unexpected-list"])
+        with patch.object(guardrail.async_handler, "post", return_value=resp):
+            with pytest.raises(ValidationError):
+                await guardrail.apply_guardrail(
+                    inputs={"texts": ["x"]},
+                    request_data=mock_request_data,
+                    input_type="request",
+                )
+
+    @pytest.mark.asyncio
     async def test_unknown_decision_treated_as_safe(
         self, xecguard_guardrail, mock_request_data
     ):

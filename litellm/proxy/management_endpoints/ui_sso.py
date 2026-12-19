@@ -2214,12 +2214,18 @@ async def get_existing_user_info_from_db(
     return user_info
 
 
-def sso_lookup_user_ids(alternate_user_id: str | None, provider_id: str | None) -> tuple[str, ...]:
+def sso_lookup_user_ids(
+    alternate_user_id: str | None,
+    provider_id: str | None,
+    mapped_user_id: str | None = None,
+) -> tuple[str, ...]:
     """The nonblank ids an SSO sign-in can match an existing account by, the alternate id first"""
     return tuple(
-        user_id
-        for user_id in (alternate_user_id, provider_id)
-        if user_id is not None and not _is_blank_sso_user_id(user_id)
+        dict.fromkeys(
+            user_id
+            for user_id in (alternate_user_id, provider_id, mapped_user_id)
+            if user_id is not None and not _is_blank_sso_user_id(user_id)
+        )
     )
 
 
@@ -2251,7 +2257,9 @@ async def get_user_info_from_db(
     try:
         provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
         potential_user_ids: Final = sso_lookup_user_ids(
-            alternate_user_id, provider_id if isinstance(provider_id, str) else None
+            alternate_user_id,
+            provider_id if isinstance(provider_id, str) else None,
+            mapped_user_id if isinstance(mapped_user_id, str) else None,
         )
 
         user_email = normalize_email(
@@ -3503,6 +3511,26 @@ def _default_teams_not_joined(user: LiteLLM_UserTable) -> tuple[str | NewUserReq
     )
 
 
+def _is_single_concurrent_insert_conflict(exc: BaseException) -> bool:
+    if type(exc).__name__ == "UniqueViolationError":
+        return True
+    if isinstance(exc, HTTPException) and exc.status_code == 409:
+        return True
+    if isinstance(exc, ProxyException):
+        message: Final = str(exc.message or "").lower()
+        return "already exists" in message or "unique constraint" in message
+    return False
+
+
+def _is_concurrent_insert_conflict(exc: BaseException, seen: frozenset[int] = frozenset()) -> bool:
+    if isinstance(exc, _SSOUserAdmissionError) or id(exc) in seen:
+        return False
+    if _is_single_concurrent_insert_conflict(exc):
+        return True
+    next_exc: Final = exc.__cause__ or exc.__context__
+    return next_exc is not None and _is_concurrent_insert_conflict(next_exc, seen | {id(exc)})
+
+
 async def _insert_sso_user_or_find_concurrent_insert(
     insert: Awaitable[NewUserResponse],
     user_id: str | None,
@@ -3511,7 +3539,9 @@ async def _insert_sso_user_or_find_concurrent_insert(
 ) -> NewUserResponse | LiteLLM_UserTable:
     try:
         return await insert
-    except Exception:
+    except Exception as exc:
+        if not _is_concurrent_insert_conflict(exc):
+            raise
         users: Final = UserRepository(prisma_client, use_writer=True)
         concurrent_insert: Final = None if user_id is None else await users.find_by_id(user_id)
         if concurrent_insert is None:
