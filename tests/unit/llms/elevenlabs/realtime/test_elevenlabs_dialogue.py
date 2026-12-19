@@ -108,13 +108,6 @@ def test_session_cannot_change_the_routed_model_or_registered_voice() -> None:
         config.transform_realtime_request('{"type":"session.update","session":{"model":"other"}}', MODEL)
     (registration,) = config.transform_realtime_request('{"type":"session.update","session":{"voice":"one"}}', MODEL)
     assert json.loads(registration) == {"voices": ["one"]}
-    assert config.transform_realtime_request('{"type":"session.update","session":{}}', MODEL) == ()
-    assert (
-        config.transform_realtime_request(
-            '{"type":"session.update","session":{"audio":{"output":{"voice":"one"}}}}', MODEL
-        )
-        == ()
-    )
     with pytest.raises(ElevenLabsProtocolError, match="voice"):
         config.transform_realtime_request('{"type":"session.update","session":{"voice":"two"}}', MODEL)
     (text,) = config.transform_realtime_request(_append("Hi"), MODEL)
@@ -156,6 +149,63 @@ def test_settings_that_match_the_deployment_register_the_voice(session: dict[str
     update: Final = json.dumps({"type": "session.update", "session": {"voice": "one", **session}})
     (registration,) = ElevenLabsDialogueConfig().transform_realtime_request(update, MODEL)
     assert json.loads(registration) == {"voices": ["one"]}
+
+
+async def test_every_session_update_is_answered_while_the_voice_is_registered_once(logger: Logging) -> None:
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    config.transform_session_created_event(MODEL, "session")
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, '{"type":"session.update","session":{"voice":"one"}}')
+        first: Final = await backend.recv()
+        waiting: Final = asyncio.ensure_future(backend.recv())
+        await asyncio.sleep(0)
+        for session in ("{}", '{"audio":{"output":{"voice":"one"}}}'):
+            await _send(config, backend, f'{{"type":"session.update","session":{session}}}')
+        later: Final = (await asyncio.wait_for(waiting, 1), await asyncio.wait_for(backend.recv(), 1))
+
+    assert upstream.sent == ['{"voices": ["one"]}']
+    replies: Final = tuple(event for frame in (first, *later) for event in _events(config, logger, frame))
+    assert [event["type"] for event in replies] == ["session.updated"] * 3
+    assert {event["session"]["voice"] for event in replies} == {"one"}
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        {"instructions": "Whisper"},
+        {"voice": "two"},
+        {"output_modalities": ["text"]},
+        {"audio": {"output": {"format": {"type": "audio/pcmu"}}}},
+        {"metadata": {"topic": "weather"}},
+    ),
+)
+async def test_response_options_elevenlabs_cannot_apply_are_refused_unless_drop_params(
+    response: dict[str, object],
+) -> None:
+    create: Final = json.dumps({"type": "response.create", "response": response})
+    with pytest.raises(ElevenLabsProtocolError, match="drop_params"):
+        ElevenLabsDialogueConfig().transform_realtime_request(create, MODEL)
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream), drop_params=True)
+    async with await config.open_backend("wss://example.test", {}) as backend:
+        await _send(config, backend, _append("Hi"))
+        await _send(config, backend, create)
+
+    assert upstream.sent[-1] == '{"flush":true}'
+
+
+async def test_response_options_that_match_the_session_flush_the_turn() -> None:
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    create: Final = {"output_modalities": ["audio"], "audio": {"output": {"voice": "one", "format": "pcm16"}}}
+    async with await config.open_backend("wss://example.test", {}) as backend:
+        await _send(config, backend, '{"type":"session.update","session":{"voice":"one"}}')
+        await _send(config, backend, _append("Hi"))
+        await _send(config, backend, json.dumps({"type": "response.create", "response": create}))
+
+    assert upstream.sent[-1] == '{"flush":true}'
 
 
 def test_an_unsupported_client_event_is_dropped_only_with_drop_params() -> None:

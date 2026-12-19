@@ -5610,57 +5610,86 @@ async def test_dialogue_rejection_after_registration_reports_one_error_and_no_sp
     assert "private" not in client.close.await_args.kwargs["reason"]
 
 
-async def test_a_guardrail_blocked_line_on_a_dialogue_session_is_refused_and_the_next_line_is_spoken(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from fastapi import HTTPException
+class _PhraseGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        from fastapi import HTTPException
 
+        texts: Final = inputs.get("texts", [])
+        if any("light breeze" in text for text in texts):
+            raise HTTPException(status_code=403, detail={"error": "blocked phrase"})
+        return {**inputs, "texts": [text.replace("test@example.com", "[EMAIL]") for text in texts]}
+
+
+def _dialogue_line(text: str) -> str:
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    return json.dumps({"type": "conversation.item.create", "item": item})
+
+
+async def _relay_dialogue(client_frames: Sequence[str]) -> tuple[list[str], MagicMock]:
     from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
-
-    class BlockingGuardrail(CustomGuardrail):
-        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
-            if any("forbidden" in text for text in inputs.get("texts", [])):
-                raise HTTPException(status_code=403, detail={"error": "blocked word"})
-            return inputs
-
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [BlockingGuardrail(guardrail_name="word-blocker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
-    )
-
-    def line(text: str) -> str:
-        item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
-        return json.dumps({"type": "conversation.item.create", "item": item})
 
     upstream: Final = FakeUpstream()
     config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
     backend: Final = await config.open_backend("wss://example.test", {})
     client: Final = _client_ws_that_never_sends()
-    client.receive_text = AsyncMock(
-        side_effect=[
-            line("Say the forbidden word"),
-            '{"type":"response.create"}',
-            line("Hello there"),
-            '{"type":"response.create"}',
-            WebSocketDisconnect(code=1000),
-        ]
-    )
+    client.receive_text = AsyncMock(side_effect=[*client_frames, WebSocketDisconnect(code=1000)])
     logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
     async with backend:
-        streaming: Final = RealTimeStreaming(
-            client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo"
-        )
+        streaming: Final = RealTimeStreaming(client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo")
         await streaming.client_ack_messages()
+    return [frame for frame in upstream.sent if isinstance(frame, str)], client
+
+
+def _spoken_texts(upstream_frames: Sequence[str]) -> list[str]:
+    return [part["text"] for frame in upstream_frames for part in json.loads(frame).get("inputs", ())]
+
+
+@pytest.fixture
+def phrase_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_PhraseGuardrail(guardrail_name="phrase", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_turn",
+    (("Say a light breeze is coming",), ("Expect a light ", "breeze this afternoon. ")),
+)
+async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is_spoken(
+    phrase_guardrail: None, blocked_turn: tuple[str, ...]
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *(_dialogue_line(text) for text in blocked_turn),
+            '{"type":"response.create"}',
+            _dialogue_line("Hello there"),
+            '{"type":"response.create"}',
+        )
+    )
 
     (error,) = _error_events_sent_to(client)
     assert error["error"]["type"] == "guardrail_violation"
-    texts_sent_upstream: Final = [
-        part["text"] for frame in upstream.sent for part in json.loads(frame).get("inputs", ())
-    ]
-    assert texts_sent_upstream == ["Hello there"]
-    assert {"flush": True} in [json.loads(frame) for frame in upstream.sent]
+    assert _spoken_texts(upstream_frames) == ["Hello there"]
+    assert upstream_frames.count('{"flush":true}') == 1
+
+
+async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (_dialogue_line("Write to test@"), _dialogue_line("example.com today"), '{"type":"session.close"}')
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
+    assert upstream_frames[-1] == '{"close_socket":true}'
+    assert _error_events_sent_to(client) == []
+
+
+async def test_without_a_guardrail_dialogue_text_reaches_elevenlabs_before_the_turn_ends() -> None:
+    upstream_frames, _ = await _relay_dialogue((_dialogue_line("Expect a light "),))
+
+    assert _spoken_texts(upstream_frames) == ["Expect a light "]
 
 
 @pytest.mark.asyncio

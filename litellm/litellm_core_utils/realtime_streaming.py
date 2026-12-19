@@ -229,6 +229,13 @@ def _session_update_frame(session: Mapping[str, object]) -> str:
     return json.dumps(frame, default=_SESSION_FIELDS.validate_python)
 
 
+def _spoken_text_item(texts: tuple[str, ...]) -> str:
+    content: Final = tuple({"type": "input_text", "text": text} for text in texts)
+    return json.dumps(
+        {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": content}}
+    )
+
+
 _HELD_SESSION_UPDATE_TOO_LARGE: Final = RealtimeSessionUpdateRejection(
     code="session_update_too_large",
     message=(
@@ -625,6 +632,8 @@ class RealTimeStreaming:
         # When a text message is blocked, hold the guardrail reason so the next
         # response.create can be rewritten to include the failure context.
         self._pending_guardrail_message: str | None = None
+        self._held_spoken_texts: tuple[str, ...] = ()
+        self._replayed_client_messages: tuple[str, ...] = ()
         # Track whether session.created has already been sent to the client
         # (e.g. synthetic event in deferred setup mode).
         self.session_created_sent_to_client: bool = False
@@ -1975,6 +1984,30 @@ class RealTimeStreaming:
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
 
+    def _spoken_text_to_hold(self, guarded_item: RealtimeGuardedItem | None) -> tuple[str, ...] | None:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if not isinstance(guarded_item, RealtimeMessageText) or guarded_item.role != "user":
+            return None
+        if self._is_transcription_session or self._has_assistant_turn:
+            return None
+        screening: Final = realtime_screening_guardrails(
+            "user", (GuardrailEventHooks.pre_call,), {**self.request_data, "stream": True}, self._guardrail_callbacks()
+        )
+        return guarded_item.texts if screening else None
+
+    async def _screen_held_spoken_texts(self) -> tuple[str, ...] | None:
+        held: Final = ("".join(self._held_spoken_texts),)
+        self._held_spoken_texts = ()
+        match await self._screen_client_item(RealtimeMessageText(role="user", texts=held)):
+            case RealtimeGuardrailBlock():
+                self._pending_guardrail_message = held[0]
+                return None
+            case RealtimeGuardrailRewrite(texts=masked):
+                return masked
+            case None:
+                return held
+
     async def _screen_client_item(self, guarded_item: RealtimeGuardedItem | None) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks
 
@@ -2729,13 +2762,20 @@ class RealTimeStreaming:
             verbose_logger.debug("Client disconnected: %s", e)
             return None
 
+    async def _next_client_message(self) -> tuple[str | None, bool]:
+        replayed: Final = self._replayed_client_messages
+        if not replayed:
+            return await self._receive_client_message_before_setup_deadline(), False
+        self._replayed_client_messages = replayed[1:]
+        return replayed[0], True
+
     async def client_ack_messages(self) -> ClientLoopExit:
         import websockets
 
         client_event: Mapping[str, object]
         try:
             while True:
-                message = await self._receive_client_message_before_setup_deadline()
+                message, replayed = await self._next_client_message()
                 if message is None:
                     return ClientLoopExit.CLIENT_DISCONNECTED
 
@@ -2750,7 +2790,18 @@ class RealTimeStreaming:
                     if msg_type == "conversation.item.create":
                         self._pending_guardrail_message = None
 
-                    match await self._screen_client_item(guarded_item := realtime_guarded_item(client_event)):
+                    guarded_item = realtime_guarded_item(client_event)
+                    if not replayed and (spoken_text := self._spoken_text_to_hold(guarded_item)) is not None:
+                        self._held_spoken_texts = (*self._held_spoken_texts, *spoken_text)
+                        continue
+                    if (
+                        self._held_spoken_texts
+                        and (screened_text := await self._screen_held_spoken_texts()) is not None
+                    ):
+                        self._replayed_client_messages = (_spoken_text_item(screened_text), message)
+                        continue
+
+                    match None if replayed else await self._screen_client_item(guarded_item):
                         case RealtimeGuardrailBlock():
                             if isinstance(guarded_item, RealtimeMessageText):
                                 self._pending_guardrail_message = " ".join(guarded_item.texts)

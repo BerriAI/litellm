@@ -29,6 +29,7 @@ from litellm.llms.elevenlabs.realtime.backend import (
     DIALOGUE_CLOSE,
     DIALOGUE_FLUSH,
     DIALOGUE_KEEP_ALIVE,
+    DIALOGUE_MAX_IDLE_SECONDS,
     OPEN_TIMEOUT_SECONDS,
     ElevenLabsRealtimeBackend,
     RealtimeConnect,
@@ -110,6 +111,16 @@ def _ignored_settings(session: Mapping[str, JsonValue], output_format: str) -> t
         *((f"audio.output.{key}", value) for key, value in output.items()),
     )
     return tuple(setting for setting, value in settings if not _honored(setting, value, output_format))
+
+
+def _ignored_response_settings(response: Mapping[str, JsonValue], output_format: str, voice: str) -> tuple[str, ...]:
+    ignored: Final = _ignored_settings(response, output_format)
+    audio: Final = json_mapping(response.get("audio"), "audio")
+    output: Final = json_mapping(audio.get("output"), "audio.output")
+    requested: Final = json_string(output.get("voice", response.get("voice")), "voice")
+    if requested is None or _voice_id(requested) == voice:
+        return ignored
+    return (*ignored, "voice")
 
 
 def _error_type(status_code: int) -> str:
@@ -199,7 +210,11 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     async def open_backend(self, url: str, headers: Mapping[str, str]) -> RealtimeBackend:
         return ElevenLabsRealtimeBackend(
-            url, headers, connect=self._connect, on_dialogue_event=self._record_dialogue_event
+            url,
+            headers,
+            connect=self._connect,
+            on_dialogue_event=self._record_dialogue_event,
+            max_idle_seconds=DIALOGUE_MAX_IDLE_SECONDS,
         )
 
     def requires_session_configuration(self) -> bool:
@@ -232,13 +247,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         requested: Final = json_string(session.get("model"), "model")
         if requested is not None and normalize_model(requested) != normalize_model(model):
             return SessionUpdateRejected("The session model cannot be changed")
-        ignored: Final = _ignored_settings(session, self._options.output_format)
-        if ignored and not self._drop_params:
-            return SessionUpdateRejected(
-                f"ElevenLabs dialogue cannot apply {', '.join(ignored)}. Leave them out or set drop_params"
-            )
-        if ignored:
-            verbose_logger.warning("ElevenLabs dialogue: dropping unsupported session settings %s", ignored)
+        refusal: Final = self._refused_settings(_ignored_settings(session, self._options.output_format))
+        if refusal is not None:
+            return SessionUpdateRejected(refusal)
         audio: Final = json_mapping(session.get("audio"), "audio")
         output: Final = json_mapping(audio.get("output"), "audio.output")
         voice: Final = json_string(output.get("voice", session.get("voice")), "voice")
@@ -246,6 +257,14 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         if self._registered and self._voice != selected:
             return SessionUpdateRejected("ElevenLabs registers one voice per connection")
         return selected
+
+    def _refused_settings(self, ignored: tuple[str, ...]) -> str | None:
+        if not ignored:
+            return None
+        if not self._drop_params:
+            return f"ElevenLabs dialogue cannot apply {', '.join(ignored)}. Leave them out or set drop_params"
+        verbose_logger.warning("ElevenLabs dialogue: dropping unsupported settings %s", ignored)
+        return None
 
     def _setup(self) -> tuple[str, ...]:
         if self._registered:
@@ -271,7 +290,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 if isinstance(voice, SessionUpdateRejected):
                     raise ElevenLabsProtocolError(voice.reason)
                 self._voice = voice
-                return self._setup()
+                return (_registration(voice),) if self._registered else self._setup()
             case {"type": "conversation.item.create"}:
                 item: Final = realtime_guarded_item(event)
                 if not isinstance(item, RealtimeMessageText) or item.role != "user":
@@ -287,6 +306,12 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 )
                 return (*self._setup(), json.dumps({"inputs": inputs}))
             case {"type": "response.create"}:
+                response: Final = json_mapping(event.get("response"), "response")
+                refusal: Final = self._refused_settings(
+                    _ignored_response_settings(response, self._options.output_format, self._voice)
+                )
+                if refusal is not None:
+                    raise ElevenLabsProtocolError(refusal)
                 if not self._characters:
                     raise ElevenLabsProtocolError("Send text with conversation.item.create before response.create")
                 return self._flush()

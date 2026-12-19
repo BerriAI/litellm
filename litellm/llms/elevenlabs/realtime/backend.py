@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 from typing import Final, Literal, TypeAlias
@@ -24,6 +25,7 @@ RealtimeConnect: TypeAlias = Callable[[str, Mapping[str, str]], Awaitable[Realti
 
 OPEN_TIMEOUT_SECONDS: Final = 8.0
 KEEPALIVE_SECONDS: Final = 5.0
+DIALOGUE_MAX_IDLE_SECONDS: Final = 300.0
 DIALOGUE_KEEP_ALIVE: Final = '{"keep_alive":true}'
 DIALOGUE_CLOSE: Final = '{"close_socket":true}'
 DIALOGUE_FLUSH: Final = '{"flush":true}'
@@ -118,6 +120,7 @@ class ElevenLabsRealtimeBackend:
         on_audio_sent: Callable[[float], None] | None = None,
         on_dialogue_event: Callable[[str | Close], None] | None = None,
         keepalive_seconds: float = KEEPALIVE_SECONDS,
+        max_idle_seconds: float | None = None,
     ) -> None:
         self._url: Final = url
         self._headers: Final = headers
@@ -125,7 +128,12 @@ class ElevenLabsRealtimeBackend:
         self._on_audio_sent: Final = on_audio_sent
         self._on_dialogue_event: Final = on_dialogue_event
         self._registration: str | bytes | None = None
+        self._replies: Final = deque[str | bytes]()
+        self._replied: Final = asyncio.Event()
+        self._receiving: asyncio.Future[str | bytes] | None = None
         self._keepalive_seconds: Final = keepalive_seconds
+        self._max_idle_seconds: Final = max_idle_seconds
+        self._last_activity: float = 0.0
         self._ready: Final = asyncio.Event()
         self._activity: Final = asyncio.Event()
         self._keepalive: asyncio.Task[None] | None = None
@@ -156,8 +164,11 @@ class ElevenLabsRealtimeBackend:
             raise self._closure()
         upstream: Final = self._upstream
         if upstream is not None:
+            if self._on_dialogue_event is not None and message == self._registration:
+                self._reply(message)
+                return
             await upstream.send(message)
-            self._activity.set()
+            self._mark_activity()
             if self._on_dialogue_event is not None and isinstance(message, str):
                 self._on_dialogue_event(message)
                 if message == DIALOGUE_CLOSE and self._keepalive is not None:
@@ -198,9 +209,23 @@ class ElevenLabsRealtimeBackend:
                 self._ready.set()
                 raise
             self._registration = message
+            self._reply(message)
+        self._mark_activity()
         keepalive: Final = DIALOGUE_KEEP_ALIVE if configure is None else _keepalive_chunk(configure.sample_rate)
         self._keepalive = asyncio.create_task(self._keep_alive(opened, keepalive))
         self._ready.set()
+
+    def _reply(self, message: str | bytes) -> None:
+        self._replies.append(message)
+        self._replied.set()
+
+    def _mark_activity(self) -> None:
+        self._last_activity = asyncio.get_running_loop().time()
+        self._activity.set()
+
+    def _idle_too_long(self) -> bool:
+        limit: Final = self._max_idle_seconds
+        return limit is not None and asyncio.get_running_loop().time() - self._last_activity >= limit
 
     async def _went_idle(self) -> bool:
         self._activity.clear()
@@ -212,36 +237,58 @@ class ElevenLabsRealtimeBackend:
 
     async def _keep_alive(self, upstream: RealtimeBackend, chunk: str) -> None:
         while not self._closed:
-            if not await self._went_idle():
-                continue
-            try:
-                await upstream.send(chunk)
-            except ConnectionClosed:
+            if await self._went_idle() and not await self._kept_alive(upstream, chunk):
                 return
+
+    async def _kept_alive(self, upstream: RealtimeBackend, chunk: str) -> bool:
+        idle_too_long: Final = self._idle_too_long()
+        try:
+            await upstream.send(DIALOGUE_CLOSE if idle_too_long else chunk)
+        except ConnectionClosed:
+            return False
+        if idle_too_long and self._on_dialogue_event is not None:
+            self._on_dialogue_event(DIALOGUE_CLOSE)
+        return not idle_too_long
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
         await self._ready.wait()
         upstream: Final = self._upstream
         if upstream is None:
             raise self._closure()
-        registration: Final = self._registration
-        if registration is not None:
-            self._registration = None
-            return registration
-        try:
+        on_dialogue_event: Final = self._on_dialogue_event
+        if on_dialogue_event is None:
             return await upstream.recv(decode)
+        try:
+            return await self._next_dialogue_frame(upstream, decode)
         except ConnectionClosed as error:
-            if self._on_dialogue_event is None:
-                raise
             close: Final = Close(error.rcvd.code if error.rcvd else 1006, "")
-            self._on_dialogue_event(close)
+            on_dialogue_event(close)
             if close.code == 1000:
                 raise _normal_closure() from None
             raise ConnectionClosedError(rcvd=close, sent=None) from None
 
+    async def _next_dialogue_frame(self, upstream: RealtimeBackend, decode: bool | None) -> str | bytes:
+        if self._replies:
+            return self._replies.popleft()
+        receiving: Final = self._receiving or asyncio.ensure_future(upstream.recv(decode))
+        self._receiving = receiving
+        self._replied.clear()
+        replied: Final = asyncio.ensure_future(self._replied.wait())
+        try:
+            await asyncio.wait((receiving, replied), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            replied.cancel()
+        if not receiving.done():
+            return self._replies.popleft()
+        self._receiving = None
+        return receiving.result()
+
     async def close(self) -> None:
         self._closed = True
         self._ready.set()
+        receiving: Final = self._receiving
+        if receiving is not None:
+            receiving.cancel()
         keepalive: Final = self._keepalive
         if keepalive is not None:
             keepalive.cancel()

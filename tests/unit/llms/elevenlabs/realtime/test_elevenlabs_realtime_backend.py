@@ -338,3 +338,42 @@ async def test_idle_dialogue_keeps_the_socket_open_without_sending_or_billing_au
     assert upstream.sent == [registration, '{"keep_alive":true}']
     assert forwarded.empty()
     assert upstream.closed
+
+
+async def test_an_idle_dialogue_is_closed_like_session_close_once_the_idle_limit_passes() -> None:
+    registration: Final = '{"voices":["speaker"]}'
+    upstream: Final = FakeUpstream()
+    forwarded: Final[list[str | Close]] = []
+    async with ElevenLabsRealtimeBackend(
+        "wss://example.test",
+        HEADERS,
+        connect=RecordingConnect(upstream),
+        on_dialogue_event=forwarded.append,
+        keepalive_seconds=0.01,
+        max_idle_seconds=0.05,
+    ) as backend:
+        await backend.send(registration)
+        await asyncio.sleep(0.3)
+
+    assert upstream.sent[0] == registration
+    assert upstream.sent[-1] == '{"close_socket":true}'
+    assert set(upstream.sent[1:-1]) == {'{"keep_alive":true}'}
+    assert forwarded == ['{"close_socket":true}']
+
+
+async def test_client_text_keeps_a_dialogue_open_past_the_idle_limit() -> None:
+    upstream: Final = FakeUpstream()
+    async with ElevenLabsRealtimeBackend(
+        "wss://example.test",
+        HEADERS,
+        connect=RecordingConnect(upstream),
+        on_dialogue_event=lambda _: None,
+        keepalive_seconds=0.01,
+        max_idle_seconds=0.1,
+    ) as backend:
+        await backend.send('{"voices":["speaker"]}')
+        for _ in range(15):
+            await backend.send('{"inputs":[]}')
+            await asyncio.sleep(0.02)
+
+    assert '{"close_socket":true}' not in upstream.sent
