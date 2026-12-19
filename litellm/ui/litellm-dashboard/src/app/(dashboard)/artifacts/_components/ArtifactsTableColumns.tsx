@@ -2,73 +2,12 @@
 
 import { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
-import { ExternalLink, Link2, MoreHorizontal, Share2, Trash2 } from "lucide-react";
-import { useTranslation } from "react-i18next";
-
-import { Artifact } from "../api";
+import type { Artifact } from "../api";
 import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
-import { buttonVariants } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { cn } from "@/lib/cva.config";
-import { toast } from "@/lib/toast";
 
-import { artifactViewerHref } from "../utils";
-
-interface ArtifactRowActionsProps {
-  artifact: Artifact;
-  onShareClick: (artifact: Artifact) => void;
-  onDeleteClick: (artifact: Artifact) => void;
-}
-
-function ArtifactRowActions({ artifact, onShareClick, onDeleteClick }: ArtifactRowActionsProps) {
-  const { t } = useTranslation();
-  const href = artifactViewerHref(artifact.artifact_id);
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        aria-label={t("artifacts.table.actions.open", { name: artifact.title })}
-        className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-muted-foreground")}
-      >
-        <MoreHorizontal className="size-4" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-44">
-        <DropdownMenuItem onClick={() => window.open(href, "_blank", "noopener,noreferrer")}>
-          <ExternalLink />
-          {t("artifacts.table.actions.view")}
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => {
-            void navigator.clipboard.writeText(new URL(href, window.location.origin).toString());
-            toast.success(t("artifacts.view.toasts.linkCopied"));
-          }}
-        >
-          <Link2 />
-          {t("artifacts.table.actions.copyLink")}
-        </DropdownMenuItem>
-        {artifact.can_edit && (
-          <>
-            <DropdownMenuItem onClick={() => onShareClick(artifact)}>
-              <Share2 />
-              {t("artifacts.table.actions.share")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onClick={() => onDeleteClick(artifact)}>
-              <Trash2 />
-              {t("artifacts.table.actions.delete")}
-            </DropdownMenuItem>
-          </>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
+import { artifactViewerHref, sharedLabel } from "../utils";
+import { ArtifactActions } from "./ArtifactActions";
 
 export interface ArtifactsTableColumnsDeps {
   onShareClick: (artifact: Artifact) => void;
@@ -88,15 +27,20 @@ export const getArtifactsTableColumns = ({
     header: t("artifacts.table.columns.title"),
     enableSorting: false,
     cell: ({ row }) => (
-      <a
-        className="block max-w-96 truncate text-sm font-medium text-foreground hover:underline"
-        title={row.original.title}
-        href={artifactViewerHref(row.original.artifact_id)}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {row.original.title}
-      </a>
+      <div>
+        <a
+          className="block max-w-96 truncate text-sm font-medium text-foreground hover:underline"
+          title={row.original.title}
+          href={artifactViewerHref(row.original.artifact_id)}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {row.original.title}
+        </a>
+        {row.original.shared_via && (
+          <span className="text-xs text-muted-foreground">{sharedLabel(row.original.shared_via, t)}</span>
+        )}
+      </div>
     ),
   },
   {
@@ -146,7 +90,7 @@ export const getArtifactsTableColumns = ({
     enableHiding: false,
     cell: ({ row }) => (
       <div className="flex justify-end">
-        <ArtifactRowActions artifact={row.original} onShareClick={onShareClick} onDeleteClick={onDeleteClick} />
+        <ArtifactActions artifact={row.original} onShareClick={onShareClick} onDeleteClick={onDeleteClick} />
       </div>
     ),
   },

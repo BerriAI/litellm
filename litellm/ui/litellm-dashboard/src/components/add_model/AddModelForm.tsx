@@ -16,6 +16,8 @@ import { Button } from "@/components/ui/button";
 import React, { useEffect, useMemo, useState } from "react";
 import { FormProvider, useWatch, type UseFormReturn } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import TeamDropdown from "../common_components/team_dropdown";
 import { requiredRule } from "../common_components/formRules";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
@@ -25,7 +27,7 @@ import type { Team } from "../key_team_helpers/key_list";
 import { type CredentialItem, type ProviderCreateInfo, credentialCreateCall, modelAvailableCall } from "../networking";
 import CredentialModal from "../model_add/CredentialModal";
 import { federatedProviderOf } from "../model_add/credential_federation";
-import { buildCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
+import { buildNewCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
 import { ProviderLogo } from "../molecules/models/ProviderLogo";
 import AccessGroupTagsCombobox from "./AccessGroupTagsCombobox";
 import AdvancedSettings from "./advanced_settings";
@@ -85,6 +87,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
   decisionCatalog,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const [testMode, setTestMode] = useState<string>("chat");
   const [isResultModalVisible, setIsResultModalVisible] = useState<boolean>(false);
   const [isTestingConnection, setIsTestingConnection] = useState<boolean>(false);
@@ -113,7 +116,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
   const selectedAuthType = authTypesFor(selectedProvider).find(({ id }) => id === selectedAuthTypeId);
 
   const handleCreateCredential = async (submission: CredentialSubmission) => {
-    const credential = buildCredential(submission, submission.credential_values);
+    const credential = buildNewCredential(submission);
     try {
       await credentialCreateCall(accessToken, credential);
     } catch (error) {
@@ -512,15 +515,19 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                       </a>
                     </SimpleTooltip>
                     <div className="space-x-2">
-                      <Button
-                        variant="outline"
-                        data-testid="test-connect-btn"
-                        onClick={handleTestConnection}
-                        disabled={isTestingConnection}
-                        aria-busy={isTestingConnection}
+                      <ControlPlaneActionTooltip
+                        reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}
                       >
-                        {t("addModel.addModelForm.testConnect")}
-                      </Button>
+                        <Button
+                          variant="outline"
+                          data-testid="test-connect-btn"
+                          onClick={handleTestConnection}
+                          disabled={isTestingConnection || Boolean(controlPlane)}
+                          aria-busy={isTestingConnection}
+                        >
+                          {t("addModel.addModelForm.testConnect")}
+                        </Button>
+                      </ControlPlaneActionTooltip>
                       <Button data-testid="add-model-btn" type="submit">
                         {t("addModel.addModelForm.submit")}
                       </Button>

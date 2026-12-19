@@ -167,8 +167,15 @@ _AZURE_AUTH_CASES: Final = (
         _CLIENT_SECRET_CREDENTIALS,
         "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
         _ENV_API_KEY,
-        (False, "env-api-key"),
-        id="env-key-over-client-secret",
+        (True, None),
+        id="client-secret-over-env-key",
+    ),
+    pytest.param(
+        MappingProxyType({**_CLIENT_SECRET_CREDENTIALS, "api_key": "explicit-deployment-key"}),
+        "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
+        _ENV_API_KEY,
+        (False, "explicit-deployment-key"),
+        id="explicit-api-key-over-client-secret",
     ),
 )
 
@@ -218,7 +225,7 @@ async def _call_azure_job_api(operation: str, is_async: bool, call_kwargs: Mappi
 @pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_JOB_CALLS)
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-async def test_azure_fine_tuning_jobs_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
+async def test_azure_fine_tuning_jobs_prefer_deployment_entra_credentials_over_env_key(
     is_async: bool,
     operation: str,
     method: str,
@@ -285,3 +292,22 @@ async def test_azure_fine_tuning_create_ignores_a_caller_timeout_and_retries_so_
     assert [call.request.extensions["timeout"]["read"] for call in create_route.calls] == [
         openai.DEFAULT_TIMEOUT.read
     ] * (DEFAULT_MAX_RETRIES + 1)
+
+
+@pytest.mark.parametrize(
+    ("operation", "kwargs"),
+    [
+        ("create_fine_tuning_job", {"model": BASE_MODEL, "training_file": "file-abc123"}),
+        ("cancel_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+        ("list_fine_tuning_jobs", {}),
+        ("retrieve_fine_tuning_job", {"fine_tuning_job_id": "ftjob-abc123"}),
+    ],
+)
+def test_unsupported_provider_error_names_the_operation_that_was_called(
+    operation: str, kwargs: Mapping[str, str]
+) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
+        getattr(litellm, operation)(**kwargs, custom_llm_provider="cohere")
+
+    assert f"cohere for '{operation}'" in exc_info.value.message
+    assert exc_info.value.response.request.method.lower() == operation
