@@ -109,6 +109,56 @@ describe("topAgents", () => {
     expect(agents[0].logo).toBeTruthy();
   });
 
+  it("should split CodeBuddy CLI from its product rollup and give it the CodeBuddy mark", () => {
+    const cli = row("User-Agent: CLI/2.189.0 CodeBuddy/2.189.0", 6, 600, { requests: 3 });
+    const agents = topAgents([row("User-Agent: CLI", 6, 600, { requests: 3 }), cli]);
+    const expected = { id: "codebuddy-code", label: "CodeBuddy CLI", spend: 6, tokens: 600, tags: [cli.tag] };
+    expect(agents).toHaveLength(1);
+    expect(agents[0]).toMatchObject(expected);
+    expect(agents[0].logo).toBeTruthy();
+  });
+
+  it("should keep codex_exec and codex-tui user agents with CodeBuddy tokens on Codex", () => {
+    const exec = row(
+      "User-Agent: codex_exec/0.175.0 (Linux Unknown; x86_64) codebuddy/1.122.1 (codex_exec; 0.175.0)",
+      2,
+      20,
+    );
+    const tui = row(
+      "User-Agent: codex-tui/0.175.0 (Linux Unknown; x86_64) codebuddy/1.122.1 (codex-tui; 0.175.0)",
+      2,
+      20,
+    );
+    const [agent] = topAgents([exec, tui]);
+    const expected = { id: "codex", label: "Codex", spend: 4, tokens: 40 };
+    expect(agent).toMatchObject(expected);
+    expect(agent.logo).toBeTruthy();
+    expect([...agent.tags].sort()).toEqual([exec.tag, tui.tag].sort());
+  });
+
+  it("should fold CodeBuddyIDE and plain CodeBuddy clients into CodeBuddy IDE", () => {
+    const ide = row("User-Agent: CodeBuddyIDE/5.0.0 CodeBuddy/2.188.1 Agent/CBC/0.2.0", 1, 10);
+    const plain = row("User-Agent: CodeBuddy/2.185.0", 2, 20);
+    const [agent] = topAgents([ide, plain]);
+    const expected = { id: "codebuddy-ide", label: "CodeBuddy IDE", spend: 3, tokens: 30 };
+    expect(agent).toMatchObject(expected);
+    expect(agent.logo).toBeTruthy();
+    expect([...agent.tags].sort()).toEqual([ide.tag, plain.tag].sort());
+  });
+
+  it("should identify WorkBuddy with its mark", () => {
+    const version = row("User-Agent: WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0", 2, 20);
+    const [agent] = topAgents([row("User-Agent: WorkBuddy", 2, 20), version]);
+    const expected = { id: "workbuddy", label: "WorkBuddy", spend: 2, tokens: 20 };
+    expect(agent).toMatchObject(expected);
+    expect(agent.logo).toBeTruthy();
+  });
+
+  it("should not treat CLI alone as CodeBuddy", () => {
+    const [agent] = topAgents([row("User-Agent: CLI/2.0 SomethingElse/1.0", 1, 10)]);
+    expect(agent).toMatchObject({ id: "ua:cli", logo: null });
+  });
+
   it("should keep a bare claude-cli rollup unspecified and rank by tokens", () => {
     const agents = topAgents([
       row("User-Agent: python", 600, 300),
