@@ -12,6 +12,7 @@ litellm-llms-types.workspace = true
 litellm-ws-relay.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 futures-util.workspace = true
@@ -19,5 +20,5 @@ litellm-http.workspace = true
 litellm-secret-value.workspace = true
 parking_lot.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
