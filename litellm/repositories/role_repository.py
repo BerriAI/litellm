@@ -15,8 +15,16 @@ FROM "LiteLLM_RoleAssignment" assignment
 LEFT JOIN "LiteLLM_Role" role ON role.role_id = assignment.role_id
 WHERE assignment.user_id = $1
 """
+_USER_ROLE: Final = """
+SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = $1
+"""
 
 _HELD_ROWS: Final = TypeAdapter(tuple[HeldRole, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class UserRow:
+    user_role: object
 
 
 class _RawDatabase(Protocol):
@@ -38,3 +46,7 @@ class RoleRepository:
 
     async def held_roles(self, user_id: str) -> tuple[HeldRole, ...]:
         return _HELD_ROWS.validate_python(await self._db.query_raw(_HELD, user_id))
+
+    async def user_row(self, user_id: str) -> UserRow | None:
+        found: Final = await self._db.query_raw(_USER_ROLE, user_id)
+        return UserRow(user_role=found[0].get("user_role")) if found else None

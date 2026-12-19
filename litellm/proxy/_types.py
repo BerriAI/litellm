@@ -756,6 +756,7 @@ class LiteLLMRoutes(enum.Enum):
             "/jwt/key/mapping/delete",
             "/jwt/key/mapping/list",
             "/jwt/key/mapping/info",
+            "/management/v1/roles",
             "/management/v1/customer_organizations",
             "/management/v1/apps",
             "/management/v1/apps/{app_id}",
