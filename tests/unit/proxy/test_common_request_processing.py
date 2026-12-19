@@ -4464,6 +4464,65 @@ class TestOverrideOpenAIResponseModel:
         # Verify the model was not changed
         assert response_obj.model == fallback_model
 
+    @pytest.mark.parametrize(
+        "requested_model, routed_model, router_settings, expected_model",
+        [
+            pytest.param("group-a", "group-a", {}, "group-a", id="order fallback inside the requested group"),
+            pytest.param(
+                "proxy-alias", "group-a", {}, "proxy-alias", id="order fallback inside the group a proxy alias maps to"
+            ),
+            pytest.param(
+                "group-a-alias",
+                "group-a-alias",
+                {"model_group_alias": {"group-a-alias": "group-a"}},
+                "group-a-alias",
+                id="order fallback inside the group behind the requested alias",
+            ),
+            pytest.param(
+                "group-b",
+                "group-b",
+                {"fallbacks": [{"group-b": ["group-a"]}]},
+                "provider-model-a",
+                id="fallback to another group",
+            ),
+        ],
+    )
+    async def test_fallback_keeps_the_answering_model_name_only_when_another_group_answered(
+        self, requested_model: str, routed_model: str, router_settings: dict[str, object], expected_model: str
+    ) -> None:
+        def deployment(group: str, provider_model: str, order: int, mock_response: object) -> dict[str, object]:
+            return {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"openai/{provider_model}",
+                    "api_key": "unused",
+                    "mock_response": mock_response,
+                    "order": order,
+                },
+            }
+
+        router: Final = Router(
+            model_list=[
+                deployment("group-a", "provider-model-a", 1, Exception("order 1 is down")),
+                deployment("group-a", "provider-model-a", 2, "ok"),
+                deployment("group-b", "provider-model-b", 1, Exception("group-b is down")),
+            ],
+            disable_cooldowns=True,
+            num_retries=0,
+            **router_settings,
+        )
+        response: Final = await router.acompletion(model=routed_model, messages=[{"role": "user", "content": "hi"}])
+        assert response._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] > 0
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response,
+            requested_model=requested_model,
+            log_context="test_context",
+            routed_model=routed_model,
+        )
+
+        assert stamped.model == expected_model
+
     def test_override_model_preserves_azure_model_router_actual_model(self):
         """
         Test that when the requested model is an Azure Model Router, the actual
@@ -6920,6 +6979,7 @@ class TestDisconnectGatherCleanup:
         upstream: Coroutine[object, object, object],
         data: dict[str, object],
         general_settings: dict[str, object],
+        route_type: Literal["acompletion", "agenerate_content_stream"] = "acompletion",
     ) -> HTTPException:
         """base_process_llm_request for a client that hangs up at once, returning the HTTPException it raised."""
         import litellm.proxy.common_request_processing as cpr
@@ -6955,7 +7015,7 @@ class TestDisconnectGatherCleanup:
                     proxy_logging_obj=mock_proxy_logging,
                     general_settings=general_settings,
                     proxy_config=MagicMock(spec=ProxyConfig),
-                    route_type="acompletion",
+                    route_type=route_type,
                     version=None,
                 ),
                 timeout=5,
@@ -6977,8 +7037,11 @@ class TestDisconnectGatherCleanup:
         assert raised.status_code == 499
         assert "disconnected" in raised.detail.lower()
 
+    @pytest.mark.parametrize("route_type", ["acompletion", "agenerate_content_stream"])
     @pytest.mark.asyncio
-    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(self, monkeypatch):
+    async def test_streaming_request_is_cancelled_on_disconnect_before_the_first_chunk(
+        self, monkeypatch, route_type: Literal["acompletion", "agenerate_content_stream"]
+    ):
         """A stream's first chunk is read inside the router, before create_response's disconnect
         watch starts. A client that hangs up during the time to first token cancels the upstream
         call anyway, with cancel_on_disconnect unset (#51393)."""
@@ -6996,6 +7059,7 @@ class TestDisconnectGatherCleanup:
             upstream=stalled_upstream(),
             data={"model": "gemini-3.5-flash-lite", "stream": True},
             general_settings={},
+            route_type=route_type,
         )
 
         assert raised.status_code == 499

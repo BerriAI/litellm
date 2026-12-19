@@ -387,3 +387,44 @@ async def test_lm_studio_embedding_posts_to_the_env_api_base(
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content) == {"model": "jina-embeddings-v3", "input": ["Hello world"]}
     assert response.data[0]["embedding"] == [0.5, 0.25]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("model", "provider_params"),
+    [
+        ("empiriolabs/jina-embeddings-v3", {"input_type": "query"}),
+        ("openai_like/jina-embeddings-v3", {"extra_body": {"input_type": "query"}}),
+        (
+            "openai_like/jina-embeddings-v3",
+            {
+                "input_type": "query",
+                "extra_body": {"model": "other-model", "input": ["other input"], "input_type": "document"},
+            },
+        ),
+    ],
+)
+async def test_provider_params_are_sent_as_top_level_body_fields(
+    model: str,
+    provider_params: dict[str, object],
+    sync_mode: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://embeddings.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+    request: Final = {
+        "model": model,
+        "input": ["Hello world"],
+        "api_base": "http://embeddings.test/v1",
+        "api_key": "<API_KEY>",
+        **provider_params,
+    }
+
+    _ = litellm.embedding(**request) if sync_mode else await litellm.aembedding(**request)
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "jina-embeddings-v3",
+        "input": ["Hello world"],
+        "input_type": "query",
+    }

@@ -8,6 +8,7 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -202,6 +203,17 @@ class RouteChecks:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
+    def is_raw_provider_fine_tuning_job_route(route: str) -> bool:
+        return (
+            "/fine_tuning/jobs/" in route
+            and any(
+                RouteChecks._route_matches_pattern(route=route, pattern=pattern)
+                for pattern in ("/fine_tuning/jobs/{fine_tuning_job_id}", "/v1/fine_tuning/jobs/{fine_tuning_job_id}")
+            )
+            and not is_base64_encoded_unified_file_id(route.rpartition("/")[2])
+        )
+
+    @staticmethod
     def key_allowed_routes_grant(route: str, valid_token: UserAPIKeyAuth) -> bool:
         try:
             return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token)
@@ -238,7 +250,9 @@ class RouteChecks:
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
+                    if not RouteChecks.is_raw_provider_fine_tuning_job_route(
+                        route=route
+                    ) and RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
                     ):
@@ -554,6 +568,9 @@ class RouteChecks:
         """
         # Ensure route is a string before performing checks
         if not isinstance(route, str):
+            return False
+
+        if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
         if route in LiteLLMRoutes.openai_routes.value:
