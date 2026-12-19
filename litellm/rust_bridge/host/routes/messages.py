@@ -128,9 +128,8 @@ from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.bedrock.chat.inference_profile_pricing import ApplicationProfilePricing, application_profile_pricing
+from litellm.llms.bedrock.chat.inference_profile_pricing import request_profile_pricing
 from litellm.llms.bedrock.common_utils import (
-    BedrockModelInfo,
     bedrock_capability_model,
     bedrock_price_region,
     bedrock_runtime_endpoint,
@@ -627,7 +626,11 @@ async def pre_request_hooks(request: Mapping[str, object]) -> Mapping[str, objec
     _python_handler_params({**named, **kwargs}, hooked_provider)
     if hooked_provider != requested_provider:
         raise _unsupported(requested_provider, model, f"a pre-request hook routing the call to {hooked_provider}")
-    return {**named, **kwargs}
+    hooked_request: Final = {**named, **kwargs}
+    lookup: Final = _profile_lookup(hooked_request)
+    if lookup is not None:
+        await lookup
+    return hooked_request
 
 
 def _intercepted_provider(request: Mapping[str, object]) -> str | None:
@@ -1769,23 +1772,6 @@ def _configured_base_model(request: Mapping[str, object]) -> str | None:
     return get_base_model_from_metadata(model_call_details={"litellm_params": request})
 
 
-def _bedrock_profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
-    model: Final = str(request["model"])
-    if _resolved_provider(request) != "bedrock" or BedrockModelInfo.get_bedrock_route(model) not in (
-        "invoke",
-        "converse",
-    ):
-        return None
-    client: Final = request.get("client")
-    return application_profile_pricing(
-        model,
-        request,
-        request,
-        optional_str(request.get("api_key")),
-        client if isinstance(client, AsyncHTTPHandler) else None,
-    )
-
-
 def _with_named_credential(request: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 
@@ -1793,20 +1779,23 @@ def _with_named_credential(request: Mapping[str, object]) -> Mapping[str, object
     return {**CredentialAccessor.get_credential_values(name), **request} if isinstance(name, str) and name else request
 
 
-async def look_up_bedrock_profile(request: Mapping[str, object]) -> None:
+def profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
+    return None if runs_pre_request_hooks() else _profile_lookup(_with_named_credential(request))
+
+
+def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
     if (
         request.get("mock_response") is not None
         or _priced_another_way(request)
         or _configured_base_model(request) is not None
     ):
-        return
-    pricing: Final = _bedrock_profile_pricing(_with_named_credential(request))
-    if pricing is not None:
-        await pricing.amodel_id()
+        return None
+    pricing: Final = request_profile_pricing(str(request["model"]), _resolved_provider(request), request)
+    return None if pricing is None else pricing.amodel_id()
 
 
 def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> str | None:
-    pricing: Final = _bedrock_profile_pricing(request)
+    pricing: Final = request_profile_pricing(str(request["model"]), _resolved_provider(request), request)
     model_id: Final = None if pricing is None else pricing.settled_model_id()
     if model_id is not None:
         logger.price_as_base_model(model_id)

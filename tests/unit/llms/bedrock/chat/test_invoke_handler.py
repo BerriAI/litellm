@@ -6,9 +6,10 @@ import itertools
 import json
 import re
 import struct
+import threading
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -24,6 +25,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.bedrock.chat.inference_profile_pricing import INFERENCE_PROFILE_LOOKUP_TIMEOUT
 from litellm.llms.bedrock.chat.invoke_handler import (
     AmazonAnthropicClaudeStreamDecoder,
     AmazonOpenAICompatibleStreamDecoder,
@@ -3907,4 +3909,78 @@ def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_cos
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
     assert responses_cost(f"bedrock/converse/{arn}", transport) == pytest.approx(model_id_cost)
+    assert len(lookups) == 1
+
+
+def _never_answered(request: httpx.Request) -> httpx.ReadTimeout:
+    return httpx.ReadTimeout("the control plane never answered", request=request)
+
+
+def _hangs_until(released: threading.Event) -> Callable[[httpx.Request], httpx.Response]:
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        if not released.wait(INFERENCE_PROFILE_LOOKUP_TIMEOUT):
+            raise _never_answered(request)
+        return profile(request)
+
+    return control_plane
+
+
+def _ahangs_until(released: asyncio.Event) -> Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]:
+    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
+
+    async def control_plane(request: httpx.Request) -> httpx.Response:
+        try:
+            await asyncio.wait_for(released.wait(), INFERENCE_PROFILE_LOOKUP_TIMEOUT)
+        except TimeoutError as error:
+            raise _never_answered(request) from error
+        return profile(request)
+
+    return control_plane
+
+
+def _abedrock_with_control_plane(
+    model_id: str, control_plane: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
+) -> tuple[httpx.MockTransport, Sequence[str]]:
+    lookups: Final[list[str]] = []  # mutable-ok: the control plane records each lookup the test counts
+    runtime: Final = _bedrock_runtime(model_id)
+
+    async def route(request: httpx.Request) -> httpx.Response:
+        if not request.url.host.startswith("bedrock."):
+            return runtime(request)
+        lookups.append(request.url.raw_path.decode())
+        return await control_plane(request)
+
+    return httpx.MockTransport(route), lookups
+
+
+def _hung_then_answered(arn: str) -> tuple[object, Sequence[str]]:
+    released: Final = threading.Event()
+    transport, lookups = _bedrock_with_control_plane(arn, _hangs_until(released))
+    _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False)
+    released.set()
+    return _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False), lookups
+
+
+async def _ahung_then_answered(arn: str) -> tuple[object, Sequence[str]]:
+    released: Final = asyncio.Event()
+    transport, lookups = _abedrock_with_control_plane(arn, _ahangs_until(released))
+    await _async_cost(_chat(f"bedrock/converse/{arn}"), transport)
+    released.set()
+    return await _async_cost(_chat(f"bedrock/converse/{arn}"), transport), lookups
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_call_returns_while_its_profile_lookup_hangs_and_later_calls_are_priced_once_it_answers(
+    is_async: bool,
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    model_id_cost: Final = _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL, is_async=is_async)
+
+    later_cost, lookups = asyncio.run(_ahung_then_answered(arn)) if is_async else _hung_then_answered(arn)
+
+    assert isinstance(model_id_cost, float) and model_id_cost > 0
+    assert later_cost == pytest.approx(model_id_cost)
     assert len(lookups) == 1

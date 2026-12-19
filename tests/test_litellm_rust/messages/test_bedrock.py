@@ -5,8 +5,10 @@ import json
 import logging
 import math
 import struct
+import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
 from urllib.parse import quote
@@ -20,11 +22,13 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock.chat.inference_profile_pricing import INFERENCE_PROFILE_LOOKUP_TIMEOUT
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import (
+    Hold,
     RecordedRequest,
     RecordingServer,
     ResponseSpec,
@@ -438,6 +442,22 @@ async def test_bedrock_invoke_arn_of_a_claude_base_model_sends_what_the_model_id
 _PROFILE_MODEL: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 
+class _Billing(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
+        self.billed: list[Mapping[str, object]] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.billed.append(_OBJECT.validate_python(kwargs.get("standard_logging_object")))
+
+    async def wait_for(self, count: int) -> None:
+        async with asyncio.timeout(5):
+            while len(self.billed) < count:
+                await asyncio.sleep(0.01)
+
+
 def _fresh_profile_arn() -> str:
     return f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{uuid.uuid4().hex}"
 
@@ -483,36 +503,126 @@ async def test_bedrock_invoke_profile_arn_without_base_model_costs_what_its_mode
     assert_served_natively(server, count=3)
 
 
+_MOVED_PROFILE_MODEL: Final = "anthropic.claude-opus-4-5-20251101-v1:0"
+
+
+class _MovesTo(CustomLogger):
+    def __init__(self, model: str) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
+        self.model: Final = model
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> dict[str, object]:
+        return {**kwargs, "model": self.model}
+
+
+class _LooksUpProfilesAt(CustomLogger):
+    def __init__(self, control_plane: str) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
+        self.control_plane: Final = control_plane
+
+    async def async_pre_request_hook(
+        self, model: str, messages: list[dict[str, object]], kwargs: dict[str, object]
+    ) -> dict[str, object]:
+        return {**kwargs, "aws_bedrock_control_plane_endpoint": self.control_plane}
+
+
+async def _model_id_cost(server: RecordingServer, billing: _Billing, model_id: str) -> float:
+    with rebound(litellm, "callbacks", [billing]):
+        await _rust(server, model=f"bedrock/invoke/{model_id}")
+        await billing.wait_for(2)
+    return float(str(billing.billed[1]["response_cost"]))
+
+
 @pytest.mark.asyncio
-async def test_bedrock_invoke_anthropic_arn_without_base_model_keeps_the_1h_cache_ttl_chat_keeps(
+async def test_bedrock_invoke_profile_arn_is_priced_as_the_profile_a_deployment_hook_moves_the_call_to(
     server: RecordingServer,
 ) -> None:
     server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
-    model: Final = f"bedrock/invoke/anthropic/{_fresh_profile_arn()}"
-    cached: Final = [
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+    requested, moved = _fresh_profile_arn(), _fresh_profile_arn()
+    billing: Final = _Billing()
+
+    with recording_service() as control_plane:
+        control_plane.expected_requests = None
+        control_plane.default_response = _profile_running(_MOVED_PROFILE_MODEL)
+        with rebound(litellm, "callbacks", [billing, _MovesTo(f"bedrock/invoke/anthropic/{moved}")]):
+            await _rust(
+                server,
+                model=f"bedrock/invoke/anthropic/{requested}",
+                aws_bedrock_control_plane_endpoint=control_plane.base_url,
+            )
+            await billing.wait_for(1)
+        lookups: Final = [sent.path for sent in control_plane.requests]
+    by_model_id: Final = await _model_id_cost(server, billing, _MOVED_PROFILE_MODEL)
+
+    assert server.requests[0].path == f"/model/{quote(moved, safe='')}/invoke"
+    assert lookups == [f"/inference-profiles/{quote(moved, safe='')}"]
+    assert by_model_id > 0
+    assert math.isclose(float(str(billing.billed[0]["response_cost"])), by_model_id)
+    assert_served_natively(server, count=2)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_profile_arn_is_looked_up_at_the_control_plane_a_pre_request_hook_sets(
+    server: RecordingServer,
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+
+    with recording_service() as denied, recording_service() as granted:
+        denied.expected_requests = None
+        denied.default_response = ResponseSpec(body={"message": "not authorized"}, status=403)
+        granted.expected_requests = None
+        granted.default_response = _profile_running(_PROFILE_MODEL)
+        with rebound(litellm, "callbacks", [billing, _LooksUpProfilesAt(granted.base_url)]):
+            await _rust(
+                server, model=f"bedrock/invoke/anthropic/{arn}", aws_bedrock_control_plane_endpoint=denied.base_url
+            )
+            await billing.wait_for(1)
+        refused: Final = list(denied.requests)
+        lookups: Final = [sent.path for sent in granted.requests]
+    by_model_id: Final = await _model_id_cost(server, billing, _PROFILE_MODEL)
+
+    assert not refused
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert by_model_id > 0
+    assert math.isclose(float(str(billing.billed[0]["response_cost"])), by_model_id)
+    assert_served_natively(server, count=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("invoke", "stream"))
+async def test_bedrock_invoke_profile_arn_returns_while_its_lookup_hangs_and_a_later_call_is_priced(
+    server: RecordingServer, stream: bool
+) -> None:
+    server.default_response = ResponseSpec(
+        body=b"".join(_aws_frame(event) for event in _EVENTS) if stream else MESSAGES_RESPONSE
+    )
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+    released: Final = threading.Event()
+
+    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+        control_plane.expected_requests = None
+        control_plane.enqueue(
+            replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, INFERENCE_PROFILE_LOOKUP_TIMEOUT))
+        )
+        by_arn: Final = {
+            "model": f"bedrock/invoke/anthropic/{arn}",
+            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
         }
-    ]
-    deployment: Final = {
-        "model": model,
-        "messages": cached,
-        "max_tokens": 64,
-        "api_base": server.base_url,
-        **AWS,
-    }
+        await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
+        await _answer(server, stream, **by_arn)
+        released.set()
+        await _answer(server, stream, **by_arn)
+        await billing.wait_for(3)
+        lookups: Final = [sent.path for sent in control_plane.requests]
 
-    with recording_service() as denied_control_plane:
-        denied_control_plane.expected_requests = None
-        denied_control_plane.default_response = ResponseSpec(body={"message": "not authorized"}, status=403)
-        control_plane: Final = {"aws_bedrock_control_plane_endpoint": denied_control_plane.base_url}
-        await litellm.acompletion(**deployment, **control_plane)
-        await _rust(server, **deployment, **control_plane)
-
-    by_chat, by_messages = (_OBJECT.validate_python(sent.body) for sent in server.requests)
-    assert by_messages["messages"] == by_chat["messages"] == cached
-    assert by_messages.get("anthropic_beta") == by_chat.get("anthropic_beta")
+    by_model_id, _, later = (billed["response_cost"] for billed in billing.billed)
+    assert isinstance(by_model_id, float) and by_model_id > 0
+    assert isinstance(later, float) and math.isclose(later, by_model_id)
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert_served_natively(server, count=3)
 
 
 @pytest.mark.asyncio
@@ -1729,22 +1839,6 @@ async def test_claude_platform_falls_back_to_the_module_api_base(
     [sent] = server.requests
     assert _platform_wire(sent) == _PLATFORM_WIRE["url_module_global"]
     assert_served_natively(server)
-
-
-class _Billing(CustomLogger):
-    def __init__(self) -> None:
-        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
-        self.billed: list[Mapping[str, object]] = []
-
-    async def async_log_success_event(
-        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-    ) -> None:
-        self.billed.append(_OBJECT.validate_python(kwargs.get("standard_logging_object")))
-
-    async def wait_for(self, count: int) -> None:
-        async with asyncio.timeout(5):
-            while len(self.billed) < count:
-                await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio

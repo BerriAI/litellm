@@ -279,6 +279,48 @@ async fn bedrock_invoke_routes_by_the_region_path_and_signs_caller_headers_as_py
     );
 }
 
+#[rstest]
+#[tokio::test]
+async fn bedrock_invoke_keeps_the_1h_cache_ttl_on_a_profile_arn_without_a_base_model(
+    call: MessagesCall,
+) {
+    const PROFILE: &str = "bedrock/invoke/anthropic/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
+    let upstream = upstream([message_response()]).await;
+    let catalog = litellm_model_catalog::Catalog::parse(litellm_model_catalog::BUNDLED_REGISTRY)
+        .unwrap()
+        .value;
+    let cached = json!([{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]);
+    run_with(
+        Arc::new(RecordingSecrets::new([("AWS_REGION_NAME", "us-east-1")])),
+        MessagesCall {
+            api_base: Some(upstream.uri()),
+            litellm_params: litellm_router_types::LitellmParams {
+                aws: litellm_auth::AwsParams {
+                    aws_access_key_id: Some("<AWS_ACCESS_KEY_ID>".into()),
+                    aws_secret_access_key: Some("<AWS_SECRET_ACCESS_KEY>".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            shaping: MessagesShaping {
+                capabilities:
+                    litellm_llms::anthropic::model_capabilities::messages_route_capabilities(
+                        &catalog,
+                        PROFILE,
+                        None,
+                        None,
+                        &|_| None,
+                    ),
+                ..MessagesShaping::default()
+            },
+            ..with_model(with_fields(call, json!({"messages": cached})), PROFILE)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(only_request(&upstream).await.json()["messages"], cached);
+}
+
 const UNKNOWN_OPERATION: &str = "com.amazon.coral.service#UnknownOperationException";
 
 async fn failure(call: MessagesCall) -> Error {

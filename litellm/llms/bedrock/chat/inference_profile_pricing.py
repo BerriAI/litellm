@@ -18,8 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from litellm._logging import verbose_logger
 from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing, sign_aws_request
-from litellm.llms.bedrock.common_utils import bedrock_control_plane_base_url
+from litellm.llms.bedrock.common_utils import BedrockModelInfo, bedrock_control_plane_base_url
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -29,7 +30,8 @@ from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.utils import LlmProviders
 
 INFERENCE_PROFILE_LOOKUP_TIMEOUT: Final = 5.0
-INFERENCE_PROFILE_LOOKUP_WAIT_SECONDS: Final = 2 * INFERENCE_PROFILE_LOOKUP_TIMEOUT
+INFERENCE_PROFILE_LOOKUP_PENDING_SECONDS: Final = 2 * INFERENCE_PROFILE_LOOKUP_TIMEOUT
+INFERENCE_PROFILE_CALL_WAIT_SECONDS: Final = 1.0
 INFERENCE_PROFILE_LOOKUP_RETRY_SECONDS: Final = 600.0
 INFERENCE_PROFILE_CACHE_SIZE: Final = 1000
 
@@ -127,19 +129,26 @@ def _model_id_of(lookup: ProfileLookup) -> str | None:
 
 class InferenceProfileModels:
     def __init__(
-        self, max_profiles: int, retry_seconds: float, wait_seconds: float, clock: Callable[[], float]
+        self,
+        max_profiles: int,
+        retry_seconds: float,
+        pending_seconds: float,
+        wait_seconds: float,
+        clock: Callable[[], float],
     ) -> None:
         self._retry_seconds: Final = retry_seconds
+        self._pending_seconds: Final = pending_seconds
         self._wait_seconds: Final = wait_seconds
         self._lookups: Final[TLRUCache[str, concurrent.futures.Future[ProfileLookup], float]] = TLRUCache(
             max_profiles, self._expires_at, clock
         )
         self._warned: Final[LRUCache[str, bool]] = LRUCache(max_profiles)
         self._lock: Final = threading.Lock()
+        self._running: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
 
     def _expires_at(self, _arn: str, lookup: concurrent.futures.Future[ProfileLookup], now: float) -> float:
         if not lookup.done():
-            return now + self._wait_seconds
+            return now + self._pending_seconds
         return math.inf if isinstance(lookup.result(), PricedModel) else now + self._retry_seconds
 
     def _claim(self, arn: str) -> tuple[concurrent.futures.Future[ProfileLookup], bool]:
@@ -153,8 +162,8 @@ class InferenceProfileModels:
             return pending, True
 
     def _settle(self, arn: str, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookup) -> None:
-        pending.set_result(outcome)
         with self._lock:
+            pending.set_result(outcome)
             if self._lookups.get(arn) in (None, pending):
                 self._lookups[arn] = pending
             first_failure: Final = isinstance(outcome, ProfileLookupFailure) and arn not in self._warned
@@ -169,15 +178,33 @@ class InferenceProfileModels:
                 self._lookups.pop(arn, None)
         pending.set_result(ProfileLookupFailure("the lookup was interrupted"))
 
+    def _run(
+        self, arn: str, pending: concurrent.futures.Future[ProfileLookup], lookup: Callable[[], ProfileLookup]
+    ) -> None:
+        try:
+            outcome: Final = lookup()
+        except BaseException:
+            self._abandon(arn, pending)
+            raise
+        self._settle(arn, pending, outcome)
+
+    async def _arun(
+        self,
+        arn: str,
+        pending: concurrent.futures.Future[ProfileLookup],
+        lookup: Callable[[], Coroutine[object, object, ProfileLookup]],
+    ) -> None:
+        try:
+            outcome: Final = await lookup()
+        except BaseException:
+            self._abandon(arn, pending)
+            raise
+        self._settle(arn, pending, outcome)
+
     def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
         pending, owner = self._claim(arn)
         if owner:
-            try:
-                outcome: Final = lookup()
-            except BaseException:
-                self._abandon(arn, pending)
-                raise
-            self._settle(arn, pending, outcome)
+            threading.Thread(target=self._run, args=(arn, pending, lookup), daemon=True).start()
         try:
             return _model_id_of(pending.result(timeout=self._wait_seconds))
         except concurrent.futures.TimeoutError:
@@ -191,12 +218,9 @@ class InferenceProfileModels:
     async def amodel_id(self, arn: str, lookup: Callable[[], Coroutine[object, object, ProfileLookup]]) -> str | None:
         pending, owner = self._claim(arn)
         if owner:
-            try:
-                outcome: Final = await lookup()
-            except BaseException:
-                self._abandon(arn, pending)
-                raise
-            self._settle(arn, pending, outcome)
+            running: Final = asyncio.get_running_loop().create_task(self._arun(arn, pending, lookup))
+            self._running.add(running)
+            running.add_done_callback(self._running.discard)
         try:
             return _model_id_of(await asyncio.wait_for(asyncio.wrap_future(pending), self._wait_seconds))
         except asyncio.TimeoutError:
@@ -206,7 +230,8 @@ class InferenceProfileModels:
 INFERENCE_PROFILE_MODELS: Final = InferenceProfileModels(
     INFERENCE_PROFILE_CACHE_SIZE,
     INFERENCE_PROFILE_LOOKUP_RETRY_SECONDS,
-    INFERENCE_PROFILE_LOOKUP_WAIT_SECONDS,
+    INFERENCE_PROFILE_LOOKUP_PENDING_SECONDS,
+    INFERENCE_PROFILE_CALL_WAIT_SECONDS,
     time.monotonic,
 )
 
@@ -337,4 +362,22 @@ def application_profile_pricing(
         api_key=api_key,
         client=client,
         models=models,
+    )
+
+
+def request_profile_pricing(
+    model: str, provider: str | None, request: Mapping[str, object]
+) -> ApplicationProfilePricing | None:
+    if provider != LlmProviders.BEDROCK.value or BedrockModelInfo.get_bedrock_route(model) not in (
+        "invoke",
+        "converse",
+    ):
+        return None
+    client: Final = request.get("client")
+    return application_profile_pricing(
+        model,
+        request,
+        request,
+        optional_str(request.get("api_key")),
+        client if isinstance(client, AsyncHTTPHandler) else None,
     )

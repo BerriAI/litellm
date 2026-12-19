@@ -10,6 +10,7 @@ from litellm.llms.bedrock.chat.inference_profile_pricing import (
     PricedModel,
     ProfileLookup,
     ProfileLookupFailure,
+    request_profile_pricing,
 )
 
 _ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
@@ -38,7 +39,7 @@ class _ScriptedLookup:
 def test_a_failed_lookup_is_retried_after_the_retry_window_and_a_found_model_is_kept() -> None:
     clock: Final = _Clock()
     lookup: Final = _ScriptedLookup(iter((ProfileLookupFailure("AccessDeniedException"), PricedModel(_MODEL))))
-    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 1.0, clock)
+    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 1.0, clock)
 
     failed: Final = models.model_id(_ARN, lookup)
     clock.now = _RETRY_SECONDS - 1
@@ -62,10 +63,29 @@ async def test_concurrent_calls_for_one_profile_share_one_lookup() -> None:
         await answer.wait()
         return PricedModel(_MODEL)
 
-    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, time.monotonic)
+    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 10.0, time.monotonic)
     waiting: Final = asyncio.gather(*(models.amodel_id(_ARN, lookup) for _ in range(3)))
     await asyncio.sleep(0)
     answer.set()
 
     assert await waiting == [_MODEL, _MODEL, _MODEL]
     assert calls == [_ARN]
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "priced"),
+    (
+        pytest.param(f"bedrock/invoke/anthropic/{_ARN}", "bedrock", True, id="invoke"),
+        pytest.param(f"bedrock/converse/{_ARN}", "bedrock", True, id="converse"),
+        pytest.param(f"bedrock/{_ARN}", "bedrock", True, id="default-route"),
+        pytest.param(f"bedrock/mantle/{_ARN}", "bedrock", False, id="mantle"),
+        pytest.param(f"bedrock/invoke/{_ARN}", "sagemaker", False, id="another-provider"),
+        pytest.param(f"bedrock/invoke/{_MODEL}", "bedrock", False, id="a-model-id"),
+    ),
+)
+def test_a_request_is_priced_by_its_profile_only_on_a_bedrock_invoke_or_converse_profile_arn(
+    model: str, provider: str, priced: bool
+) -> None:
+    pricing: Final = request_profile_pricing(model, provider, {})
+
+    assert (pricing.arn if pricing is not None else None) == (_ARN if priced else None)
