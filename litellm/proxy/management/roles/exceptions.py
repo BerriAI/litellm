@@ -13,6 +13,15 @@ def only_proxy_admins() -> ManagementProblem:
     return _problem("forbidden", "Forbidden", 403, "Only proxy admins can manage roles.")
 
 
+def license_needed() -> ManagementProblem:
+    return _problem(
+        "enterprise-license-required",
+        "Enterprise license required",
+        403,
+        f"Granting roles is an enterprise feature. {CommonProxyErrors.not_premium_user.value}",
+    )
+
+
 def roles_unavailable() -> ManagementProblem:
     return _problem(
         "roles-unavailable", "Roles unavailable", 503, "LiteLLM could not reach the stored roles. Try again."
@@ -21,3 +30,11 @@ def roles_unavailable() -> ManagementProblem:
 
 def no_database() -> ManagementProblem:
     return _problem("roles-unavailable", "Roles unavailable", 503, CommonProxyErrors.db_not_connected_error.value)
+
+
+def user_not_found(user_id: str) -> ManagementProblem:
+    return _problem("user-not-found", "User not found", 404, f"No user has the id '{user_id}'.")
+
+
+def role_not_found(role_id: str) -> ManagementProblem:
+    return _problem("role-not-found", "Role not found", 404, f"No role has the id '{role_id}'.")

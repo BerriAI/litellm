@@ -1222,17 +1222,18 @@ class TestUserHasAdminPrivilegesGuard:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["team", "organization"])
 @pytest.mark.parametrize(
-    "target_id, role, allowed",
+    "target_id, role, role_rows, allowed",
     [
-        ("member", LitellmUserRoles.INTERNAL_USER, True),
-        ("member", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, True),
-        ("member", LitellmUserRoles.PROXY_ADMIN, False),
-        ("member", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
-        ("default_user_id", None, False),
+        ("member", LitellmUserRoles.INTERNAL_USER, [], True),
+        ("member", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, [], True),
+        ("member", LitellmUserRoles.INTERNAL_USER, [{"role_id": "mcp-viewer", "permissions": None}], False),
+        ("member", LitellmUserRoles.PROXY_ADMIN, [], False),
+        ("member", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, [], False),
+        ("default_user_id", None, [], False),
     ],
 )
 async def test_invitation_respects_current_target_role(
-    scope: str, target_id: str, role: LitellmUserRoles | None, allowed: bool
+    scope: str, target_id: str, role: LitellmUserRoles | None, role_rows: list[dict[str, object]], allowed: bool
 ) -> None:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.redis.stores.auth_cache import AuthObject
@@ -1258,6 +1259,7 @@ async def test_invitation_respects_current_target_role(
     team = LiteLLM_TeamTable(team_id="team", members_with_roles=[Member(user_id="manager", role="admin")])
     client = MagicMock()
     client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+    client.writer_db.query_raw = AsyncMock(return_value=role_rows)
 
     with patch(  # test-quality-ok: the database read boundary
         "litellm.proxy.auth.auth_checks.UserRepository.resolve_for_auth", AsyncMock(return_value=target)
@@ -1312,7 +1314,7 @@ class TestAdminCanInviteUserGuard:
             result = await admin_can_invite_user(
                 target_user_id="target1",
                 user_api_key_dict=auth,
-                prisma_client=MagicMock(),
+                prisma_client=MagicMock(writer_db=MagicMock(query_raw=AsyncMock(return_value=[]))),
             )
         assert result is True
 
