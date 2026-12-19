@@ -1,7 +1,7 @@
 "use client";
 
 import type { ParseKeys } from "i18next";
-import { Ban, CircleAlert } from "lucide-react";
+import { Ban, CircleAlert, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,7 @@ import { formatBudgetResetTime } from "@/utils/budgetUtils";
 
 import { AccessCard } from "./AccessCard";
 import { ownerText, resetSentence, SCOPE_KEYS } from "./budgetText";
-import { usedUpBudget } from "./canStillSpend";
+import { nearLimitBudget, usedUpBudget, type NearLimitBudget } from "./canStillSpend";
 import { formatMoney } from "./formatters";
 import { GuardrailsCard } from "./GuardrailsCard";
 import { hasRateLimits, keyAccess, keyRateLimits, stringList, unsetSections } from "./keyOverviewSections";
@@ -45,14 +45,16 @@ export interface KeyOverviewProps {
   lifetimeNeedsBackfill: boolean;
   onOpenActivity: () => void;
   onUnblock?: () => void;
+  onAdjustBudget?: () => void;
+  onResetSpend?: () => void;
   nowMs: number;
 }
 
-const isLoggingIntegration = (value: unknown): value is LoggingIntegration =>
-  typeof value === "object" &&
-  value !== null &&
-  typeof (value as Record<string, unknown>).callback_name === "string" &&
-  typeof (value as Record<string, unknown>).callback_type === "string";
+const isLoggingIntegration = (value: unknown): value is LoggingIntegration => {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.callback_name === "string" && typeof record.callback_type === "string";
+};
 
 const numberOrNull = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -93,6 +95,7 @@ export function KeyOverview(props: KeyOverviewProps) {
   const configured = { rateLimits, access, guardrails, policies, loggingCount: integrations.length, disabledCallbacks };
   const unset = unsetSections(configured);
   const usedUp = usedUpBudget(budgets, keyThrottlesOnBudget);
+  const nearLimit = usedUp ? null : nearLimitBudget(budgets, keyThrottlesOnBudget);
   const showGuardrails = guardrails.length > 0 || policies.length > 0;
   const showLogging = integrations.length > 0 || disabledCallbacks.length > 0;
 
@@ -113,7 +116,22 @@ export function KeyOverview(props: KeyOverviewProps) {
         </Alert>
       ) : null}
       {usedUp ? (
-        <UsedUpAlert budget={usedUp} budgetResetAt={keyData.budget_reset_at} href={props.budgetHref(usedUp)} />
+        <UsedUpAlert
+          budget={usedUp}
+          budgetResetAt={keyData.budget_reset_at}
+          href={props.budgetHref(usedUp)}
+          onAdjustBudget={props.onAdjustBudget}
+          onResetSpend={props.onResetSpend}
+        />
+      ) : null}
+      {!usedUp && nearLimit ? (
+        <NearLimitAlert
+          nearLimit={nearLimit}
+          budgetResetAt={keyData.budget_reset_at}
+          href={props.budgetHref(nearLimit.budget)}
+          onAdjustBudget={props.onAdjustBudget}
+          onResetSpend={props.onResetSpend}
+        />
       ) : null}
       <SpendCard
         spend={keyData.spend}
@@ -170,21 +188,67 @@ export function KeyOverview(props: KeyOverviewProps) {
   );
 }
 
+function BudgetAlertActions({
+  budget,
+  href,
+  onAdjustBudget,
+  onResetSpend,
+}: {
+  budget: AppliedBudget;
+  href: string | undefined;
+  onAdjustBudget?: () => void;
+  onResetSpend?: () => void;
+}) {
+  const { t } = useTranslation();
+  const scope = SCOPE_KEYS[budget.scope];
+
+  if (budget.scope === "Key") {
+    if (!onAdjustBudget && !onResetSpend) return null;
+    return (
+      <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
+        {onAdjustBudget ? (
+          <Button variant="outline" size="sm" onClick={onAdjustBudget}>
+            {t("keyDetail.overview.alerts.adjustBudget")}
+          </Button>
+        ) : null}
+        {onResetSpend ? (
+          <Button variant="outline" size="sm" onClick={onResetSpend}>
+            {t("keyDetail.overview.alerts.resetSpend")}
+          </Button>
+        ) : null}
+      </AlertAction>
+    );
+  }
+
+  if (!href) return null;
+  return (
+    <AlertAction className="static col-start-2 mt-2 flex flex-wrap items-center gap-2">
+      <Button variant="outline" size="sm" render={<a href={href} />} nativeButton={false}>
+        {t(`keyDetail.overview.alerts.open.${scope}` as ParseKeys)}
+      </Button>
+    </AlertAction>
+  );
+}
+
 function UsedUpAlert({
   budget,
   budgetResetAt,
   href,
+  onAdjustBudget,
+  onResetSpend,
 }: {
   budget: AppliedBudget;
   budgetResetAt: string | null;
   href: string | undefined;
+  onAdjustBudget?: () => void;
+  onResetSpend?: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const scope = SCOPE_KEYS[budget.scope];
-  const reset = resetSentence(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const effectiveResetAt = budget.budgetResetAt ?? (budget.scope === "Key" ? budgetResetAt : null);
+  const reset = resetSentence(budget, formatBudgetResetTime(effectiveResetAt, t, i18n.language));
   const owner = ownerText(budget, true);
   return (
-    <Alert variant="error">
+    <Alert variant="error" className="has-data-[slot=alert-action]:pr-4">
       <CircleAlert aria-hidden />
       <AlertTitle>{t("keyDetail.overview.alerts.usedUpTitle", { owner: t(owner.key, owner.values) })}</AlertTitle>
       <AlertDescription>
@@ -194,13 +258,53 @@ function UsedUpAlert({
           reset: t(reset.key, reset.values),
         })}
       </AlertDescription>
-      {href && budget.scope !== "Key" ? (
-        <AlertAction>
-          <Button variant="outline" size="sm" render={<a href={href} />} nativeButton={false}>
-            {t(`keyDetail.overview.alerts.open.${scope}` as ParseKeys)}
-          </Button>
-        </AlertAction>
-      ) : null}
+      <BudgetAlertActions budget={budget} href={href} onAdjustBudget={onAdjustBudget} onResetSpend={onResetSpend} />
+    </Alert>
+  );
+}
+
+function NearLimitAlert({
+  nearLimit,
+  budgetResetAt,
+  href,
+  onAdjustBudget,
+  onResetSpend,
+}: {
+  nearLimit: NearLimitBudget;
+  budgetResetAt: string | null;
+  href: string | undefined;
+  onAdjustBudget?: () => void;
+  onResetSpend?: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const { budget, spend, remaining, percent, throttles } = nearLimit;
+  const effectiveResetAt = budget.budgetResetAt ?? (budget.scope === "Key" ? budgetResetAt : null);
+  const reset = resetSentence(budget, formatBudgetResetTime(effectiveResetAt, t, i18n.language));
+  const owner = ownerText(budget, true);
+  const descriptionValues = {
+    remaining: formatMoney(remaining),
+    spend: formatMoney(spend),
+    limit: formatMoney(budget.maxBudget),
+    reset: t(reset.key, reset.values),
+  };
+  return (
+    <Alert variant="warning" className="has-data-[slot=alert-action]:pr-4">
+      <TriangleAlert aria-hidden />
+      <AlertTitle>
+        {t("keyDetail.overview.alerts.nearLimitTitle", {
+          owner: t(owner.key, owner.values),
+          percent: Math.round(percent),
+        })}
+      </AlertTitle>
+      <AlertDescription>
+        {t(
+          throttles
+            ? "keyDetail.overview.alerts.nearLimitThrottlesDescription"
+            : "keyDetail.overview.alerts.nearLimitBlocksDescription",
+          descriptionValues,
+        )}
+      </AlertDescription>
+      <BudgetAlertActions budget={budget} href={href} onAdjustBudget={onAdjustBudget} onResetSpend={onResetSpend} />
     </Alert>
   );
 }

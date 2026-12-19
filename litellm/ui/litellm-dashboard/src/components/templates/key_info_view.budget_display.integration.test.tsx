@@ -482,4 +482,114 @@ describe("KeyInfoView budget reset visibility", () => {
     });
     expect(screen.getByTestId("budget-reset-value")).toHaveTextContent("Never");
   });
+
+  it("flags a near-limit key with an alert, inline actions, binding badge, and independent-periods note", async () => {
+    window.history.replaceState({}, "", "/");
+    vi.mocked(useAuthorized).mockReturnValue({
+      ...baseAuthorized,
+      userRole: "Admin",
+    } as unknown as ReturnType<typeof useAuthorized>);
+    const teamOverrides: Partial<Team> = {
+      team_id: "team-prod",
+      team_alias: "Platform Core",
+      max_budget: 5000,
+      spend: 12.51,
+      budget_duration: "30d",
+      budget_reset_at: "2026-08-01T00:00:00Z",
+    };
+    const team: Team = makeTeam(teamOverrides);
+    const org: Organization = {
+      organization_id: "org-prod",
+      organization_alias: "Acme Corp",
+      budget_id: "budget-org",
+      metadata: {},
+      models: [],
+      spend: 0,
+      model_spend: {},
+      created_at: "2026-01-01T00:00:00Z",
+      created_by: "admin",
+      updated_at: "2026-01-01T00:00:00Z",
+      updated_by: "admin",
+      litellm_budget_table: {
+        budget_id: "budget-org",
+        max_budget: 50000,
+        soft_budget: null,
+        max_parallel_requests: null,
+        tpm_limit: null,
+        rpm_limit: null,
+        model_max_budget: null,
+        budget_duration: "30d",
+      },
+      teams: null,
+      users: null,
+      members: null,
+    };
+    vi.mocked(useTeams).mockReturnValue({ teams: [team], setTeams: vi.fn() });
+    vi.mocked(useOrganizations).mockReturnValue({ data: [org] } as ReturnType<typeof useOrganizations>);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={
+          {
+            ...MOCK_KEY_DATA,
+            key_alias: "prod-gateway",
+            spend: 1420.5,
+            max_budget: 1500,
+            budget_duration: "30d",
+            budget_reset_at: "2026-07-22T00:00:00Z",
+            team_id: "team-prod",
+            organization_id: "org-prod",
+          } as unknown as KeyResponse
+        }
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[team]}
+      />,
+    );
+
+    expect(await screen.findByText("The key budget is at 95% of its limit")).toBeInTheDocument();
+    expect(screen.getByText(/Only \$79\.50 left before requests with this key are blocked/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Adjust budget" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reset spend" })).toBeInTheDocument();
+    expect(screen.getByTestId("applied-budgets-independent-periods-note")).toHaveTextContent(
+      "Each scope tracks its own spend counter and reset period independently",
+    );
+
+    const appliedList = screen.getByTestId("applied-budgets");
+    expect(within(appliedList).getByText("Binding limit")).toBeInTheDocument();
+    expect(within(appliedList).getByText(/Resets Aug 1, 2026/)).toBeInTheDocument();
+  });
+
+  it("provides Adjust budget and Reset spend actions on a used-up key alert", async () => {
+    window.history.replaceState({}, "", "/");
+    vi.mocked(useAuthorized).mockReturnValue({
+      ...baseAuthorized,
+      userRole: "Admin",
+    } as unknown as ReturnType<typeof useAuthorized>);
+    renderWithProviders(
+      <KeyInfoView
+        keyData={
+          {
+            ...MOCK_KEY_DATA,
+            key_alias: "exhausted-key",
+            spend: 1542.8,
+            max_budget: 1500,
+            budget_duration: "30d",
+            budget_reset_at: "2026-07-22T00:00:00Z",
+          } as unknown as KeyResponse
+        }
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The key budget is used up");
+    expect(within(alert).getByRole("button", { name: "Reset spend" })).toBeInTheDocument();
+    fireEvent.click(within(alert).getByRole("button", { name: "Adjust budget" }));
+    expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+  });
 });

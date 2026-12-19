@@ -9,7 +9,12 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Meter, MeterIndicator, MeterTrack } from "@/components/shared/Meter";
-import { budgetUsagePercent, type AppliedBudget } from "@/components/shared/appliedBudgets";
+import {
+  budgetUsagePercent,
+  hasParentSpendBelowKeySpend,
+  NEAR_LIMIT_THRESHOLD_PERCENT,
+  type AppliedBudget,
+} from "@/components/shared/appliedBudgets";
 import { StatusBadge } from "@/components/shared/table_cells";
 import type { BudgetAlertRow } from "@/components/key_team_helpers/budgetAlertEmails";
 import { budgetPeriodRange, formatBudgetResetTime } from "@/utils/budgetUtils";
@@ -49,6 +54,10 @@ export function SpendCard(props: SpendCardProps) {
     Object.keys(props.fallbacks).length > 0 ? <FallbacksLine key="fallbacks" fallbacks={props.fallbacks} /> : null,
   ].filter((line) => line !== null);
 
+  const headroom = canStillSpend(props.budgets, props.keyThrottlesOnBudget);
+  const bindingScope = props.budgets.length > 1 && headroom.kind === "measured" ? headroom.budget.scope : null;
+  const showIndependentPeriodsNote = hasParentSpendBelowKeySpend(props.spend, props.budgets);
+
   return (
     <SectionCard
       icon={Wallet}
@@ -70,10 +79,19 @@ export function SpendCard(props: SpendCardProps) {
       </div>
       <div className="flex min-w-0 flex-col gap-2">
         <SubHead title={t("shared.appliedBudgets.title")} count={props.budgets.length} />
+        {showIndependentPeriodsNote ? (
+          <p
+            className="m-0 flex items-start gap-1.5 text-xs text-muted-foreground"
+            data-testid="applied-budgets-independent-periods-note"
+          >
+            <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span>{t("keyDetail.overview.budgets.independentPeriodsNote")}</span>
+          </p>
+        ) : null}
         {props.budgets.length > 0 ? (
           <ul className="m-0 list-none p-0" data-testid="applied-budgets">
             {props.budgets.map((budget) => (
-              <BudgetRow key={budget.scope} budget={budget} {...props} />
+              <BudgetRow key={budget.scope} budget={budget} isBinding={bindingScope === budget.scope} {...props} />
             ))}
           </ul>
         ) : (
@@ -171,6 +189,21 @@ function UsedUpBadge({ throttles }: { throttles: boolean }) {
   );
 }
 
+function BudgetThresholdBadge({
+  usedUp,
+  nearLimit,
+  throttles,
+}: {
+  usedUp: boolean;
+  nearLimit: boolean;
+  throttles: boolean;
+}) {
+  const { t } = useTranslation();
+  if (usedUp) return <UsedUpBadge throttles={throttles} />;
+  if (nearLimit) return <StatusBadge tone="warning" label={t("keyDetail.overview.budgets.nearLimit")} />;
+  return null;
+}
+
 function CanStillSpendSlot({ budgets, keyThrottlesOnBudget, budgetResetAt }: SpendCardProps) {
   const { t, i18n } = useTranslation();
   const result = canStillSpend(budgets, keyThrottlesOnBudget);
@@ -193,8 +226,11 @@ function CanStillSpendSlot({ budgets, keyThrottlesOnBudget, budgetResetAt }: Spe
 
   const { budget, remaining, spend, throttles } = result;
   const usedUp = remaining === 0;
+  const usage = budgetUsagePercent(budget);
+  const nearLimit = !usedUp && usage !== null && usage >= NEAR_LIMIT_THRESHOLD_PERCENT;
   const owner = ownerText(budget, usedUp);
-  const reset = resetSentence(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const effectiveResetAt = budget.budgetResetAt ?? (budget.scope === "Key" ? budgetResetAt : null);
+  const reset = resetSentence(budget, formatBudgetResetTime(effectiveResetAt, t, i18n.language));
   const figures = t("keyDetail.overview.canStillSpend.figures", {
     spend: formatMoney(spend),
     limit: formatMoney(budget.maxBudget),
@@ -203,10 +239,16 @@ function CanStillSpendSlot({ budgets, keyThrottlesOnBudget, budgetResetAt }: Spe
     <div className="min-w-0" data-testid="key-can-still-spend">
       {label}
       <div className="inline-flex items-center gap-1.5">
-        <span className={cn("text-2xl leading-8 font-semibold tabular-nums", usedUp && "text-destructive")}>
+        <span
+          className={cn(
+            "text-2xl leading-8 font-semibold tabular-nums",
+            usedUp && "text-destructive",
+            nearLimit && "text-amber-700 dark:text-amber-400",
+          )}
+        >
           {formatMoney(remaining)}
         </span>
-        {usedUp ? <UsedUpBadge throttles={throttles} /> : null}
+        <BudgetThresholdBadge usedUp={usedUp} nearLimit={nearLimit} throttles={throttles} />
       </div>
       <p className="m-0 mt-1 mb-2">
         {t(headroomKey(usedUp, throttles), { owner: t(owner.key, owner.values) })}
@@ -232,21 +274,26 @@ function CanStillSpendSlot({ budgets, keyThrottlesOnBudget, budgetResetAt }: Spe
 
 function BudgetRow({
   budget,
+  isBinding,
   keyThrottlesOnBudget,
   budgetResetAt,
   budgetHref,
-}: SpendCardProps & { budget: AppliedBudget }) {
+}: SpendCardProps & { budget: AppliedBudget; isBinding: boolean }) {
   const { t, i18n } = useTranslation();
   const usage = budgetUsagePercent(budget);
   const throttles = budgetThrottles(budget, keyThrottlesOnBudget);
   const scopeLabel = t(`keyDetail.overview.budgets.scopes.${SCOPE_KEYS[budget.scope]}` as ParseKeys);
-  const caption = resetCaption(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const effectiveResetAt = budget.budgetResetAt ?? (budget.scope === "Key" ? budgetResetAt : null);
+  const caption = resetCaption(budget, formatBudgetResetTime(effectiveResetAt, t, i18n.language));
+  const isUsedUp = usage !== null && usage >= 100;
+  const isNearLimit = !isUsedUp && usage !== null && usage >= NEAR_LIMIT_THRESHOLD_PERCENT;
   return (
     <li className="grid grid-cols-1 items-center gap-x-6 gap-y-1 border-t border-border py-2.5 md:grid-cols-[minmax(160px,260px)_minmax(120px,1fr)_minmax(180px,220px)]">
       <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <ResourceLink href={budget.scope === "Key" ? undefined : budgetHref(budget)}>{budget.name}</ResourceLink>
-          {usage !== null && usage >= 100 ? <UsedUpBadge throttles={throttles} /> : null}
+          <BudgetThresholdBadge usedUp={isUsedUp} nearLimit={isNearLimit} throttles={throttles} />
+          {isBinding ? <StatusBadge tone="info" label={t("keyDetail.overview.budgets.bindingLimit")} /> : null}
         </div>
         <Caption>
           {throttles ? t("keyDetail.overview.budgets.throttlesInstead", { scope: scopeLabel }) : scopeLabel}
