@@ -88,6 +88,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     [guardrailProvider, guardrailProviderSpecificParams, t],
   );
   const form = useZodForm(schema, { defaultValues: {} });
+  const editedFields = React.useRef(new Set<string>());
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
   const [selectedPiiActions, setSelectedPiiActions] = useState<{ [key: string]: string }>({});
   const [guardrailSettings, setGuardrailSettings] = useState<{
@@ -232,15 +233,20 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     fetchGuardrailUISettings();
   }, [guardrailId, accessToken]);
 
-  const { setValue } = form;
+  const { reset, subscribe } = form;
 
   useEffect(() => {
     if (!guardrailData) return;
-    const mapped = guardrailInfoToFormValues(guardrailData);
-    Object.entries(mapped).forEach(([key, value]) => {
-      setValue(key, value);
+    reset(guardrailInfoToFormValues(guardrailData));
+    editedFields.current.clear();
+    return subscribe({
+      formState: { values: true },
+      callback: ({ name, type }) => {
+        if (!name || type !== "change") return;
+        editedFields.current.add(name.startsWith("optional_params.") ? name.split(".")[1] : name);
+      },
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, reset, subscribe]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -288,6 +294,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
 
       const updateParams = {
         values,
+        editedFields: editedFields.current,
         guardrailData,
         selectedPiiEntities,
         selectedPiiActions,
