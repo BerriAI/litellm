@@ -1710,6 +1710,47 @@ async def test_can_key_call_model_checks_the_team_alias_where_it_dispatches(
         await can_key_call_model(model=_TEAM_ALIAS, llm_model_list=None, valid_token=denied_key, llm_router=router)
 
 
+def _sibling_alias_key(models: Sequence[str]) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="test-token",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(_TEAM_MODELS),
+        team_model_aliases={"alias-1": "model_name_team-1_abc", "alias-2": "model_name_team-1_abc"},
+    )
+
+
+def _sibling_alias_router() -> litellm.Router:
+    return _team_alias_router(
+        [_deployment("model_name_team-1_abc", {"team_id": "team-1", "team_public_model_name": "team-model"})]
+    )
+
+
+@pytest.mark.parametrize("key_models", [["alias-1"], ["team-model"], ["model_name_team-1_abc"]])
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_a_team_alias_by_its_own_name_or_its_target(key_models: list[str]):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    assert (
+        await can_key_call_model(
+            model="alias-1",
+            llm_model_list=None,
+            valid_token=_sibling_alias_key(key_models),
+            llm_router=_sibling_alias_router(),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_does_not_accept_a_sibling_team_alias_for_the_requested_one():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    denial: Final = await _key_denial("alias-1", _sibling_alias_key(["alias-2"]), _sibling_alias_router())
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
 @pytest.mark.parametrize(("group_models", "allowed"), [([_TEAM_ALIAS_TARGET], True), (["model-y"], False)])
 @pytest.mark.asyncio
 async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(group_models: list[str], allowed: bool):

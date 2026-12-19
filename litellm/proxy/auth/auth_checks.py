@@ -5297,7 +5297,10 @@ def _can_object_call_model(
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=team_alias_target, llm_router=llm_router, team_id=team_id, team_model_aliases=team_aliases_in_scope
+            model=team_alias_target,
+            llm_router=llm_router,
+            team_id=team_id,
+            team_model_aliases=team_aliases_in_scope if team_alias_target == model else None,
         )
     )
 
