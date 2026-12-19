@@ -184,6 +184,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    blocked_ai_tools,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
@@ -3374,21 +3375,24 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
+        stored_metadata: Final = (
+            await _stored_team_metadata(prisma_client, team_id) if "metadata" in patch_fields else None
+        )
+        merged_metadata: Final[Mapping[str, object]] = (
+            MappingProxyType({"metadata": _merged_team_metadata(stored_metadata, subscript(patch_fields, "metadata"))})
+            if stored_metadata is not None
+            else MappingProxyType({})
+        )
         cleared_block: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-            {"blocked_ai_tools": ()} if _merge_patch_clears_blocked_ai_tools(patch_fields) else {}
+            {"blocked_ai_tools": ()}
+            if stored_metadata is not None
+            and _merge_cleared_blocked_ai_tools(stored_metadata, merged_metadata.get("metadata"))
+            else {}
         )
 
-        if "metadata" in patch_fields:
-            existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
-            if existing_team_row is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": f"Team not found, passed team_id={team_id}"},
-                )
-            existing_metadata = existing_team_row.metadata if isinstance(existing_team_row.metadata, dict) else {}
-            patch_fields["metadata"] = apply_json_merge_patch(existing_metadata, subscript(patch_fields, "metadata"))
-
-        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **cleared_block, **patch_fields})
+        update_request: Final = UpdateTeamRequest.model_validate(
+            {"team_id": team_id, **cleared_block, **patch_fields, **merged_metadata}
+        )
 
         result: Final = await update_team(
             data=update_request,
@@ -3401,15 +3405,23 @@ async def patch_team(
         raise handle_exception_on_proxy(e)
 
 
-def _merge_patch_clears_blocked_ai_tools(patch_fields: Mapping[str, object]) -> bool:
-    if "metadata" not in patch_fields:
-        return False
-    if patch_fields["metadata"] is None:
-        return True
-    fields: Final = as_str_mapping(patch_fields["metadata"])
-    return (
-        fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in fields and fields[BLOCKED_AI_TOOLS_METADATA_KEY] is None
-    )
+async def _stored_team_metadata(prisma_client: PrismaClient, team_id: str) -> Mapping[str, object]:
+    existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+    if existing_team_row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Team not found, passed team_id={team_id}"},
+        )
+    return as_str_mapping(existing_team_row.metadata) or MappingProxyType({})
+
+
+def _merged_team_metadata(stored_metadata: Mapping[str, object], patch_metadata: object) -> object:
+    return {} if patch_metadata is None else apply_json_merge_patch(stored_metadata, patch_metadata)
+
+
+def _merge_cleared_blocked_ai_tools(stored_metadata: Mapping[str, object], merged_metadata: object) -> bool:
+    merged_fields: Final = as_str_mapping(merged_metadata) or MappingProxyType({})
+    return bool(blocked_ai_tools(stored_metadata)) and BLOCKED_AI_TOOLS_METADATA_KEY not in merged_fields
 
 
 def _set_budget_reset_at(

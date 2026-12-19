@@ -14568,7 +14568,7 @@ _STORED_METADATA_WITH_BUDGET: Final = {
 }
 
 
-async def _written_metadata_with_budget(kind, body):
+async def _written_metadata_with_budget(kind, body, stored=_STORED_METADATA_WITH_BUDGET):
     """Like ``_written_metadata`` but the team already owns a member budget row."""
     from litellm.proxy._types import LiteLLM_BudgetTable
 
@@ -14579,7 +14579,7 @@ async def _written_metadata_with_budget(kind, body):
             AsyncMock(return_value=LiteLLM_BudgetTable(budget_id="budget-existing-123")),
         ),
     ):
-        return await _written_metadata(kind, dict(_STORED_METADATA_WITH_BUDGET), body)
+        return await _written_metadata(kind, dict(stored), body)
 
 
 @pytest.mark.asyncio
@@ -14615,6 +14615,16 @@ async def test_team_member_key_duration_only_update_preserves_stored_metadata(ki
 async def test_explicit_null_metadata_with_budget_field_still_clears_metadata(kind):
     """``metadata: null`` is an explicit clear, so only the server-owned budget link survives."""
     written = await _written_metadata_with_budget(kind, {"metadata": None, "team_member_budget": 7.0})
+
+    assert written == {"team_member_budget_id": "budget-existing-123"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_block", [{}, {"blocked_ai_tools": ["copilot"]}], ids=["unblocked", "blocked"])
+async def test_patch_metadata_null_keeps_only_the_member_budget_link(stored_block: dict[str, object]) -> None:
+    written = await _written_metadata_with_budget(
+        "patch", {"metadata": None}, {**_STORED_METADATA_WITH_BUDGET, **stored_block}
+    )
 
     assert written == {"team_member_budget_id": "budget-existing-123"}
 
@@ -19575,6 +19585,28 @@ async def test_org_admin_cannot_clear_the_team_blocked_ai_tools_with_a_patch_nul
     assert str(exc.value.code) == "403"
     assert "Only proxy admins can change blocked_ai_tools on a team." in str(exc.value.message)
     prisma.db.litellm_teamtable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "written"),
+    [({"metadata": None}, {}), ({"metadata": {"region": "eu", "blocked_ai_tools": None}}, {"region": "eu"})],
+    ids=["whole-metadata-null", "key-null"],
+)
+async def test_team_admin_patch_null_on_an_unblocked_team_is_allowed(
+    body: dict[str, object], written: dict[str, object]
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, {"region": "us"})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        await patch_team(
+            team_id="test_team_id",
+            data=PatchTeamRequest.model_validate(body),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
 
 
 @pytest.mark.asyncio
