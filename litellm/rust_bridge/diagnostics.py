@@ -6,10 +6,10 @@ from typing import Final, Protocol, TypeVar, cast
 
 from litellm.rust_bridge.bindings import NativeBinding
 
-ResultT: Final = TypeVar("ResultT")
+ResultT = TypeVar("ResultT")
 
 
-class NativeDiagnosticProcessor(Protocol):
+class DiagnosticProcessor(Protocol):
     def redact_text(self, text: str) -> str: ...
     def redact_structured_text(self, key: str | None, text: str) -> str: ...
     def redact_client_message(self, text: str) -> str: ...
@@ -25,7 +25,7 @@ class NativeDiagnosticProcessor(Protocol):
 
 
 class NativeDiagnosticFactory(Protocol):
-    def __call__(self, minimum_custom_key_length: int) -> NativeDiagnosticProcessor: ...
+    def __call__(self, minimum_custom_key_length: int) -> DiagnosticProcessor: ...
 
 
 def _as_factory(value: object) -> NativeDiagnosticFactory | None:
@@ -34,15 +34,15 @@ def _as_factory(value: object) -> NativeDiagnosticFactory | None:
     return cast(NativeDiagnosticFactory, value)  # cast-ok: PyO3 factory must be a type
 
 
-PROCESSOR: Final = NativeBinding("NativeDiagnosticProcessor", validate=_as_factory)
+PROCESSOR: Final = NativeBinding("DiagnosticProcessor", validate=_as_factory)
 
 
 @lru_cache(maxsize=4)
-def _construct(factory: NativeDiagnosticFactory, minimum_custom_key_length: int) -> NativeDiagnosticProcessor:
+def _construct(factory: NativeDiagnosticFactory, minimum_custom_key_length: int) -> DiagnosticProcessor:
     return factory(minimum_custom_key_length)
 
 
-def run(native: Callable[[NativeDiagnosticProcessor], ResultT], python: Callable[[], ResultT]) -> ResultT:
+def run(native: Callable[[DiagnosticProcessor], ResultT], python: Callable[[], ResultT]) -> ResultT:
     from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
     from litellm.rust_bridge.configuration import rust_enabled
 

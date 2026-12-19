@@ -16,6 +16,8 @@ from litellm.redis.stores.router_session_pins import (
     TierModelPin,
 )
 from litellm.constants import (
+    SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -75,11 +77,17 @@ def _cool_down_original(router: litellm.Router) -> None:
 
 
 async def _record_replacement_success(
-    router: litellm.Router, deployment_id: str = "replacement", response: object = None
+    router: litellm.Router,
+    deployment_id: str = "replacement",
+    response: object = None,
+    declined: str | None = None,
 ) -> None:
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    params: Final = _repin_params(deployment_id)
+    if declined is not None:
+        params["metadata"][SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY] = declined
     await router.deployment_callback_on_success(
-        {"litellm_params": _repin_params(deployment_id), "standard_logging_object": {"total_tokens": 0}},
+        {"litellm_params": params, "standard_logging_object": {"total_tokens": 0}},
         {"choices": [{"message": {"content": "ok"}}]} if response is None else response,
         timestamp,
         timestamp,
@@ -112,6 +120,30 @@ async def test_session_repin_requires_opt_in_unavailable_original_and_success(
         router.cooldown_cache.cooldown_store.evict_local("original")
         await _record_replacement_success(router, "other")
         assert await _pins(router).get(_repin_key()) == {"model_id": expected}
+    finally:
+        router.discard()
+
+
+@pytest.mark.parametrize("enabled", [None, False, True], ids=["default", "disabled", "enabled"])
+@pytest.mark.parametrize(
+    ("stored", "declined", "response", "repinned"),
+    [
+        ("original", "original", None, "replacement"),
+        ("original", "other", None, "original"),
+        ("other", "original", None, "other"),
+        ("original", "original", {"status": "failed"}, "original"),
+        ("original", "original", {"status": "cancelled"}, "original"),
+    ],
+    ids=["declined-pin", "unrelated-id", "concurrent-winner", "failed-replacement", "cancelled-replacement"],
+)
+async def test_a_pin_declined_for_capacity_moves_only_on_an_enabled_successful_replacement(
+    enabled: bool | None, stored: str, declined: str, response: Mapping[str, object] | None, repinned: str
+) -> None:
+    router: Final = _repinning_router(enabled)
+    try:
+        await _pins(router).set(_repin_key(), {"model_id": stored}, 3600)
+        await _record_replacement_success(router, response=response, declined=declined)
+        assert await _pins(router).get(_repin_key()) == {"model_id": repinned if enabled else stored}
     finally:
         router.discard()
 
@@ -392,7 +424,9 @@ MOCK_RESPONSES_API_RESPONSE = {
 }
 
 
-def _smart_router(session_affinity=True, ttl_seconds=777, deployment_affinity=True):
+def _smart_router(
+    session_affinity=True, ttl_seconds=777, deployment_affinity=True, conversation_header: str | None = None
+):
     return litellm.Router(
         model_list=[
             {
@@ -404,6 +438,7 @@ def _smart_router(session_affinity=True, ttl_seconds=777, deployment_affinity=Tr
                         "session_affinity": session_affinity,
                         "deployment_affinity": deployment_affinity,
                         "session_affinity_ttl_seconds": ttl_seconds,
+                        **({"conversation_header": conversation_header} if conversation_header else {}),
                         "tiers": {
                             "SIMPLE": "target-group",
                             "MEDIUM": "target-group",
@@ -810,6 +845,82 @@ async def test_pre_routing_hook_stamps_or_clears_the_marker_per_attempt(
         else:
             assert SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY not in request_kwargs["metadata"]
             assert SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY not in request_kwargs["litellm_metadata"]
+    finally:
+        _cleanup_router_callbacks(router)
+
+
+async def _conversation_turn(
+    router: litellm.Router, model: str, headers: Mapping[str, str], metadata: Mapping[str, object]
+) -> tuple[list[str], Mapping[str, object]]:
+    request_kwargs: Final[dict[str, object]] = {
+        "proxy_server_request": {"headers": headers},
+        "metadata": {**metadata, "user_api_key_hash": "key-1"},
+    }
+    await router.async_pre_routing_hook(
+        model=model, request_kwargs=request_kwargs, messages=[{"role": "user", "content": "Hello"}]
+    )
+    affinity: Final = next(cb for cb in router.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck))
+    filtered: Final = await affinity.async_filter_deployments(
+        model="target-group",
+        healthy_deployments=router.get_model_list("target-group") or [],
+        messages=None,
+        request_kwargs=request_kwargs,
+    )
+    routed: Final = request_kwargs["metadata"]
+    assert isinstance(routed, dict)
+    await affinity.async_pre_call_deployment_hook(
+        kwargs={
+            **request_kwargs,
+            "model_info": {"id": "deployment-2"},
+            "metadata": {**routed, "deployment_model_name": "target-group"},
+        },
+        call_type=None,
+    )
+    return sorted(str(deployment["model_info"]["id"]) for deployment in filtered), routed
+
+
+@pytest.mark.asyncio
+async def test_configured_conversation_header_owns_the_deployment_pin() -> None:
+    router: Final = _smart_router(conversation_header="x-app-conversation")
+    both: Final = ["deployment-1", "deployment-2"]
+    try:
+        affinity: Final = next(cb for cb in router.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck))
+        await affinity.async_pre_call_deployment_hook(
+            kwargs={
+                "model_info": {"id": "deployment-1"},
+                "metadata": {
+                    "deployment_model_name": "target-group",
+                    "session_id": "message-1",
+                    "user_api_key_hash": "key-1",
+                    SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: 777,
+                },
+            },
+            call_type=None,
+        )
+        first, routed = await _conversation_turn(
+            router, "smart-router", {"x-app-conversation": "Ab"}, {"session_id": "message-1"}
+        )
+        conversation: Final = routed[SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY]
+        forged: Final = {
+            SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: 777,
+            SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY: conversation,
+        }
+        same_conversation, _ = await _conversation_turn(
+            router, "smart-router", {"x-app-conversation": "Ab"}, {"session_id": "message-2"}
+        )
+        other_conversation, _ = await _conversation_turn(
+            router, "smart-router", {"x-app-conversation": "ab"}, {"session_id": "message-2"}
+        )
+        unusable_headers: Final = [
+            (await _conversation_turn(router, "smart-router", headers, {**forged, "session_id": "message-1"}))[0]
+            for headers in ({}, {"x-app-conversation": ""})
+        ]
+        rerouted, _ = await _conversation_turn(
+            router, "target-group", {"x-app-conversation": "Ab"}, {**forged, "session_id": "message-2"}
+        )
+        assert (first, same_conversation, other_conversation, unusable_headers, rerouted) == (
+            both, ["deployment-2"], both, [both, both], both
+        )
     finally:
         _cleanup_router_callbacks(router)
 

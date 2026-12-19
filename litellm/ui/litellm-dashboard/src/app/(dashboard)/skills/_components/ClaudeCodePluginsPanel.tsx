@@ -1,4 +1,8 @@
 import type { SkillListQuery } from "@/components/claude_code_plugins/types";
+import { PageContent } from "@/components/shared/Page";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { Blocks } from "lucide-react";
+import { AdminSkillRefreshSchedule } from "@/components/claude_code_plugins/SkillRefreshSchedule";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
 import React, { useState } from "react";
@@ -58,6 +62,7 @@ interface CatalogSkillDetailProps {
   isAdmin: boolean;
   onBack: () => void;
   onEdit: (skill: SkillHubSkill) => void;
+  onRefreshed: (response: SkillMutationResponse) => void;
 }
 
 function CatalogSkillDetail({
@@ -70,6 +75,7 @@ function CatalogSkillDetail({
   isAdmin,
   onBack,
   onEdit,
+  onRefreshed,
 }: CatalogSkillDetailProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -103,6 +109,13 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
+        canRefresh={canWrite && detail.isSuccess}
+        onRefreshed={(response) => {
+          if (!isPendingSkill(response)) {
+            queryClient.setQueryData(detailKey, response);
+          }
+          onRefreshed(response);
+        }}
       />
     </>
   );
@@ -185,7 +198,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   };
 
   return (
-    <div className="w-full mx-auto flex-auto overflow-y-auto m-8 p-2">
+    <PageContent>
       {selectedSkill ? (
         <CatalogSkillDetail
           userRole={userRole}
@@ -197,20 +210,28 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
           canWrite={canWrite}
           onBack={() => setSelectedSkillId(null)}
           onEdit={setEditingSkill}
+          onRefreshed={(response) => void handleSaved(response)}
         />
       ) : (
         <>
-          <div className="flex flex-col gap-2 mb-4">
-            <h1 className="text-2xl font-bold">{t("skills.panel.title")}</h1>
-            <p className="text-sm text-muted-foreground">{t("skills.panel.intro")}</p>
-            <div className="mt-2 flex gap-2">
+          <PageHeader>
+            <PageHeaderTitle>
+              <Blocks />
+              {t("skills.panel.title")}
+            </PageHeaderTitle>
+            <PageHeaderDescription>{t("skills.panel.intro")}</PageHeaderDescription>
+            <PageHeaderControls>
               <Button onClick={() => setIsAddModalVisible(true)} disabled={!canWrite}>
                 {t("skills.panel.addButton")}
               </Button>
-            </div>
-          </div>
+            </PageHeaderControls>
+          </PageHeader>
 
-          <Tabs value={tab} onValueChange={(value) => setTab(value === "submissions" ? "submissions" : "skills")}>
+          <Tabs
+            value={tab}
+            onValueChange={(value) => setTab(value === "submissions" ? "submissions" : "skills")}
+            className="gap-6"
+          >
             <TabsList variant="line">
               <TabsTrigger value="skills">{t("skills.panel.tabs.skills")}</TabsTrigger>
               <TabsTrigger value="submissions">
@@ -218,6 +239,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </TabsTrigger>
             </TabsList>
             <TabsContent value="skills">
+              <AdminSkillRefreshSchedule accessToken={accessToken} isAdmin={isAdmin} />
               <div className="my-4">
                 <SkillFilters {...filters} tags={plugins.data?.tags ?? []} />
               </div>
@@ -318,7 +340,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
           </AlertDialogContent>
         </AlertDialog>
       )}
-    </div>
+    </PageContent>
   );
 };
 

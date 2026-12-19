@@ -6,17 +6,17 @@ import importlib
 import json
 import sys
 import warnings
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
-from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 import litellm
-from litellm.exceptions import BadRequestError
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data as extract_file_data,  # noqa: PLC0414  # public compatibility re-export
 )
@@ -59,6 +59,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     is_object_schema as is_object_schema,  # noqa: PLC0414  # public compatibility re-export
 )
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import ref_points_into_defs
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_fragment_ref as schema_fragment_ref,  # noqa: PLC0414  # public compatibility re-export
 )
@@ -186,13 +187,13 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     split_concatenated_json_objects as split_concatenated_json_objects,  # noqa: PLC0414  # public compatibility re-export
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
-    _image_part_url,  # pyright: ignore[reportPrivateUsage]  # Shared implementation for as_openai_image_part
-)
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     anthropic_image_source_to_openai_url as anthropic_image_source_to_openai_url,  # noqa: PLC0414  # public compatibility re-export
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     embedding_input_is_all_media as embedding_input_is_all_media,  # noqa: PLC0414  # public compatibility re-export
+)
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    image_part_url,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     split_embedding_media_for_tpm as split_embedding_media_for_tpm,  # noqa: PLC0414  # public compatibility re-export
@@ -200,6 +201,7 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     split_media_for_tpm as split_media_for_tpm,  # noqa: PLC0414  # public compatibility re-export
 )
+from litellm.types.llms.anthropic import ANTHROPIC_UNRENDERED_BLOCK_TYPES
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -381,6 +383,43 @@ def handle_messages_with_content_list_to_str_conversion(
     return [_message_with_str_content(message) for message in messages]
 
 
+def _text_part(part: object) -> str | None:
+    match part:
+        case {"type": "text", "text": str() as text}:
+            return text
+        case _:
+            return None
+
+
+def _text_only_content(content: object) -> str | None:
+    if not isinstance(content, list) or not content:
+        return None
+    parts: Final = cast("list[object]", content)  # cast-ok: isinstance narrows object to an unparameterized list
+    texts: Final = tuple(_text_part(part) for part in parts)
+    if None in texts:
+        return None
+    return "\n".join(text for text in texts if text is not None)
+
+
+def _content_of(message: Mapping[str, object]) -> object:
+    return message.get("content")
+
+
+def _message_with_text_only_content_as_str(message: AllMessageValues) -> AllMessageValues:
+    text: Final = _text_only_content(_content_of(message))
+    if text is None:
+        return message
+    return cast(  # cast-ok: the same message with its text parts joined into one string
+        AllMessageValues, {**message, "content": text}
+    )
+
+
+def handle_messages_with_text_only_content_lists_as_str(
+    messages: Sequence[AllMessageValues],
+) -> tuple[AllMessageValues, ...]:
+    return tuple(_message_with_text_only_content_as_str(message) for message in messages)
+
+
 def strip_name_from_message(message: AllMessageValues, allowed_name_roles: list[str] = ["user"]) -> AllMessageValues:
     """
     Removes 'name' from message
@@ -397,7 +436,7 @@ def strip_name_from_messages(
     """
     Removes 'name' from messages
     """
-    new_messages: Final = []
+    new_messages: Final[list[AllMessageValues]] = []
     for message in messages:
         msg_role = message.get("role")
         msg_copy = message.copy()
@@ -445,6 +484,17 @@ def extract_search_results_text(search_results: object) -> str:
         if citations is not None:
             texts += json.dumps(citations, separators=(",", ":"))
     return texts
+
+
+def is_unrendered_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    block_type: Final = None if fields is None else fields.get("type")
+    return isinstance(block_type, str) and block_type in ANTHROPIC_UNRENDERED_BLOCK_TYPES
+
+
+def is_unrendered_block_without_text(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and is_unrendered_block(fields) and "text" not in fields
 
 
 def convert_content_list_to_str(
@@ -640,12 +690,60 @@ def messages_with_file_parts_as_image_urls(messages: Sequence[AllMessageValues])
     return tuple(_typed_message_with_file_parts_as_image_urls(message) for message in messages)
 
 
+GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
+_MessageT = TypeVar("_MessageT")
+
+
+def _media_part_fields(part: object) -> tuple[Mapping[str, object], str, Mapping[str, object] | None] | None:
+    fields: Final = as_str_mapping(part)
+    media_key: Final = None if fields is None else fields.get("type")
+    if fields is None or media_key not in ("file", "image_url", "input_audio", "video_url"):
+        return None
+    return fields, media_key, as_str_mapping(fields.get(media_key))
+
+
+def _part_has_gemini_slices(part: object) -> bool:
+    match _media_part_fields(part):
+        case (fields, _, media):
+            return not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(fields) or not GEMINI_ONLY_MEDIA_KEYS.isdisjoint(media or {})
+        case None:
+            return False
+
+
+def message_has_gemini_slices(message: Mapping[str, object]) -> bool:
+    return any(map(_part_has_gemini_slices, content_parts(message)))
+
+
+def _without_gemini_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in GEMINI_ONLY_MEDIA_KEYS}
+
+
+def _part_without_gemini_slices(part: object) -> object:
+    match _media_part_fields(part):
+        case (fields, media_key, media):
+            return {
+                **_without_gemini_slice_keys(fields),
+                **({} if media is None else {media_key: _without_gemini_slice_keys(media)}),
+            }
+        case None:
+            return part
+
+
+def message_without_gemini_slices(message: _MessageT) -> _MessageT:
+    fields: Final = as_str_mapping(message)
+    if fields is None or not message_has_gemini_slices(fields):
+        return message
+    return cast(  # cast-ok: the same message with Gemini-only slice fields removed from its media parts
+        _MessageT, {**fields, "content": [_part_without_gemini_slices(part) for part in content_parts(fields)]}
+    )
+
+
 def as_openai_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:
     """One image content part rewritten into chat-completions dialect, or None when it is not one.
 
     Rebuilt rather than forwarded so no caller-controlled key beyond the URL rides along.
     """
-    url: Final = _image_part_url(part)
+    url: Final = image_part_url(part)
     return {"type": "image_url", "image_url": {"url": url}} if url else None
 
 
@@ -693,7 +791,7 @@ def convert_openai_message_to_only_content_messages(
 
     Used for calling guardrails integrations which expect string content
     """
-    converted_messages: Final = []
+    converted_messages: Final[list[dict[str, str]]] = []
     user_roles: Final = ["user", "tool", "function"]
     for message in messages:
         if message.get("role") in user_roles:
@@ -755,6 +853,51 @@ def detect_first_expected_role(
     return None
 
 
+_TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text"})
+
+
+def _is_blank_text_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and fields.get("type") in _TEXT_BLOCK_TYPES and not fields.get("text")
+
+
+def is_blank_content(content: object) -> bool:
+    if content is None or content == "":
+        return True
+    blocks: Final = as_object_list(content)
+    return blocks is not None and all(map(_is_blank_text_block, blocks))
+
+
+def is_empty_user_message(message: object) -> bool:
+    mapping: Final = as_str_mapping(message)
+    if mapping is not None:
+        return mapping.get("role") == "user" and is_blank_content(mapping.get("content"))
+    return getattr(message, "role", None) == "user" and is_blank_content(getattr(message, "content", None))
+
+
+def _is_whitespace_text(text: object) -> bool:
+    return not text or (isinstance(text, str) and not text.strip())
+
+
+def _is_whitespace_text_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and fields.get("type") in _TEXT_BLOCK_TYPES and _is_whitespace_text(fields.get("text"))
+
+
+def _is_whitespace_content(content: object) -> bool:
+    if content is None or isinstance(content, str):
+        return _is_whitespace_text(content)
+    blocks: Final = as_object_list(content)
+    return blocks is not None and all(map(_is_whitespace_text_block, blocks))
+
+
+def is_whitespace_user_message(message: object) -> bool:
+    mapping: Final = as_str_mapping(message)
+    if mapping is not None:
+        return mapping.get("role") == "user" and _is_whitespace_content(mapping.get("content"))
+    return getattr(message, "role", None) == "user" and _is_whitespace_content(getattr(message, "content", None))
+
+
 def _counts_for_alternation(message: AllMessageValues) -> bool:
     role: Final = message.get("role")
     if role == "user":
@@ -788,7 +931,7 @@ def _insert_user_continue_message(
     # Handle first message if it's an assistant message — always prepend
     # user_continue regardless of tool_calls, to preserve backward compatibility.
     if result_messages[0]["role"] == "assistant":
-        result_messages.insert(0, continue_message)
+        result_messages.insert(0, continue_message.copy())
 
     # Handle consecutive assistant messages in the counted sequence
     i = 1
@@ -799,7 +942,7 @@ def _insert_user_continue_message(
             # Preserve old behavior for malformed adjacent assistant sequences like
             # assistant(tool_calls) -> assistant(no-tool-calls) with no tool message.
             if i > 0 and result_messages[i - 1].get("role") == "assistant":
-                result_messages.insert(i, continue_message)
+                result_messages.insert(i, continue_message.copy())
                 i += 2
                 inserted_continue_message = True
             else:
@@ -808,7 +951,7 @@ def _insert_user_continue_message(
                     previous_message = result_messages[j]
                     if _counts_for_alternation(previous_message):
                         if previous_message["role"] == "assistant":
-                            result_messages.insert(i, continue_message)
+                            result_messages.insert(i, continue_message.copy())
                             i += 2
                             inserted_continue_message = True
                         break
@@ -819,7 +962,7 @@ def _insert_user_continue_message(
     # Handle final message — append user_continue after any trailing assistant,
     # including ones with tool_calls, to preserve backward compatibility.
     if result_messages[-1]["role"] == "assistant" and ensure_alternating_roles:
-        result_messages.append(continue_message)
+        result_messages.append(continue_message.copy())
 
     return result_messages
 
@@ -841,7 +984,7 @@ def _insert_assistant_continue_message(
     continue_message: Final = assistant_continue_message or DEFAULT_ASSISTANT_CONTINUE_MESSAGE
 
     # Find indexes where assistant_continue should be inserted (before that index)
-    insert_before_indexes: Final[set] = set()
+    insert_before_indexes: Final[set[int]] = set()
 
     for i in range(len(messages)):
         curr = messages[i]
@@ -859,7 +1002,7 @@ def _insert_assistant_continue_message(
     modified_messages: Final[list[AllMessageValues]] = []
     for i, message in enumerate(messages):
         if i in insert_before_indexes:
-            modified_messages.append(continue_message)
+            modified_messages.append(continue_message.copy())
         modified_messages.append(message)
 
     return modified_messages
@@ -905,7 +1048,7 @@ def _estimate_json_bytes(obj: object) -> int:
     serialised size, which is what a schema-bomb budget needs.
     """
     total = 0
-    stack: Final[list] = [obj]
+    stack: Final[list[object]] = [obj]
     while stack:
         x = stack.pop()
         if isinstance(x, dict):
@@ -930,69 +1073,85 @@ def _estimate_json_bytes(obj: object) -> int:
     return total
 
 
-class DefsLookup(Protocol):
-    def __contains__(self, name: object, /) -> bool: ...
-
-    def __getitem__(self, name: str, /) -> object: ...
-
-
-_DefsScope: TypeAlias = tuple[DefsLookup, ...]
+_DefsScope: TypeAlias = tuple[Mapping[str, object], ...]
 _DEFS_KEYS: Final = ("$defs", "definitions")
-_SCHEMA_MAP_KEYWORDS: Final = frozenset({"properties", "patternProperties", "dependentSchemas", *_DEFS_KEYS})
-_INSTANCE_KEYWORDS: Final = frozenset({"const", "default", "enum", "example", "examples"})
+_NON_BODY_KEYS: Final = frozenset({"$defs", "definitions", "components"})
+
+_JSON_SCHEMA_ANNOTATION_KEYWORDS: Final = frozenset(
+    {"title", "description", "default", "deprecated", "readOnly", "writeOnly", "examples"}
+)
+JSON_SCHEMA_KEPT_REF_SIBLINGS: Final = _JSON_SCHEMA_ANNOTATION_KEYWORDS | frozenset({"required"})
+
+_SCHEMA_NODE: Final = TypeAdapter(Mapping[str, object])
 
 
-def _is_json_object(
-    value: object,
-) -> TypeIs[dict[str, object]]:  # guard-ok: JSON schema object keys are str  # mutable-ok: refs are inlined in place
-    return isinstance(value, dict)
-
-
-class MalformedDefsError(BadRequestError):
-    def __init__(self, reason: str) -> None:
-        self.reason = reason
-        super().__init__(
-            message=f"Tool schema $defs and definitions must be JSON objects that map names to schemas: {reason}",
-            model=None,
-            llm_provider=None,
-        )
-
-
-def _defs_object(node: Mapping[str, object], key: str) -> Mapping[str, object]:
-    value: Final = node.get(key, {})
-    if not _is_json_object(value):
-        raise MalformedDefsError(f"{key} is a {type(value).__name__}, not a JSON object")
-    return value
+def _mapping_or_empty(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, dict) else {}
 
 
 def _local_defs(node: Mapping[str, object]) -> Mapping[str, object]:
-    return dict(chain.from_iterable(_defs_object(node, key).items() for key in _DEFS_KEYS))
+    return dict(chain.from_iterable(_mapping_or_empty(node.get(key)).items() for key in _DEFS_KEYS))
 
 
 def _scope_with_local_defs(scope: _DefsScope, local_defs: Mapping[str, object]) -> _DefsScope:
     return (local_defs, *scope) if local_defs else scope
 
 
-def _resolve_in_scope(scope: _DefsScope, name: str) -> object:
-    return next((defs[name] for defs in scope if name in defs), None)
+def _resolve_in_scope(scope: _DefsScope, ref: str) -> tuple[str, object] | None:
+    name: Final = ref.split("/")[-1]
+    return next(((ref, defs[ref]) if ref in defs else (name, defs[name]) for defs in scope if name in defs), None)
 
 
-def _inlinable_target(ref: str, target: object) -> Mapping[str, object] | None:
-    if target is None or _is_json_object(target):
-        return target
-    if target is True:
-        return {}
-    raise MalformedDefsError(f"$ref {ref!r} points at a {type(target).__name__}, not a schema")
+class DefsRefTargetNotASchemaError(AttributeError):
+    pass
+
+
+def _definition_schema(definition: object) -> Mapping[str, object]:
+    if isinstance(definition, bool):
+        return {} if definition else {"not": {}}
+    if not isinstance(definition, dict):
+        raise DefsRefTargetNotASchemaError(
+            f"unpack_defs: a $ref target must be a schema object, not {type(definition).__name__}"
+        )
+    return definition
+
+
+def _required_names(schema: Mapping[str, object]) -> tuple[str, ...] | None:
+    entries: Final = as_object_list(schema.get("required", []))
+    if entries is None:
+        return None
+    names: Final = tuple(entry for entry in entries if isinstance(entry, str))
+    return names if len(names) == len(entries) else None
+
+
+def _ref_target_with_siblings(
+    target_schema: Mapping[str, object], ref_node: Mapping[str, object]
+) -> Mapping[str, object]:
+    target_required: Final = _required_names(target_schema)
+    target_names: Final = frozenset(target_required or ())
+    added: Final = tuple(dict.fromkeys(name for name in _required_names(ref_node) or () if name not in target_names))
+    return {
+        **target_schema,
+        **{key: value for key, value in ref_node.items() if key in _JSON_SCHEMA_ANNOTATION_KEYWORDS},
+        **({"required": [*target_required, *added]} if target_required is not None and added else {}),
+    }
 
 
 class DefsInliningBudgetExceededError(ValueError):
     pass
 
 
+def _keeps_no_ref(_ref: str, _scope: _DefsScope) -> bool:
+    return False
+
+
 def unpack_defs(
     schema: dict,
-    defs: DefsLookup,
+    defs: dict,
     max_inlined_bytes: int | None = None,
+    keep_ref_siblings: bool = False,
+    *,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
 ) -> int:
     """Expand *all* ``$ref`` entries pointing into ``$defs`` / ``definitions``.
 
@@ -1013,6 +1172,13 @@ def unpack_defs(
     (a target containing a large string, ``const``, or ``enum`` entry).
     Defaults to ``None`` (unbounded) so existing callers are unaffected;
     raises ``ValueError`` on overflow.
+
+    ``keep_ref_siblings`` keeps the annotations next to a ``$ref`` (a field's
+    ``description``, say) over the inlined target's and adds a sibling
+    ``required`` to the target's, since both apply to the value.
+
+    ``keeps_ref`` names the refs to leave as they are, given the definition
+    layers in scope, nearest first, for a provider that resolves those itself.
     """
 
     import copy
@@ -1021,11 +1187,11 @@ def unpack_defs(
     # Combine the defs handed down by the caller with defs/definitions found on
     # the current node.  Local keys shadow parent keys to match JSON-schema
     # scoping rules.
-    root_defs: Final[_DefsScope] = _scope_with_local_defs((defs,), _local_defs(schema))
+    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(schema)},)
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain)
-    queue: Final[deque[tuple[object, dict | list | None, str | int | None, _DefsScope, set]]] = deque(
+    queue: Final[deque[tuple[object, dict | list | None, str | int | None, _DefsScope, set[str]]]] = deque(
         [(schema, None, None, root_defs, set())]
     )
     inlined_bytes = 0
@@ -1034,24 +1200,30 @@ def unpack_defs(
         node, parent, key, active_defs, ref_chain = queue.popleft()
 
         # ----------------------------- dict -----------------------------
-        if _is_json_object(node):
+        if isinstance(node, dict):
             # --- Case 1: this node *is* a reference ---
             ref = node.get("$ref")
-            if isinstance(ref, str):
-                ref_name = ref.split("/")[-1]
+            if isinstance(ref, str) and not keeps_ref(ref, active_defs):
+                resolved_ref = _resolve_in_scope(active_defs, ref)
+                # Unknown reference – leave untouched
+                if resolved_ref is None:
+                    continue
+                ref_key, definition = resolved_ref
 
                 # Check for circular reference in the resolution chain
-                if ref_name in ref_chain:
+                if ref_key in ref_chain:
                     # Circular reference detected - leave as-is to prevent infinite recursion
                     continue
 
-                target_schema = _inlinable_target(ref, _resolve_in_scope(active_defs, ref_name))
-                # Unknown reference – leave untouched
-                if target_schema is None:
-                    continue
+                target_schema = _definition_schema(definition)
+                replacement = (
+                    _ref_target_with_siblings(target_schema, _SCHEMA_NODE.validate_python(node))
+                    if keep_ref_siblings
+                    else target_schema
+                )
 
                 if max_inlined_bytes is not None:
-                    inlined_bytes += _estimate_json_bytes(target_schema)
+                    inlined_bytes += _estimate_json_bytes(replacement)
                     if inlined_bytes > max_inlined_bytes:
                         raise DefsInliningBudgetExceededError(
                             f"unpack_defs: inlined schema exceeded the "
@@ -1064,7 +1236,7 @@ def unpack_defs(
                 child_defs = _scope_with_local_defs(active_defs, _local_defs(target_schema))
 
                 # Replace the reference with resolved copy
-                resolved = copy.deepcopy(target_schema)
+                resolved = copy.deepcopy(replacement)
                 if parent is not None and key is not None:
                     if (
                         isinstance(parent, dict)
@@ -1081,7 +1253,7 @@ def unpack_defs(
 
                 # Add to ref chain to track circular references
                 new_ref_chain = ref_chain.copy()
-                new_ref_chain.add(ref_name)
+                new_ref_chain.add(ref_key)
 
                 # Add resolved node to queue for further processing
                 queue.append((resolved, parent, key, child_defs, new_ref_chain))
@@ -1091,12 +1263,8 @@ def unpack_defs(
             # Update defs with any nested $defs/definitions present *here*.
             current_defs = _scope_with_local_defs(active_defs, _local_defs(node))
 
+            # Add all dict values to queue
             for k, v in node.items():
-                if k in _INSTANCE_KEYWORDS:
-                    continue
-                if k in _SCHEMA_MAP_KEYWORDS and _is_json_object(v):
-                    queue.extend((subschema, v, name, current_defs, ref_chain) for name, subschema in v.items())
-                    continue
                 queue.append((v, node, k, current_defs, ref_chain))
 
         # ---------------------------- list ------------------------------
@@ -1108,11 +1276,25 @@ def unpack_defs(
     return inlined_bytes
 
 
-def _has_legacy_defs(schema: object) -> bool:
-    if not isinstance(schema, dict):
-        return False
-    components: Final = schema.get("components")
-    return "definitions" in schema or (isinstance(components, dict) and isinstance(components.get("schemas"), dict))
+def _legacy_defs(schema: object) -> Mapping[str, object] | None:
+    node: Final = _mapping_or_empty(schema)
+    components: Final = _mapping_or_empty(node.get("components"))
+    if "definitions" not in node and not isinstance(components.get("schemas"), dict):
+        return None
+    # On key collision, ``definitions`` wins over ``components.schemas`` --
+    # ``unpack_defs`` keys refs by last path segment so a single name can only
+    # resolve to one body, and ``definitions`` is the JSON-Schema-native
+    # namespace.
+    return {**_mapping_or_empty(components.get("schemas")), **_mapping_or_empty(node.get("definitions"))}
+
+
+def _legacy_blocks_are_well_formed(schema: Mapping[str, object]) -> bool:
+    components: Final = schema.get("components", {})
+    return (
+        isinstance(schema.get("definitions") or {}, dict)
+        and isinstance(components, dict)
+        and isinstance(_mapping_or_empty(components).get("schemas") or {}, dict)
+    )
 
 
 # Schema-bomb budget for ``$ref`` inlining: cap the cumulative JSON-byte
@@ -1124,6 +1306,48 @@ def _has_legacy_defs(schema: object) -> bool:
 # below memory-pressure territory, and rejects request-supplied bombs before
 # the proxy materialises them.
 DEFS_MAX_INLINED_BYTES: Final = 10_000_000
+
+
+def _definitions_shadowed_by_defs(json_schema: Mapping[str, object]) -> Mapping[str, object]:
+    dollar_defs: Final = json_schema.get("$defs")
+    definitions: Final = json_schema.get("definitions")
+    if not isinstance(dollar_defs, dict) or not isinstance(definitions, dict):
+        return MappingProxyType({})
+    current: Final = _SCHEMA_NODE.validate_python(dollar_defs)
+    legacy: Final = _SCHEMA_NODE.validate_python(definitions)
+    return MappingProxyType(
+        {
+            f"#/definitions/{name}": legacy[name]
+            for name in current.keys() & legacy.keys()
+            if current[name] != legacy[name]
+        }
+    )
+
+
+def defs_unpacked(
+    json_schema: Mapping[str, object],
+    keep_ref_siblings: bool = False,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+) -> Mapping[str, object]:
+    import copy
+
+    unpacked: Final = copy.deepcopy(dict(json_schema))
+    dollar_defs: Final = unpacked.pop("$defs", None)
+    definitions: Final = unpacked.pop("definitions", None)
+    defs: Final = {
+        **(definitions if isinstance(definitions, dict) else {}),
+        **(dollar_defs if isinstance(dollar_defs, dict) else {}),
+        **_definitions_shadowed_by_defs(json_schema),
+    }
+    if defs:
+        unpack_defs(
+            unpacked,
+            defs,
+            max_inlined_bytes=DEFS_MAX_INLINED_BYTES,
+            keep_ref_siblings=keep_ref_siblings,
+            keeps_ref=keeps_ref,
+        )
+    return unpacked
 
 
 def unpack_legacy_defs(
@@ -1145,23 +1369,44 @@ def unpack_legacy_defs(
     schemas cannot expand into a schema-bomb before reaching the upstream
     provider -- raises ``ValueError`` on overflow.
     """
-    if not _has_legacy_defs(schema):
+    if _legacy_defs(schema) is None or not _legacy_blocks_are_well_formed(schema):
         return schema
     if copy:
         import copy as _copy
 
         schema = _copy.deepcopy(schema)
-    # On key collision, ``definitions`` wins over ``components.schemas`` --
-    # ``unpack_defs`` keys refs by last path segment so a single name can only
-    # resolve to one body, and ``definitions`` is the JSON-Schema-native
-    # namespace.
-    defs: Final = schema.pop("components", {}).get("schemas") or {}
-    defs.update(schema.pop("definitions", None) or {})
-    unpack_defs(schema, defs, max_inlined_bytes=max_inlined_bytes)
+    defs: Final = _legacy_defs(schema) or {}
+    schema.pop("components", None)
+    schema.pop("definitions", None)
+    unpack_defs(schema, dict(defs), max_inlined_bytes=max_inlined_bytes)
     return schema
 
 
-def sanitize_input_schema_for_anthropic(input_schema: dict) -> "AnthropicInputSchema":
+def inline_refs_outside_root_defs(
+    schema: Mapping[str, object], max_inlined_bytes: int
+) -> tuple[Mapping[str, object], int]:
+    root_defs: Final = dict(_mapping_or_empty(schema.get("$defs")))
+    body: Final = {key: value for key, value in schema.items() if key not in _NON_BODY_KEYS}
+    document: Final = {"body": body, "defs": root_defs}
+    inlined_bytes: Final = unpack_defs(
+        document,
+        {**root_defs, **(_legacy_defs(schema) or {})},
+        max_inlined_bytes=max_inlined_bytes,
+        keeps_ref=lambda ref, scope: (
+            ref_points_into_defs(ref, root_defs) and not any(ref_points_into_defs(ref, layer) for layer in scope[:-1])
+        ),
+    )
+    inlined: Final = document["body"]
+    return ({**inlined, "$defs": root_defs} if root_defs else inlined), inlined_bytes
+
+
+def inline_refs_and_drop_defs(schema: Mapping[str, object], max_inlined_bytes: int) -> tuple[Mapping[str, object], int]:
+    body: Final = {key: value for key, value in schema.items() if key not in _NON_BODY_KEYS}
+    inlined_bytes: Final = unpack_defs(body, dict(_local_defs(schema)), max_inlined_bytes=max_inlined_bytes)
+    return {key: value for key, value in body.items() if key != "$defs"}, inlined_bytes
+
+
+def sanitize_input_schema_for_anthropic(input_schema: Mapping[str, object]) -> "AnthropicInputSchema":
     """Coerce an arbitrary tool input_schema into the shape Anthropic accepts.
 
     Anthropic requires ``type == "object"``, only recognises ``$defs`` (legacy
@@ -1199,7 +1444,7 @@ def get_tool_call_names(tools: list[ChatCompletionToolParam]) -> list[str]:
     return tool_call_names
 
 
-def is_function_call(optional_params: dict) -> bool:
+def is_function_call(optional_params: Mapping[str, object]) -> bool:
     """
     Checks if the optional params contain the function call
     """
@@ -1273,19 +1518,31 @@ def _tool_call_without_provider_specific_fields(tool_call: object) -> object:
     }
 
 
+def _image_without_provider_specific_fields(image: object) -> object:
+    fields: Final = as_str_mapping(image)
+    if fields is None or "provider_specific_fields" not in fields:
+        return image
+    return {key: value for key, value in fields.items() if key != "provider_specific_fields"}
+
+
 def _message_without_fields(message: AllMessageValues, dropped: frozenset[str]) -> AllMessageValues:
-    kept: Final = {key: value for key, value in message.items() if key not in dropped}
-    tool_calls: Final = message.get("tool_calls")
-    if not isinstance(tool_calls, list):
-        return cast(AllMessageValues, kept)  # cast-ok: same TypedDict minus dropped keys
-    return cast(  # cast-ok: same TypedDict minus dropped keys, tool calls minus their provider_specific_fields
+    kept: Final[Mapping[str, object]] = {key: value for key, value in message.items() if key not in dropped}
+    tool_calls: Final = as_object_list(kept.get("tool_calls"))
+    images: Final = as_object_list(kept.get("images"))
+    return cast(  # cast-ok: same TypedDict minus dropped keys and nested provider_specific_fields
         AllMessageValues,
         {
             **kept,
-            "tool_calls": [
-                _tool_call_without_provider_specific_fields(tool_call)
-                for tool_call in cast(list[object], tool_calls)  # cast-ok: untyped JSON tool calls
-            ],
+            **(
+                {"tool_calls": [_tool_call_without_provider_specific_fields(tool_call) for tool_call in tool_calls]}
+                if tool_calls is not None
+                else {}
+            ),
+            **(
+                {"images": [_image_without_provider_specific_fields(image) for image in images]}
+                if images is not None
+                else {}
+            ),
         },
     )
 
@@ -1382,7 +1639,7 @@ def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
         return None
 
     # Iterate from the end to find the last consecutive block of user messages
-    user_messages: Final = []
+    user_messages: Final[list[AllMessageValues]] = []
     for message in reversed(messages):
         if message.get("role") == "user":
             user_messages.append(message)
@@ -1412,7 +1669,7 @@ def set_last_user_message(messages: list[AllMessageValues], content: str) -> lis
     1. remove all the last consecutive user messages (FROM THE END)
     2. add the new message
     """
-    idx_to_remove: Final = []
+    idx_to_remove: Final[list[int]] = []
     for idx, message in enumerate(reversed(messages)):
         if message.get("role") == "user":
             idx_to_remove.append(idx)
@@ -1530,7 +1787,7 @@ def extract_images_from_message(message: AllMessageValues) -> list[str]:
     data portion is extracted. This is required for providers like Ollama
     that expect pure base64 data rather than full data URLs.
     """
-    images: Final = []
+    images: Final[list[str]] = []
     message_content: Final = message.get("content")
     if isinstance(message_content, list):
         for m in message_content:
@@ -1665,6 +1922,33 @@ def drop_tool_reference_parts_from_tool_messages(
     return [_drop_tool_reference_parts(message) for message in messages]
 
 
+def _is_reasoning_only_assistant_message(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "assistant" or message.get("content") is not None:
+        return False
+    if message.get("tool_calls") or message.get("function_call"):
+        return False
+    return bool(message.get("reasoning_content") or message.get("thinking_blocks"))
+
+
+def fill_empty_content_on_reasoning_only_assistant_messages(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    """
+    Give an assistant message that carries only reasoning an empty text ``content``.
+
+    The OpenAI chat spec requires ``content`` unless the message has tool calls, and strict
+    OpenAI-compatible servers such as llama.cpp reject one without it (#54504).
+    """
+    if not any(_is_reasoning_only_assistant_message(message) for message in messages):
+        return messages
+    return [
+        cast(AllMessageValues, {**message, "content": ""})  # cast-ok: dict spread keeps the reasoning fields
+        if _is_reasoning_only_assistant_message(message)
+        else message
+        for message in messages
+    ]
+
+
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})
 
 
@@ -1735,8 +2019,8 @@ def is_present_non_string(value: object) -> bool:
     return value is not None and not isinstance(value, str)
 
 
-def invalid_type_message(field_path: str, value: object) -> str:
-    return f"Invalid type for '{field_path}': expected a string, got {type(value).__name__}"
+def invalid_type_message(field_path: str, value: object, expected: str = "a string") -> str:
+    return f"Invalid type for '{field_path}': expected {expected}, got {type(value).__name__}"
 
 
 def is_unhashable_value_behind(error: TypeError, value: object) -> bool:

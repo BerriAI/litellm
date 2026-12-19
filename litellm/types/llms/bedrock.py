@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict, override
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -109,6 +109,7 @@ class ToolUseBlock(TypedDict):
     input: dict
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class BedrockConverseReasoningTextBlock(TypedDict, total=False):
@@ -145,8 +146,9 @@ class CitationWebLocationBlock(TypedDict, total=False):
 
 class CitationSearchResultLocationBlock(TypedDict, total=False):
     """
-    Character span of a Nova grounding citation within the cited content,
-    plus the index of the search result it refers to.
+    Which search result a citation points to (searchResultIndex) and the range of that
+    result's content array it cites (start inclusive, end exclusive). These are not
+    character offsets into the generated answer.
     """
 
     start: int
@@ -220,6 +222,7 @@ class ContentBlock(TypedDict, total=False):
     image: ImageBlock
     video: VideoBlock
     document: DocumentBlock
+    searchResult: ReadOnly[SearchResultBlock]
     toolResult: ToolResultBlock
     toolUse: ToolUseBlock
     cachePoint: CachePointBlock
@@ -272,11 +275,17 @@ class ConverseResponseBlock(TypedDict, total=False):
     serviceTier: ServiceTierBlock  # Optional - only present when serviceTier was sent in request
 
 
-class ToolJsonSchemaBlock(TypedDict, total=False):
-    type: Literal["object"]
-    properties: dict
-    required: list[str]
-    additionalProperties: bool
+ToolJsonSchemaBlock: Final = TypedDict(
+    "ToolJsonSchemaBlock",
+    {
+        "type": ReadOnly[Literal["object"]],
+        "properties": ReadOnly[dict],
+        "required": ReadOnly[list[str]],
+        "additionalProperties": ReadOnly[bool],
+        "$defs": ReadOnly[Mapping[str, object]],
+    },
+    total=False,
+)
 
 
 class ToolInputSchemaBlock(TypedDict):
@@ -321,14 +330,21 @@ class BedrockToolSpec(dict):
         strict: bool | None,
         supports_strict_tools: bool,
     ) -> None:
+        additional_properties: Final = parameters.get("additionalProperties")
+        defs: Final = parameters.get("$defs")
+        strict_fields: Final[ToolJsonSchemaBlock] = (
+            {"additionalProperties": additional_properties}
+            if supports_strict_tools and additional_properties is not None
+            else {}
+        )
+        defs_fields: Final[ToolJsonSchemaBlock] = {"$defs": defs} if isinstance(defs, dict) else {}
         json_schema: Final[ToolJsonSchemaBlock] = {
             "type": parameters["type"],
             "properties": parameters.get("properties", {}),
             "required": parameters.get("required", []),
+            **strict_fields,
+            **defs_fields,
         }
-        additional_properties: Final = parameters.get("additionalProperties")
-        if supports_strict_tools and additional_properties is not None:
-            json_schema["additionalProperties"] = additional_properties
 
         tool_spec: Final[ToolSpecBlock] = {
             "inputSchema": {"json": json_schema},
@@ -377,6 +393,7 @@ class ToolBlockDeltaEvent(TypedDict):
 class ToolUseBlockStartEvent(TypedDict):
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class ContentBlockStartEvent(TypedDict, total=False):
@@ -387,13 +404,14 @@ class ContentBlockStartEvent(TypedDict, total=False):
 class ContentBlockDeltaEvent(TypedDict, total=False):
     """
     Either 'text' or 'toolUse' will be specified for Converse API streaming response.
-    May also include 'citationsContent' when Nova grounding is enabled.
+    A cited content block streams one 'citation' delta per citation alongside the block's 'text' deltas.
     """
 
     text: str
     toolUse: ToolBlockDeltaEvent
     reasoningContent: BedrockConverseReasoningContentBlockDelta
     citationsContent: CitationsContentBlock
+    citation: ReadOnly[CitationReferenceBlock]
 
 
 class PerformanceConfigBlock(TypedDict):
@@ -470,6 +488,9 @@ class Document(TypedDict):
     snippet: str
 
 
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
 class ServerSentEvent:
     def __init__(
         self,
@@ -503,8 +524,8 @@ class ServerSentEvent:
     def data(self) -> str:
         return self._data
 
-    def json(self) -> Any:
-        return json.loads(self.data)
+    def json(self) -> object:
+        return _DECODED_JSON.validate_python(json.loads(self.data))
 
     @override
     def __repr__(self) -> str:
@@ -911,105 +932,13 @@ class AmazonTitanTextToImageParams(TypedDict, total=False):
     negativeText: str
 
 
-class AmazonNovaCanvasRequestBase(TypedDict, total=False):
-    """
-    Base class for Amazon Nova Canvas API requests
-    """
-
-
-class AmazonNovaCanvasImageGenerationConfig(TypedDict, total=False):
-    """
-    Config for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
+class AmazonTitanImageGenerationConfigBody(TypedDict, total=False):
     cfgScale: int
     seed: int
     quality: Literal["standard", "premium"]
     width: int
     height: int
     numberOfImages: int
-
-
-class AmazonNovaCanvasTextToImageParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Text to Image API
-    """
-
-    text: str
-    negativeText: str
-    controlStrength: float
-    controlMode: Literal["CANNY_EDIT", "SEGMENTATION"]
-    conditionImage: str
-
-
-class AmazonNovaCanvasTextToImageRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    textToImageParams: AmazonNovaCanvasTextToImageParams
-    taskType: Literal["TEXT_IMAGE"]
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasColorGuidedGenerationParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Color Guided Generation API
-    """
-
-    colors: list[str]
-    referenceImage: str
-    text: str
-    negativeText: str
-
-
-class AmazonNovaCanvasColorGuidedRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Color Guided Generation API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["COLOR_GUIDED_GENERATION"]
-    colorGuidedGenerationParams: AmazonNovaCanvasColorGuidedGenerationParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasTextToImageResponse(TypedDict, total=False):
-    """
-    Response for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    images: list[str]
-
-
-class AmazonNovaCanvasInpaintingParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Inpainting API
-    """
-
-    text: str
-    maskImage: str
-    inputImage: str
-    negativeText: str
-
-
-class AmazonNovaCanvasInpaintingRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Inpainting API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["INPAINTING"]
-    inpaintingParams: AmazonNovaCanvasInpaintingParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
 
 
 class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
@@ -1019,7 +948,7 @@ class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
 
     taskType: Literal["TEXT_IMAGE", "COLOR_GUIDED_GENERATION", "INPAINTING"]
     textToImageParams: AmazonTitanTextToImageParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
+    imageGenerationConfig: AmazonTitanImageGenerationConfigBody
 
 
 if TYPE_CHECKING:

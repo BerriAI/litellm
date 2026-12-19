@@ -202,8 +202,19 @@ pub struct JwtIssuerConfig {
     pub team_ids_jwt_field: Option<ClaimPath>,
     pub org_id_jwt_field: Option<ClaimPath>,
     pub end_user_id_jwt_field: Option<ClaimPath>,
+    pub customer_org_alias_jwt_field: Option<ClaimPath>,
+    pub customer_member_id_jwt_field: Option<ClaimPath>,
+    pub customer_team_id_jwt_field: Option<ClaimPath>,
     pub virtual_key_claim_field: Option<ClaimPath>,
     pub unregistered_jwt_client_behavior: Option<UnregisteredJwtClientBehavior>,
+    pub agent_identity_provider: Option<AgentIdentityProvider>,
+    pub okta_org: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIdentityProvider {
+    Okta,
 }
 
 /// `general_settings.litellm_jwtauth`, with `LiteLLM_JWTAuth`'s defaults. `custom_validate` is
@@ -229,8 +240,13 @@ pub struct JwtAuthSettings {
     pub user_allowed_roles: Option<Box<[String]>>,
     pub user_id_upsert: bool,
     pub end_user_id_jwt_field: Option<ClaimPath>,
+    pub customer_org_alias_jwt_field: Option<ClaimPath>,
+    pub customer_member_id_jwt_field: Option<ClaimPath>,
+    pub customer_team_id_jwt_field: Option<ClaimPath>,
     pub agent_id_jwt_field: Option<ClaimPath>,
     pub mcp_client_id_jwt_field: Option<String>,
+    pub public_key_url: Option<String>,
+    pub audience: Option<String>,
     pub public_key_ttl: f64,
     pub public_key_stale_ttl: f64,
     pub public_allowed_routes: Box<[String]>,
@@ -261,7 +277,7 @@ pub struct JwtAuthSettings {
     pub additional_fields: AdditionalFields,
 }
 
-fn owned(values: &[&str]) -> Box<[String]> {
+fn to_owned_strings(values: &[&str]) -> Box<[String]> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
@@ -269,7 +285,7 @@ impl Default for JwtAuthSettings {
     fn default() -> Self {
         Self {
             admin_jwt_scope: "litellm_proxy_admin".to_owned(),
-            admin_allowed_routes: owned(&[
+            admin_allowed_routes: to_owned_strings(&[
                 "management_routes",
                 "spend_tracking_routes",
                 "global_spend_tracking_routes",
@@ -279,7 +295,7 @@ impl Default for JwtAuthSettings {
             team_id_upsert: false,
             team_ids_jwt_field: None,
             upsert_sso_user_to_team: false,
-            team_allowed_routes: owned(&[
+            team_allowed_routes: to_owned_strings(&[
                 "openai_routes",
                 "info_routes",
                 "mcp_routes",
@@ -301,11 +317,16 @@ impl Default for JwtAuthSettings {
             user_allowed_roles: None,
             user_id_upsert: false,
             end_user_id_jwt_field: None,
+            customer_org_alias_jwt_field: None,
+            customer_member_id_jwt_field: None,
+            customer_team_id_jwt_field: None,
             agent_id_jwt_field: None,
             mcp_client_id_jwt_field: None,
+            public_key_url: None,
+            audience: None,
             public_key_ttl: 600.0,
             public_key_stale_ttl: 3600.0,
-            public_allowed_routes: owned(&["public_routes"]),
+            public_allowed_routes: to_owned_strings(&["public_routes"]),
             enforce_rbac: false,
             roles_jwt_field: None,
             role_mappings: None,

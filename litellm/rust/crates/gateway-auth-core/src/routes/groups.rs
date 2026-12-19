@@ -46,7 +46,7 @@ impl<'a> RouteAllowlist<'a> {
     }
 
     /// `get_actual_routes`
-    pub fn expanded(&self) -> Vec<String> {
+    pub fn actual_routes(&self) -> Vec<String> {
         self.groups.actual_routes(self.entries)
     }
 
