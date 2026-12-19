@@ -867,7 +867,7 @@ def test_build_vertex_schema():
                     "max_concurrency": {"anyOf": [{"type": "integer", "nullable": True}]},
                     "recursion_limit": {"type": "integer"},
                     "configurable": {"type": "object"},
-                    "run_id": {"anyOf": [{"type": "string", "nullable": True}]},
+                    "run_id": {"anyOf": [{"format": "uuid", "type": "string", "nullable": True}]},
                 },
                 "type": "object",
             },
@@ -1286,9 +1286,9 @@ def test_get_vertex_region_global_only_model(model_cost_entry, vertex_region, ex
         assert result == expected_region
 
 
-def test_vertex_filter_format_uri():
-    import json
-
+def test_vertex_filter_keeps_string_format():
+    # Gemini rejected formats other than enum/date-time in 2025 (#11427); on 2026-12-19 the Gemini API
+    # (gemini-3.5-flash-lite) accepted email, uri, date, uuid, ipv4, hostname and an unknown format string.
     from litellm.llms.vertex_ai.common_utils import filter_schema_fields
 
     parameters = {
@@ -1337,7 +1337,7 @@ def test_vertex_filter_format_uri():
         valid_fields=valid_schema_fields,
     )
 
-    assert "uri" not in json.dumps(new_parameters)
+    assert new_parameters["properties"]["url"]["format"] == "uri"
 
 
 def test_convert_schema_types_type_array_conversion():
