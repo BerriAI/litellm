@@ -2858,25 +2858,38 @@ async def test_project_token_limit_counts_a_malformed_data_uri_as_text(
     assert error.value.status_code == 429
 
 
+async def _embedding_pre_call_status(
+    handler: RateLimitHandler, cache: DualCache, auth: UserAPIKeyAuth, data: dict[str, object]
+) -> int:
+    try:
+        await handler.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aembedding")
+    except HTTPException as error:
+        return error.status_code
+    return 200
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["cohere/embed-v4.0", "cohere.embed-v4:0"], ids=["cohere", "bedrock_cohere"])
-async def test_project_token_limit_counts_a_mixed_batch_as_text_when_the_backend_types_the_whole_batch(
-    backend: str,
+@pytest.mark.parametrize(
+    ("backend", "mixed_batch_status"),
+    [
+        ("cohere/embed-v4.0", 200),
+        ("cohere.embed-v4:0", 200),
+        ("cohere/embed-v5.0-fast", 200),
+        ("cohere/embed-english-v3.0", 429),
+        ("cohere.embed-english-v3", 429),
+    ],
+    ids=["cohere_v4", "bedrock_cohere_v4", "cohere_v5", "cohere_v3", "bedrock_cohere_v3"],
+)
+async def test_project_token_limit_prices_the_image_of_a_mixed_batch_as_media_only_when_the_backend_embeds_it_as_one(
+    backend: str, mixed_batch_status: int
 ) -> None:
     handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (backend,))
     image_uri: Final = request["input"]
+    image_batch: Final = {**request, "input": [image_uri, image_uri]}
+    mixed_batch: Final = {**request, "input": [image_uri, _EMBEDDING_CAPTION]}
 
-    await handler.async_pre_call_hook(
-        user_api_key_dict=auth, cache=cache, data={**request, "input": [image_uri, image_uri]}, call_type="aembedding"
-    )
-    with pytest.raises(HTTPException) as error:
-        await handler.async_pre_call_hook(
-            user_api_key_dict=auth,
-            cache=cache,
-            data={**request, "input": [image_uri, _EMBEDDING_CAPTION]},
-            call_type="aembedding",
-        )
-    assert error.value.status_code == 429
+    assert await _embedding_pre_call_status(handler, cache, auth, image_batch) == 200
+    assert await _embedding_pre_call_status(handler, cache, auth, mixed_batch) == mixed_batch_status
 
 
 @pytest.mark.asyncio

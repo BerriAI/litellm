@@ -818,6 +818,12 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
     return (_block_str_field(block, "file", "file_data") or "").startswith("data:application/pdf")
 
 
+def _cohere_data_uri_media_scope(model: str, custom_llm_provider: str) -> _DataUriMediaScope:
+    from litellm.llms.cohere.embed.transformation import takes_mixed_input
+
+    return "per_item" if takes_mixed_input(model, custom_llm_provider) else "whole_batch"
+
+
 def _bedrock_base_model(resolved_model: str) -> str:
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
 
@@ -835,7 +841,7 @@ def _bedrock_data_uri_media_scope(
         return None
     match BaseAWSLLM.get_bedrock_embedding_provider(base_model):
         case "cohere":
-            return "whole_batch"
+            return _cohere_data_uri_media_scope(base_model, "bedrock")
         case "twelvelabs":
             return "per_item" if input_type == "image" else None
         case "nova" if any(map(_is_pdf_block, media)):
@@ -884,7 +890,7 @@ def _data_uri_media_scope(
     if not supports_embedding_image_input(model):
         return None
     if provider == "cohere":
-        return "whole_batch"
+        return _cohere_data_uri_media_scope(resolved_model, provider)
     return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
 
 

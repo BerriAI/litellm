@@ -535,9 +535,28 @@ class ServerSentEvent:
 COHERE_EMBEDDING_INPUT_TYPES = Literal["search_document", "search_query", "classification", "clustering", "image"]
 
 
+class CohereEmbeddingTextContent(TypedDict):
+    type: ReadOnly[Literal["text"]]
+    text: ReadOnly[str]
+
+
+class CohereEmbeddingImageUrl(TypedDict):
+    url: ReadOnly[str]
+
+
+class CohereEmbeddingImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[CohereEmbeddingImageUrl]
+
+
+class CohereEmbeddingInput(TypedDict):
+    content: ReadOnly[Sequence[CohereEmbeddingTextContent | CohereEmbeddingImageContent]]
+
+
 class CohereEmbeddingRequest(TypedDict, total=False):
     texts: list[str]
     images: list[str]
+    inputs: ReadOnly[Sequence[CohereEmbeddingInput]]
     input_type: Required[COHERE_EMBEDDING_INPUT_TYPES]
     truncate: Literal["NONE", "START", "END"]
     embedding_types: Literal["float", "int8", "uint8", "binary", "ubinary"]

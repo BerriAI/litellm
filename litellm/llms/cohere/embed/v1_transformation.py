@@ -8,16 +8,15 @@ from typing import Final, Protocol
 import httpx
 from pydantic import TypeAdapter
 
-from litellm import COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, subscript
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.cohere.embed.transformation import CohereBilledUnits, cohere_embedding_request
 from litellm.llms.custom_httpx.http_handler import header_value
 from litellm.types.llms.bedrock import (
     CohereEmbeddingRequest,
     CohereEmbeddingRequestWithModel,
 )
 from litellm.types.utils import EmbeddingResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import is_base64_encoded
 
 
 class _SupportsEncode(Protocol):
@@ -67,23 +66,7 @@ class CohereEmbeddingConfig:
     def _transform_request(
         self, model: str, input: list[str], inference_params: Mapping[str, object]
     ) -> CohereEmbeddingRequestWithModel:
-        is_encoded = False
-        for input_str in input:
-            is_encoded = is_base64_encoded(input_str)
-
-        if is_encoded:  # check if string is b64 encoded image or not
-            transformed_request = CohereEmbeddingRequestWithModel(
-                model=model,
-                images=input,
-                input_type="image",
-            )
-        else:
-            transformed_request = CohereEmbeddingRequestWithModel(
-                model=model,
-                texts=input,
-                input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
-            )
-
+        transformed_request: Final = cohere_embedding_request(model, input, "cohere")
         for k, v in inference_params.items():
             transformed_request[k] = v
 
@@ -98,11 +81,17 @@ class CohereEmbeddingConfig:
         return self._transform_request(model, input, inference_params)
 
     def _calculate_usage(
-        self, input: list[str], encoding: _SupportsEncode, meta: dict, billed_input_tokens: int | None = None
+        self,
+        input: list[str],
+        encoding: _SupportsEncode,
+        meta: Mapping[str, object],
+        billed_input_tokens: int | None = None,
     ) -> Usage:
-        text_tokens: Final[int | None] = meta.get("billed_units", {}).get("input_tokens")
-
-        image_tokens: Final[int | None] = meta.get("billed_units", {}).get("images")
+        billed_units: Final = CohereBilledUnits.model_validate(meta.get("billed_units", {}))
+        text_tokens: Final = billed_units.input_tokens
+        image_tokens: Final = (
+            billed_units.image_tokens if billed_units.image_tokens is not None else billed_units.images
+        )
 
         if image_tokens is None and text_tokens is None:
             counted_tokens: Final = (
@@ -142,7 +131,9 @@ class CohereEmbeddingConfig:
             additional_args={"complete_input_dict": data},
             original_response=response_json,
         )
-        billed_input_tokens: Final = _bedrock_billed_input_tokens(response) if "images" in data else None
+        billed_input_tokens: Final = (
+            _bedrock_billed_input_tokens(response) if "images" in data or "inputs" in data else None
+        )
         return self._populate_embedding_response(
             response_json=dict(_embed_response_body(response_json)),
             model_response=model_response,
