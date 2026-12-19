@@ -118,6 +118,13 @@ def _exact_form(value: str) -> str:
     return " ".join(part for part in unicodedata.normalize("NFKC", value).split(" ") if part)
 
 
+def _dn_form(dn: str, exact: frozenset[str]) -> tuple[str, str, str]:
+    rdn, _, rest = dn.partition(",")
+    name, _, value = rdn.partition("=")
+    attribute: Final = name.strip().lower()
+    return attribute, _exact_form(value) if attribute in exact else _server_form(value), _server_form(rest)
+
+
 def _project(item: Entry, attributes: Sequence[str]) -> Entry:
     if "attributes" not in item:
         return item
@@ -347,7 +354,10 @@ class Connection:
         injected: Final = self.failing.get(dn)
         if injected is not None:
             return injected
-        held: Final = next((item for item in self.directory if _server_form(str(item["dn"])) == _server_form(dn)), None)
+        wanted: Final = _dn_form(dn, self.case_exact)
+        held: Final = next(
+            (item for item in self.directory if _dn_form(str(item["dn"]), self.case_exact) == wanted), None
+        )
         if held is None:
             return LDAPNoSuchObjectResult(result=32)
         matches: Final = _parse(search_filter, self.schema, self.case_exact, self.unsearchable)[0]
@@ -398,14 +408,55 @@ def test_deleted_member_entry_is_skipped_and_its_group_keeps_the_other_members()
     )
 
 
-def test_member_the_bind_can_read_but_not_search_for_is_resolved_by_reading_its_entry_once():
+def test_member_the_bind_can_read_but_not_search_for_is_resolved_by_reading_each_spelling_once():
+    spelled: Final = "UID=Alice,OU=People,dc=example,dc=org"
     connection: Final = Connection(
-        [group(member=[ALICE, BOB, "UID=Alice,OU=People,dc=example,dc=org"])],
-        [person("alice"), person("bob")],
-        unsearchable=frozenset({"uid"}),
+        [group(member=[ALICE, BOB, spelled])], [person("alice"), person("bob")], unsearchable=frozenset({"uid"})
     )
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
-    assert sorted(read.casefold() for read in entry_reads(connection)) == [ALICE, BOB]
+    assert sorted(entry_reads(connection)) == sorted([ALICE, BOB, spelled])
+
+
+@pytest.mark.parametrize(
+    ("unsearchable", "failing"),
+    [
+        (frozenset({"cn"}), MappingProxyType({})),
+        (frozenset(), MappingProxyType({"(cn=": LDAPNoSuchObjectResult(result=32)})),
+    ],
+    ids=["unsearchable", "failed_batch"],
+)
+def test_entry_reads_that_find_two_entries_for_one_member_fail_the_group_instead_of_merging(
+    unsearchable: frozenset[str], failing: Mapping[str, Answer]
+):
+    upper: Final = f"cn=Bob,{PEOPLE}"
+    lower: Final = f"cn=bob,{PEOPLE}"
+    connection: Final = Connection(
+        [group("project-a", member=[upper, ALICE, lower]), group("project-b", member=[ALICE])],
+        [
+            entry(upper, cn=["Bob"], mail=["bob-upper@example.org"], objectClass=["person"]),
+            entry(lower, cn=["bob"], mail=["bob-lower@example.org"], objectClass=["person"]),
+            person("alice"),
+        ],
+        case_exact=frozenset({"cn"}),
+        unsearchable=unsearchable,
+        failing=failing,
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a")),
+        team("project-b", "alice"),
+    )
+
+
+def test_entry_read_that_fails_for_one_spelling_fails_the_group_even_when_another_spelling_resolves():
+    connection: Final = Connection(
+        [group(member=[ALICE, "UID=Alice,OU=People,dc=example,dc=org"])],
+        [person("alice")],
+        unsearchable=frozenset({"uid"}),
+        failing={ALICE: LDAPInsufficientAccessRightsResult(result=50)},
+    )
+    assert read_directory(SETTINGS, connection) == (
+        DirectoryError("LDAP member read did not complete successfully", group_dn("project-a")),
+    )
 
 
 def test_members_and_nested_groups_the_searches_return_are_never_read_one_by_one():
