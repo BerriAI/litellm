@@ -47,7 +47,10 @@ def _leaves_aws(agent: AgentSnapshot | None) -> bool:
 
 
 def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
-    """Every address an agent makes the proxy call. The proxy never calls the interfaces a card lists."""
+    """Every address a call to the agent can reach. The proxy never calls the interfaces a card lists.
+
+    The kill switch is left out: only an admin's own save can change it.
+    """
     if snapshot is None:
         return MappingProxyType({})
     params, card = snapshot.litellm_params or {}, snapshot.agent_card_params or {}
