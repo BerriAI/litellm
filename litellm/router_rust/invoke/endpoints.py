@@ -67,6 +67,7 @@ from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call, endpoint_selection
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.types.utils import DeploymentExtraBody, with_deployment_extra_body
+from litellm.utils import CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
 from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
@@ -1622,7 +1623,12 @@ def _generic_shadow_extras(
     }
     caller_body: Final = as_dict(kwargs.get("extra_body"))
     opted_out: Final = kwargs.get("store") is False or caller_body.get("store") is False
-    body: Final = {**caller_body, **without(configured["extra_body"], *(("store",) if opted_out else ()))}
+    configured_body: Final = without(configured["extra_body"], *(("store",) if opted_out else ()))
+    body: Final = {**caller_body, **configured_body}
+    caller_sets_a_checked_field: Final = not CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS.isdisjoint(
+        caller_body.keys() - configured_body.keys()
+    )
+    sent_body: Final = without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))
     return {
         **(
             {
@@ -1634,7 +1640,7 @@ def _generic_shadow_extras(
             else {}
         ),
         **(
-            {"extra_body": without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))}
+            {"extra_body": sent_body if caller_sets_a_checked_field else DeploymentExtraBody(sent_body)}
             if caller_body or configured["extra_body"]
             else {}
         ),

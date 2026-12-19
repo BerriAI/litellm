@@ -68,6 +68,7 @@ from litellm.types.utils import (
     CustomPricingLiteLLMParams,
     StandardLoggingRoutingDecision,
     all_litellm_params,
+    with_deployment_extra_body,
 )
 from litellm.utils import provider_rejectable_params
 
@@ -1040,7 +1041,7 @@ class PreRouter:
             return ()
         return tuple(
             (key, value)
-            for key, value in as_dict(marker.get("litellm_params")).items()
+            for key, value in with_deployment_extra_body(as_dict(marker.get("litellm_params"))).items()
             if key not in _ALIAS_PARAMS_NEVER_FORWARDED
             and key not in CustomPricingLiteLLMParams.model_fields
             and value is not None
