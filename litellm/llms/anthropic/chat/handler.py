@@ -568,7 +568,12 @@ class AnthropicChatCompletion(BaseLLM):
         optional_params.pop("vertex_count_tokens_location", None)
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig() if custom_llm_provider == "claude_subscription" else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,

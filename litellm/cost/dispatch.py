@@ -1,4 +1,5 @@
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
 
@@ -94,6 +95,8 @@ def cost_per_token(
     api_base: str | None = None,
     api_key: str | None = None,
     deployment_row: ModelInfo | None = None,
+    *,
+    response_headers: Mapping[str, object] | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -184,6 +187,7 @@ def cost_per_token(
         data_residency=data_residency,
         vertex_location=vertex_location,
         response=response,
+        response_headers=response_headers,
         request_model=request_model,
         custom_model_info=custom_model_info,
         bedrock_model_info=bedrock_model_info,
@@ -233,6 +237,7 @@ class _PricedCall:
     data_residency: str | None
     vertex_location: str | None
     response: object | None
+    response_headers: Mapping[str, object] | None
     request_model: str | None
     custom_model_info: OCRPricing | None
     bedrock_model_info: ModelInfo | None
@@ -564,6 +569,14 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     usage: Final = call.usage
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
+        case "claude_subscription":
+            return anthropic_pricing.subscription_cost_per_token(
+                model=call.model_without_prefix,
+                usage=usage,
+                service_tier=service_tier,
+                response=call.response,
+                response_headers=call.response_headers,
+            )
         case "vertex_ai":
             return _vertex_ai_cost(call)
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
