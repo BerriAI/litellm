@@ -5017,10 +5017,11 @@ def model_cost_registration_write(
 class _RegistrationBatch:
     name_index_is_current: bool
 
-    def trusts_the_name_index(self) -> bool:
-        trusted: Final = self.name_index_is_current
-        self.name_index_is_current = True
-        return trusted
+    def keeps_the_name_index_current_for(self, entries: Mapping[str, Mapping[str, object]]) -> bool:
+        if entries and not self.name_index_is_current:
+            model_cost_inputs.invalidate()
+            self.name_index_is_current = True
+        return self.name_index_is_current
 
 
 _registration_batch: Final[ContextVar[_RegistrationBatch | None]] = ContextVar("_registration_batch", default=None)
@@ -5032,7 +5033,7 @@ def model_cost_registration_batch() -> Generator[None]:
 
     A registration drops the name index over ``litellm.model_cost`` so it heals a key changed by hand
     in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. Only the
-    first registration of a batch drops it and each later one keeps it current as it writes, so
+    first registration of a batch that has entries drops it and each later one keeps it current as it writes, so
     registering N deployments scans the table once instead of N times, and a batch that registers
     nothing scans nothing. A key changed by hand after that first registration, in a way the stamp
     cannot see, is found by the first registration after the batch."""
@@ -5046,9 +5047,9 @@ def model_cost_registration_batch() -> Generator[None]:
         _registration_batch.reset(batching)
 
 
-def _trusts_the_name_index() -> bool:
+def _trusts_the_name_index(entries: Mapping[str, Mapping[str, object]]) -> bool:
     batch: Final = _registration_batch.get()
-    return batch is not None and batch.trusts_the_name_index()
+    return batch is not None and batch.keeps_the_name_index_current_for(entries)
 
 
 def _register_on_current_map(
@@ -5057,10 +5058,14 @@ def _register_on_current_map(
     """Writes ``entries`` into the live table and returns those no built-in row matched."""
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
-        written = model_cost_inputs.register(live, entries, persist, custom_llm_provider, _trusts_the_name_index())
+        written = model_cost_inputs.register(
+            live, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
+        )
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
-    last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider, _trusts_the_name_index())
+    last: Final = model_cost_inputs.register(
+        None, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
+    )
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
 

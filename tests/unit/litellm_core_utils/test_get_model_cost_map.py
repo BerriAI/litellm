@@ -640,6 +640,19 @@ def test_a_batch_that_registers_nothing_keeps_the_name_index():
     assert get_model_cost_key("lit-swapped-before-the-batch") is None
 
 
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_an_empty_registration_in_a_batch_leaves_the_drop_to_the_first_one_with_entries():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({})
+        litellm.register_model({"lit-registered-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]
