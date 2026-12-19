@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Final
 
 import httpx
@@ -8,7 +8,7 @@ import pytest
 import litellm
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
-_KEY: Final = "mock-key"
+_KEY: Final = "<API_KEY>"
 _MESSAGES: Final = [{"role": "user", "content": "hello"}]
 _MODELS: Final = {"maritalk": "maritalk/sabia-3", "amazon_nova": "amazon_nova/nova-lite-v1"}
 _BASES: Final = {"maritalk": "https://chat.maritaca.ai/api", "amazon_nova": "https://api.nova.amazon.com/v1"}
@@ -29,11 +29,20 @@ def _answer(request: httpx.Request) -> httpx.Response:
     )
 
 
-def _answer_with(monkeypatch: pytest.MonkeyPatch, handle_request: "Callable[[httpx.Request], httpx.Response]") -> None:
-    def send(self: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
-        return handle_request(request)
+@pytest.fixture(autouse=True)
+def _own_client_cache() -> Iterator[None]:
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
-    monkeypatch.setattr(httpx.Client, "send", send)
+
+def _answer_with(monkeypatch: pytest.MonkeyPatch, handle_request: "Callable[[httpx.Request], httpx.Response]") -> None:
+    """Makes `handle_request` answer every call litellm sends with a client of its own."""
+    own_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request)))
+    litellm.in_memory_llm_clients_cache.set_cache(
+        key="httpx_clientssl_verify_None", value=own_client, loop_bound=False
+    )
+    monkeypatch.setattr(litellm, "module_level_client", own_client)
 
 
 @pytest.mark.parametrize("provider", ["maritalk", "amazon_nova"])
@@ -100,24 +109,26 @@ async def test_handler_call_answers_acompletion_through_the_sync_client(
 @pytest.mark.parametrize("provider", ["maritalk", "amazon_nova"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_handler_call_ignores_a_caller_client(provider: str, stream: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    senders: Final[list[httpx.Client]] = []
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("the caller's client sent the request")
 
-    def send(self: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
-        senders.append(self)
+    requests: Final[list[httpx.Request]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
         return _answer(request)
 
-    monkeypatch.setattr(httpx.Client, "send", send)
-    caller_client: Final = httpx.Client()
+    _answer_with(monkeypatch, handle_request)
 
     response: Final = litellm.completion(
         model=_MODELS[provider],
         messages=_MESSAGES,
         api_key=_KEY,
         stream=stream,
-        client=HTTPHandler(client=caller_client),
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(refuse))),
+        num_retries=0,
     )
     if stream:
         list(response)
 
-    assert len(senders) == 1
-    assert senders[0] is not caller_client
+    assert len(requests) == 1
