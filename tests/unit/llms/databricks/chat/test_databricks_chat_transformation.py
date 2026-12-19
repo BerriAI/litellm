@@ -1041,6 +1041,9 @@ _NO_REPLAY_MODELS: Final = [
     "databricks-gpt-5",
     "databricks-o3",
     "gpt-5-mini",
+    "databricks-grok-4-7",
+    "system.ai.grok-4-7",
+    "grok-latest",
     "databricks-qwen3-next-80b-a3b-instruct",
     "databricks-meta-llama-3-3-70b-instruct",
     "my-custom-serving-endpoint",
@@ -1346,6 +1349,10 @@ def test_transform_request_strips_reasoning_content_from_user_messages(model: st
         ("databricks-o4-mini", False),
         ("o1-preview", False),
         ("chatgpt-4o-latest", False),
+        ("databricks-grok-4-6", False),
+        ("databricks-grok-4-7", False),
+        ("system.ai.grok-4-7", False),
+        ("grok-latest", False),
     ],
 )
 def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool) -> None:
