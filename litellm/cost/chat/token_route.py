@@ -16,6 +16,7 @@ from litellm.cost.dispatch import cost_per_token
 from litellm.cost.ocr.calculator import ocr_model_info
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
+    own_provider_row,
     pricing_provider_for_cost_candidate,
     request_api_base,
     request_api_key,
@@ -23,7 +24,7 @@ from litellm.cost.shared.model_resolution import (
 from litellm.cost.shared.reported_cost import adjusted_provider_billed_cost, has_registered_rerank_price
 from litellm.cost.shared.response_costs import adjusted_stored_cost, response_time_ms_for_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.litellm_core_utils.core_helpers import billed_usage_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, billed_usage_cost
 from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
@@ -89,6 +90,7 @@ def token_cost(
         else model
     )
     is_vertex: Final = custom_llm_provider == "vertex_ai"
+    deployment_row: Final = own_provider_row(request.deployment_model_info, candidate_provider)
     api_base: Final = request_api_base(request.litellm_logging_obj, request.response_api_base)
     api_key: Final = request_api_key(request.litellm_logging_obj)
     request_rates: Final = partial(
@@ -100,6 +102,7 @@ def token_cost(
         custom_cost_per_second=request.custom_cost_per_second,
         custom_cost_per_token=request.custom_cost_per_token,
         requested_model_info_override=request.model_info_override,
+        deployment_row=deployment_row,
         prompt_characters=(
             vertex_prompt_characters(request.messages, prompt_characters) if is_vertex else prompt_characters
         ),
@@ -111,6 +114,11 @@ def token_cost(
         data_residency=request.data_residency,
         vertex_location=request.vertex_location,
         response=request.completion_response,
+        response_headers=(
+            as_str_mapping(request.litellm_logging_obj.model_call_details.get("response_headers"))
+            if candidate_provider == "claude_subscription" and request.litellm_logging_obj is not None
+            else None
+        ),
         custom_model_info=ocr_model_info(request.litellm_logging_obj, request.custom_pricing, request.router_model_id),
         bedrock_model_info=request.bedrock_model_info,
         api_base=api_base,
@@ -159,6 +167,7 @@ def token_cost(
         usage=request.usage,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
         custom_llm_provider=custom_llm_provider,
+        deployment_row=request.deployment_model_info,
     ) + anthropic_advisor_cost(
         request.usage,
         candidate_provider,

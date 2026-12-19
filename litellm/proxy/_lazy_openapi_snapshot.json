@@ -18370,6 +18370,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "guard_name": {
               "anyOf": [
                 {
@@ -19499,6 +19511,9 @@
               ],
               "title": "Policy Template"
             },
+            "team_id": {
+              "title": "Team Id"
+            },
             "updated_at": {
               "anyOf": [
                 {
@@ -20488,6 +20503,16 @@
               "description": "Client secret of the gateway's Entra app registration, used to perform the On-Behalf-Of exchange. Falls back to the AGENT365_CLIENT_SECRET environment variable.",
               "title": "Client Secret"
             },
+            "compression_mode": {
+              "default": "lossless",
+              "description": "How Headroom compresses the gateway turn. 'lossless' keeps messages and tool output as sent and only shrinks tool definitions by removing annotations such as examples, titles and deprecation flags, so it saves little and, unlike per-message compression, leaves tool output at full size. In either mode Headroom also cuts tool descriptions when its `HEADROOM_TOOL_DESC_MAX_CHARS` is set, and turn hooks installed on Headroom can defer tools or rewrite messages. 'lossy_inline' also summarizes tool output, saving far more but able to change answers, with no way for the model to get the original back. With 'lossy_inline' and several Headroom replicas, route each session to one replica by the `x-headroom-affinity` header LiteLLM sends.",
+              "enum": [
+                "lossless",
+                "lossy_inline"
+              ],
+              "title": "Compression Mode",
+              "type": "string"
+            },
             "confidence_threshold": {
               "default": 0.5,
               "default_value": 0.5,
@@ -20817,6 +20842,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "gateway_name": {
               "anyOf": [
                 {
@@ -20828,6 +20865,12 @@
               ],
               "description": "noma_v2 only: name of this gateway, used as the gateway_host label on Noma scans",
               "title": "Gateway Name"
+            },
+            "gateway_turn": {
+              "default": false,
+              "description": "Off by default. Send Headroom the whole provider request and forward the request it returns, so the provider's prompt cache stays warm from turn to turn within a session. Headroom rewrites tool definitions, so a session's first request cannot reuse a prompt cache written without this option, which can make short sessions cost more. Requests with tools or history call Headroom, so a hung Headroom delays them by `timeout` until the call is paused. Needs headroom-ai 0.44.0 or later; an older Headroom is detected and served by per-message compression instead.",
+              "title": "Gateway Turn",
+              "type": "boolean"
             },
             "grounding_check": {
               "anyOf": [
@@ -31587,6 +31630,39 @@
           "title": "ResponseToolSearchOutputItem",
           "type": "object"
         },
+        "ResponsesAPIAllowedToolsToolChoice": {
+          "additionalProperties": true,
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "required"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "tools": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "title": "Tools",
+              "type": "array"
+            },
+            "type": {
+              "const": "allowed_tools",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode",
+            "tools"
+          ],
+          "title": "ResponsesAPIAllowedToolsToolChoice",
+          "type": "object"
+        },
         "ResponsesAPIResponse": {
           "additionalProperties": true,
           "properties": {
@@ -31888,6 +31964,9 @@
             },
             "tool_choice": {
               "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ResponsesAPIAllowedToolsToolChoice"
+                },
                 {
                   "enum": [
                     "none",
@@ -37529,7 +37608,7 @@
       },
       "/openai/{endpoint}": {
         "delete": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__delete",
           "parameters": [
             {
@@ -37573,7 +37652,7 @@
           ]
         },
         "get": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__get",
           "parameters": [
             {
@@ -37617,7 +37696,7 @@
           ]
         },
         "patch": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__patch",
           "parameters": [
             {
@@ -37661,7 +37740,7 @@
           ]
         },
         "post": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__post",
           "parameters": [
             {
@@ -37705,7 +37784,7 @@
           ]
         },
         "put": {
-          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n    - /openai/v1/assistants\n    - /openai/v1/threads\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
+          "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
           "operationId": "openai_proxy_route_openai__endpoint__put",
           "parameters": [
             {
@@ -44238,6 +44317,22 @@
                 ],
                 "title": "Resource"
               }
+            },
+            {
+              "in": "query",
+              "name": "team",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team"
+              }
             }
           ],
           "responses": {
@@ -45084,6 +45179,22 @@
                   }
                 ],
                 "title": "Resource"
+              }
+            },
+            {
+              "in": "query",
+              "name": "team",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Team"
               }
             }
           ],
@@ -63368,6 +63479,142 @@
           "title": "SkillHubPublication",
           "type": "object"
         },
+        "SkillHubRefreshResult": {
+          "properties": {
+            "refreshed": {
+              "default": [],
+              "description": "Skills that got a new version",
+              "items": {
+                "type": "string"
+              },
+              "title": "Refreshed",
+              "type": "array"
+            },
+            "skipped": {
+              "default": [],
+              "description": "Skills that could not be refreshed",
+              "items": {
+                "$ref": "#/components/schemas/SkillHubRefreshSkip"
+              },
+              "title": "Skipped",
+              "type": "array"
+            },
+            "unchanged": {
+              "default": [],
+              "description": "Skills whose source had not changed",
+              "items": {
+                "type": "string"
+              },
+              "title": "Unchanged",
+              "type": "array"
+            }
+          },
+          "title": "SkillHubRefreshResult",
+          "type": "object"
+        },
+        "SkillHubRefreshSchedule": {
+          "properties": {
+            "interval_hours": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Hours between refreshes, or null when no refresh is scheduled",
+              "title": "Interval Hours"
+            },
+            "last_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillHubRefreshResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the most recent finished scheduled refresh did with each cached skill"
+            },
+            "last_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the most recent scheduled refresh started",
+              "title": "Last Run"
+            },
+            "next_run": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the next scheduled refresh is due",
+              "title": "Next Run"
+            },
+            "scheduled": {
+              "description": "Whether cached skills are refreshed from their sources on an interval",
+              "title": "Scheduled",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "scheduled",
+            "interval_hours",
+            "last_run",
+            "next_run",
+            "last_result"
+          ],
+          "title": "SkillHubRefreshSchedule",
+          "type": "object"
+        },
+        "SkillHubRefreshScheduleRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "interval_hours": {
+              "description": "Hours between refreshes of the cached skills",
+              "maximum": 168.0,
+              "minimum": 1.0,
+              "title": "Interval Hours",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "interval_hours"
+          ],
+          "title": "SkillHubRefreshScheduleRequest",
+          "type": "object"
+        },
+        "SkillHubRefreshSkip": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the skill was not refreshed",
+              "title": "Reason",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "reason"
+          ],
+          "title": "SkillHubRefreshSkip",
+          "type": "object"
+        },
         "SkillHubRegistration": {
           "additionalProperties": false,
           "properties": {
@@ -64855,6 +65102,103 @@
       }
     },
     "paths": {
+      "/skill-hub/refresh-schedule": {
+        "delete": {
+          "description": "Stop refreshing cached skills on an interval.",
+          "operationId": "cancel_refresh_schedule_skill_hub_refresh_schedule_delete",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Cancel Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "get": {
+          "description": "Read the schedule that refreshes cached skills from their remote Git sources.",
+          "operationId": "get_refresh_schedule_skill_hub_refresh_schedule_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "post": {
+          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,\nand without credentials when the host has none, so a skill whose source needs a token the proxy was not\ngiven is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
+          "operationId": "set_refresh_schedule_skill_hub_refresh_schedule_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubRefreshScheduleRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubRefreshSchedule"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Set Refresh Schedule",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
       "/skill-hub/skills": {
         "get": {
           "description": "Browse the caller's public and granted private skills.",

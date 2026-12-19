@@ -147,20 +147,24 @@ class MemberAutoRouterDependencyObjects:
     project: LiteLLM_ProjectTable | None
 
 
+def member_may_manage_auto_routers(*, user_api_key_dict: UserAPIKeyAuth, team: LiteLLM_TeamTable) -> bool:
+    return (
+        user_api_key_dict.user_role
+        in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.TEAM, LitellmUserRoles.ORG_ADMIN)
+        and bool(user_api_key_dict.user_id)
+        and any(member.user_id == user_api_key_dict.user_id for member in team.members_with_roles)
+        and user_api_key_dict.team_id in (None, UI_TEAM_ID, team.team_id)
+        and not team.blocked
+        and KeyManagementRoutes.AUTO_ROUTER_MANAGE.value in (team.team_member_permissions or ())
+    )
+
+
 def authorize_member_auto_router_team(
     *, user_api_key_dict: UserAPIKeyAuth, team: LiteLLM_TeamTable, premium_user: bool
 ) -> None:
     if not premium_user:
         raise HTTPException(status_code=403, detail=CommonProxyErrors.not_premium_user.value)
-    if (
-        user_api_key_dict.user_role
-        not in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.TEAM, LitellmUserRoles.ORG_ADMIN)
-        or not user_api_key_dict.user_id
-        or not any(member.user_id == user_api_key_dict.user_id for member in team.members_with_roles)
-        or user_api_key_dict.team_id not in (None, UI_TEAM_ID, team.team_id)
-        or team.blocked
-        or KeyManagementRoutes.AUTO_ROUTER_MANAGE.value not in (team.team_member_permissions or ())
-    ):
+    if not member_may_manage_auto_routers(user_api_key_dict=user_api_key_dict, team=team):
         raise HTTPException(status_code=403, detail="This team does not allow you to manage your own auto routers.")
 
 
