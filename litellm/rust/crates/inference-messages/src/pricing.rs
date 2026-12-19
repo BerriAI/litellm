@@ -957,7 +957,7 @@ mod tests {
     #[rstest]
     #[case::an_earlier_attempt_with_output(7)]
     #[case::an_earlier_attempt_without_output(0)]
-    fn a_refusal_that_followed_another_attempt_is_charged(
+    fn a_refusal_that_ends_a_fallback_chain_is_left_to_the_host_rather_than_charged_nothing(
         recording: Arc<Recording>,
         #[case] earlier_output: u64,
     ) {
@@ -986,11 +986,9 @@ mod tests {
         }))
         .unwrap();
 
-        let Cost::Priced(priced) = pricing.message(&body) else {
-            panic!("a refusal with usage is priced");
-        };
+        let cost = pricing.message(&body);
 
-        assert!(priced.receipt.total > 0.0);
+        assert!(matches!(cost, Cost::Deferred), "got {cost:?}");
     }
 
     /// Prices as [`Recording`] does, plus the fixed fee an operator's `fixed_amount` margin adds to every call
