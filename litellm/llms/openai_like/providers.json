@@ -405,6 +405,16 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "xiuai": {
+    "base_url": "https://router-api.xiu.ai/v1",
+    "api_key_env": "XIUAI_API_KEY",
+    "api_base_env": "XIUAI_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
