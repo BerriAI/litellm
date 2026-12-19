@@ -240,30 +240,6 @@ def filter_non_2xx_response(response):
     return response if 200 <= code < 300 else None
 
 
-_PATCHED_AIOHTTP_RECORD = False
-
-
-def patch_vcrpy_aiohttp_record_path() -> None:
-    """Re-feed the response body into aiohttp's StreamReader after vcrpy's
-    record_response drains it, so downstream consumers (e.g.
-    LiteLLMAiohttpTransport.AiohttpResponseStream) can still read it."""
-    global _PATCHED_AIOHTTP_RECORD
-    if _PATCHED_AIOHTTP_RECORD:
-        return
-    import vcr.stubs.aiohttp_stubs as _aiohttp_stubs
-
-    _orig_record_response = _aiohttp_stubs.record_response
-
-    async def _record_response_preserving_body(cassette, vcr_request, response):
-        await _orig_record_response(cassette, vcr_request, response)
-        body = getattr(response, "_body", None) or b""
-        if body:
-            response.content.unread_data(body)
-
-    _aiohttp_stubs.record_response = _record_response_preserving_body
-    _PATCHED_AIOHTTP_RECORD = True
-
-
 def vcr_verbose_enabled() -> bool:
     return os.environ.get(VCR_VERBOSE_ENV) == "1"
 
