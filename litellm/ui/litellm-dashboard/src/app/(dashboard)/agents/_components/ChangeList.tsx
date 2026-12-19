@@ -3,10 +3,21 @@ import { Button } from "@/components/ui/button";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { type ChangeSummary, useChanges } from "./changeRequests";
 
-export function ChangeList({ status, onSelect }: { status?: ChangeSummary["status"]; onSelect: (id: string) => void }) {
+export function ChangeList({
+  resourceId,
+  status,
+  onSelect,
+  detail,
+}: {
+  resourceId?: string;
+  status?: ChangeSummary["status"];
+  onSelect: (id: string) => void;
+  detail?: (head: number | null) => React.ReactNode;
+}) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const page = useChanges(status);
+  const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
+  if (detail && !resourceId) return detail(null);
   if (page.isError) {
     return (
       <div role="alert">
@@ -18,9 +29,16 @@ export function ChangeList({ status, onSelect }: { status?: ChangeSummary["statu
     );
   }
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
+  const latest = rows[0];
+  if (detail) return detail(latest?.kind === "delete" ? null : latest?.version ?? null);
   return (
     <div className="grid min-w-0 gap-2">
-      {!rows.length && <p role="status">{t("emptyQueue")}</p>}
+      {resourceId && (
+        <p className="break-all">
+          {t("agent")}: {resourceId}
+        </p>
+      )}
+      {!rows.length && <p role="status">{resourceId ? t("emptyHistory") : t("emptyQueue")}</p>}
       {rows.map((row) => (
         <button
           type="button"
