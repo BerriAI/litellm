@@ -171,7 +171,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         data: dict[str, object],  # mutable-ok: the http handler sends this dict as the request body
         fake_stream: bool,
     ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
-        # FIXME: a `config` that is not a mapping, or a `config.stream` that is not one, raises here as it did in the handler
+        # FIXME: a `config` or `config.stream` that is not a mapping raises here as it did in the handler
         if data.get("config", {}).get("stream", None) is not None:  # pyright: ignore[reportAttributeAccessIssue]  # the handler's own lines, which raise on bad input
             data["config"]["stream"]["enabled"] = True  # pyright: ignore[reportIndexIssue]  # the handler's own lines, which raise on bad input
         else:

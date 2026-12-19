@@ -40,9 +40,7 @@ def _own_client_cache() -> Iterator[None]:
 def _answer_with(monkeypatch: pytest.MonkeyPatch, handle_request: "Callable[[httpx.Request], httpx.Response]") -> None:
     """Makes `handle_request` answer every call litellm sends with a client of its own."""
     own_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request)))
-    litellm.in_memory_llm_clients_cache.set_cache(
-        key="httpx_clientssl_verify_None", value=own_client, loop_bound=False
-    )
+    litellm.in_memory_llm_clients_cache.set_cache(key="httpx_clientssl_verify_None", value=own_client, loop_bound=False)
     monkeypatch.setattr(litellm, "module_level_client", own_client)
     monkeypatch.setattr(handler_call, "new_sync_client", lambda timeout: own_client)
 
@@ -74,7 +72,9 @@ def test_handler_call_sends_the_request_the_openai_like_handler_sent(
 
 
 @pytest.mark.parametrize("provider", ["maritalk", "amazon_nova"])
-def test_handler_call_raises_a_refused_connection_as_an_internal_server_error(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_handler_call_raises_a_refused_connection_as_an_internal_server_error(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)
 
@@ -137,9 +137,7 @@ def test_handler_call_ignores_a_caller_client(provider: str, stream: bool, monke
 
 
 @pytest.mark.parametrize("provider", ["maritalk", "amazon_nova"])
-def test_handler_call_sends_each_sync_call_with_a_new_client(
-    provider: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_handler_call_sends_each_sync_call_with_a_new_client(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
     built: Final[list[HTTPHandler]] = []
 
     def build(timeout: float | httpx.Timeout) -> HTTPHandler:
