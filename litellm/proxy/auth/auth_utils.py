@@ -54,6 +54,11 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
+from litellm.proxy.auth.microsoft_sso_credentials import (
+    async_microsoft_sso_credential,
+    microsoft_sso_credential,
+    microsoft_sso_sign_in_ready,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
@@ -64,10 +69,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
-from litellm.secret_managers.main import (
-    async_get_secret_str_with_env_fallback,
-    get_secret_str_with_env_fallback,
-)
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -2504,15 +2505,13 @@ def _is_google_ready() -> bool:
 def _is_microsoft_ready(*, allow_secret_manager: bool) -> bool:
     if not (os.getenv("MICROSOFT_CLIENT_ID") and os.getenv("MICROSOFT_TENANT")):
         return False
-    if not allow_secret_manager:
-        return bool(os.getenv("MICROSOFT_CLIENT_SECRET"))
-    return bool(get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+    return microsoft_sso_sign_in_ready(microsoft_sso_credential(allow_secret_manager=allow_secret_manager))
 
 
 async def _async_is_microsoft_ready() -> bool:
     if not (bool(os.getenv("MICROSOFT_CLIENT_ID")) and bool(os.getenv("MICROSOFT_TENANT"))):
         return False
-    return bool(await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+    return microsoft_sso_sign_in_ready(await async_microsoft_sso_credential())
 
 
 def _is_generic_oauth_ready() -> bool:
