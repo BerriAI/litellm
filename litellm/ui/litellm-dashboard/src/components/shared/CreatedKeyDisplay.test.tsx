@@ -8,6 +8,13 @@ import CreatedKeyDisplay, { buildAgentInstructions } from "./CreatedKeyDisplay";
 import { toast } from "@/lib/toast";
 
 const mockCopy = vi.hoisted(() => vi.fn<(text: string) => void>());
+const mockUseUISettings = vi.hoisted(() =>
+  vi.fn<() => { data?: { values?: { agent_instructions_template?: string | null } } }>(),
+);
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
+  useUISettings: () => mockUseUISettings(),
+}));
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://admin.test:4000/",
@@ -43,6 +50,7 @@ describe("CreatedKeyDisplay", () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockCopy.mockReset();
+    mockUseUISettings.mockReturnValue({ data: { values: { agent_instructions_template: null } } });
     vi.mocked(toast.success).mockClear();
   });
 
@@ -180,6 +188,33 @@ describe("CreatedKeyDisplay", () => {
 
     expect(mockCopy).toHaveBeenLastCalledWith(buildAgentInstructions("http://gw.test:4000", "sk-test-123"));
     expect(mockCopy.mock.calls.at(-1)?.[0]).toContain("Use this LiteLLM AI gateway for model inference.");
+  });
+
+  it("renders and copies a custom agent instructions template and hides default provider logos", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    mockUseUISettings.mockReturnValue({
+      data: {
+        values: {
+          agent_instructions_template:
+            "Use Mistral Vibe.\nexport MISTRAL_URL={{gateway_url}}\nexport MISTRAL_KEY={{virtual_key}}",
+        },
+      },
+    });
+
+    render(<CreatedKeyDisplay apiKey="<generated-key>" />);
+
+    expect(screen.queryByRole("img", { name: "Claude Code" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Codex" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show" }));
+    expect(screen.getByText(/Use Mistral Vibe\./)).toBeInTheDocument();
+    expect(screen.getByText(/export MISTRAL_URL=http:\/\/gw\.test:4000/)).toBeInTheDocument();
+    expect(screen.getByText(/export MISTRAL_KEY=<generated-key>/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Copy instructions" }));
+    expect(mockCopy).toHaveBeenLastCalledWith(
+      "Use Mistral Vibe.\nexport MISTRAL_URL=http://gw.test:4000\nexport MISTRAL_KEY=<generated-key>",
+    );
   });
 });
 
