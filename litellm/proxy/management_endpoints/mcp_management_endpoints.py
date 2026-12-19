@@ -11,6 +11,7 @@ Endpoints here:
 - GET `/v1/mcp/tools - lists all the tools available for a key
 - GET `/v1/mcp/access_groups` - lists all available MCP access groups
 - GET `/v1/mcp/discover` - Returns curated list of well-known MCP servers for discovery UI
+- POST `/v1/mcp/server/install` - Add servers from that list by name
 - GET `/v1/mcp/openapi-registry` - Returns well-known OpenAPI APIs with OAuth 2.0 metadata
 
 """
@@ -19,7 +20,7 @@ import functools
 import importlib
 import json
 import os
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence, Set
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -204,11 +205,13 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_endpoints.mcp_connector_import import (
         ConnectorConversionError,
         ConvertedConnector,
+        MCPCatalogInstallRequest,
         MCPConnectorImportFailure,
         MCPConnectorImportRequest,
         MCPConnectorImportResponse,
         MCPConnectorImportResult,
         MCPConnectorImportSkipped,
+        convert_catalog_entries,
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.access_group_member_sync import drop_mcp_server_from_access_groups
@@ -262,7 +265,12 @@ if MCP_AVAILABLE:
         register_client_with_server,
         resolve_ephemeral_dcr_client,
     )
-    from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, StdioLauncher, load_mcp_catalog
+    from litellm.proxy.mcp_server.mcp_catalog import (
+        CatalogPreset,
+        StdioLauncher,
+        load_mcp_catalog,
+        mcp_url_key,
+    )
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -2170,16 +2178,28 @@ if MCP_AVAILABLE:
                 },
             )
 
-        conversions: Final = convert_connector_entries(payload)
-        existing_servers: Final = await get_all_mcp_servers(prisma_client)
-        existing_names: Final = frozenset(
-            name.lower() for server in existing_servers for name in (server.alias, server.server_name) if name
+        return await _import_connectors(
+            prisma_client,
+            convert_connector_entries(payload),
+            _mcp_server_names(await get_all_mcp_servers(prisma_client)),
+            user_api_key_dict,
         )
 
+    def _mcp_server_names(servers: Iterable[LiteLLM_MCPServerTable | MCPServer]) -> frozenset[str]:
+        return frozenset(name.lower() for server in servers for name in (server.alias, server.server_name) if name)
+
+    async def _import_connectors(
+        prisma_client: "PrismaClient",
+        conversions: Sequence[ConvertedConnector | ConnectorConversionError | MCPConnectorImportSkipped],
+        existing_names: Set[str],
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> MCPConnectorImportResponse:
+        """Save each converted entry on its own, so one result never changes another."""
+
         def _classify(
-            index: int, conversion: ConvertedConnector | ConnectorConversionError
+            index: int, conversion: ConvertedConnector | ConnectorConversionError | MCPConnectorImportSkipped
         ) -> ConvertedConnector | ConnectorConversionError | MCPConnectorImportSkipped:
-            if isinstance(conversion, ConnectorConversionError):
+            if not isinstance(conversion, ConvertedConnector):
                 return conversion
             alias: Final = conversion.request.alias or ""
             if alias.lower() in existing_names:
@@ -2252,6 +2272,47 @@ if MCP_AVAILABLE:
                 for entry in outcomes
                 if isinstance(entry, (ConnectorConversionError, MCPConnectorImportFailure))
             ),
+        )
+
+    @router.post(
+        "/server/install",
+        description="Add servers from the MCP catalog by name",
+        dependencies=(Depends(user_api_key_auth),),
+        response_model=MCPConnectorImportResponse,
+        status_code=status.HTTP_200_OK,
+    )
+    @management_endpoint_wrapper
+    async def install_mcp_servers(
+        payload: MCPCatalogInstallRequest,
+        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency injection
+    ) -> MCPConnectorImportResponse:
+        """
+        Add hosted servers from the MCP catalog. Takes catalog names, never URLs,
+        and returns one result per name. A server that already exists is skipped
+        unchanged, and only admins can use the new servers unless ``access_groups``
+        or ``allow_all_keys`` says otherwise.
+        """
+        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only a PROXY_ADMIN can add MCP servers from the catalog."},
+            )
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+
+        stored: Final = await get_all_mcp_servers(prisma_client)
+        configured: Final = tuple(global_mcp_server_manager.config_mcp_servers.values())
+        live: Final = tuple(
+            server for server in stored if server.approval_status in (None, "approved", MCPApprovalStatus.active)
+        )
+        return await _import_connectors(
+            prisma_client,
+            convert_catalog_entries(
+                payload,
+                load_mcp_catalog()["servers"],
+                frozenset(mcp_url_key(server.url) for server in (*live, *configured)),
+            ),
+            _mcp_server_names((*stored, *configured)),
+            user_api_key_dict,
         )
 
     @router.post(
