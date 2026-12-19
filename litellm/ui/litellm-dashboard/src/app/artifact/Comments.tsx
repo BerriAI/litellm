@@ -124,7 +124,7 @@ export function Comments({
     onSuccess: async (_, change) => {
       await query.refetch();
       if ("comment_id" in change) setResolved(change.resolved);
-      else setDraft((current) => (current === change ? { body: "" } : current));
+      else setDraft((current) => (current === change ? { body: "" } : { ...current, body: "" }));
     },
     onError: () => void query.refetch(),
   });
@@ -132,7 +132,7 @@ export function Comments({
   if (previous !== discussion) {
     setPrevious(discussion);
     setResolved(false);
-    setDraft({ body: isPending ? "" : draft.body, passage: discussion.selection });
+    setDraft({ body: draft.body, passage: discussion.selection });
   }
   const rows = query.data ?? [];
   const replies = groupReplies(rows);

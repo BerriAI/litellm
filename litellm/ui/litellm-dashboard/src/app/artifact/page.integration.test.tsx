@@ -333,7 +333,7 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1"]);
   });
 
-  it("keeps a new passage selected while the previous comment finishes saving", async () => {
+  it.each([201, 409])("keeps the new selection and clears text only on success (POST %i)", async (status) => {
     const user = userEvent.setup();
     const article = document.createElement("article");
     article.textContent = "First Second";
@@ -354,10 +354,12 @@ describe("Artifact viewer page", () => {
     await user.click(screen.getByRole("button", { name: "Comment" }));
     expect(screen.getByRole("textbox")).toBeDisabled();
     rerender(panel("6-12"));
-    pending.resolve(new Response(JSON.stringify({ comment_id: "first" }), { status: 201 }));
+    expect(screen.getByRole("textbox")).toHaveValue("First question");
+    const result = status === 201 ? { comment_id: "first" } : { detail: "Select a current passage" };
+    pending.resolve(new Response(JSON.stringify(result), { status }));
     await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
     expect(screen.getByRole("button", { name: "Second" })).toBeVisible();
-    expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(screen.getByRole("textbox")).toHaveValue(status === 201 ? "" : "First question");
   });
 
   it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {
