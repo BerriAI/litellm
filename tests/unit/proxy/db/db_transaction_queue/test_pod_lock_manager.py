@@ -1,11 +1,12 @@
 import json
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from redis.exceptions import NoScriptError
+from redis.exceptions import NoScriptError, SlotNotCoveredError
 
 
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
@@ -530,9 +531,12 @@ class _FailingScriptStore(ClockedLockStore):
         return run
 
 
+@dataclass
 class _UnreachableStore(ClockedLockStore):
+    error: Exception = field(default_factory=lambda: ConnectionError("Redis did not answer"))
+
     async def async_get_cache(self, key, **_):
-        raise ConnectionError("Redis did not answer")
+        raise self.error
 
 
 @pytest.mark.asyncio
@@ -548,8 +552,13 @@ async def test_renewing_falls_back_to_get_and_expire_when_the_script_fails():
 
 
 @pytest.mark.asyncio
-async def test_renewing_reports_false_instead_of_raising_when_redis_cannot_answer():
-    store = _UnreachableStore()
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("Redis did not answer"), SlotNotCoveredError("Slot 0 is not covered by the cluster")],
+    ids=["unreachable", "cluster-slot-not-covered"],
+)
+async def test_renewing_reports_false_instead_of_raising_when_redis_cannot_answer(error):
+    store = _UnreachableStore(error=error)
     holder = PodLockManager(redis_cache=store)
     assert await holder.acquire_lock("job", ttl=10) is True
 

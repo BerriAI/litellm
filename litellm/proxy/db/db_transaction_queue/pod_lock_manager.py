@@ -4,7 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias
 
-from redis.exceptions import RedisError
+from redis.exceptions import RedisClusterException, RedisError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
@@ -16,7 +16,13 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.types.services import ServiceTypes
 
 POD_LOCK_TARGET: Final = "pod_lock"
-_REDIS_FAILURES: Final = (RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError)
+_REDIS_FAILURES: Final = (
+    RedisError,
+    RedisClusterException,
+    RedisCircuitBreakerOpenError,
+    OSError,
+    asyncio.TimeoutError,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging as _ProxyLogging
