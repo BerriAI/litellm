@@ -173,7 +173,7 @@ _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
-_MCP_SERVERS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
@@ -262,16 +262,21 @@ def selects_mcp_toolsets(betas: Iterable[str]) -> bool:
     return bool(mcp_client_betas) and ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value not in mcp_client_betas
 
 
-def _mcp_toolset(server: Mapping[str, object]) -> Mapping[str, object]:
-    settings: Final = _TOOL_CALL_FIELDS_ADAPTER.validate_python(server.get("tool_configuration") or {})
-    allowed_tools: Final = validated_object_list(settings.get("allowed_tools"))
-    enabled: Final = settings.get("enabled")
+def _mcp_toolset(server: Mapping[object, object]) -> Mapping[str, object] | None:
+    settings: Final = validated_object_mapping(server.get("tool_configuration") or {})
+    if settings is None:
+        return None
     toolset: Final[Mapping[str, object]] = {"type": "mcp_toolset", "mcp_server_name": server.get("name")}
-    if allowed_tools is not None:
+    enabled: Final = settings.get("enabled")
+    if settings.get("allowed_tools") is not None:
+        try:
+            allowed_tools: Final = _MCP_TOOL_NAMES_ADAPTER.validate_python(settings.get("allowed_tools"))
+        except ValidationError:
+            return None
         return {
             **toolset,
             "default_config": {"enabled": False},
-            "configs": {str(name): {"enabled": enabled is not False} for name in allowed_tools},
+            "configs": {name: {"enabled": enabled is not False} for name in allowed_tools},
         }
     if isinstance(enabled, bool):
         return {**toolset, "default_config": {"enabled": enabled}}
@@ -279,15 +284,19 @@ def _mcp_toolset(server: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def with_mcp_toolsets(request: Mapping[str, object], headers: Mapping[str, str]) -> Mapping[str, object]:
-    servers: Final = _MCP_SERVERS_ADAPTER.validate_python(request.get("mcp_servers") or ())
-    if not servers or not selects_mcp_toolsets(headers.get("anthropic-beta", "").split(",")):
+    if not selects_mcp_toolsets(headers.get("anthropic-beta", "").split(",")):
+        return request
+    servers: Final = tuple(map(validated_object_mapping, validated_object_list(request.get("mcp_servers")) or ()))
+    toolsets: Final = tuple(None if server is None else _mcp_toolset(server) for server in servers)
+    if not toolsets or any(toolset is None for toolset in toolsets):
         return request
     return {
         **request,
         "mcp_servers": [
-            {field: value for field, value in server.items() if field != "tool_configuration"} for server in servers
+            {field: value for field, value in (server or {}).items() if field != "tool_configuration"}
+            for server in servers
         ],
-        "tools": [*(validated_object_list(request.get("tools")) or ()), *map(_mcp_toolset, servers)],
+        "tools": [*(validated_object_list(request.get("tools")) or ()), *toolsets],
     }
 
 

@@ -11330,9 +11330,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
@@ -11931,7 +11929,13 @@ _MCP_CONNECTOR_CHAT_ROUTES: Final = (
 
 
 def _sent_mcp_request(
-    respx_mock: respx.MockRouter, model: str, api_base: str, url: str, headers: dict[str, str]
+    respx_mock: respx.MockRouter,
+    model: str,
+    api_base: str,
+    url: str,
+    headers: dict[str, str],
+    allowed_tools: object = ("read_wiki_structure",),
+    **params: object,
 ) -> tuple[list[str], dict[str, object]]:
     route: Final = respx_mock.post(url).mock(
         return_value=httpx.Response(
@@ -11954,7 +11958,14 @@ def _sent_mcp_request(
         api_key="mock_api_key",
         headers=headers,
         messages=[{"role": "user", "content": "List the wiki topics"}],
-        tools=[_WEATHER_FUNCTION_TOOL, {**_HOSTED_MCP_TOOL, "allowed_tools": ["read_wiki_structure"]}],
+        tools=[
+            _WEATHER_FUNCTION_TOOL,
+            {
+                **_HOSTED_MCP_TOOL,
+                "allowed_tools": list(allowed_tools) if isinstance(allowed_tools, tuple) else allowed_tools,
+            },
+        ],
+        **params,
     )
     request: Final = route.calls.last.request
     return request.headers["anthropic-beta"].split(","), json.loads(request.content)
@@ -12021,6 +12032,44 @@ def test_completion_without_a_caller_mcp_client_beta_keeps_the_tool_configuratio
         }
     ]
     assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    "allowed_tools",
+    [{"tool_names": ["read_wiki_structure"], "read_only": True}, "read_wiki_structure", [1]],
+)
+def test_completion_never_widens_an_mcp_allowlist_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, allowed_tools: object
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        allowed_tools,
+    )
+
+    assert body["mcp_servers"][0]["tool_configuration"] == {"allowed_tools": allowed_tools}
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("headers", [{}, {"anthropic-beta": "mcp-client-2026-11-21"}])
+def test_completion_forwards_mcp_servers_it_cannot_read_for_the_provider_to_reject(
+    respx_mock: respx.MockRouter, headers: dict[str, str]
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        headers,
+        mcp_servers=["oops"],
+    )
+
+    assert "oops" in body["mcp_servers"]
 
 
 @pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
