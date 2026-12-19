@@ -233,6 +233,7 @@ class LitellmTableNames(str, enum.Enum):
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
     MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
     MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
+    ROLE_TABLE_NAME = "LiteLLM_Role"
     ROLE_ASSIGNMENT_TABLE_NAME = "LiteLLM_RoleAssignment"
 
 

@@ -10983,7 +10983,11 @@ export interface paths {
          */
         get: operations["list_roles_management_v1_roles_get"];
         put?: never;
-        post?: never;
+        /**
+         * Create Role
+         * @description Create a custom role from a list of permissions. Proxy admins only, and it needs an enterprise license.
+         */
+        post: operations["create_role_management_v1_roles_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -35537,6 +35541,18 @@ export interface components {
             /** Token */
             token?: string | null;
         };
+        /** CreateRoleRequest */
+        CreateRoleRequest: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+        };
         /** CreateSearchToolRequest */
         CreateSearchToolRequest: {
             search_tool: components["schemas"]["SearchTool"];
@@ -46715,6 +46731,18 @@ export interface components {
              */
             traffic: components["schemas"]["AlertThreshold"];
         };
+        /** PermissionResponse */
+        PermissionResponse: {
+            /** Description */
+            description: string;
+            /** Name */
+            name: string;
+            /**
+             * Trusted
+             * @description Gives real power over the gateway, so grant it with care
+             */
+            trusted: boolean;
+        };
         /**
          * PiiAction
          * @enum {string}
@@ -50714,9 +50742,22 @@ export interface components {
             permissions: string[];
             /** Role Id */
             role_id: string;
+            /**
+             * Unknown Permissions
+             * @description Stored by a newer LiteLLM version. They grant nothing here. Send them in `permissions` to keep them
+             * @default []
+             */
+            unknown_permissions: string[];
+            /**
+             * Version
+             * @description Send it back to change the role. Built-in roles have none
+             */
+            version?: number | null;
         };
         /** RolesResponse */
         RolesResponse: {
+            /** Permissions */
+            permissions: components["schemas"]["PermissionResponse"][];
             /** Roles */
             roles: components["schemas"]["RoleResponse"][];
         };
@@ -75889,6 +75930,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RolesResponse"];
+                };
+            };
+        };
+    };
+    create_role_management_v1_roles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
