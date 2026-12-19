@@ -55,6 +55,11 @@ class OpenAILikeHandlerStreamCall:
     def tracks_async_llm_api_timing(self) -> bool:
         return False
 
+    # FIXME: the handler never ran the agentic loop hooks on an async call's response
+    @property
+    def runs_agentic_chat_completion_hooks(self) -> bool:
+        return False
+
     # FIXME: the handler sent each sync call with a new client and each async call with the module client,
     # neither of which reads the call's `ssl_verify`
     def own_sync_client(self, timeout: float | httpx.Timeout) -> HTTPHandler | None:
@@ -128,7 +133,7 @@ class OpenAILikeHandlerStreamCall:
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
         chunk_model: Final = self.streamed_chunk_model(model=model, optional_params=data)
-        data["stream"] = True
+        data["stream"] = True  # rebind-ok: the handler set the flag on the body the caller built
         return CustomStreamWrapper(
             completion_stream=await make_call(
                 client=client,
@@ -203,7 +208,8 @@ class OpenAILikeHandlerCall(OpenAILikeHandlerStreamCall):
     ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
         optional_params.pop("base_model", None)
         optional_params.pop("max_retries", None)
-        optional_params["stream"] = optional_params.pop("stream", None) or False
+        stream: Final = optional_params.pop("stream", None) or False
+        optional_params["stream"] = stream  # rebind-ok: the handler set it on the call's params
         return {
             "model": model,
             "messages": (

@@ -395,6 +395,7 @@ from .llms.vertex_ai.vertex_embeddings.embedding_handler import VertexEmbedding
 from .llms.vertex_ai.vertex_gemma_models.main import VertexAIGemmaModels
 from .llms.vertex_ai.vertex_model_garden.main import VertexAIModelGardenModels
 from .llms.vllm.completion import handler as vllm_handler
+from .llms.watsonx.chat.handler import WatsonXChatHandler
 from .llms.watsonx.common_utils import IBMWatsonXMixin
 from .types.llms.anthropic import AnthropicThinkingParam
 from .types.llms.openai import (
@@ -425,6 +426,8 @@ openai_audio_transcriptions: Final = OpenAIAudioTranscription()
 nvidia_riva_audio_transcriptions: Final = NvidiaRivaAudioTranscription()
 openai_image_variations = OpenAIImageVariationsHandler()
 groq_chat_completions: Final = GroqChatCompletion()
+# FIXME: unused since chat moved to the shared path, kept importable until the migration's final PR
+sap_gen_ai_hub_chat_completions: Final = GenAIHubOrchestration()
 sap_gen_ai_hub_emb: Final = GenAIHubOrchestration()
 azure_ai_embedding: Final = AzureAIEmbedding()
 anthropic_chat_completions: Final = AnthropicChatCompletion()
@@ -451,6 +454,8 @@ vertex_model_garden_chat_completion: Final = VertexAIModelGardenModels()
 # vertex_text_to_speech is now replaced by VertexAITextToSpeechConfig
 gdc_transformation: Final = GDCGeminiConfig()
 sagemaker_llm: Final = SagemakerLLM()
+# FIXME: unused since chat moved to the shared path, kept importable until the migration's final PR
+watsonx_chat_completion: Final = WatsonXChatHandler()
 openai_like_embedding: Final = OpenAILikeEmbeddingHandler()
 openai_like_chat_completion: Final = OpenAILikeChatHandler()
 databricks_embedding: Final = DatabricksEmbeddingHandler()

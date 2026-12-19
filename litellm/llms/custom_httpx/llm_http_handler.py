@@ -1355,6 +1355,9 @@ class BaseLLMHTTPHandler:
             json_mode=json_mode,
         )
 
+        if not provider_config.runs_agentic_chat_completion_hooks:
+            return initial_response
+
         # Call agentic chat completion hooks
         final_response: Final = await self._call_agentic_chat_completion_hooks(
             response=initial_response,
@@ -1594,7 +1597,10 @@ class BaseLLMHTTPHandler:
             )
             return CustomStreamWrapper(
                 completion_stream=completion_stream,
-                model=provider_config.streamed_chunk_model(model=model, optional_params=optional_params),
+                model=provider_config.streamed_chunk_model(
+                    model=model,
+                    optional_params=optional_params,  # pyright: ignore[reportUnknownArgumentType]  # `completion` takes an unparameterized dict
+                ),
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
                 _response_headers=headers,

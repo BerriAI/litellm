@@ -563,6 +563,11 @@ class BaseConfig(ABC):
         return True
 
     @property
+    def runs_agentic_chat_completion_hooks(self) -> bool:
+        """False while a provider's async non-stream call keeps skipping the agentic loop hooks, as its own handler did."""
+        return True
+
+    @property
     def marks_statusless_errors_as_synthesized(self) -> bool:
         """False while a provider's failures without an HTTP status keep the plain 500 its own handler raised."""
         return True

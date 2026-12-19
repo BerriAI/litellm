@@ -32,7 +32,11 @@ from ...base_llm.chat.transformation import BaseLLMException
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ...openai_like.chat.handler_call import OpenAILikeHandlerStreamCall
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
-from ..common_utils import IBMWatsonXMixin, WatsonXAIError, get_api_params
+from ..common_utils import (
+    IBMWatsonXMixin,
+    WatsonXAIError,
+    get_api_params,  # pyright: ignore[reportUnknownVariableType]  # its `params` is an unparameterized dict
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj

@@ -801,3 +801,57 @@ def test_watsonx_chat_stream_carries_no_provider_response_headers(monkeypatch: p
 
     assert "".join(part.choices[0].delta.content or "" for part in stream) == "hi"
     assert stream._hidden_params["additional_headers"] == {}
+
+
+async def test_watsonx_async_chat_returns_a_tool_call_without_running_agentic_loop_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    hook_calls: Final[list[str]] = []
+
+    class AgenticLogger(CustomLogger):
+        async def async_should_run_chat_completion_agentic_loop(self, *args: object, **kwargs: object):
+            hook_calls.append("should_run")
+            return True, {}
+
+        async def async_run_chat_completion_agentic_loop(self, *args: object, **kwargs: object):
+            hook_calls.append("run_loop")
+            return litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "replaced"}}])
+
+    monkeypatch.setattr(litellm, "callbacks", [AgenticLogger()])
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    response = await litellm.acompletion(
+        model="watsonx/ibm/granite-3-8b-instruct",
+        messages=[{"role": "user", "content": "what time is it"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(handle_request)),
+    )
+
+    assert hook_calls == []
+    assert response.choices[0].message.content is None
+    assert [call.id for call in response.choices[0].message.tool_calls] == ["call_1"]
