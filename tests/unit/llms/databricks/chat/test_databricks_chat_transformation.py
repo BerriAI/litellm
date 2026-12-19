@@ -853,6 +853,18 @@ def test_transform_request_json_object_joins_the_message_before_a_dropped_assist
     )
 
 
+def test_transform_request_json_object_leaves_out_every_trailing_reasoning_only_turn() -> None:
+    assert _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": _TWO_TEXT_BLOCKS},
+            {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
+            {"role": "assistant", "content": None, "reasoning_content": "Plan."},
+        ],
+        _JSON_OBJECT,
+    ) == [{"role": "user", "content": "Reply in JSON"}]
+
+
 def test_transform_request_json_object_keeps_a_system_run_split_by_a_replayed_assistant_turn() -> None:
     """A thinking-only assistant turn that will be replayed is not predicted as dropped, so the system
     run it sits in stays split (the earlier system message is left untouched) while the trailing system
