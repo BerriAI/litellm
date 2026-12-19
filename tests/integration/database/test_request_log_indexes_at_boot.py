@@ -72,11 +72,16 @@ MIGRATION_JOB_SECONDS: Final = 300
 INDEXES_IN_PLACE: Final = "Request-log indexes are all in place"
 INDEX_BUILD_LINES: Final = ("Building index", "Attached index")
 BUILD_SECONDS: Final = 60
-SPEND_LOGS_INDEXES: Final = (
+ORIGINAL_SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_api_key_startTime_idx",
     "LiteLLM_SpendLogs_litellm_call_id_idx",
     "LiteLLM_SpendLogs_session_id_idx",
     "LiteLLM_SpendLogs_startTime_request_id_idx",
+)
+DEDUP_INDEX: Final = "LiteLLM_SpendLogs_startTime_request_id_litellm_call_id_idx"
+SPEND_LOGS_INDEXES: Final = (
+    *ORIGINAL_SPEND_LOGS_INDEXES,
+    DEDUP_INDEX,
 )
 JOB_ONLY_INDEXES: Final = tuple(
     index.name
@@ -297,6 +302,20 @@ def assert_ready(booted_gateway: Gateway) -> None:
     assert readiness.json()["db"] == "connected", readiness.text
 
 
+def assert_replica_reporting_index_keys(database_url: str) -> None:
+    with psycopg.connect(database_url) as connection:
+        indexes: Final = connection.execute(
+            "SELECT indexname, indexdef FROM pg_indexes "
+            "WHERE schemaname = current_schema() AND tablename = 'LiteLLM_ReplicatedSpendLogs' "
+            "AND indexname IN ('LiteLLM_ReplicatedSpendLogs_startTime_idx', "
+            "'LiteLLM_ReplicatedSpendLogs_api_key_startTime_idx')"
+        ).fetchall()
+    assert {name: definition.split(" USING btree ", 1)[-1] for name, definition in indexes} == {
+        "LiteLLM_ReplicatedSpendLogs_startTime_idx": '("startTime", request_id)',
+        "LiteLLM_ReplicatedSpendLogs_api_key_startTime_idx": '(api_key, "startTime", request_id)',
+    }
+
+
 def assert_all_indexes_cover_every_partition(database_url: str) -> None:
     """Every populated partition's managed index is attached and valid, every parent is valid,
     and a partition created afterwards inherits every index."""
@@ -354,6 +373,7 @@ def test_the_migration_job_heals_a_partitioned_table_left_with_the_failed_call_i
         fail_the_call_id_index_migration_like_the_shipped_release(database_url, tmp_path)
         job: Final = migration_job(database_url, resolver)
         assert job.returncode == 0, job.stdout + job.stderr
+        assert_replica_reporting_index_keys(database_url)
         assert_all_indexes_cover_every_partition(database_url)
         assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
 
@@ -367,14 +387,16 @@ def test_the_migration_job_leaves_a_plain_table_that_applied_the_original_index_
         deployed: Final = deploy_the_original_index_migrations(database_url, tmp_path)
         assert deployed.returncode == 0, deployed.stdout + deployed.stderr
         before: Final = index_oids(database_url)
-        assert set(SPEND_LOGS_INDEXES) <= set(before), before
+        assert set(before).intersection(SPEND_LOGS_INDEXES) == set(ORIGINAL_SPEND_LOGS_INDEXES), before
         job: Final = migration_job(database_url, resolver)
         assert job.returncode == 0, job.stdout + job.stderr
         assert INDEXES_IN_PLACE in job.stderr + job.stdout, job.stdout + job.stderr
         built: Final = re.findall(r"Building index (\S+) on ", job.stderr + job.stdout)
         assert built == list(JOB_ONLY_INDEXES), job.stdout + job.stderr
         assert ledger(database_url) == {name: True for name in SHIPPED_MIGRATIONS}
-        assert index_oids(database_url) == before
+        after: Final = index_oids(database_url)
+        assert after.keys() - before.keys() == {DEDUP_INDEX}
+        assert {name: oid for name, oid in after.items() if name != DEDUP_INDEX} == before
         assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
 
 
