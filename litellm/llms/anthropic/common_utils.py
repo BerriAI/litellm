@@ -155,12 +155,12 @@ _STREAM_ERROR_FRAME_STATUS_CODE_MAP: Final = MappingProxyType(
 )
 
 
-def anthropic_stream_error(frame: Mapping[str, object]) -> "AnthropicError":
+def anthropic_stream_error(frame: Mapping[str, object]) -> "AnthropicStreamFrameError":
     """An `event: error` frame as the error Anthropic's HTTP answer with the same error type would have produced."""
     error: Final = frame.get("error")
     fields: Final[Mapping[str, object]] = error if isinstance(error, Mapping) else {}
     error_type: Final = fields.get("type")
-    return AnthropicError(
+    return AnthropicStreamFrameError(
         message=str(fields.get("message") or frame),
         status_code=_STREAM_ERROR_FRAME_STATUS_CODE_MAP.get(str(error_type), 500),
     )
@@ -805,6 +805,10 @@ class AnthropicError(BaseLLMException):
         headers: httpx.Headers | None = None,
     ):
         super().__init__(status_code=status_code, message=message, headers=headers)
+
+
+class AnthropicStreamFrameError(AnthropicError):
+    """An `event: error` frame of a stream the provider already answered with HTTP 200."""
 
 
 _MODEL_LIST_PAGE_CAP: Final = 20

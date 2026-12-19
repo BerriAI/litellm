@@ -4652,6 +4652,86 @@ def test_stream_error_frame_status_leaves_the_native_messages_route_retrying_the
     assert _is_retriable_anthropic_status(parsed[2])
 
 
+def _sse_answer(*frames: tuple[str, dict[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames).encode(),
+    )
+
+
+@pytest.mark.parametrize("error_type", ["invalid_request_error", "authentication_error", "billing_error"])
+@pytest.mark.asyncio
+async def test_client_type_stream_error_frame_on_a_responses_stream_is_served_by_the_fallback(
+    error_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    message_start: Final[tuple[str, dict[str, object]]] = (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        },
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5-20251001",
+                    "api_key": "test-anthropic-key",
+                    "api_base": f"https://{name}.test",
+                },
+            }
+            for name in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+
+    with respx.mock:
+        respx.post("https://primary.test/v1/messages").mock(
+            return_value=_sse_answer(
+                message_start,
+                ("error", {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}),
+            )
+        )
+        backup: Final = respx.post("https://backup.test/v1/messages").mock(
+            return_value=_sse_answer(
+                message_start,
+                (
+                    "content_block_start",
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                ),
+                (
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "from backup"}},
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                (
+                    "message_delta",
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+                ),
+                ("message_stop", {"type": "message_stop"}),
+            )
+        )
+        stream: Final = await router.aresponses(model="primary", input="Say hello", stream=True)
+        text: Final = "".join(
+            [event.delta async for event in stream if getattr(event, "type", "") == "response.output_text.delta"]
+        )
+
+    assert text == "from backup"
+    assert backup.call_count == 1
+
+
 def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_without_resending() -> None:
     frames: Final = (
         (
