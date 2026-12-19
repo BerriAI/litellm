@@ -32,6 +32,7 @@ class _ModelListItem(BaseModel, frozen=True):
 
 
 class _ModelsResponsePayload(BaseModel, frozen=True):
+    object: str = ""
     data: tuple[_ModelListItem, ...] = ()
 
 
@@ -52,6 +53,16 @@ def local_proxy_url(port: int = DEFAULT_LOCAL_PORT) -> str:
     return f"http://{DEFAULT_LOCAL_HOST}:{port}"
 
 
+def _is_models_list_response(response: requests.Response) -> bool:
+    if response.status_code != 200:
+        return False
+    try:
+        payload: Final = _MODELS_RESPONSE_ADAPTER.validate_python(response.json())
+    except (ValidationError, ValueError):
+        return False
+    return payload.object == "list"
+
+
 def is_local_proxy_running(
     base_url: str,
     *,
@@ -68,16 +79,9 @@ def is_local_proxy_running(
 
     try:
         models_resp: Final = get(f"{url}/v1/models", timeout=timeout_s)
-        if models_resp.status_code != 200:
-            return False
-        payload: Final[object] = models_resp.json()
-        return (
-            isinstance(payload, Mapping)
-            and payload.get("object") == "list"
-            and isinstance(payload.get("data"), list)
-        )
-    except (requests.RequestException, ValueError):
+    except requests.RequestException:
         return False
+    return _is_models_list_response(models_resp)
 
 
 def proxy_runtime_installed() -> bool:
@@ -146,16 +150,13 @@ def verify_local_proxy_token(
     url: Final = f"{base_url.rstrip('/')}/v1/models"
     try:
         response: Final = get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout_s)
-        if response.status_code != 200:
-            return False
-        payload: Final[object] = response.json()
-        return (
-            isinstance(payload, Mapping)
-            and payload.get("object") == "list"
-            and isinstance(payload.get("data"), list)
-        )
-    except (requests.RequestException, ValueError):
+    except requests.RequestException:
         return False
+    return _is_models_list_response(response)
+
+
+def _default_resolve_token(explicit: str | None, target_port: int) -> str | None:
+    return resolve_local_api_key(explicit, port=target_port)
 
 
 def ensure_local_proxy(
@@ -171,10 +172,8 @@ def ensure_local_proxy(
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
 ) -> tuple[str, str, subprocess.Popen[bytes] | None]:
     base_url: Final = local_proxy_url(port)
-    token_resolver: Final = (
-        resolve_token
-        if resolve_token is not None
-        else lambda explicit, p: resolve_local_api_key(explicit, port=p)
+    token_resolver: Final[Callable[[str | None, int], str | None]] = (
+        resolve_token if resolve_token is not None else _default_resolve_token
     )
     existing_token: Final = token_resolver(explicit_api_key, port)
     if is_running(base_url):

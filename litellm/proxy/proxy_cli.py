@@ -1661,9 +1661,7 @@ def run_server(
 
         os.environ[LOCAL_MODE_ENV_VAR] = "true"
         has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
-        local_banner_api_key: Final[str | None] = (
-            None if has_explicit_master_key else generate_ephemeral_local_token()
-        )
+        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
         if local_banner_api_key is not None and is_loopback_host(host):
             os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
             write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
