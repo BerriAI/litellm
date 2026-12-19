@@ -231,15 +231,18 @@ def _rejecting_proxy(request_lines: "queue.SimpleQueue[tuple[str, str]]") -> Thr
 
 @pytest.mark.xdist_group("proxy_cli")
 class _GranianServerStub:
-    def __init__(self, respawn_turned_on: threading.Event, workers: int, **_: object) -> None:
+    def __init__(
+        self, respawn_turned_on: threading.Event, interrupt_children: tuple[int, ...], workers: int, **_: object
+    ) -> None:
         self.workers: int = workers
+        self.interrupt_children: tuple[int, ...] = interrupt_children
         self.respawn_failed_workers: bool = False
         self._respawn_turned_on: Final = respawn_turned_on
 
     def serve(self) -> None:
         for _ in range(self.workers):
             report_worker_started()
-        for _ in range(100):
+        for _ in range(40):
             if self.respawn_failed_workers:
                 self._respawn_turned_on.set()
                 return
@@ -250,10 +253,12 @@ class _ThreadWorkersServer:
     pass
 
 
-def _serve_granian_stub(num_workers: int, process_workers: bool) -> tuple[threading.Event, MagicMock]:
+def _serve_granian_stub(
+    num_workers: int, process_workers: bool, exited_workers: tuple[int, ...] = ()
+) -> tuple[threading.Event, MagicMock]:
     turned_on: Final = threading.Event()
     with (
-        patch("granian.Granian", functools.partial(_GranianServerStub, turned_on)),
+        patch("granian.Granian", functools.partial(_GranianServerStub, turned_on, exited_workers)),
         patch("granian.server.MPServer", _GranianServerStub if process_workers else _ThreadWorkersServer),
         patch("granian.constants.Interfaces", SimpleNamespace(ASGI="asgi")),
         patch("litellm.proxy.proxy_cli.start_query_engine_reaper") as reaper,
@@ -974,10 +979,13 @@ class TestProxyInitializationHelpers:
                 )
         mock_granian_cls.assert_not_called()
 
-    def test_init_granian_server_replaces_dead_workers_once_every_worker_started(self):
+    @pytest.mark.parametrize(("exited_workers", "replaces"), [((), True), ((0,), False)])
+    def test_init_granian_server_replaces_dead_workers_once_every_worker_started(
+        self, exited_workers: tuple[int, ...], replaces: bool
+    ):
         pytest.importorskip("granian")
-        turned_on, _ = _serve_granian_stub(num_workers=3, process_workers=True)
-        assert turned_on.is_set()
+        turned_on, _ = _serve_granian_stub(num_workers=3, process_workers=True, exited_workers=exited_workers)
+        assert turned_on.is_set() is replaces
 
     @patch("subprocess.Popen")
     def test_run_ollama_serve(self, mock_popen):

@@ -30,18 +30,23 @@ if Path(__file__).with_name("broken").exists():
 
 proxy_handler_instance = CustomLogger()
 """
-ONLY_THE_FIRST_WORKER_STARTS_CALLBACK: Final = """\
+ONE_WORKER_STARTS_LATE_CALLBACK: Final = """\
 import os
 import time
 from pathlib import Path
 
 from litellm.integrations.custom_logger import CustomLogger
 
+here = Path(__file__).parent
 try:
-    os.close(os.open(Path(__file__).with_name("first_worker"), os.O_CREAT | os.O_EXCL))
+    serving = os.open(here / "serving_worker", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
 except FileExistsError:
-    Path(__file__).with_name("slow_worker").write_text(str(os.getpid()))
-    time.sleep(600)
+    (here / "late_worker").write_text(str(os.getpid()))
+    while not (here / "finish_startup").exists():
+        time.sleep(0.1)
+else:
+    os.write(serving, str(os.getpid()).encode())
+    os.close(serving)
 
 proxy_handler_instance = CustomLogger()
 """
@@ -225,21 +230,27 @@ def test_granian_stops_when_a_replacement_worker_fails_its_startup(tmp_path: Pat
 
 
 def test_granian_stops_when_a_worker_dies_before_every_worker_started(tmp_path: Path) -> None:
-    _ = (tmp_path / "startup_switch.py").write_text(ONLY_THE_FIRST_WORKER_STARTS_CALLBACK)
-    slow_worker: Final = tmp_path / "slow_worker"
+    _ = (tmp_path / "startup_switch.py").write_text(ONE_WORKER_STARTS_LATE_CALLBACK)
     port: Final = allocate_port()
     log: Final = tmp_path / "proxy.log"
     proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
     try:
         wait_until(
-            lambda: _serves(port) and _recorded_pid(slow_worker) is not None,
+            lambda: _serves(port) and _recorded_pid(tmp_path / "late_worker") is not None,
             message="one worker serving while the other is still starting",
             timeout_s=300,
             interval_s=0.5,
         )
-        starting: Final = _recorded_pid(slow_worker)
-        assert starting is not None
-        kill_stray_process(starting)
+        serving: Final = _recorded_pid(tmp_path / "serving_worker")
+        assert serving is not None
+        kill_stray_process(serving)
+        wait_until(
+            lambda: "Unexpected exit from worker" in _console(log),
+            message="Granian seeing the serving worker exit",
+            timeout_s=30,
+            interval_s=0.1,
+        )
+        (tmp_path / "finish_startup").touch()
         wait_until(
             lambda: proxy.poll() is not None,
             message="the proxy exiting after a worker died before every worker started",

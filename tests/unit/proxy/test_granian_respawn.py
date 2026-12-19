@@ -24,7 +24,7 @@ def _switch(on: threading.Event, off: threading.Event) -> Callable[[bool], None]
 
 def test_respawn_turns_on_once_every_worker_started() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2, a_worker_exited=lambda: False):
         report_worker_started()
         report_worker_started()
         assert on.wait(timeout=10)
@@ -33,7 +33,7 @@ def test_respawn_turns_on_once_every_worker_started() -> None:
 
 def test_respawn_stays_off_while_a_worker_is_still_starting() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2, a_worker_exited=lambda: False):
         directory: Final = Path(os.environ[STARTUP_REPORTS_ENV])
         report_worker_started()
         assert not on.wait(timeout=0.5)
@@ -44,7 +44,7 @@ def test_respawn_stays_off_while_a_worker_is_still_starting() -> None:
 def test_respawn_waits_for_the_worker_count_granian_settles_on() -> None:
     on, off = threading.Event(), threading.Event()
     settled: Final = threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 1 if settled.is_set() else 2):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1 if settled.is_set() else 2, a_worker_exited=lambda: False):
         report_worker_started()
         assert not on.wait(timeout=0.5)
         settled.set()
@@ -53,7 +53,7 @@ def test_respawn_waits_for_the_worker_count_granian_settles_on() -> None:
 
 def test_a_replacement_that_fails_its_startup_turns_respawn_off_before_it_exits() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 1):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1, a_worker_exited=lambda: False):
         report_worker_started()
         assert on.wait(timeout=10)
         asyncio.run(report_worker_failed())
@@ -62,16 +62,24 @@ def test_a_replacement_that_fails_its_startup_turns_respawn_off_before_it_exits(
 
 def test_respawn_never_turns_on_after_a_worker_fails_while_the_others_start() -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 2):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2, a_worker_exited=lambda: False):
         report_worker_started()
         asyncio.run(report_worker_failed())
         report_worker_started()
         assert not on.wait(timeout=0.5)
 
 
+def test_respawn_never_turns_on_once_a_worker_exited_before_every_worker_started() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), workers=lambda: 2, a_worker_exited=lambda: True):
+        report_worker_started()
+        report_worker_started()
+        assert not on.wait(timeout=0.5)
+
+
 def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:
     on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), workers=lambda: 1, temp_root=str(tmp_path / "missing")):
+    with respawn_after_startup(_switch(on, off), workers=lambda: 1, a_worker_exited=lambda: False, temp_root=str(tmp_path / "missing")):
         report_worker_started()
     assert not on.is_set()
 

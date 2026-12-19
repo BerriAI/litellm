@@ -799,7 +799,10 @@ class ProxyInitializationHelpers:
         def workers_to_start() -> int:
             return server.workers  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # granian is not type-checked
 
-        with respawn_after_startup(turn_respawn, workers_to_start):
+        def a_worker_exited() -> bool:
+            return bool(server.interrupt_children)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # granian is not type-checked
+
+        with respawn_after_startup(turn_respawn, workers_to_start, a_worker_exited):
             server.serve()
 
     _init_granian_server = init_granian_server
