@@ -339,7 +339,7 @@ def test_loopback_get_disables_env_proxies() -> None:
             return _response(200, {"object": "list", "data": []})
 
     with patch("litellm.proxy.client.cli.commands.local_proxy.requests.Session", return_value=_FakeSession()):
-        resp = _loopback_get("http://127.0.0.1:4000/v1/models", headers={"Authorization": "Bearer test"})
+        resp = _loopback_get("http://127.0.0.1:4000/v1/models", headers={"X-Probe": "1"})
 
     assert resp.status_code == 200
     assert seen_trust_env == [False]
