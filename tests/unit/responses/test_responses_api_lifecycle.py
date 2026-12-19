@@ -4,6 +4,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Final, Literal, TypeAlias
+from unittest.mock import Mock
 
 import httpx
 import openai
@@ -163,14 +164,8 @@ _ROUTER_BY_ID_OPERATIONS: Final = ("adelete_responses", "aget_responses", "acanc
 async def test_router_does_not_retry_a_by_id_operation_the_deployment_cannot_serve(
     monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    attempts: Final[list[str]] = []
-    original: Final = responses_main._stored_response_provider_config
-
-    def counted(provider: str, model: str | None, api_base: str | None) -> object:
-        attempts.append(provider)
-        return original(provider=provider, model=model, api_base=api_base)
-
-    monkeypatch.setattr(responses_main, "_stored_response_provider_config", counted)
+    provider_lookup: Final = Mock(wraps=responses_main._stored_response_provider_config)
+    monkeypatch.setattr(responses_main, "_stored_response_provider_config", provider_lookup)
     router: Final = litellm.Router(
         model_list=[
             {
@@ -192,7 +187,7 @@ async def test_router_does_not_retry_a_by_id_operation_the_deployment_cannot_ser
 
     assert exc_info.value.status_code == 400
     assert "is not supported for azure_ai" in str(exc_info.value)
-    assert attempts == ["azure_ai"], "a refusal that can never succeed must not be retried"
+    assert provider_lookup.call_count == 1, "a refusal that can never succeed must not be retried"
     assert calls == ()
 
 
