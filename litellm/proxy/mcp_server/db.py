@@ -50,7 +50,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     stamp_admin_oauth_url_trust,
     validate_mcp_oauth_endpoint,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -118,6 +118,15 @@ class McpInvalidIdentityBinding:
 
 
 McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding
+
+_IDENTIFIER_GRANTED: Final = """
+SELECT 1 AS granted FROM "LiteLLM_ObjectPermissionTable"
+WHERE mcp_servers && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+UNION ALL
+SELECT 1 FROM "LiteLLM_AccessGroupTable"
+WHERE access_mcp_server_ids && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+LIMIT 1
+"""
 
 
 class _RollbackInvalidBinding(Exception):
@@ -2785,6 +2794,37 @@ async def reject_mcp_server(
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
+
+
+async def decide_pending_mcp_server(
+    prisma_client: PrismaClient,
+    pending: LiteLLM_MCPServerTable,
+    decision: Literal[MCPApprovalStatus.active, MCPApprovalStatus.rejected],
+    touched_by: str,
+    review_notes: str | None = None,
+) -> LiteLLM_MCPServerTable | None:
+    """None when the submission was changed or decided since ``pending`` was read."""
+    table: Final = _mcp_server_table_actions(prisma_client, use_writer=True)
+    decided: Final = await table.update_many(
+        where={
+            "server_id": pending.server_id,
+            "approval_status": MCPApprovalStatus.pending_review,
+            "updated_at": pending.updated_at,
+        },
+        data={
+            "approval_status": decision,
+            "reviewed_at": datetime.now(timezone.utc),
+            "updated_by": touched_by,
+            **({} if review_notes is None else {"review_notes": review_notes}),
+        },
+    )
+    return await get_mcp_server(prisma_client, pending.server_id, use_writer=True) if decided else None
+
+
+async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:
+    """True when a key, team, user or organization grant names one of these, even if no such server exists now."""
+    granted: Final = await query_raw_rows(prisma_client.writer_db, _IDENTIFIER_GRANTED, list(identifiers))
+    return bool(granted)
 
 
 async def get_mcp_submissions(

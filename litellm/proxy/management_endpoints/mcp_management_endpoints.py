@@ -278,6 +278,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.role_access import (
         changed_meanwhile,
         merged_info,
+        require_to_create,
         require_to_edit,
     )
     from litellm.proxy.mcp_server.role_view import (
@@ -2239,6 +2240,7 @@ if MCP_AVAILABLE:
     async def add_mcp_server(
         payload: AdminNewMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        roles: RolesOfCaller = NO_ROLES,
         litellm_changed_by: str | None = Header(
             None,
             description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability",
@@ -2253,14 +2255,18 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
         stamp_omitted_oauth2_flow(payload)
 
-        # AuthZ - restrict only proxy admins to create mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
-            raise HTTPException(
+        await require_to_create(
+            prisma_client,
+            payload,
+            user_api_key_dict,
+            roles,
+            HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to create mcp servers. You can only create mcp servers if you are a PROXY_ADMIN."
                 },
-            )
+            ),
+        )
 
         # Block reserved special server IDs
         if (
@@ -2290,8 +2296,10 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
-        payload.mcp_info = stamp_admin_oauth_url_trust(  # rebind-ok: stamp before save
-            payload.mcp_info, payload=payload
+        payload.mcp_info = (  # rebind-ok: stamp before save
+            stamp_admin_oauth_url_trust(payload.mcp_info, payload=payload)
+            if _user_is_full_admin(user_api_key_dict)
+            else strip_admin_oauth_url_trust(payload.mcp_info)
         )
 
         # The database write is the commit point: if it fails nothing was
@@ -2332,7 +2340,7 @@ if MCP_AVAILABLE:
                 "MCP server %s created but in-memory registry refresh failed: %s", new_mcp_server.server_id, e
             )
 
-        return _redact_mcp_credentials(new_mcp_server)
+        return await _written_server_response(new_mcp_server, user_api_key_dict, roles)
 
     @router.post(
         "/server/import",

@@ -120,6 +120,16 @@ class ServerSettings(Protocol):
     @property
     def extra_headers(self) -> Sequence[str] | None: ...
     @property
+    def mcp_access_groups(self) -> Sequence[str]: ...
+    @property
+    def allow_all_keys(self) -> bool: ...
+    @property
+    def delegate_auth_to_upstream(self) -> bool: ...
+    @property
+    def oauth_passthrough(self) -> bool: ...
+    @property
+    def tool_name_to_display_name(self) -> Mapping[str, str] | None: ...
+    @property
     def credentials(self) -> Mapping[str, object] | None: ...
 
 
@@ -142,6 +152,32 @@ def gateway_only(server: ServerSettings, key_header: str | None) -> bool:
         or _sets_admin_only(server)
         or _forwards_a_key(server, key_header)
     )
+
+
+def _reaches_other_callers(server: ServerSettings) -> bool:
+    return bool(
+        server.mcp_access_groups
+        or server.allow_all_keys
+        or server.delegate_auth_to_upstream
+        or server.oauth_passthrough
+        or server.auth_type in _ADMITS_WITHOUT_KEY
+        or server.tool_name_to_display_name
+    )
+
+
+def add_needs(
+    server: ServerSettings,
+    info_keys: frozenset[str],
+    *,
+    permission: Permission,
+    key_header: str | None,
+) -> Needs:
+    """For a server that starts working: created, imported, tested or approved."""
+    if gateway_only(server, key_header) or not info_keys <= INFO_PERMISSION.keys():
+        return NeedsProxyAdmin()
+    if _reaches_other_callers(server):
+        return NeedsPermissions(frozenset({permission, Permission.MCP_SERVER_CONNECTION_UPDATE}))
+    return NeedsPermissions(frozenset({permission}))
 
 
 def edit_needs(

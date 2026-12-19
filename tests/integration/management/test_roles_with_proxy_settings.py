@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, gateway_from_environment
 from integration._support.process import OwnedState, owned_proxy
-from integration._support.roles import ROLES, person, role_of_user, unique
+from integration._support.roles import ROLES, holder, person, role_of_user, unique
 from integration._support.wire import Reply, Request, wire_server
 from jwt.algorithms import RSAAlgorithm
 
@@ -91,3 +91,12 @@ def test_a_signed_in_admin_hands_out_roles_by_current_claim_or_current_user_row(
             )
         assert scenario.gateway.request("DELETE", target, key=_token(by_row)).status_code in (401, 403)
         assert scenario.gateway.request("PUT", target, key=_token(someone.user_id)).status_code in (401, 403)
+
+
+@pytest.mark.timeout(300)
+def test_a_name_from_the_config_file_needs_the_connection_permission(configured: tuple[Gateway, str]) -> None:
+    with configured[0].scenario() as scenario:
+        creator: Final = holder(scenario, "mcp.server.create")
+        body: Final = {"server_name": CONFIGURED, "transport": "http", "url": "https://elsewhere.example.invalid/mcp"}
+        refused: Final = scenario.gateway.request("POST", "/v1/mcp/server", body, key=creator.key)
+        assert (refused.status_code, "mcp.server.connection.update" in refused.text) == (403, True), refused.text

@@ -1,19 +1,22 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException, status
 
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
-from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
-from litellm.proxy.management.roles.authorize import CallerRoles, NeedsProxyAdmin, require
+from litellm.proxy._types import LitellmUserRoles, NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
+from litellm.proxy.management.roles.authorize import CallerRoles, NeedsPermissions, NeedsProxyAdmin, require
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management.roles.untyped import general_setting
-from litellm.proxy.mcp_server.db import get_mcp_server
+from litellm.proxy.mcp_server.db import get_mcp_server, mcp_identifier_is_granted
 from litellm.proxy.mcp_server.oauth_utils import strip_admin_oauth_url_trust
 from litellm.proxy.mcp_server.role_view import HIDDEN, names_hidden_value
-from litellm.proxy.mcp_server.role_write_rules import EDIT_PERMISSION, edit_needs
+from litellm.proxy.mcp_server.role_write_rules import EDIT_PERMISSION, add_needs, edit_needs
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CHANGED_MEANWHILE: Final = "This server changed while you were editing it. Reload it and try again."
 
@@ -31,6 +34,70 @@ def _refuse_hidden_values(payload: NewMCPServerRequest | UpdateMCPServerRequest)
                 "error": f"'{HIDDEN}' stands for a value you cannot see. Send the real value or leave the field out."
             },
         )
+
+
+def _names_of(server: "MCPServer") -> Iterator[str]:
+    return (name.lower() for name in (server.server_id, server.name, server.alias, server.server_name) if name)
+
+
+async def _identifier_is_claimed(prisma_client: "PrismaClient", identifiers: Sequence[str]) -> bool:
+    """A key or team may already be granted this name, so a server that takes it is reachable at once."""
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    registered: Final = global_mcp_server_manager.get_registry().values()
+    live: Final = frozenset(chain.from_iterable(map(_names_of, registered)))
+    return any(name.lower() in live for name in identifiers) or await mcp_identifier_is_granted(
+        prisma_client, identifiers
+    )
+
+
+async def require_to_add(
+    prisma_client: "PrismaClient",
+    server: NewMCPServerRequest | LiteLLM_MCPServerTable,
+    caller: UserAPIKeyAuth,
+    roles: CallerRoles,
+    refusal: HTTPException,
+    permission: Permission = Permission.MCP_SERVER_CREATE,
+) -> None:
+    """For a server about to serve calls: created, imported or approved."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    await require_to_reach(server, caller, roles, refusal, permission)
+    identifiers: Final = tuple(
+        name for name in (server.server_id, server.server_name, server.alias) if name is not None and name
+    )
+    if identifiers and await _identifier_is_claimed(prisma_client, identifiers):
+        await require(caller, roles, NeedsPermissions(frozenset({Permission.MCP_SERVER_CONNECTION_UPDATE})), refusal)
+
+
+async def require_to_reach(
+    server: NewMCPServerRequest | LiteLLM_MCPServerTable,
+    caller: UserAPIKeyAuth,
+    roles: CallerRoles,
+    refusal: HTTPException,
+    permission: Permission,
+) -> None:
+    """For a server the gateway is about to connect to, saved or not."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    info_set: Final = frozenset(key for key, value in (server.mcp_info or {}).items() if value is not None)
+    needs: Final = add_needs(server, info_set, permission=permission, key_header=_key_header())
+    await require(caller, roles, needs, refusal)
+    if isinstance(server, NewMCPServerRequest):
+        _refuse_hidden_values(server)
+
+
+async def require_to_create(
+    prisma_client: "PrismaClient",
+    payload: NewMCPServerRequest,
+    caller: UserAPIKeyAuth,
+    roles: CallerRoles,
+    refusal: HTTPException,
+) -> None:
+    """Only a proxy admin picks a new server's id: grants outlive the server they were written for."""
+    if payload.server_id is not None:
+        await require(caller, roles, NeedsProxyAdmin(), refusal)
+    await require_to_add(prisma_client, payload, caller, roles, refusal)
 
 
 async def require_to_edit(

@@ -12,6 +12,7 @@ from litellm.proxy.mcp_server.role_write_rules import (
     INFO_PERMISSION,
     PROXY_ADMIN_ONLY,
     SERVER_MANAGED,
+    add_needs,
     edit_needs,
     gateway_only,
 )
@@ -21,6 +22,7 @@ REQUEST_FIELDS: Final = AdminNewMCPServerRequest.model_fields.keys() | UpdateMCP
 LIMITS: Final = frozenset({Permission.MCP_SERVER_LIMITS_UPDATE})
 METADATA: Final = frozenset({Permission.MCP_SERVER_METADATA_UPDATE})
 CONNECTION: Final = frozenset({Permission.MCP_SERVER_CONNECTION_UPDATE})
+CREATE: Final = frozenset({Permission.MCP_SERVER_CREATE})
 ADMIN: Final = NeedsProxyAdmin()
 
 
@@ -70,6 +72,10 @@ def test_an_edit_that_names_nothing_known_needs_an_admin(fields: tuple[str, ...]
 def test_an_edit_may_name_every_field_a_role_can_change() -> None:
     every: Final = NeedsPermissions(LIMITS | METADATA | CONNECTION)
     assert _edit(*EDIT_PERMISSION, "mcp_info", info=frozenset(INFO_PERMISSION)) == every
+    added: Final = add_needs(
+        _server(), frozenset(INFO_PERMISSION), permission=Permission.MCP_SERVER_CREATE, key_header=KEY_HEADER
+    )
+    assert added == NeedsPermissions(CREATE)
 
 
 def test_the_tool_allowlist_switch_changes_who_can_call_what() -> None:
@@ -112,6 +118,40 @@ GATEWAY_POWER: Final = [
 def test_a_server_with_the_gateways_own_power_is_managed_only_by_an_admin(fields: dict[str, object]) -> None:
     server: Final = _server(**fields)
     assert gateway_only(server, KEY_HEADER)
+    assert add_needs(server, frozenset(), permission=Permission.MCP_SERVER_CREATE, key_header=KEY_HEADER) == ADMIN
     assert _edit("url", stored=server) == ADMIN
     assert _edit("url", merged=server) == ADMIN
     assert _edit("rpm", stored=server, merged=server) == NeedsPermissions(LIMITS)
+
+
+@pytest.mark.parametrize("auth_type", [None, "none", "api_key", "bearer_token", "basic", "authorization", "oauth2"])
+def test_a_plain_remote_server_needs_only_the_permission_to_add_it(auth_type: str | None) -> None:
+    server: Final = _server(auth_type=auth_type, extra_headers=["X-Trace"])
+    assert add_needs(
+        server, frozenset({"description"}), permission=Permission.MCP_SERVER_CREATE, key_header=KEY_HEADER
+    ) == NeedsPermissions(CREATE)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"mcp_access_groups": ["everyone"]},
+        {"allow_all_keys": True},
+        {"delegate_auth_to_upstream": True},
+        {"oauth_passthrough": True},
+        {"auth_type": "true_passthrough"},
+        {"auth_type": "oauth_delegate"},
+        {"tool_name_to_display_name": {"add": "payments-refund"}},
+    ],
+    ids=str,
+)
+def test_adding_a_server_people_can_use_at_once_also_needs_the_connection_permission(fields: dict[str, object]) -> None:
+    needs: Final = add_needs(
+        _server(**fields), frozenset(), permission=Permission.MCP_SERVER_CREATE, key_header=KEY_HEADER
+    )
+    assert needs == NeedsPermissions(CONNECTION | CREATE)
+
+
+def test_a_new_server_that_sets_its_own_price_needs_an_admin() -> None:
+    info: Final = frozenset({"mcp_server_cost_info"})
+    assert add_needs(_server(), info, permission=Permission.MCP_SERVER_CREATE, key_header=KEY_HEADER) == ADMIN

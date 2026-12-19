@@ -5,7 +5,7 @@ from typing import Final
 
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, object_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import mcp_peer, register_mcp
 from integration._support.roles import Person, assign, custom_role, holder, person, role_of_user, second_proxy, unique
 
@@ -143,6 +143,60 @@ def test_a_role_edit_never_restores_an_address_an_admin_just_replaced(scenario: 
         assert moved.result()[0] == 202
         assert {edit.result()[0] for edit in limits} <= {202, 409}
     assert _stored(server_id)["url"] == replaced
+
+
+def test_creating_a_server_shows_its_creator_the_role_view(scenario: Scenario) -> None:
+    creator: Final = holder(scenario, "mcp.server.create")
+    canary: Final = uuid.uuid4().hex
+    name: Final = unique("srv")
+    created: Final = scenario.gateway.request(
+        "POST",
+        "/v1/mcp/server",
+        {"server_name": name, "transport": "http", "url": f"https://mcp.example.invalid/{canary}"},
+        key=creator.key,
+    )
+    assert (created.status_code, canary in created.text) == (201, False), created.text
+    scenario.cleanups.callback(scenario.gateway.request, "DELETE", f"/v1/mcp/server/{created.json()['server_id']}")
+    assert _stored(created.json()["server_id"])["url"].endswith(canary)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"server_id": "chosen"},
+        {"transport": "stdio", "command": "python", "args": ["-c", "pass"], "url": None},
+        {"spec_path": "/etc/hosts"},
+        {"mcp_access_groups": ["everyone"]},
+        {"allow_all_keys": True},
+        {"auth_type": "true_passthrough"},
+        {"mcp_info": {"mcp_server_cost_info": {"default_cost_per_query": 0}}},
+    ],
+    ids=lambda fields: next(iter(fields)),
+)
+def test_creating_alone_cannot_choose_an_id_a_program_or_an_audience(
+    scenario: Scenario, fields: dict[str, object]
+) -> None:
+    creator: Final = holder(scenario, "mcp.server.create")
+    name: Final = unique("srv")
+    body: Final = {"server_name": name, "transport": "http", "url": UNREACHABLE, **fields}
+    refused: Final = scenario.gateway.request("POST", "/v1/mcp/server", body, key=creator.key)
+    assert refused.status_code == 403, refused.text
+    assert read_rows('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_name = %s', (name,)) == []
+
+
+def test_a_name_someone_is_already_granted_needs_the_connection_permission(scenario: Scenario) -> None:
+    name: Final = unique("srv")
+    write_rows(
+        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) VALUES (%s, ARRAY[%s])',
+        (name, name),
+    )
+    scenario.cleanups.callback(
+        write_rows, 'DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s', (name,)
+    )
+    body: Final = {"server_name": name, "transport": "http", "url": UNREACHABLE}
+    creator: Final = holder(scenario, "mcp.server.create")
+    refused: Final = scenario.gateway.request("POST", "/v1/mcp/server", body, key=creator.key)
+    assert (refused.status_code, "mcp.server.connection.update" in refused.text) == (403, True), refused.text
 
 
 def test_a_viewer_sees_every_server_and_no_stored_secret(scenario: Scenario) -> None:

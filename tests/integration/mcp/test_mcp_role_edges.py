@@ -137,6 +137,20 @@ def test_a_role_cannot_make_an_address_trusted(scenario: Scenario) -> None:
     assert "trusted" not in str(stored["mcp_info"]).lower()
 
 
+def test_an_empty_cost_on_a_new_server_is_not_a_setting(scenario: Scenario) -> None:
+    """The dashboard's form sends every info key it knows, empty ones included."""
+    creator: Final = holder(scenario, "mcp.server.create")
+    body: Final = {"server_name": unique("srv"), "transport": "http", "url": "https://mcp.example.invalid/mcp"}
+    info: Final = {"description": "searches", "mcp_server_cost_info": None}
+    added: Final = scenario.gateway.request("POST", "/v1/mcp/server", {**body, "mcp_info": info}, key=creator.key)
+    assert added.status_code == 201, added.text
+    scenario.cleanups.callback(scenario.gateway.request, "DELETE", f"/v1/mcp/server/{added.json()['server_id']}")
+    priced: Final = {"mcp_server_cost_info": {"default_cost_per_query": 0}}
+    another: Final = {**body, "server_name": unique("srv"), "mcp_info": priced}
+    refused: Final = scenario.gateway.request("POST", "/v1/mcp/server", another, key=creator.key)
+    assert refused.status_code == 403, refused.text
+
+
 def _names(gateway: Gateway, path: str, who: Person) -> set[str]:
     listed: Final = gateway.request("GET", path, key=who.key)
     assert listed.status_code == 200, listed.text
@@ -162,6 +176,13 @@ def test_a_role_lists_the_allowed_tools_or_on_request_every_tool(scenario: Scena
             assert _names(other, path, editor) == {kept}
         assert _names(scenario.gateway, path, editor) == {kept}
         assert _names(scenario.gateway, f"{path}?include_disabled_tools=true", editor) == every
+
+
+def test_a_role_holder_hears_that_a_program_needs_a_proxy_admin(scenario: Scenario) -> None:
+    creator: Final = holder(scenario, "mcp.server.create")
+    body: Final = {"server_name": unique("srv"), "transport": "stdio", "command": "python", "args": ["-V"]}
+    refused: Final = scenario.gateway.request("POST", "/v1/mcp/server", body, key=creator.key)
+    assert (refused.status_code, "No role includes it" in refused.text) == (403, True), refused.text
 
 
 def test_nobody_becomes_a_role_holder_through_the_team_they_share(scenario: Scenario) -> None:
