@@ -16113,7 +16113,7 @@ class TestConfigToolsets:
         assert any("name(s) kept are used by config.yaml and by a database toolset" in m for m in caplog.messages)
 
     @pytest.mark.asyncio
-    async def test_a_failed_database_read_is_checked_again_by_the_next_mcp_reload_and_only_once(
+    async def test_a_failed_database_read_is_checked_again_by_the_recheck_job_and_only_once(
         self, config_only_mcp_manager_factory, caplog
     ):
         manager: Final = await self._manager(
@@ -16126,31 +16126,21 @@ class TestConfigToolsets:
         find_many: Final = AsyncMock(
             side_effect=[RuntimeError("db down"), [self._database_row("db-uuid", "tickets-1", "open")]]
         )
-        database: Final = SimpleNamespace(
-            db=SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=find_many)),
-            writer_db=SimpleNamespace(litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=None))),
-        )
-        server_rows: Final = MagicMock()
-        server_rows.table.find_many = AsyncMock(return_value=[])
+        database: Final = self._database(find_many)
 
-        with (
-            patch("litellm.proxy.proxy_server.prisma_client", database),
-            patch("litellm.proxy.mcp_server.db.MCPServerRepository", return_value=server_rows),
-            patch(
-                "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
-            ),
-            caplog.at_level(logging.WARNING, logger="LiteLLM"),
-        ):
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            await manager.recheck_config_toolsets_if_pending(database)
+            reads_before_any_fault: Final = find_many.await_count
             await manager.reconcile_config_toolsets_with_database(database)
             after_fault: Final = sorted(manager.config_mcp_toolsets)
             fault_reported: Final = any("Could not check the config.yaml MCP" in m for m in caplog.messages)
-            await manager.reload_servers_from_database()
+            await manager.recheck_config_toolsets_if_pending(database)
             after_retry: Final = sorted(manager.config_mcp_toolsets)
             clash_warnings: Final = sum("db-uuid are also database toolsets" in m for m in caplog.messages)
             caplog.clear()
-            await manager.reload_servers_from_database()
+            await manager.recheck_config_toolsets_if_pending(database)
 
+        assert reads_before_any_fault == 0
         assert after_fault == ["db-uuid", "kept-id"]
         assert fault_reported
         assert after_retry == ["kept-id"]

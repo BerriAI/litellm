@@ -1,6 +1,6 @@
 import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import product
@@ -420,8 +420,16 @@ def _boot_fault_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
 
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+@pytest.mark.parametrize(
+    ("settings", "environment"),
+    (
+        pytest.param({}, {}, id="default"),
+        pytest.param({"supported_db_objects": ["models"]}, {}, id="mcp_not_a_db_object"),
+        pytest.param({"store_model_in_db": False}, {"STORE_MODEL_IN_DB": "False"}, id="store_model_in_db_off"),
+    ),
+)
 def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the_database_recovers(
-    tmp_path: Path,
+    tmp_path: Path, settings: Mapping[str, object], environment: Mapping[str, str]
 ) -> None:
     base: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
     toolset_id: Final = str(uuid.uuid4())
@@ -443,7 +451,7 @@ def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the
             yaml.safe_dump(
                 {
                     **_config(base, first, second, toolset_id),
-                    "general_settings": {**general_settings, "proxy_config_reload_interval_seconds": 3},
+                    "general_settings": {**general_settings, "proxy_config_reload_interval_seconds": 3, **settings},
                 },
                 sort_keys=False,
             )
@@ -453,6 +461,7 @@ def test_a_failed_boot_read_hands_the_pinned_id_to_the_database_toolset_once_the
             "REDIS_HOST": cache.host,
             "REDIS_PORT": str(cache.port),
             "DISABLE_SCHEMA_UPDATE": "true",
+            **environment,
         }
         with _toolset_table_offline(database):
             owned: Final = stack.enter_context(

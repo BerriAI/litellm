@@ -11856,6 +11856,22 @@ class ProxyStartupEvent:
             max_instances=1,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
+        if proxy_config.config.get("mcp_toolsets"):
+            from litellm.proxy.mcp_server import mcp_server_manager
+
+            scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+                traced_background_job(
+                    "config_mcp_toolsets_check",
+                    mcp_server_manager.global_mcp_server_manager.recheck_config_toolsets_if_pending,
+                ),
+                "interval",
+                seconds=config_reload_interval_seconds,
+                args=[prisma_client],
+                id="config_mcp_toolsets_check_job",
+                replace_existing=True,
+                max_instances=1,
+                misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+            )
 
         proxy_config.start_cache_invalidation_subscriber(
             redis_cache=redis_usage_cache,

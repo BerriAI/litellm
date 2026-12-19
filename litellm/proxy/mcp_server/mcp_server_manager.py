@@ -3501,6 +3501,10 @@ class MCPServerManager:
             _warn_config_toolset(name, entry, config_servers, server_names)
         self.config_mcp_toolsets = MappingProxyType({toolset.toolset_id: toolset for toolset in toolsets})
 
+    async def recheck_config_toolsets_if_pending(self, prisma_client: PrismaClient) -> None:
+        if self._config_toolsets_check_pending:
+            await self.reconcile_config_toolsets_with_database(prisma_client)
+
     async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 
@@ -3510,7 +3514,7 @@ class MCPServerManager:
             self._config_toolsets_check_pending = True
             verbose_logger.warning(
                 "Could not check the config.yaml MCP toolset_id(s) against the database toolsets (%r). "
-                "They are checked again on the next MCP server reload.",
+                "They are checked again until a read succeeds.",
                 e,
             )
             return
@@ -8470,11 +8474,6 @@ class MCPServerManager:
     _get_mcp_server_from_tool_name = get_mcp_server_from_tool_name
 
     async def reload_servers_from_database(self, *, skip_unchanged: bool = False) -> None:
-        if self._config_toolsets_check_pending:
-            from litellm.proxy.proxy_server import prisma_client
-
-            if prisma_client is not None:
-                await self.reconcile_config_toolsets_with_database(prisma_client)
         await self.catalog.reload(skip_unchanged=skip_unchanged)
 
     def get_mcp_servers_from_ids(self, server_ids: list[str]) -> list[MCPServer]:
