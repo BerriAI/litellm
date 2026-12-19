@@ -1,6 +1,5 @@
 import asyncio
 import shutil
-from typing import Optional
 
 import pytest
 
@@ -8,6 +7,7 @@ from litellm import sandbox
 from litellm.harness.errors import SandboxError
 from litellm.harness.sandbox import DockerSandbox, Sandbox
 from litellm.harness.sandbox.docker import parse_sha256sum
+
 CID = "cid123"
 
 
@@ -35,7 +35,7 @@ class FakeHandle:
         self.stderr = asyncio.StreamReader()
         self.stderr.feed_data(stderr)
         self.stderr.feed_eof()
-        self.returncode: Optional[int] = code
+        self.returncode: int | None = code
         self._code = code
 
     async def wait(self) -> int:
@@ -43,6 +43,19 @@ class FakeHandle:
 
     async def kill(self) -> None:
         return None
+
+
+class BlockingHandle(FakeHandle):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.killed = False
+
+    async def kill(self) -> None:
+        self.killed = True
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
 
 
 class Recorder:
@@ -130,6 +143,20 @@ async def test_run_start_failure(fake):
         await box.run(["echo"])
 
 
+async def test_docker_command_is_killed_when_cancelled(fake):
+    handle = BlockingHandle()
+    fake.responses["exec"] = handle
+    box = sandbox.docker("img")
+    task = asyncio.create_task(box._docker(["exec"]))
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert handle.killed
+
+
 async def test_read_write_which_tempdir(fake):
     box = sandbox.docker("img")
     await box.start()
@@ -162,9 +189,7 @@ async def test_read_write_which_tempdir(fake):
 async def test_snapshot_parses_output(fake):
     box = sandbox.docker("img")
     digest = "a" * 64
-    fake.responses["exec"] = FakeHandle(
-        stdout=f"{digest}  ./x.txt\n{digest}  ./dir/with space.txt\n".encode()
-    )
+    fake.responses["exec"] = FakeHandle(stdout=f"{digest}  ./x.txt\n{digest}  ./dir/with space.txt\n".encode())
     snap = await box.snapshot()
     assert snap == {"x.txt": digest, "dir/with space.txt": digest}
     script = fake.calls[-1][-3]
