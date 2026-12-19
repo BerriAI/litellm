@@ -6342,3 +6342,26 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     )
 
     assert (guardrail.call_count, [item.text for item in returned.content]) == (expected_calls, [expected_text])
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_a_deployment_declares_none():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-c", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-d", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": []},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert "supported_endpoints" not in response

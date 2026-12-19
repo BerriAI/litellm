@@ -12227,10 +12227,10 @@ def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field:
     return max(limits) if limits else None
 
 
-def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...]:
+def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | None:
     endpoints: Final = None if info is None else info.get("supported_endpoints")
     if not isinstance(endpoints, (list, tuple)):
-        return ()
+        return None
     return tuple(
         endpoint
         for endpoint in cast("Sequence[object]", endpoints)  # cast-ok: isinstance leaves the item type unknown
@@ -12243,7 +12243,7 @@ def _shared_supported_endpoints(infos: Iterable[Mapping[str, object] | None]) ->
     first declaration's order, so a listed name never advertises an endpoint that one
     of its deployments would reject.
     """
-    declared: Final = tuple(endpoints for endpoints in map(_declared_endpoints, infos) if endpoints)
+    declared: Final = tuple(endpoints for endpoints in map(_declared_endpoints, infos) if endpoints is not None)
     if not declared:
         return ()
     return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
