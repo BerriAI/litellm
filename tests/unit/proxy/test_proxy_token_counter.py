@@ -8273,6 +8273,7 @@ async def test_base_model_without_a_tokenizer_leaves_the_deployment_on_its_own_m
         ("deepseek/deepseek-r1", "huggingface_tokenizer"),
         ("ollama/deepseek-r1", "openai_tokenizer"),
         ("ollama_chat/deepseek-r1", "openai_tokenizer"),
+        ("openai/deepseek-r1", "openai_tokenizer"),
     ],
 )
 async def test_bare_deepseek_r1_deployment_counts_with_the_tokenizer_of_the_model_its_provider_serves(
