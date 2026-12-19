@@ -1069,10 +1069,11 @@ def test_a_model_list_build_keeps_the_name_index_through_its_deployments(monkeyp
 
 
 def test_a_deployment_that_drops_its_provider_on_a_model_list_replace_leaves_that_providers_keys() -> None:
-    router: Final = Router(model_list=[_priced_deployment("lit-provider-dropped", "azure")])
+    registered_first: Final = _priced_deployment("lit-provider-kept", "azure")
+    router: Final = Router(model_list=[registered_first, _priced_deployment("lit-provider-dropped", "azure")])
     assert "lit-provider-dropped" in model_cost_inputs.keys_in(litellm.model_cost, "azure")
 
-    router.set_model_list([_priced_deployment("lit-provider-dropped", None)])
+    router.set_model_list([registered_first, _priced_deployment("lit-provider-dropped", None)])
 
     assert "lit-provider-dropped" not in model_cost_inputs.keys_in(litellm.model_cost, "azure")
 
