@@ -1,9 +1,9 @@
-//! completion_cost's candidate walk in litellm-cost over this catalog's lookups, checked against main's answers in
+//! completion_cost's candidate walk in litellm-cost over this catalog's lookups, checked against Python's answers in
 //! `cost_candidates.json`. The walk lives in litellm-cost, which cannot see a catalog, so these run here
 //!
 //! `cost_candidates.json` is generated and has no generator in the tree. It was captured once from
-//! `litellm.completion_cost(call_type="anthropic_messages")` at main 532df6ef85 plus #51566, with
-//! `LITELLM_LOCAL_MODEL_COST_MAP=True` and `NativePrices` spied for the row billed and, with every pricing attempt
+//! `litellm.completion_cost(call_type="anthropic_messages")` at commit 532df6ef85 plus #51566, with
+//! `LITELLM_LOCAL_MODEL_COST_MAP=True` and `RustPrices` spied for the row billed and, with every pricing attempt
 //! forced to fail, each row tried in order. Recapture it only against Python's own walk: from #52484 up,
 //! completion_cost goes through this walk, so a capture there would record Rust's answers
 
@@ -26,7 +26,7 @@ use crate::test_support::{TestRow, TestRows, bundled_rows, context, names};
 use crate::view::{CatalogView, CostLookup, KnownNames, PricingContext};
 use crate::wire::Fields;
 
-/// Main's answers for realistic `/v1/messages` calls, captured once, see `captured_from` in the file
+/// Python's answers for realistic `/v1/messages` calls, captured once, see `captured_from` in the file
 #[derive(Deserialize)]
 struct Fixture {
     known_names: FixtureNames,
@@ -107,7 +107,7 @@ static MAIN_TABLE: LazyLock<Store<TestRows>> = LazyLock::new(|| {
     ))
 });
 
-/// Main's table as the fixture captured it: the bundled document plus the rows its router registered
+/// Python's table as the fixture captured it: the bundled document plus the rows its router registered
 fn main() -> CostLookup<'static, Store<TestRows>> {
     CostLookup::new(&MAIN_TABLE, &FIXTURE_CONTEXT)
 }
@@ -227,7 +227,7 @@ fn candidates_are_the_rows_main_tries_in_its_order(#[case] name: &str) {
 /// The Rust host's `Catalog` and Python's table of the same document resolve every call to the same rows
 #[rstest]
 fn the_rust_hosts_catalog_resolves_like_pythons_table_of_the_same_document() {
-    let cost_map = CostMap::bundled();
+    let cost_map = CostMap::from_bundled();
     let python = Store::new(bundled_rows());
     let resolved = |table: &dyn CatalogView| -> Vec<CandidateRows> {
         let lookup = CostLookup::new(table, &FIXTURE_CONTEXT);

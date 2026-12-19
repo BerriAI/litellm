@@ -36,7 +36,7 @@ impl Reading {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LostSeed {
     /// `SpendCounterReseed.coalesced`: answer with the seed without writing it.
-    Answer,
+    ReturnSeed,
     /// `SpendCounterReseed.coalesced_window`: `INCRBYFLOAT` the seed, keeping any TTL.
     Increment,
 }

@@ -3,9 +3,9 @@
 //! those that cannot take a requested param, then decide which error a group with nothing left
 //! raises. Each stage is its own module. The facts that need live model data (the prompt's token
 //! count, each deployment's context window, which params it takes) come from
-//! [`RouterHost::pre_call_facts`]; every decision is made here.
+//! [`RouterHost::find_pre_call_facts`]; every decision is made here.
 //!
-//! [`RouterHost::pre_call_facts`]: crate::host::RouterHost::pre_call_facts
+//! [`RouterHost::find_pre_call_facts`]: crate::host::RouterHost::find_pre_call_facts
 
 mod context_window;
 mod params;
@@ -112,11 +112,11 @@ pub fn filter(
         .map(|dropped| !dropped && failing.next() == Some(false))
         .collect();
     if !kept.contains(&true) {
-        if !context_window_error && let Some(error) = params::unsupported(model, pool, facts) {
-            return Err(error);
+        if !context_window_error {
+            params::check_params_supported(model, pool, facts)?;
         }
         if context_window_error {
-            return Err(context_window::exceeded(
+            return Err(context_window::context_window_error(
                 model,
                 overflows
                     .iter()

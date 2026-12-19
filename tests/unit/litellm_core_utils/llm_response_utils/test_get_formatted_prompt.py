@@ -24,6 +24,16 @@ def test_null_tool_calls_are_skipped(call_type: Literal["acompletion", "completi
     assert get_formatted_prompt(data=data, call_type=call_type) == 'pingpong{"x":1}'
 
 
+def test_chat_prompt_keeps_text_parts_and_tool_arguments_in_order() -> None:
+    data = {
+        "messages": [
+            {"content": [{"type": "text", "text": "first"}, {"type": "image_url"}, {"type": "text", "text": "second"}]},
+            {"content": None, "tool_calls": [{"function": {"arguments": "third"}}]},
+        ]
+    }
+    assert get_formatted_prompt(data, "acompletion") == "firstsecondthird"
+
+
 @pytest.mark.parametrize("call_type", ["embedding", "aembedding", "moderation"])
 @pytest.mark.parametrize(
     ("input_data", "expected"),

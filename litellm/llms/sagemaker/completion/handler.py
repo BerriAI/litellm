@@ -43,6 +43,7 @@ from ..embedding.transformation import SagemakerEmbeddingConfig
 from .transformation import SagemakerConfig
 
 if TYPE_CHECKING:
+    from botocore.awsrequest import HTTPHeaders
     from botocore.credentials import Credentials
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -346,7 +347,7 @@ class SagemakerLLM(BaseAWSLLM):
     def make_sync_call(
         self,
         api_base: str,
-        headers: dict,
+        headers: "Mapping[str, object] | HTTPHeaders",
         data: str,
         logging_obj: LiteLLMLoggingObj,
         client: HTTPHandler | None = None,
@@ -369,7 +370,7 @@ class SagemakerLLM(BaseAWSLLM):
     async def make_async_call(
         self,
         api_base: str,
-        headers: dict,
+        headers: "Mapping[str, object] | HTTPHeaders",
         data: str,
         logging_obj: LiteLLMLoggingObj,
         client: AsyncHTTPHandler | None = None,
@@ -392,16 +393,6 @@ class SagemakerLLM(BaseAWSLLM):
             decoder: Final = AWSEventStreamDecoder(model="")
             completion_stream: Final = decoder.aiter_bytes(response.aiter_bytes(), response_headers=response.headers)
 
-            return completion_stream
-
-            # LOGGING
-            logging_obj.post_call(
-                input=[],
-                api_key="",
-                original_response="first stream response received",
-                additional_args={"complete_input_dict": data},
-            )
-
         except httpx.HTTPStatusError as err:
             error_code: Final = err.response.status_code
             raise SagemakerError(status_code=error_code, message=err.response.text)
@@ -409,6 +400,8 @@ class SagemakerLLM(BaseAWSLLM):
             raise SagemakerError(status_code=408, message="Timeout error occurred.")
         except Exception as e:
             raise SagemakerError(status_code=500, message=str(e))
+        else:
+            return completion_stream
 
     async def async_streaming(
         self,

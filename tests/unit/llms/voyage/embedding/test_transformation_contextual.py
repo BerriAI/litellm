@@ -252,12 +252,12 @@ class TestVoyageContextualEmbeddings:
 
         config = VoyageContextualEmbeddingConfig()
 
-        non_default_params = {"encoding_format": "float", "dimensions": 512}
+        non_default_params = {"encoding_format": "base64", "dimensions": 512}
         optional_params = {}
 
         mapped = config.map_openai_params(non_default_params, optional_params, "voyage-context-3", False)
 
-        assert mapped["encoding_format"] == "float"
+        assert mapped["encoding_format"] == "base64"
         assert mapped["output_dimension"] == 512
 
     def test_contextual_embedding_environment_validation(self):

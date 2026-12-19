@@ -5,7 +5,13 @@ from types import MappingProxyType
 from typing import Final
 
 import litellm
-from litellm._logging import print_verbose
+from litellm._logging import print_verbose, verbose_logger
+from litellm.litellm_core_utils.core_helpers import (
+    iter_items,
+    length_of,
+    require_attributes,
+    unpackable_mapping,
+)
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
 from litellm.utils import get_optional_params
@@ -139,9 +145,43 @@ def batch_completion(
     return results
 
 
+def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
+    entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
+    deployments: Final = tuple(
+        MappingProxyType({**unpackable_mapping(entry["litellm_params"])})
+        for entry in entries
+        if entry["model_name"] == model
+    )
+    if not deployments:
+        raise litellm.BadRequestError(
+            message=f"model_list has no deployment named {model}", model=model, llm_provider=None
+        )
+    if any("model" not in deployment for deployment in deployments):
+        raise litellm.BadRequestError(
+            message=f"every model_list deployment named {model} needs a model in its litellm_params",
+            model=model,
+            llm_provider=None,
+        )
+    return deployments
+
+
+async def acompletion_from_deployments(
+    deployments: Sequence[Mapping[str, object]],
+    request: Mapping[str, object],
+    nested_kwargs: Mapping[str, object],
+) -> ModelResponse | CustomStreamWrapper:
+    *earlier, last = deployments
+    for deployment in earlier:
+        try:
+            return await litellm.acompletion(**{**request, **deployment, **nested_kwargs})
+        except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
+            verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
+    return await litellm.acompletion(**{**request, **last, **nested_kwargs})
+
+
 # send one request to multiple models
 # return as soon as one of the llms responds
-def batch_completion_models(*args: object, **kwargs):
+def batch_completion_models(*args: object, **kwargs: object):
     """
     Send a request to multiple language models concurrently and return the response
     as soon as one of the models responds.
@@ -166,11 +206,13 @@ def batch_completion_models(*args: object, **kwargs):
         models: Final = kwargs["models"]
         kwargs.pop("models")
         futures = {}
-        with ThreadPoolExecutor(max_workers=len(models)) as executor:
-            for model in models:
+        with ThreadPoolExecutor(max_workers=length_of(models)) as executor:
+            for model in iter_items(models):
                 futures[model] = executor.submit(litellm.completion, *args, model=model, **kwargs)
 
-            for model, future in sorted(futures.items(), key=lambda x: models.index(x[0])):
+            for model, future in sorted(
+                futures.items(), key=lambda x: require_attributes(models, list[object], "index").index(x[0])
+            ):
                 if future.result() is not None:
                     return future.result()
     elif "deployments" in kwargs:
@@ -179,13 +221,12 @@ def batch_completion_models(*args: object, **kwargs):
         kwargs.pop("model_list")
         nested_kwargs: Final = kwargs.pop("kwargs", {})
         futures = {}
-        with ThreadPoolExecutor(max_workers=len(deployments)) as executor:
-            for deployment in deployments:
-                for key in kwargs:
-                    if key not in deployment:  # don't override deployment values e.g. model name, api base, etc.
-                        deployment[key] = kwargs[key]
-                kwargs = {**deployment, **nested_kwargs}
-                futures[deployment["model"]] = executor.submit(litellm.completion, **kwargs)
+        with ThreadPoolExecutor(max_workers=length_of(deployments)) as executor:
+            for index, deployment in enumerate(iter_items(deployments)):
+                futures[index] = executor.submit(
+                    litellm.completion,
+                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
+                )
 
             while futures:
                 # wait for the first returned future

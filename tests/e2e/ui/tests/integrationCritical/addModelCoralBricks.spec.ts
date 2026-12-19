@@ -95,7 +95,7 @@ test("the Add Model form offers CoralBricks and the deployment it creates serves
     const catalogLoaded = page.waitForResponse(
       (response) => response.url().includes("/public/litellm_model_cost_map?catalog_only=true") && response.ok(),
     );
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
     const catalog = (await (await catalogLoaded).json()) as Record<string, CatalogRow>;
     const catalogRow = catalog[`coralbricks/${CORALBRICKS_MODEL}`];
 

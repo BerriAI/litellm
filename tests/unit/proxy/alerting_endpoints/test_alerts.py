@@ -130,7 +130,11 @@ def test_monitoring_only_accepts_a_boolean_opt_out(
 @pytest.mark.parametrize("enabled", (False, True))
 def test_deprecation_preference_updates_without_changing_performance(app: FastAPI, enabled: bool) -> None:
     prisma: Final = MagicMock()
-    prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=MagicMock(param_value=enabled))
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(
+        side_effect=lambda where: (
+            MagicMock(param_value=enabled) if where["param_name"] == "model_deprecation_alerts_enabled" else None
+        )
+    )
     prisma.writer_db.litellm_config.upsert = AsyncMock()
     transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(side_effect=((), ({"enabled": False, "alerts_used": 3},)))
@@ -142,6 +146,7 @@ def test_deprecation_preference_updates_without_changing_performance(app: FastAP
     assert response.json() == {
         "enabled": False,
         "model_deprecations_enabled": enabled,
+        "prompt_cache_alerts_enabled": False,
         "alerts_used": 3,
         "alert_limit": 5,
         "disabled_by_config": False,
@@ -155,6 +160,64 @@ def test_deprecation_preference_updates_without_changing_performance(app: FastAP
         },
     )
     transaction.execute_raw.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("configured", "saved", "shown"),
+    ((False, None, False), (True, None, True), (True, False, False), (False, True, True)),
+)
+def test_prompt_cache_alerts_follow_the_saved_switch_and_fall_back_to_proxy_settings(
+    app: FastAPI, configured: bool, saved: bool | None, shown: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", "true")
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(
+        side_effect=lambda where: (
+            MagicMock(param_value=saved)
+            if saved is not None and where["param_name"] == "prompt_cache_alerts_enabled"
+            else None
+        )
+    )
+    transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(return_value=[{"enabled": True, "alerts_used": 0}])
+    app.dependency_overrides[get_alert_monitoring_repository] = lambda: PerformanceAlertRepository(
+        prisma, prompt_cache_configured=configured
+    )
+    with TestClient(app) as client:
+        status: Final = client.get("/alerts/monitoring")
+    assert status.status_code == 200, status.text
+    assert status.json()["prompt_cache_alerts_enabled"] is shown
+
+
+def test_prompt_cache_alerts_read_as_off_and_reject_writes_while_the_flag_is_off(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", raising=False)
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_unique = AsyncMock(
+        side_effect=lambda where: (
+            MagicMock(param_value=True) if where["param_name"] == "prompt_cache_alerts_enabled" else None
+        )
+    )
+    prisma.writer_db.litellm_config.upsert = AsyncMock()
+    transaction: Final = prisma.writer_db.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(return_value=[{"enabled": True, "alerts_used": 0}])
+    app.dependency_overrides[get_alert_monitoring_repository] = lambda: PerformanceAlertRepository(
+        prisma, prompt_cache_configured=True
+    )
+    with TestClient(app) as client:
+        status: Final = client.get("/alerts/monitoring")
+        response: Final = client.patch("/alerts/monitoring", json={"prompt_cache_alerts_enabled": True})
+    assert status.status_code == 200, status.text
+    assert status.json()["prompt_cache_alerts_enabled"] is False
+    assert response.status_code == 404, response.text
+    assert response.json() == {
+        "detail": (
+            "This feature is experimental and disabled. "
+            "Set LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS=true to enable it."
+        )
+    }
+    prisma.writer_db.litellm_config.upsert.assert_not_awaited()
 
 
 def test_config_opt_out_cannot_be_enabled_from_the_api(app: FastAPI) -> None:
@@ -175,6 +238,7 @@ def test_config_opt_out_cannot_be_enabled_from_the_api(app: FastAPI) -> None:
         "alert_limit": 5,
         "disabled_by_config": True,
         "model_deprecations_enabled": True,
+        "prompt_cache_alerts_enabled": False,
         "thresholds": DEFAULT_THRESHOLDS.model_dump(),
     }
     assert response.status_code == 409, response.text

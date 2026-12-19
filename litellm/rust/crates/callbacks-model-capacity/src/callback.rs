@@ -12,7 +12,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement, TurnCharge},
+    capacity::{
+        Engine, Frame, PreCall, Request, SaturationFallback, Settled, Settlement, SocketTurn,
+        TurnCharge,
+    },
     error::CapacityError,
     host::{CapacityHost, CounterStore, Facts},
     model::{Charge, KeyFacts, KeyGaps, LoggedGroup, UsageTokens},
@@ -68,23 +71,28 @@ impl LoggedTeam {
     }
 }
 
+enum UnloggedText {
+    Rejected,
+    NotText,
+}
+
 fn logged_text(
     identity: &LoggedKeyIdentity,
     name: &str,
     value: Option<&Scalar>,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, UnloggedText> {
     if identity
         .rejected
         .iter()
         .flatten()
         .any(|rejected| rejected == name)
     {
-        return Err(());
+        return Err(UnloggedText::Rejected);
     }
     match value {
         None => Ok(None),
         Some(Scalar::Text(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(()),
+        Some(_) => Err(UnloggedText::NotText),
     }
 }
 
@@ -131,7 +139,7 @@ pub struct ModelCapacity {
     engine: Engine,
 }
 
-fn failed(error: CapacityError) -> CallbackError {
+fn into_callback_error(error: CapacityError) -> CallbackError {
     CallbackError::Failed(error.to_string())
 }
 
@@ -141,11 +149,13 @@ fn raise(error: CapacityError) -> HookOutput {
             Ok(Some(Verdict::Abort(reraise(raised.token, &raised.message))))
         }
         CapacityError::Unverifiable => Ok(Some(Verdict::Abort(unverifiable()))),
-        error => Err(failed(error)),
+        error => Err(into_callback_error(error)),
     }
 }
 
-fn projected<T: DeserializeOwned + Default>(input: &HookInput) -> Result<T, CallbackError> {
+fn decode_deprecated_kwargs<T: DeserializeOwned + Default>(
+    input: &HookInput,
+) -> Result<T, CallbackError> {
     match input.fields.raw(Field::DeprecatedKwargs)? {
         None | Some(Value::Null) => Ok(T::default()),
         Some(value) => {
@@ -156,7 +166,7 @@ fn projected<T: DeserializeOwned + Default>(input: &HookInput) -> Result<T, Call
 
 fn key_facts(input: &HookInput) -> Result<KeyFacts, CallbackError> {
     let identity = input.fields.get::<typed::KeyIdentity>()?;
-    let gaps: KeyGaps = projected(input)?;
+    let gaps: KeyGaps = decode_deprecated_kwargs(input)?;
     Ok(KeyFacts::new(identity.as_ref(), gaps))
 }
 
@@ -166,7 +176,7 @@ impl ModelCapacity {
             manifest: Manifest {
                 selection: Selection {
                     activation: Activation::Required,
-                    ..Selection::named(NAME)
+                    ..Selection::with_name(NAME)
                 },
                 subscriptions: vec![
                     Subscription {
@@ -276,8 +286,7 @@ impl ModelCapacity {
             Err(error) => Err(error),
         };
         if let Err(error) = released {
-            let message = format!("{FAILURE_HOOK_ERROR}: {}", error.python_message());
-            let _ = self.engine.host.log("error", &message);
+            tracing::error!("{FAILURE_HOOK_ERROR}: {}", error.python_message());
         }
         Ok(None)
     }
@@ -299,10 +308,10 @@ impl ModelCapacity {
         let Some(outcome) = input.fields.get::<typed::Outcome>()? else {
             return Ok(None);
         };
-        let gaps: AttemptGaps = projected(input)?;
+        let gaps: AttemptGaps = decode_deprecated_kwargs(input)?;
         let turn_group = stash.and_then(|stash| stash.lock().turn_model_group.clone());
         let group = match turn_group {
-            Some(served) => Ok(Some(LoggedGroup::served(served))),
+            Some(served) => Ok(Some(LoggedGroup::from_served_text(served))),
             None => LoggedGroup::read(input.fields.get::<typed::LoggedModelGroup>()?.as_ref()),
         };
         let identity = input.fields.get::<typed::LoggedKeyIdentity>()?;
@@ -311,12 +320,12 @@ impl ModelCapacity {
         let host = Host { redis, facts };
         match outcome {
             Outcome::Failure => {
-                let used = UsageTokens::failed(usage.as_ref());
+                let used = UsageTokens::from_failure(usage.as_ref());
                 self.failure(&gaps, group, identity.as_ref(), used, stash, host)
                     .await
             }
             Outcome::Success => {
-                let used = UsageTokens::delivered(usage.as_ref());
+                let used = UsageTokens::from_success(usage.as_ref());
                 let call_type = input.call.as_ref().map(|call| call.kind.call_type.as_str());
                 if let Err(error) = self
                     .success(
@@ -329,8 +338,7 @@ impl ModelCapacity {
                     )
                     .await
                 {
-                    let message = format!("Error in dynamic rate limiter success event: {error}");
-                    let _ = self.engine.host.log("error", &message);
+                    tracing::error!("Error in dynamic rate limiter success event: {error}");
                 }
                 Ok(None)
             }
@@ -375,7 +383,7 @@ impl ModelCapacity {
             };
         let charge = match estimate {
             Some(tokens) => Charge::Estimated(tokens),
-            None => Charge::Reported(UsageTokens::charged(
+            None => Charge::Reported(UsageTokens::charged_tokens(
                 used.as_ref(),
                 settings.rate_limit_type,
                 embedding,
@@ -413,8 +421,8 @@ impl ModelCapacity {
         let Ok(settings) = host.facts.settings() else {
             return Ok(None);
         };
-        let used = UsageTokens::settled(used.as_ref(), settings.rate_limit_type);
-        let Ok(holds) = self
+        let used = UsageTokens::tokens_for_limit_type(used.as_ref(), settings.rate_limit_type);
+        let Ok((holds, queued)) = self
             .engine
             .settle_failure(&settings, &stash, group.as_ref(), used, host.redis)
             .await
@@ -431,7 +439,10 @@ impl ModelCapacity {
                 Some(&stash),
                 group.as_ref().map(|group| group.text.as_str()),
                 &settlement,
-                &holds,
+                Settled {
+                    holds: &holds,
+                    queued: &queued,
+                },
             )
             .await;
         Ok(None)
@@ -500,7 +511,46 @@ impl ModelCapacity {
             redis,
             facts,
         };
-        self.engine.enforce_frame(&request, model, connection).await
+        self.engine
+            .enforce_frame(&request, model, connection, None)
+            .await
+    }
+
+    /// Hold a socket turn's estimated tokens and its history on the model's shares the way an HTTP call holds them,
+    /// under `turn`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_turn(
+        &self,
+        connection: &SharedStash,
+        key: &KeyFacts,
+        model: &str,
+        turn: SocketTurn<'_>,
+        call_type: Option<&str>,
+        redis: Option<&RequestRedis>,
+        facts: &Facts,
+    ) -> Result<Frame, CapacityError> {
+        let settings = facts.settings()?;
+        let request = Request {
+            key,
+            call_type,
+            settings: &settings,
+            stash: connection,
+            fallback: SaturationFallback::default(),
+            redis,
+            facts,
+        };
+        self.engine
+            .enforce_frame(&request, model, Some(connection), Some(turn))
+            .await
+    }
+
+    pub async fn refund_turn(
+        &self,
+        connection: &SharedStash,
+        turn: &str,
+        redis: Option<&RequestRedis>,
+    ) -> Result<(), CapacityError> {
+        self.engine.refund_turn(connection, turn, redis).await
     }
 
     pub async fn charge_turn(
@@ -521,7 +571,7 @@ impl ModelCapacity {
             model_group: model,
             priority: priority.as_ref().and_then(Value::as_str),
             team_id: key.team_str(),
-            tokens: UsageTokens::settled(Some(used), settings.rate_limit_type),
+            tokens: UsageTokens::tokens_for_limit_type(Some(used), settings.rate_limit_type),
         };
         self.engine
             .charge_turn(&settings, connection, &turn, redis)

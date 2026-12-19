@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from pydantic import ValidationError
 
 import litellm
 from litellm.llms.ollama.completion.handler import (
@@ -154,6 +155,38 @@ def test_missing_prompt_eval_count_is_logged(
     assert (level, message) in [(record.levelno, record.getMessage()) for record in caplog.records]
 
 
+class _ThreeTokenEncoder:
+    def encode(self, text: str, /) -> Sequence[int]:
+        return (0, 0, 0)
+
+
+def _usage_for_reported_count(reported: object) -> litellm.Usage | None:
+    return _process_ollama_embedding_response(
+        response_json={"embeddings": [[0.1, 0.2]], "prompt_eval_count": reported},
+        prompts=["hello"],
+        model="nomic-embed-text",
+        model_response=EmbeddingResponse(),
+        encoding=_ThreeTokenEncoder(),
+    ).usage
+
+
+def test_null_prompt_eval_count_is_estimated_with_encoding() -> None:
+    assert _usage_for_reported_count(None) == litellm.Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3)
+
+
+@pytest.mark.parametrize(("reported", "expected"), [(7, 7), (5.0, 5), ("5", 5), ("", 0), (False, 0)])
+def test_reported_prompt_eval_count_is_kept_with_lax_integer_conversion(reported: object, expected: int) -> None:
+    assert _usage_for_reported_count(reported) == litellm.Usage(
+        prompt_tokens=expected, completion_tokens=0, total_tokens=expected
+    )
+
+
+@pytest.mark.parametrize("reported", [[5], 5.5, "five"])
+def test_prompt_eval_count_that_is_not_an_integer_is_rejected(reported: object) -> None:
+    with pytest.raises(ValidationError):
+        _usage_for_reported_count(reported)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_sdk_embedding_without_prompt_eval_count_estimates_prompt_tokens(
@@ -200,6 +233,32 @@ async def test_ollama_embeddings_ignore_a_trailing_slash_on_api_base(
 
     assert route.call_count == 1
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_sdk_embedding_reports_a_non_json_upstream_body_as_a_bad_gateway(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    sign_in_page: Final = "\n\n<html><title>Sign in</title>Read timed out</html>"
+    respx_mock.post("http://ollama.test/api/embed").respond(
+        200, text=sign_in_page, headers={"Set-Cookie": "gateway_session=refreshed"}
+    )
+
+    async def embed() -> EmbeddingResponse:
+        if asynchronous:
+            return await litellm.aembedding(
+                model="ollama/nomic-embed-text", input=["hello"], api_base="http://ollama.test"
+            )
+        return litellm.embedding(model="ollama/nomic-embed-text", input=["hello"], api_base="http://ollama.test")
+
+    with pytest.raises(litellm.BadGatewayError) as raised:
+        await embed()
+
+    assert raised.value.status_code == 502
+    assert "answered HTTP 200 with a body that is not JSON" in raised.value.message, raised.value.message
+    assert "set-cookie" not in httpx.Headers(raised.value.litellm_response_headers)
 
 
 @pytest.fixture
