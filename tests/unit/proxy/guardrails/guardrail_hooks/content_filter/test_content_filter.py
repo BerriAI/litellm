@@ -1534,6 +1534,47 @@ class TestContentFilterGuardrail:
 
         assert scanned["texts"] == [masked]
 
+    @pytest.mark.parametrize(
+        ("text", "masked"),
+        [
+            ("zeta omega omega omega", "zeta omega [KEYWORD_REDACTED]"),
+            ("omega omegaomega omega", "[KEYWORD_REDACTED][KEYWORD_REDACTED]"),
+            ("omega omega omega and zeta omega", "[KEYWORD_REDACTED] and zeta omega"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_hides_every_unexcused_occurrence_even_when_occurrences_overlap(
+        self, text: str, masked: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        category_file: Final = tmp_path / "custom_overlapping_mask.yaml"
+        category_file.write_text(
+            yaml.safe_dump(
+                {
+                    "category_name": "custom_overlapping_mask",
+                    "description": "a keyword whose occurrences can overlap",
+                    "default_action": "MASK",
+                    "keywords": [{"keyword": "omega omega", "severity": "high"}],
+                    "exceptions": ["zeta omega"],
+                }
+            )
+        )
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-overlapping-mask",
+            categories=[
+                {
+                    "category": "custom_overlapping_mask",
+                    "enabled": True,
+                    "action": "MASK",
+                    "category_file": str(category_file),
+                }
+            ],
+        )
+
+        scanned: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert scanned["texts"] == [masked]
+
     @pytest.mark.asyncio
     async def test_streaming_mask_keeps_released_exception_intact_when_its_keyword_returns_unexcused(self):
         guardrail: Final = ContentFilterGuardrail(

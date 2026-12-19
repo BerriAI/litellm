@@ -316,6 +316,16 @@ def _exception_finder(exceptions: frozenset[str]) -> Pattern[str]:
     return re.compile(f"(?=({alternatives}))")
 
 
+def _mask_spans(text: str, spans: Sequence[range], tag: str) -> str:
+    reach: Final = tuple(itertools.accumulate((span.stop for span in spans), max))
+    firsts: Final = tuple(index for index, span in enumerate(spans) if index == 0 or span.start >= reach[index - 1])
+    lasts: Final = (*(index - 1 for index in firsts[1:]), len(spans) - 1)
+    merged: Final = tuple(range(spans[first].start, reach[last]) for first, last in zip(firsts, lasts))
+    previous_ends: Final = (0, *(span.stop for span in merged))
+    kept_parts: Final = (text[previous_end : span.start] + tag for previous_end, span in zip(previous_ends, merged))
+    return "".join((*kept_parts, text[previous_ends[-1] :]))
+
+
 def _lower_keeping_positions(text: str) -> str:
     lowered: Final = text.lower()
     if len(lowered) == len(text):
@@ -1477,12 +1487,12 @@ class ContentFilterGuardrail(CustomGuardrail):
         elif action == ContentFilterAction.MASK:
             keyword_pattern_for_masking: Final = self._keyword_to_regex_pattern(keyword)
             covered: Final = self._exception_positions(keyword, _lower_keeping_positions(text))
-            text = re.sub(
-                keyword_pattern_for_masking,
-                lambda found: self.keyword_redaction_tag if covered.isdisjoint(range(*found.span())) else found.group(),
-                text,
-                flags=re.IGNORECASE,
+            occurrences: Final = tuple(
+                range(*found.span(1))
+                for found in re.finditer(f"(?=({keyword_pattern_for_masking}))", text, flags=re.IGNORECASE)
             )
+            unexcused: Final = tuple(span for span in occurrences if covered.isdisjoint(span))
+            text = _mask_spans(text, unexcused, self.keyword_redaction_tag)
             verbose_proxy_logger.info(
                 "Masked category keyword '%s' from %s (severity: %s)", keyword, category_name, severity
             )
