@@ -183,6 +183,64 @@ def test_transform_request_never_passes_thinking_as_top_level_kwarg():
     assert data["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
 
 
+class TestReasoningEffortLevelsForwarded:
+    @pytest.mark.parametrize("effort", ["low", "high", "max"])
+    def test_level_forwarded_verbatim_without_thinking_override(self, effort):
+        config = TencentChatConfig()
+        result = config.map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model="tencent/deepseek-v4-pro",
+            drop_params=False,
+        )
+
+        assert result["reasoning_effort"] == effort
+        assert "extra_body" not in result
+
+    def test_level_survives_transform_request(self):
+        config = TencentChatConfig()
+        optional_params = config.map_openai_params(
+            non_default_params={"reasoning_effort": "low"},
+            optional_params={},
+            model="tencent/deepseek-v4-pro",
+            drop_params=False,
+        )
+
+        data = config.transform_request(
+            model="deepseek-v4-pro",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        assert data["reasoning_effort"] == "low"
+
+    def test_medium_keeps_legacy_thinking_conversion(self):
+        config = TencentChatConfig()
+        result = config.map_openai_params(
+            non_default_params={"reasoning_effort": "medium"},
+            optional_params={},
+            model="tencent/deepseek-v4-pro",
+            drop_params=False,
+        )
+
+        assert "reasoning_effort" not in result
+        assert result["extra_body"]["thinking"] == {"type": "enabled"}
+
+    def test_adaptive_only_model_keeps_coercion_for_levels(self, local_model_cost_map):
+        config = TencentChatConfig()
+        result = config.map_openai_params(
+            non_default_params={"reasoning_effort": "low"},
+            optional_params={},
+            model="tencent/minimax-m3",
+            drop_params=False,
+        )
+
+        assert "reasoning_effort" not in result
+        assert result["extra_body"]["thinking"] == {"type": "adaptive"}
+
+
 class TestAdaptiveThinkingCoercion:
     """
     Models flagged `supports_adaptive_thinking` in the cost map (e.g.
@@ -259,12 +317,13 @@ class TestAdaptiveThinkingCoercion:
     def test_non_adaptive_model_keeps_enabled(self, local_model_cost_map):
         config = TencentChatConfig()
         result = config.map_openai_params(
-            non_default_params={"reasoning_effort": "high"},
+            non_default_params={"reasoning_effort": "medium"},
             optional_params={},
             model="tencent/deepseek-v4-pro",
             drop_params=False,
         )
 
+        assert "reasoning_effort" not in result
         assert result["extra_body"]["thinking"] == {"type": "enabled"}
 
     def test_unmapped_model_keeps_enabled(self):
