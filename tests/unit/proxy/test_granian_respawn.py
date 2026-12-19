@@ -114,12 +114,22 @@ def test_a_worker_spawned_before_respawn_turned_on_that_exits_right_after_its_st
 
 
 def test_a_replacement_that_exits_right_after_its_startup_while_granian_shuts_down_leaves_respawn_on() -> None:
-    on, off = threading.Event(), threading.Event()
-    with respawn_after_startup(_switch(on, off), _no_exit, _shutting_down, worker_is_running=_only_other_processes_run):
+    on, off, shutting_down = threading.Event(), threading.Event(), threading.Event()
+    with respawn_after_startup(
+        _switch(on, off), _no_exit, shutting_down.is_set, worker_is_running=_only_other_processes_run
+    ):
         report_worker_started()
         assert on.wait(timeout=10)
+        shutting_down.set()
         report_worker_started()
         assert not off.wait(timeout=0.5)
+
+
+def test_respawn_never_turns_on_once_granian_is_shutting_down() -> None:
+    on, off = threading.Event(), threading.Event()
+    with respawn_after_startup(_switch(on, off), _no_exit, _shutting_down):
+        report_worker_started()
+        assert not on.wait(timeout=0.5)
 
 
 def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() -> None:
@@ -196,9 +206,10 @@ class _ServerWithoutExitedWorkers:
 
 
 class _ServerWhoseReplacementExitsRightAfterItsStartup:
-    def __init__(self, shutting_down: bool) -> None:
+    def __init__(self, shuts_down: bool) -> None:
         self.respawn_failed_workers: bool = False
-        self.interrupt_signal: Final = shutting_down
+        self.interrupt_signal: bool = False
+        self.shuts_down: Final = shuts_down
         self.respawn_on_after_the_replacement_exited: threading.Event = threading.Event()
         self.ticks: Final = threading.Event()
 
@@ -208,6 +219,7 @@ class _ServerWhoseReplacementExitsRightAfterItsStartup:
             if self.respawn_failed_workers:
                 break
             _ = self.ticks.wait(0.1)
+        self.interrupt_signal = self.shuts_down
         report_worker_started()
         _ = self.ticks.wait(0.5)
         if self.respawn_failed_workers:

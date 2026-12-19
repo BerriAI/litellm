@@ -3,7 +3,7 @@
 Granian either replaces every worker that exits or stops the whole server on the first exit. Replacing from boot
 restarts workers that fail their startup, say from a config error, for minutes on end, so each worker reports in a
 directory the main process created whether its startup finished or failed. The main process turns respawn on once
-a worker has started with none exited. A worker that fails its startup turns respawn back off before it exits, so
+a worker has started with none exited and Granian not shutting down. A worker that fails its startup turns respawn back off before it exits, so
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
 startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
@@ -109,9 +109,11 @@ def _acknowledge(failures: tuple[Path, ...]) -> None:
         failure.unlink(missing_ok=True)
 
 
-def _a_worker_started(directory: Path, a_worker_exited: Callable[[], bool], stopped: threading.Event) -> bool:
+def _a_worker_started(
+    directory: Path, a_worker_exited: Callable[[], bool], shutting_down: Callable[[], bool], stopped: threading.Event
+) -> bool:
     while not stopped.wait(_POLL_SECONDS):
-        if _failures(directory) or a_worker_exited():
+        if _failures(directory) or a_worker_exited() or shutting_down():
             return False
         if any(directory.glob(f"{_STARTED}*")):
             return True
@@ -155,7 +157,7 @@ def _supervise(
     worker_is_running: Callable[[int], bool],
     stopped: threading.Event,
 ) -> None:
-    if _a_worker_started(directory, a_worker_exited, stopped):
+    if _a_worker_started(directory, a_worker_exited, shutting_down, stopped):
         _replace_until_a_startup_fails(turn_respawn, directory, shutting_down, worker_is_running, stopped)
     while not stopped.wait(_POLL_SECONDS):
         _acknowledge(_failures(directory))
