@@ -2096,6 +2096,34 @@ async def test_message_stream_echoes_a_null_request_id_in_every_event():
     assert all("id" in event and event["id"] is None for event in events), events
 
 
+@pytest.mark.skipif(importlib.util.find_spec("a2a") is None, reason="needs the optional a2a-sdk")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", [None, "req-7"])
+async def test_invoke_message_stream_echoes_the_caller_request_id_in_every_event(request_id: str | None):
+    agent: Final = _make_agent_mock(url="")
+    agent.litellm_params = {"custom_llm_provider": "langgraph", "model": "agent", "mock_response": "pong"}
+
+    with ExitStack() as stack:
+        for p in _base_patches(agent):
+            stack.enter_context(p)
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("message/stream", _HELLO_MESSAGE_PARAMS, request_id=request_id),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        frames: Final = [frame async for frame in response.body_iterator]
+
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames]
+    assert events
+    assert [event.get("error") for event in events] == [None] * len(events)
+    assert all("id" in event and event["id"] == request_id for event in events), events
+    assert "pong" in "".join(frames)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pascal_method,expected_wire_method",
