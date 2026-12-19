@@ -521,14 +521,40 @@ def convert_content_list_to_str(
     return texts
 
 
-def get_str_from_messages(messages: list[AllMessageValues]) -> str:
-    """
-    Converts a list of messages to a string
-    """
-    text = ""
-    for message in messages:
-        text += convert_content_list_to_str(message=message)
-    return text
+def _replayed_commentary(message: object) -> str:
+    match message:
+        case {"provider_specific_fields": {"commentary": str() as commentary}}:
+            return commentary
+        case _:
+            return ""
+
+
+def _ordered_prompt_text(message: Mapping[str, object], rendered: str) -> str:
+    if message.get("role") != "assistant":
+        return rendered
+    commentary: Final = _replayed_commentary(message)
+    if not commentary and "\n\n" not in rendered:
+        return rendered
+    fields: Final = as_str_mapping(message.get("provider_specific_fields"))
+    if fields is None or not isinstance(fields.get("openai_responses_replay"), Mapping):
+        return commentary + rendered
+
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+
+    replay: Final = replay_items(message, replay_tool_search=True)
+    if replay is None:
+        return commentary + rendered
+    text: Final = "".join(
+        _semantic_cache_content_text(item.get("content")) for item in replay.items if item["type"] == "message"
+    )
+    return text + extract_search_results_text(message.get("search_results"))
+
+
+def get_str_from_messages(messages: list[AllMessageValues], *, preserve_responses_order: bool = False) -> str:
+    """Convert messages to a text prompt."""
+    if preserve_responses_order:
+        return "".join(_ordered_prompt_text(message, convert_content_list_to_str(message)) for message in messages)
+    return "".join(convert_content_list_to_str(message=message) + _replayed_commentary(message) for message in messages)
 
 
 def get_semantic_cache_prompt_from_messages(messages: Sequence[Mapping[str, object]]) -> str:
@@ -537,8 +563,11 @@ def get_semantic_cache_prompt_from_messages(messages: Sequence[Mapping[str, obje
     Messages API `tool_result` blocks, so a tool turn does not embed identically to the turn before it
     """
     return "".join(
-        _semantic_cache_content_text(message.get("content"))
-        + extract_search_results_text(message.get("search_results"))
+        _ordered_prompt_text(
+            message,
+            _semantic_cache_content_text(message.get("content"))
+            + extract_search_results_text(message.get("search_results")),
+        )
         for message in messages
     )
 
@@ -1556,6 +1585,49 @@ def strip_litellm_response_only_fields(message: AllMessageValues) -> AllMessageV
 def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessageValues:
     """``strip_litellm_response_only_fields`` plus ``reasoning_content``, for endpoints that reject it too."""
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
+
+
+COMMENTARY_FIELDS: Final = frozenset({"commentary", "commentary_annotations"})
+
+
+def _content_after_note(note: str, content: object) -> object:
+    parts: Final = as_object_list(content)
+    if parts:
+        return [{"type": "text", "text": note}, *parts]
+    if isinstance(content, str) and content:
+        return f"{note}\n\n{content}"
+    return note
+
+
+def _note_moved_into_content(message: Mapping[str, object], note: str) -> AllMessageValues:
+    fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    kept: Final = {key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS}
+    rest: Final = {key: value for key, value in message.items() if key != "provider_specific_fields"}
+    return cast(  # cast-ok: same assistant message with the note moved into its content
+        AllMessageValues,
+        {
+            **rest,
+            "content": _content_after_note(note, message.get("content")),
+            **({"provider_specific_fields": kept} if kept else {}),
+        },
+    )
+
+
+def _message_with_commentary_in_content(message: AllMessageValues) -> AllMessageValues:
+    note: Final = _replayed_commentary(message)
+    match message:
+        case {"role": "assistant"} if note:
+            return _note_moved_into_content(message, note)
+        case _:
+            return message
+
+
+def messages_with_commentary_in_content(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    if not any(_replayed_commentary(message) for message in messages):
+        return messages
+    return [_message_with_commentary_in_content(message) for message in messages]
 
 
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:

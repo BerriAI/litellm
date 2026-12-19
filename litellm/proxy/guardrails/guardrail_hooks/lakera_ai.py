@@ -27,6 +27,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, message_text_fields
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -44,12 +45,23 @@ from litellm.types.guardrails import (
 
 GUARDRAIL_NAME: Final = "lakera_prompt_injection"
 _DECODED_JSON: Final = TypeAdapter(object)
+_MESSAGE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
 
 
 def _category_score(scores: Mapping[str, object], category: str) -> float | None:
     score: Final = scores.get(category)
     return float(score) if isinstance(score, (int, float)) else None
+
+
+def _moderation_content(message: Mapping[str, object]) -> object:
+    content: Final = message.get("content")
+    commentary: Final = message_commentary(message)
+    if not commentary:
+        return content
+    if isinstance(content, list):
+        return [{"type": "text", "text": commentary}, *object_items(message.get("content"))]
+    return "\n".join(text for _, text in message_text_fields(message))
 
 
 INPUT_POSITIONING_MAP: Final = {
@@ -200,7 +212,7 @@ class lakeraAI_Moderation(CustomGuardrail):
 
                     lakera_input_dict[role] = {
                         "role": role,
-                        "content": message.get("content"),
+                        "content": _moderation_content(_MESSAGE_FIELDS.validate_python(message)),
                     }
 
             # For models where function calling is not supported, these messages by nature can't exist, as an exception would be thrown ahead of here.

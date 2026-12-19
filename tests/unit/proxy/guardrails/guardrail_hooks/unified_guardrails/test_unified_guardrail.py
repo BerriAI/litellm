@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import copy
 import gc
 import io
 import itertools
 import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -995,7 +997,7 @@ def _stream_chunk(content, finish_reason=None, index=0):
     )
 
 
-async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions"):
+async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions", as_sent=False):
     async def _mock_stream():
         for chunk in chunks:
             yield chunk
@@ -1008,7 +1010,7 @@ async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/comp
         response=_mock_stream(),
         request_data=request_data,
     ):
-        out.append(item)
+        out.append(copy.deepcopy(item) if as_sent else item)
     return out
 
 
@@ -2043,18 +2045,26 @@ class TestStreamingTransform:
             assert received[0] == received[0].lower()
         assert guardrail.received_texts[-1] == ["aa bb cc"]
 
-    def test_accumulate_keys_by_choice_index_not_position(self):
-        """Single-choice chunks carrying a non-zero .index (n>1 streaming) must be
-        keyed by index, not enumerate position (which would collapse to 0)."""
-        handler = OpenAIChatCompletionsHandler()
-        chunks = [
-            _stream_chunk("hello", index=1),
-            _stream_chunk(" world", index=1),
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parts", [("hello", " world"), (None, None)])
+    async def test_incremental_stream_keeps_commentary_on_its_original_choice(
+        self, parts: tuple[str | None, str | None]
+    ) -> None:
+        chunks: Final = [
+            _stream_chunk(parts[0], index=1),
+            _stream_chunk(parts[1], index=1, finish_reason="stop"),
         ]
-
-        accumulated = handler._accumulate_string_content_by_choice_index(chunks)
-
-        assert accumulated == {1: "hello world"}
+        chunks[-1].choices[0].delta.provider_specific_fields = {"commentary": "private note"}
+        delivered: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+        choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
+        assert {choice.index for choice in choices} == {1}
+        assert (
+            "".join(choice.delta.content or "" for choice in choices) == "".join(part or "" for part in parts).upper()
+        )
+        assert [
+            choice.delta.provider_specific_fields for choice in choices if choice.delta.provider_specific_fields
+        ] == [{"commentary": "PRIVATE NOTE"}]
+        assert choices[-1].finish_reason == "stop"
 
     @pytest.mark.asyncio
     async def test_terminal_chunk_not_guardrailed_twice(self):
@@ -2539,6 +2549,36 @@ class _MarkerBlockingScanGuardrail(_ScanCountingGuardrail):
                 message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
             )
         return recorded
+
+
+class _NewestMarkerGuardrail(_ScanCountingGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "[withheld]" if "BLOCKME" in text else text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        **kwargs: object,
+    ) -> GenericGuardrailAPIInputs:
+        recorded: Final = await super().apply_guardrail(inputs, request_data, input_type, **kwargs)
+        texts: Final = recorded.get("texts") or []
+        if texts and "BLOCKME" in texts[-1]:
+            raise ModifyResponseException(
+                message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
+            )
+        return {**recorded, "texts": [self.rewrite(text) for text in texts]}
+
+
+class _NewestMarkerMaskingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("BLOCKME", "[masked]")
+
+
+class _NewestMarkerTaggingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {text}"
 
 
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
@@ -3076,6 +3116,201 @@ class TestStreamingScanDedup:
 
         assert len(out) == 4
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
+
+    @pytest.mark.asyncio
+    async def test_chat_chunk_releasing_a_progress_note_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        note_chunk = ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content="{", role="assistant", provider_specific_fields={"commentary": "Fetching BLOCKME now."}
+                    ),
+                )
+            ]
+        )
+        chunks = [note_chunk, _stream_chunk('"a"'), _stream_chunk(":"), _stream_chunk("1"), _stream_chunk("}")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_type", "first_note", "later_note", "expected_notes"),
+        [
+            (_NewestMarkerGuardrail, "Fetching BLOCKME now.", None, "[withheld]"),
+            (_NewestMarkerGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\n[withheld]"),
+            (_NewestMarkerMaskingGuardrail, "Fetching now.", "Still BLOCKME.", "Fetching now.\n\nStill [masked]."),
+            (_NewestMarkerTaggingGuardrail, "Fetching now.", "Still fetching.", "[reviewed] Fetching now.\n\nStill fetching."),
+        ],
+        ids=[
+            "note-before-the-answer",
+            "note-after-the-answer-started",
+            "word-masked-in-a-later-note",
+            "sent-note-rewritten-again-by-a-later-scan",
+        ],
+    )
+    async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
+        self,
+        guardrail_type: type[_NewestMarkerGuardrail],
+        first_note: str,
+        later_note: str | None,
+        expected_notes: str,
+    ):
+        def noted_chunk(content: str, note: str) -> ModelResponseStream:
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content=content, role="assistant", provider_specific_fields={"commentary": note}),
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            noted_chunk("{", first_note),
+            _stream_chunk('"a"'),
+            noted_chunk(":", later_note) if later_note else _stream_chunk(":"),
+            _stream_chunk("1"),
+            _stream_chunk("}"),
+        ]
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), guardrail_type(sampling_rate=5), chunks, as_sent=True
+        )
+
+        sent_notes: Final = [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out]
+        assert not any("BLOCKME" in item.model_dump_json() for item in out)
+        assert ("\n\n".join(filter(None, sent_notes)), "".join(_delta_text(item) for item in out)) == (
+            expected_notes,
+            '{"a":1}',
+        )
+
+    @pytest.mark.asyncio
+    async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        def tool_chunk(content, arguments):
+            tool_call = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, tool_calls=[tool_call]))]
+            )
+
+        chunks = [
+            tool_chunk("Fetching BLOCKME before the lookup.", '{"ci'),
+            tool_chunk(None, 'ty":'),
+            tool_chunk(None, ' "Par'),
+            tool_chunk(None, 'is"}'),
+        ]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_final_chunk_releasing_a_note_only_reply_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        chunks = [_stream_chunk(""), _stream_chunk("Fetching BLOCKME before the lookup.", finish_reason="stop")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_note_only_reply_whose_finish_comes_in_its_own_chunk_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        notes = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+            provider_specific_fields={"phase": "commentary"},
+        )
+        chunks = [_stream_chunk(""), notes, _stream_chunk(None, finish_reason="length")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_notes_released_right_before_a_provider_failure_are_scanned_before_the_client_gets_them(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        async def upstream():
+            yield _stream_chunk("")
+            yield ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+                provider_specific_fields={"phase": "commentary"},
+            )
+            raise RuntimeError("upstream timed out")
+
+        out = []
+        with contextlib.suppress(RuntimeError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=upstream(),
+                request_data={"guardrail_to_apply": guardrail, "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replays_openai_history", [False, True], ids=["other_provider", "openai_or_azure"])
+    async def test_bridged_notes_released_right_before_a_provider_failure_are_scanned_on_every_provider(
+        self, replays_openai_history: bool
+    ):
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            OpenAiResponsesToChatCompletionStreamIterator,
+        )
+
+        note: Final = {
+            "id": "note",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Fetching BLOCKME before the lookup.", "annotations": []}],
+        }
+        events: Final = (
+            {"type": "response.output_item.added", "output_index": 0, "item": note},
+            {"type": "response.output_text.delta", "output_index": 0, "delta": "Fetching BLOCKME before the lookup."},
+            {"type": "response.output_item.done", "output_index": 0, "item": note},
+        )
+
+        async def provider_stream():
+            for event in events:
+                yield f"data: {json.dumps(event)}"
+            raise TimeoutError("provider timed out")
+
+        bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=provider_stream(), sync_stream=False, replays_openai_history=replays_openai_history
+        )
+        out = []
+        with contextlib.suppress(TimeoutError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=bridge,
+                request_data={"guardrail_to_apply": _MarkerBlockingScanGuardrail(sampling_rate=5), "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
 
     @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):

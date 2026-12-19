@@ -222,7 +222,9 @@ from litellm.litellm_core_utils.redact_messages import (
     with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
+    SERVED_OUTPUT_COMMENTARY_KEY,
     SERVED_OUTPUT_TEXTS_KEY,
+    overlay_served_output_commentary,
     overlay_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
@@ -9455,7 +9457,10 @@ class StandardLoggingPayloadSetup:
         modified_final_response_obj: Final = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=kwargs,
-                result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                result=overlay_served_output_commentary(
+                    overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                    kwargs.get(SERVED_OUTPUT_COMMENTARY_KEY),
+                ),
             )
         )
 

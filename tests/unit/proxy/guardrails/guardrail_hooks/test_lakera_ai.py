@@ -11,7 +11,48 @@ from typing_extensions import ReadOnly
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.lakera_ai import lakeraAI_Moderation
-from litellm.types.guardrails import LakeraCategoryThresholds
+from litellm.types.guardrails import GuardrailItem, LakeraCategoryThresholds, Role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_assistant", [True, False])
+async def test_commentary_is_scanned_only_for_enabled_roles(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, include_assistant: bool, httpx_transport: None
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "guardrail_name_config_map",
+        {
+            "prompt_injection": GuardrailItem(
+                callbacks=["lakera_prompt_injection"],
+                guardrail_name="prompt_injection",
+                enabled_roles=[Role.USER, Role.ASSISTANT] if include_assistant else [Role.USER],
+            )
+        },
+    )
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").respond(
+        json={"results": [{"flagged": False}]}
+    )
+    guardrail: Final = lakeraAI_Moderation(api_key="unused", moderation_check="pre_call")
+    await guardrail._check(
+        data={
+            "messages": [
+                {"role": "user", "content": "Continue"},
+                {
+                    "role": "assistant",
+                    "content": "Paris",
+                    "provider_specific_fields": {"commentary": "Checking private data."},
+                },
+            ]
+        },
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="completion",
+    )
+    expected: Final = [
+        {"role": "user", "content": "Continue"},
+        *([{"role": "assistant", "content": "Checking private data.\nParis"}] if include_assistant else []),
+    ]
+    assert json.loads(route.calls.last.request.content)["input"] == expected
 
 
 @pytest.mark.asyncio

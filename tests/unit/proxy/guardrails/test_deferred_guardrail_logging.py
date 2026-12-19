@@ -16,6 +16,7 @@ Streaming: CSW.__anext__ stores args on logging_obj at stream end.
 
 import asyncio
 import gc
+import itertools
 import json
 import logging
 import warnings
@@ -43,6 +44,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -56,6 +58,7 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     Delta,
     GenericGuardrailAPIInputs,
+    ModelResponse,
     ModelResponseStream,
     StandardLoggingPayload,
     StreamingChoices,
@@ -1128,6 +1131,144 @@ async def test_a_bridged_chat_stream_a_guardrail_error_cuts_off_leaves_no_loggin
         logging.disable(logging.NOTSET)
 
     assert [warning for warning in caught if issubclass(warning.category, RuntimeWarning)] == []
+
+
+def _phased_message(item_id: str, phase: str, text: str) -> Mapping[str, object]:
+    return {
+        "id": item_id,
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": phase,
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def _phased_message_events(index: int, message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    text: Final = cast(list[Mapping[str, str]], message["content"])[0]["text"]
+    return (
+        {"type": "response.output_item.added", "output_index": index, "item": {**message, "content": []}},
+        {
+            "type": "response.output_text.delta",
+            "item_id": message["id"],
+            "output_index": index,
+            "content_index": 0,
+            "delta": text,
+        },
+        {"type": "response.output_item.done", "output_index": index, "item": message},
+    )
+
+
+def _phased_responses_sse_stream(messages: tuple[Mapping[str, object], ...]) -> httpx.Response:
+    completed: Final = {
+        "id": "resp_noted",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": list(messages),
+        "usage": dict(_REPORTED_USAGE),
+    }
+    item_events: Final = tuple(
+        itertools.chain.from_iterable(_phased_message_events(index, message) for index, message in enumerate(messages))
+    )
+    events: Final = (
+        {"type": "response.created", "response": {**completed, "status": "in_progress", "output": [], "usage": None}},
+        *item_events,
+        {"type": "response.completed", "response": completed},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
+class _BreadMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="bread-mask", default_on=True, event_hook=GuardrailEventHooks.post_call)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("bread", "[masked]") for text in inputs.get("texts") or []]}
+
+
+class _ResponseRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: tuple[object, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.responses = (*self.responses, response_obj)
+
+
+def _sse_notes(wire: str) -> str:
+    chunks: Final = tuple(
+        json.loads(line.removeprefix("data: ")) for line in wire.splitlines() if line.startswith("data: {")
+    )
+    notes: Final = (message_commentary(chunk["choices"][0]["delta"]) for chunk in chunks if chunk.get("choices"))
+    return "\n\n".join(note for note in notes if note)
+
+
+@pytest.mark.asyncio
+async def test_a_success_callback_logs_a_note_sent_after_the_answer_as_the_guardrail_masked_it_for_the_client(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=_phased_responses_sse_stream(
+            (
+                _phased_message("msg_note", "commentary", "I am checking the weather now."),
+                _phased_message("msg_answer", "final_answer", "It is sunny."),
+                _phased_message("msg_late_note", "commentary", "Still grabbing some bread after the answer."),
+            )
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_BreadMaskingGuardrail()])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _ResponseRecorder()
+    logging_obj: Final = Logging(
+        model=_BRIDGED_TO_RESPONSES,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="late-note",
+        function_id="late-note",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/chat/completions")
+    response: Final = await litellm.acompletion(
+        model=_BRIDGED_TO_RESPONSES,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="<API_KEY>",
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, "acompletion", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    frames: Final = proxy_server.async_data_generator(response, user_api_key_dict, request_data)
+    wire: Final = b"".join([_frame_bytes(frame) async for frame in frames]).decode()
+    await _settle_stream_logging(running_before)
+
+    client_notes: Final = _sse_notes(wire)
+    assert client_notes == "I am checking the weather now.\n\nStill grabbing some [masked] after the answer."
+    assert [message_commentary(cast(ModelResponse, logged).choices[0].message) for logged in recorder.responses] == [
+        client_notes
+    ]
 
 
 @pytest.mark.asyncio

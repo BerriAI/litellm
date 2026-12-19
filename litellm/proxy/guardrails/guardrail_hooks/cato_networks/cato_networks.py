@@ -37,8 +37,12 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_call_arguments,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    chunk_notes,
+    drop_citations_of_rewritten_notes,
     hosted_web_tool_arguments,
+    message_commentary,
     with_web_search_call_arguments,
+    write_message_commentary,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -68,7 +72,7 @@ if TYPE_CHECKING:
 
 
 _ToolCallKind: TypeAlias = Literal["server_tool_call", "tool_call"]
-_OutputTarget: TypeAlias = tuple[Literal["content"], None] | tuple[_ToolCallKind, int]
+_OutputTarget: TypeAlias = tuple[Literal["content", "commentary"], None] | tuple[_ToolCallKind, int]
 
 
 class _ToolCallFunction(Protocol):
@@ -312,7 +316,16 @@ class CatoNetworksGuardrail(CustomGuardrail):
         ]
         if schema_strings:
             sources.append(("schema_strings", schema_strings))
-        return sources
+        commentary_messages: Final = tuple(
+            {"role": "assistant", "content": note} for _, note in cls._commentary_message_refs(data)
+        )
+        return (*sources, *((("commentary", commentary_messages),) if commentary_messages else ()))
+
+    @staticmethod
+    def _commentary_message_refs(data: Mapping[str, object]) -> Iterator[tuple[object, str]]:
+        for message in iter_items(data.get("messages") or ()):
+            if note := message_commentary(message):
+                yield message, note
 
     async def call_cato_guardrail(
         self,
@@ -410,6 +423,14 @@ class CatoNetworksGuardrail(CustomGuardrail):
     def _apply_extra_redaction(
         cls, data: dict[str, object], field: str, redacted: Sequence[Mapping[str, object]]
     ) -> bool:
+        if field == "commentary":
+            targets: Final = tuple(cls._commentary_message_refs(data))
+            if len(targets) != len(redacted) or any(not isinstance(item.get("content"), str) for item in redacted):
+                return False
+            for (message, _), replacement in zip(targets, redacted):
+                if isinstance(text := replacement.get("content"), str):
+                    write_message_commentary(message, text)
+            return True
         if field == "input":
             input_only: Final = {"input": data["input"]}
             if not redacted:
@@ -553,8 +574,11 @@ class CatoNetworksGuardrail(CustomGuardrail):
         content: Final[tuple[tuple[_OutputTarget, str], ...]] = (
             () if message.content is None else ((("content", None), message.content),)
         )
+        commentary: Final = message_commentary(message)
+        note: Final[tuple[tuple[_OutputTarget, str], ...]] = ((("commentary", None), commentary),) if commentary else ()
         return (
             *content,
+            *note,
             *CatoNetworksGuardrail._tool_call_fragments("server_tool_call", anthropic_server_tool_calls(message)),
             *CatoNetworksGuardrail._tool_call_fragments("tool_call", message.tool_calls or ()),
         )
@@ -576,6 +600,8 @@ class CatoNetworksGuardrail(CustomGuardrail):
         match target:
             case ("content", _):
                 message.content = redacted
+            case ("commentary", _):
+                write_message_commentary(message, redacted)
             case ("server_tool_call", int() as idx):
                 write_anthropic_server_tool_call_arguments(message, idx, redacted)
             case (_, idx):
@@ -694,12 +720,17 @@ class CatoNetworksGuardrail(CustomGuardrail):
             **self._ws_connect_ssl_kwargs,
         ) as websocket:
             sender: Final = asyncio.create_task(self.forward_the_stream_to_cato(websocket, response))
+            rewritten_notes: frozenset[object] = frozenset()  # rebind-ok: the choices whose note Cato rewrote
             try:
                 while True:
                     raw_message = await self._await_cato_message(websocket, sender)
                     result: SupportsGet = require_get(_DECODED_JSON.validate_python(json.loads(raw_message)))
                     if verified_chunk := result.get("verified_chunk"):
-                        yield ModelResponseStream.model_validate(verified_chunk)
+                        chunk = ModelResponseStream.model_validate(verified_chunk)
+                        notes_before = chunk_notes(chunk)
+                        checked = await self._checked_stream_commentary(chunk, request_data, user_api_key_dict)
+                        rewritten_notes = drop_citations_of_rewritten_notes(checked, notes_before, rewritten_notes)
+                        yield checked
                         continue
                     if result.get("done"):
                         return
@@ -709,6 +740,30 @@ class CatoNetworksGuardrail(CustomGuardrail):
                     return
             finally:
                 await self._cancel_background_task(sender)
+
+    async def _checked_stream_commentary(
+        self, chunk: ModelResponseStream, request_data: dict[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> ModelResponseStream:
+        for choice in chunk.choices:
+            if not (note := message_commentary(choice.delta)):
+                continue
+            if (masked_note := await self._inspect_stream_note(request_data, note, user_api_key_dict)) is not None:
+                write_message_commentary(choice.delta, masked_note)
+        return chunk
+
+    async def _inspect_stream_note(
+        self, request_data: dict[str, object], note: str, user_api_key_dict: UserAPIKeyAuth
+    ) -> str | None:
+        try:
+            return await self._inspect_output_text(
+                request_data, note, user_api_key_dict, self._resolve_cato_user_email(user_api_key_dict)
+            )
+        except HTTPException as exc:
+            if exc.status_code != 400:
+                raise
+            from litellm.proxy.proxy_server import StreamingCallbackError
+
+            raise StreamingCallbackError(exc.detail) from exc
 
     async def _await_cato_message(self, websocket: ClientConnection, sender: asyncio.Task[None]) -> str | bytes:
         """Wait for the next Cato message, surfacing a dead forwarding task instead of blocking."""

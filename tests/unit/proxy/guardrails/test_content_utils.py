@@ -1236,3 +1236,69 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
             "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
         }
     ]
+
+
+@pytest.mark.parametrize("note_only", [False, True])
+def test_commentary_inspection_and_redaction_preserve_saved_history_fields(note_only: bool) -> None:
+    answer: Final = None if note_only else "answer secret"
+    fields: Final = {
+        "commentary": "note secret",
+        "commentary_annotations": [{"start_index": 0, "end_index": 4}],
+        "openai_responses_replay": {"checksum": "original"},
+    }
+    message: Final = {
+        "role": "assistant",
+        "content": answer,
+        "provider_specific_fields": fields,
+        "tool_calls": [{"id": "call_test"}],
+    }
+    data: Final[dict[str, object]] = {"messages": [message]}
+    inspected: Final = build_inspection_messages(data, include_commentary=True)
+    assert [item["content"] for item in inspected] == ["note secret", *([answer] if answer else [])]
+    assert tuple(iter_message_text(data)) == tuple(item["content"] for item in inspected)
+    redacted: Final = [{**item, "content": item["content"].replace("secret", "masked")} for item in inspected]
+    assert apply_redacted_messages_back(data, redacted, include_commentary=True)
+    assert data["messages"] == [
+        {
+            **message,
+            "content": "answer masked" if answer else None,
+            "provider_specific_fields": {
+                "commentary": "note masked",
+                "openai_responses_replay": fields["openai_responses_replay"],
+            },
+        }
+    ]
+    assert message["provider_specific_fields"]["commentary"] == "note secret"
+
+
+@pytest.mark.parametrize("redacted", [[], [{"role": "assistant"}], [{"role": "assistant", "content": None}]])
+def test_commentary_redaction_rejects_incomplete_rewrites_without_changing_history(
+    redacted: list[dict[str, object]],
+) -> None:
+    message: Final = {"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "secret"}}
+    data: Final[dict[str, object]] = {"messages": [message]}
+    assert not apply_redacted_messages_back(data, redacted, include_commentary=True)
+    assert data == {"messages": [message]}
+
+
+def test_walking_commentary_masks_only_text_and_invalidates_note_citations() -> None:
+    message: Final = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "answer secret"}, {"type": "image_url", "image_url": {"url": "image"}}],
+        "provider_specific_fields": {
+            "commentary": "note secret",
+            "commentary_annotations": [{"start_index": 0, "end_index": 4}],
+        },
+    }
+    data: Final[dict[str, object]] = {"messages": [message]}
+    assert walk_user_text(data, lambda text: text.replace("secret", "masked")) == 2
+    assert data["messages"] == [
+        {
+            **message,
+            "content": [
+                {"type": "text", "text": "answer masked"},
+                {"type": "image_url", "image_url": {"url": "image"}},
+            ],
+            "provider_specific_fields": {"commentary": "note masked"},
+        }
+    ]

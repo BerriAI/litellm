@@ -22,8 +22,10 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_tool_message_for_guardrail,
     filter_messages_by_skip_flags,
     merge_guardrailed_scoped_messages,
+    message_text_fields,
     stream_item_field,
     stream_item_items,
+    write_message_commentary,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -54,6 +56,8 @@ if TYPE_CHECKING:
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_RESPONSE_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_MASKED_TEXT: Final = TypeAdapter(str)
 
 _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -121,8 +125,7 @@ def _pre_masking_scope_indices(
         idx
         for idx, message in enumerate(messages)
         if isinstance(message, dict)
-        and isinstance(message.get("content"), str)
-        and message["content"]
+        and bool(message_text_fields(message))
         and not (skip_system and str(message.get("role") or "").lower() == "system")
         and not (skip_tool and str(message.get("role") or "").lower() == "tool")
     )
@@ -145,13 +148,26 @@ def _apply_redacted_messages_back_preserving_fields(
         apply_redacted_messages_back(data, redacted_list)
         return
     scope_indices: Final = _pre_masking_scope_indices(guardrail, original_messages)
-    guardrailed_scoped: Final = tuple(
-        {
-            **original_messages[original_idx],
-            "content": redacted["content"],
+    replacements: Final = iter(redacted_messages)
+
+    def restored(original_idx: int) -> dict[str, object]:
+        original: Final = _RESPONSE_FIELDS.validate_python(original_messages[original_idx])
+        fields: Final = {
+            field: _MASKED_TEXT.validate_python(next(replacements)["content"])
+            for field, _ in message_text_fields(original)
         }
-        for original_idx, redacted in zip(scope_indices, redacted_messages, strict=True)
-    )
+        result: Final[dict[str, object]] = {
+            **original,
+            **({"content": fields["content"]} if "content" in fields else {}),
+        }
+        if "commentary" in fields:
+            result["provider_specific_fields"] = dict(
+                _RESPONSE_FIELDS.validate_python(original["provider_specific_fields"])
+            )
+            write_message_commentary(result, fields["commentary"])
+        return result
+
+    guardrailed_scoped: Final = tuple(map(restored, scope_indices))
     data["messages"] = merge_guardrailed_scoped_messages(
         full_messages=original_messages,
         scoped_indices=scope_indices,
@@ -244,7 +260,7 @@ def _build_lakera_inspection_messages(data: Mapping[str, object]) -> Sequence[Ma
     )
     return [
         *leading,
-        *build_inspection_messages(dict(data)),
+        *build_inspection_messages(dict(data), include_commentary=True),
     ]
 
 
@@ -297,9 +313,15 @@ def _native_output_text_blocks(response: object) -> tuple[_NativeText, ...] | No
     return None
 
 
-def _write_choice_text(response: ModelResponse, choice_index: int, text: object) -> None:
-    if isinstance(text, str):
-        response.choices[choice_index].message.content = text  # rebind-ok: masking edits the served reply in place
+def _write_choice_text(response: ModelResponse, choice_field: tuple[int, str], text: object) -> None:
+    if not isinstance(text, str):
+        return
+    choice_index, field = choice_field
+    message: Final = response.choices[choice_index].message
+    if field == "commentary":
+        write_message_commentary(message, text)
+        return
+    message.content = text
 
 
 class LakeraAIGuardrail(CustomGuardrail):
@@ -458,7 +480,7 @@ class LakeraAIGuardrail(CustomGuardrail):
         try:
             request = dict(
                 LakeraAIRequest(
-                    messages=messages,
+                    messages=list(messages),
                     project_id=self.project_id,
                     payload=self.payload,
                     breakdown=self.breakdown,
@@ -831,17 +853,17 @@ class LakeraAIGuardrail(CustomGuardrail):
         # Track choice indices so we write masked content back to the correct choice
         # when some choices have null content (e.g. tool-call-only).
         response_messages: Final[list[AllMessageValues]] = []
-        choice_indices: Final[list[int]] = []
+        choice_indices: Final[list[tuple[int, str]]] = []
         response_dict: Final = response.model_dump() if hasattr(response, "model_dump") else {}
         for i, choice in enumerate(response_dict.get("choices", [])):
             msg = choice.get("message")
             if not msg:
                 continue
             role = msg.get("role")
-            content = msg.get("content")
-            if role and content:
-                response_messages.append({"role": role, "content": content})
-                choice_indices.append(i)
+            if role:
+                for field, content in message_text_fields(msg):
+                    response_messages.append({"role": role, "content": content})
+                    choice_indices.append((i, field))
         native_text_blocks: Final = _native_output_text_blocks(response)
         response_messages.extend({"role": "assistant", "content": text} for _, text in native_text_blocks or ())
 
@@ -872,8 +894,8 @@ class LakeraAIGuardrail(CustomGuardrail):
                 for (write_text, _), masked in zip(native_text_blocks or (), native_masked, strict=True):
                     write_text(stream_item_field(masked, "content"))
                 if isinstance(response, ModelResponse):
-                    for choice_idx, masked_message in zip(choice_indices, assistant_messages, strict=True):
-                        _write_choice_text(response, choice_idx, stream_item_field(masked_message, "content"))
+                    for choice_field, masked_message in zip(choice_indices, assistant_messages, strict=True):
+                        _write_choice_text(response, choice_field, stream_item_field(masked_message, "content"))
                 add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
                 return response
 

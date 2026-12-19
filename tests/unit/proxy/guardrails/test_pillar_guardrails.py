@@ -1603,3 +1603,74 @@ async def test_messages_that_are_not_a_list_take_the_api_error_fallback_without_
 
     assert excinfo.value.status_code == 503
     assert pillar_client.posted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call", "post_call"])
+@pytest.mark.parametrize("action", ["block", "mask"])
+async def test_pillar_protects_separated_commentary(hook: str, action: str) -> None:
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    message: Final = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Safe answer"}],
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        "provider_specific_fields": {
+            "commentary": "note secret",
+            "commentary_annotations": [{"start_index": 0}],
+            "other": "keep",
+        },
+    }
+    data: Final = {"messages": [message]}
+    response: Final = ModelResponse(choices=[{"message": {**message, "content": "Safe answer"}}])
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        messages: Final = json.loads(request.content)["messages"]
+        flagged: Final = any(item.get("content") == "note secret" for item in messages)
+        return httpx.Response(
+            200,
+            json={
+                "flagged": flagged,
+                "masked_session_messages": [
+                    {**item, "content": "[MASKED]" if item.get("content") == "note secret" else item.get("content")}
+                    for item in messages
+                ],
+            },
+        )
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))
+    guard: Final = PillarGuardrail(
+        guardrail_name="pillar",
+        api_key="test",
+        api_base="https://pillar.test",
+        event_hook=hook,
+        default_on=True,
+        on_flagged_action=action,
+        async_handler=handler,
+    )
+
+    async def invoke() -> None:
+        if hook == "pre_call":
+            await guard.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion")
+        elif hook == "during_call":
+            await guard.async_moderation_hook(data, UserAPIKeyAuth(), "acompletion")
+        else:
+            await guard.async_post_call_success_hook({"messages": []}, UserAPIKeyAuth(), response)
+
+    try:
+        if action == "block":
+            with pytest.raises(HTTPException, match="Pillar"):
+                await invoke()
+        else:
+            await invoke()
+            if hook == "post_call":
+                assert response.choices[0].message.content == "Safe answer"
+                assert response.choices[0].message.provider_specific_fields == message["provider_specific_fields"]
+            else:
+                assert data["messages"][0]["content"] == message["content"]
+                assert data["messages"][0]["tool_calls"] == message["tool_calls"]
+                assert data["messages"][0]["provider_specific_fields"] == {"commentary": "[MASKED]", "other": "keep"}
+    finally:
+        await handler.close()

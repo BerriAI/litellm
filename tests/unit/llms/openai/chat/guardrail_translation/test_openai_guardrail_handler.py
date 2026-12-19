@@ -5,23 +5,24 @@ Tests the handler's ability to process input/output for Chat Completions API
 with guardrail transformations, including tool calls.
 """
 
+import functools
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Final, Literal, Optional
 
 import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionWebSearch
 
-
+from litellm import stream_chunk_builder
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
-from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey, StreamTransformSink
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite, message_commentary
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -195,12 +196,13 @@ def _tool_call_ids_names_and_arguments(
     tool_calls: Iterable[ChatCompletionToolCallChunk],
 ) -> list[tuple[str | None, str | None, str]]:
     return [
-        (tool_call["id"], tool_call["function"]["name"], tool_call["function"]["arguments"])
-        for tool_call in tool_calls
+        (tool_call["id"], tool_call["function"]["name"], tool_call["function"]["arguments"]) for tool_call in tool_calls
     ]
 
 
-def _hosted_web_call_inputs(web_search_calls: Iterable[ResponseFunctionWebSearch]) -> list[tuple[str, str, Optional[str]]]:
+def _hosted_web_call_inputs(
+    web_search_calls: Iterable[ResponseFunctionWebSearch],
+) -> list[tuple[str, str, Optional[str]]]:
     return [
         (call.id, call.status, call.action.query if call.action.type == "search" else call.action.url)
         for call in web_search_calls
@@ -286,9 +288,7 @@ class TestOpenAIChatCompletionsHandlerToolsInput:
         tool = guardrail.last_inputs["tools"][0]
         assert tool["type"] == "function"
         assert tool["function"]["name"] == "get_weather"
-        assert (
-            tool["function"]["description"] == "Get the current weather in a location"
-        )
+        assert tool["function"]["description"] == "Get the current weather in a location"
         assert "parameters" in tool["function"]
 
     @pytest.mark.asyncio
@@ -343,10 +343,7 @@ class TestOpenAIChatCompletionsHandlerToolsInput:
 
         assert guardrail.last_inputs is not None
         # tools should not be in inputs if not provided
-        assert (
-            "tools" not in guardrail.last_inputs
-            or guardrail.last_inputs.get("tools") is None
-        )
+        assert "tools" not in guardrail.last_inputs or guardrail.last_inputs.get("tools") is None
 
     @pytest.mark.asyncio
     async def test_tools_and_tool_calls_both_passed(self):
@@ -418,9 +415,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
                             "type": "function",
                             "function": {
                                 "name": "get_weather",
-                                "arguments": json.dumps(
-                                    {"location": "San Francisco", "unit": "celsius"}
-                                ),
+                                "arguments": json.dumps({"location": "San Francisco", "unit": "celsius"}),
                             },
                         }
                     ],
@@ -494,10 +489,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
 
         # Should have 1 tool call
         assert len(guardrail.last_inputs["tool_calls"]) == 1
-        assert (
-            guardrail.last_inputs["tool_calls"][0]["function"]["name"]
-            == "get_current_weather"
-        )
+        assert guardrail.last_inputs["tool_calls"][0]["function"]["name"] == "get_current_weather"
 
         # Verify text content was modified
         assert data["messages"][0]["content"] == "WHAT'S THE WEATHER?"
@@ -637,6 +629,22 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
         assert data["messages"][0]["content"] == "HELLO"
         assert data["messages"][1]["content"] == "HI THERE!"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message_type", [Message, Delta])
+    async def test_input_guardrail_rewrite_lands_on_a_litellm_message_in_history(
+        self, message_type: type[Message] | type[Delta]
+    ):
+        handler: Final = OpenAIChatCompletionsHandler()
+        data: Final = {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                message_type(role="assistant", content="Hi there!"),
+            ]
+        }
+
+        await handler.process_input_messages(data, MockGuardrail())
+
+        assert [message["content"] for message in data["messages"]] == ["HELLO", "HI THERE!"]
 
 
 class TestOpenAIChatCompletionsHandlerToolCallsOutput:
@@ -718,9 +726,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                                 type="function",
                                 function=Function(
                                     name="web_search",
-                                    arguments=json.dumps(
-                                        {"keywords": "litellm documentation"}
-                                    ),
+                                    arguments=json.dumps({"keywords": "litellm documentation"}),
                                 ),
                             )
                         ],
@@ -743,9 +749,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
         assert len(guardrail.last_inputs["tool_calls"]) == 1
 
         # Verify both were modified
-        assert (
-            response.choices[0].message.content == "I'LL SEARCH FOR THAT INFORMATION."
-        )
+        assert response.choices[0].message.content == "I'LL SEARCH FOR THAT INFORMATION."
         response_tool_call = response.choices[0].message.tool_calls[0]
         args = json.loads(response_tool_call.function.arguments)
         assert args["keywords"] == "LITELLM DOCUMENTATION"
@@ -935,9 +939,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                             ChatCompletionMessageToolCall(
                                 id="call_email",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=original
-                                ),
+                                function=Function(name="send_email", arguments=original),
                             )
                         ],
                     ),
@@ -975,16 +977,12 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                             ChatCompletionMessageToolCall(
                                 id="call_1",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=first_args
-                                ),
+                                function=Function(name="send_email", arguments=first_args),
                             ),
                             ChatCompletionMessageToolCall(
                                 id="call_2",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=second_args
-                                ),
+                                function=Function(name="send_email", arguments=second_args),
                             ),
                         ],
                     ),
@@ -1808,9 +1806,10 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
                 choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
             )
 
-        search: Final = (
-            {**_server_tool_call("srvtoolu_01Search", "web_search", {"query": "jane@example.com"}), "index": 0}
-        )
+        search: Final = {
+            **_server_tool_call("srvtoolu_01Search", "web_search", {"query": "jane@example.com"}),
+            "index": 0,
+        }
         return [
             chunk(Delta(content="Searching")),
             chunk(Delta(content=None, provider_specific_fields={"server_tool_calls": [search]})),
@@ -2129,6 +2128,252 @@ class StructuredRedactionGuardrail(CustomGuardrail):
             {**m, "content": str(m.get("content", "")).replace("POISON", "[BLOCKED]")} for m in structured
         ]
         return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False])
+async def test_replayed_commentary_masked_without_changing_answer_or_other_fields(structured: bool) -> None:
+    guardrail: Final = (
+        StructuredRedactionGuardrail()
+        if structured
+        else TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    )
+    marker, masked = ("POISON", "[BLOCKED]") if structured else ("world", "[MASKED]")
+    message: Final = {
+        "role": "assistant",
+        "content": '{"ok":true}',
+        "provider_specific_fields": {
+            "commentary": f"Checking {marker}",
+            "phase": "final_answer",
+            "commentary_annotations": [{"start_index": 0, "end_index": 8, "url": "https://example.test/note"}],
+        },
+    }
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        {"messages": [{"role": "user", "content": f"Hello {marker}"}, message, {"role": "user", "content": "Next?"}]},
+        guardrail,
+    )
+    assert result["messages"] == [
+        {"role": "user", "content": f"Hello {masked}"},
+        {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}},
+        {"role": "user", "content": "Next?"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_second_guardrail_masks_the_callers_noted_message() -> None:
+    class MaskMoon(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj: Optional[Any] = None,
+        ) -> GenericGuardrailAPIInputs:
+            return {**inputs, "texts": [t.replace("moon", "[HIDDEN]") for t in inputs.get("texts", [])]}
+
+    noted: Final = Message(
+        role="assistant", content="world moon", provider_specific_fields={"commentary": "Checking world moon"}
+    )
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted, {"role": "user", "content": "Next?"}]}
+    handler: Final = OpenAIChatCompletionsHandler()
+
+    await handler.process_input_messages(data, TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail())
+    await handler.process_input_messages(data, MaskMoon(guardrail_name="test-mask-moon"))
+
+    assert (noted["content"], message_commentary(noted)) == ("[MASKED] [HIDDEN]", "Checking [MASKED] [HIDDEN]")
+
+
+@pytest.mark.asyncio
+async def test_replayed_commentary_masked_when_history_holds_litellm_messages() -> None:
+    history: Final = [
+        {"role": "user", "content": "Hi world"},
+        Message(role="assistant", content="Hello world"),
+        Message(role="assistant", content='{"ok":true}', provider_specific_fields={"commentary": "Checking world"}),
+        {"role": "assistant", "content": "2", "provider_specific_fields": {"commentary": "Noting world"}},
+        {"role": "user", "content": "Next?"},
+    ]
+    data: Final = {"messages": history}
+
+    await OpenAIChatCompletionsHandler().process_input_messages(
+        data, TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    )
+
+    masked: Final = [
+        ("Hi [MASKED]", None),
+        ("Hello [MASKED]", None),
+        ('{"ok":true}', "Checking [MASKED]"),
+        ("2", "Noting [MASKED]"),
+        ("Next?", None),
+    ]
+    assert [(message["content"], message_commentary(message)) for message in data["messages"]] == masked
+    assert [(message["content"], message_commentary(message)) for message in history] == masked
+
+
+class _NameDropper(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = inputs.get("structured_messages") or []
+        return {**inputs, "structured_messages": [{k: v for k, v in row.items() if k != "name"} for row in rows]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_noted", [dict, Message])
+async def test_key_a_guardrail_drops_is_removed_from_the_callers_noted_message(
+    make_noted: Callable[..., Mapping[str, object]],
+) -> None:
+    noted: Final = make_noted(
+        role="assistant", content="2", name="helper_bot", provider_specific_fields={"commentary": "Noting"}
+    )
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted]}
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, _NameDropper(guardrail_name="name-dropper"))
+
+    assert [(m.get("name"), m["content"], message_commentary(m)) for m in data["messages"]] == [
+        (None, "Hi", None),
+        (None, "2", "Noting"),
+    ]
+    assert noted.get("name") is None
+
+
+class _RoleAndContentRows(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = inputs.get("structured_messages") or []
+        return {**inputs, "structured_messages": [{"role": row["role"], "content": row.get("content")} for row in rows]}
+
+
+class _TurnMessage(Message):
+    turn_id: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_noted",
+    [Message, Delta, functools.partial(_TurnMessage, turn_id="turn-7")],
+    ids=["message", "delta", "message-subclass-with-a-required-field"],
+)
+async def test_rebuilt_rows_leave_the_callers_noted_message_fields_readable(
+    make_noted: Callable[..., Message | Delta],
+) -> None:
+    noted: Final = make_noted(role="assistant", content="2", provider_specific_fields={"commentary": "Noting"})
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted]}
+
+    await OpenAIChatCompletionsHandler().process_input_messages(
+        data, _RoleAndContentRows(guardrail_name="role-and-content-rows")
+    )
+
+    assert (noted.content, noted.tool_calls, noted.function_call, message_commentary(noted)) == (
+        "2",
+        None,
+        None,
+        "Noting",
+    )
+
+
+class _StructuredHistoryRewriter(CustomGuardrail):
+    def __init__(self, rows: tuple[AllMessageValues, ...]) -> None:
+        super().__init__(guardrail_name="history-rewriter")
+        self.rows: Final = rows
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"structured_messages": list(self.rows)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        ({"role": "assistant", "content": "Combined"},),
+        ({"role": "system", "content": "Summary"}, {"role": "assistant", "content": "Answer"}),
+        (
+            {"role": "assistant", "content": [{"type": "text", "text": "Summary"}]},
+            {"role": "assistant", "content": "Answer"},
+        ),
+    ],
+    ids=["merged-turns", "note-changed-role", "multipart-note"],
+)
+async def test_rejects_structured_rewrites_that_cannot_be_restored_to_a_commentary_field(
+    replacement: tuple[AllMessageValues, ...],
+) -> None:
+    message: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
+    guardrail: Final = _StructuredHistoryRewriter(replacement)
+    with pytest.raises(UnappliableRequestRewrite) as error:
+        await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
+    assert error.value.guardrail_name == "history-rewriter"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_returned_commentary_masked_without_changing_final_answer(streaming: bool) -> None:
+    fields: Final = {"commentary": "Checking world", "phase": "final_answer"}
+    answer: Final = '{"ok":true}'
+    handler: Final = OpenAIChatCompletionsHandler()
+    guardrail: Final = TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    if streaming:
+        chunks: Final = [
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(content=answer))]),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=1, delta=Delta(provider_specific_fields=fields), finish_reason="stop")]
+            ),
+        ]
+        await handler.process_output_streaming_response(chunks, guardrail, deliver_ended_stream_rewrites=True)
+        assert chunks[0].choices[0].delta.content == answer
+        returned_fields = chunks[1].choices[0].delta.provider_specific_fields
+    else:
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content=answer, provider_specific_fields=fields))]
+        )
+        guarded: Final = await handler.process_output_response(response, guardrail)
+        assert guarded.choices[0].message.content == answer
+        returned_fields = guarded.choices[0].message.provider_specific_fields
+    assert returned_fields == {"commentary": "Checking [MASKED]", "phase": "final_answer"}
+
+
+@pytest.mark.asyncio
+async def test_streamed_notes_reach_the_guardrail_joined_like_a_non_stream_reply() -> None:
+    chunks: Final = [
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(content="It is ", provider_specific_fields={"commentary": "Checking world"})
+                )
+            ]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="sunny."))]),
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(provider_specific_fields={"commentary": "Done"}), finish_reason="stop"
+                )
+            ]
+        ),
+    ]
+    guardrail: Final = MockGuardrail()
+
+    await OpenAIChatCompletionsHandler().process_output_streaming_response(
+        chunks, guardrail, deliver_ended_stream_rewrites=True
+    )
+
+    assert guardrail.last_inputs is not None
+    assert "Checking world\n\nDone" in guardrail.last_inputs["texts"]
+    rebuilt: Final = stream_chunk_builder(chunks)
+    assert rebuilt.choices[0].message.provider_specific_fields["commentary"] == "CHECKING WORLD\n\nDONE"
 
 
 class ToolSynthesizingGuardrail(CustomGuardrail):
@@ -2744,9 +2989,7 @@ class TestCheckStreamingHasEnded:
 
         handler = OpenAIChatCompletionsHandler()
         chunks = [
-            ModelResponseStream(
-                choices=[StreamingChoices(index=0, delta=Delta(content=None), finish_reason="stop")]
-            )
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=None), finish_reason="stop")])
         ]
         assert handler._check_streaming_has_ended(chunks) is True
 
@@ -2932,6 +3175,146 @@ class _EmailBlockingGuardrail(CustomGuardrail):
         if any("alice@example.com" in text for text in inputs.get("texts", [])):
             raise HTTPException(status_code=400, detail="blocked")
         return inputs
+
+
+class _NewestTextBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = inputs.get("texts", [])
+        if texts and "alice@example.com" in texts[-1]:
+            raise HTTPException(status_code=400, detail="blocked")
+        return {**inputs, "texts": ["[BLOCKED]" if "alice@example.com" in text else text for text in texts]}
+
+
+class _EmailMaskingHoldbackGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = [text.replace("alice@example.com", "<EMAIL>") for text in inputs.get("texts", [])]
+        return {**inputs, "texts": masked, "stream_holdback_chars": [len(text) for text in masked]}
+
+
+class TestStreamedNoteRewrites:
+    _CITATION: Final = {"type": "url_citation", "url": "https://example.test/inbox", "title": "Inbox"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("transform", [False, True], ids=["block-only", "transform"])
+    async def test_a_guardrail_blocking_the_newest_text_blocks_mid_stream_an_answer_whose_note_follows_an_empty_chunk(
+        self, transform: bool
+    ):
+        chunks: Final = [
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""))]),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"commentary": "Checking"}))]
+            ),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="Mailed alice@example.com"))]),
+        ]
+
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                responses_so_far=chunks,
+                guardrail_to_apply=_NewestTextBlockingGuardrail(guardrail_name="newest"),
+                litellm_logging_obj=None,
+                stream_transform_sink=StreamTransformSink() if transform else None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_transform_path_returns_each_rewrite_to_its_own_note_and_answer(self):
+        sink: Final = StreamTransformSink()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            index=0,
+                            delta=Delta(
+                                content="Sent ", provider_specific_fields={"commentary": "Mailing alice@example.com"}
+                            ),
+                        )
+                    ]
+                ),
+                ModelResponseStream(
+                    choices=[StreamingChoices(index=0, delta=Delta(content="it to alice@example.com"))]
+                ),
+            ],
+            guardrail_to_apply=_EmailMaskingHoldbackGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            stream_transform_sink=sink,
+        )
+
+        assert (sink.commentary_per_choice, sink.mutated_text_per_choice, sink.holdback_per_choice) == (
+            {0: "Mailing <EMAIL>"},
+            {0: "Sent it to <EMAIL>"},
+            {0: len("Sent it to <EMAIL>")},
+        )
+
+    def _noted_stream(self, note: str, answer: str) -> list[ModelResponseStream]:
+        return [
+            ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"commentary": note}))]
+            ),
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=answer))]),
+            ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(provider_specific_fields={"commentary_annotations": [self._CITATION]}),
+                        finish_reason="stop",
+                    )
+                ]
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_clears_a_note_the_guardrail_empties(self):
+        chunks: Final = self._noted_stream("Mailing alice@example.com", "Sent.")
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailClearingGuardrail(guardrail_name="clear"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Sent."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("note", "answer", "expected_note", "expected_citations"),
+        [
+            ("Mailing alice@example.com", "Sent.", "Mailing <EMAIL>", None),
+            ("Checking the inbox", "Mailed alice@example.com", "Checking the inbox", [_CITATION]),
+        ],
+        ids=["masked-note", "unchanged-note"],
+    )
+    async def test_an_ended_stream_keeps_note_citations_only_while_the_note_is_unchanged(
+        self, note: str, answer: str, expected_note: str, expected_citations: list[dict[str, str]] | None
+    ):
+        chunks: Final = self._noted_stream(note, answer)
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert message_commentary(chunks[0].choices[0].delta) == expected_note
+        assert (chunks[-1].choices[0].delta.provider_specific_fields or {}).get(
+            "commentary_annotations"
+        ) == expected_citations
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
 
 
 class TestRefusalText:
@@ -3197,6 +3580,35 @@ class TestJsonModePreambleText:
         )
 
         assert chunk.choices[0].delta.provider_specific_fields == {"json_mode_preamble_text": "write to <EMAIL>"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_a_note_and_a_preamble_are_each_masked_in_their_own_field(self, streaming: bool) -> None:
+        fields: Final = {
+            "commentary": "Note for alice@example.com",
+            "json_mode_preamble_text": "Preamble for alice@example.com",
+        }
+        expected: Final = {
+            "commentary": "Note for <EMAIL>",
+            "json_mode_preamble_text": "Preamble for <EMAIL>",
+        }
+        handler: Final = OpenAIChatCompletionsHandler()
+        guardrail: Final = _EmailMaskingGuardrail(guardrail_name="mask")
+        if streaming:
+            chunks: Final = [
+                self._stream_chunk(Delta(content='{"answer": 42}', provider_specific_fields=fields)),
+                self._stream_chunk(Delta(), finish_reason="stop"),
+            ]
+            await handler.process_output_streaming_response(
+                chunks, guardrail, litellm_logging_obj=None, deliver_ended_stream_rewrites=True
+            )
+            assert chunks[0].choices[0].delta.provider_specific_fields == expected
+            return
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content='{"answer": 42}', provider_specific_fields=fields))]
+        )
+        await handler.process_output_response(response=response, guardrail_to_apply=guardrail)
+        assert response.choices[0].message.provider_specific_fields == expected
 
 
 class _FirstTextOnlyGuardrail(CustomGuardrail):

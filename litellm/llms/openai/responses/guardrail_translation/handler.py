@@ -59,7 +59,6 @@ from typing import (
     Union,
     cast,
     overload,
-    runtime_checkable,
 )
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -83,6 +82,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    assignable,
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
@@ -1179,17 +1179,6 @@ def _is_textless_tool_row(message: Mapping[str, object], texts: tuple[str, ...] 
     return _is_string_tool_row(message) and (not message.get("content") or texts == ())
 
 
-@runtime_checkable
-class _SupportsSetItem(Protocol):
-    def __setitem__(self, key: str, value: object, /) -> None: ...
-
-
-def _assignable(item: object) -> _SupportsSetItem:
-    if isinstance(item, _SupportsSetItem):
-        return item
-    raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
-
-
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
     if compaction_summary(item) is None:
         return None
@@ -1699,7 +1688,7 @@ class OpenAIResponsesHandler(BaseTranslation):
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:
-                _assignable(item)["encrypted_content"] = with_compaction_summary(encrypted_content, guardrail_response)
+                assignable(item)["encrypted_content"] = with_compaction_summary(encrypted_content, guardrail_response)
                 continue
 
             field = _scanned_text_field(item)
@@ -1711,7 +1700,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             if content_idx_optional is None:
                 rewritten = _rewritten_whole_text(item, field, guardrail_response)
                 if rewritten is not None:
-                    _assignable(item)[field] = rewritten
+                    assignable(item)[field] = rewritten
 
             elif content_parts is not None:
                 # Replace specific text item in list content

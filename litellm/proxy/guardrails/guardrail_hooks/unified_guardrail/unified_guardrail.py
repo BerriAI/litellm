@@ -12,6 +12,7 @@ import copy
 import functools
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
@@ -35,7 +36,14 @@ from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
-from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
+    chunk_notes,
+    content_is_commentary,
+    message_commentary,
+    stream_item_field,
+    write_message_commentary,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
@@ -332,6 +340,61 @@ def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPI
         user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
         if user_metadata:
             data["litellm_metadata"] = user_metadata
+
+
+def _choice_releases_held_notes(choice: object, content_is_notes: bool) -> bool:
+    delta: Final = stream_item_field(choice, "delta")
+    content: Final = stream_item_field(delta, "content")
+    carries_text: Final = isinstance(content, str) and content != ""
+    text_may_be_notes: Final = (
+        content_is_notes
+        or bool(stream_item_field(delta, "tool_calls"))
+        or stream_item_field(choice, "finish_reason") is not None
+    )
+    return message_commentary(delta) is not None or (carries_text and text_may_be_notes)
+
+
+def _choice_notes(items: Sequence[object]) -> Iterator[tuple[object, str]]:
+    for item in items:
+        for index, note in chunk_notes(item).items():
+            if note is not None:
+                yield index, note
+
+
+def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
+    notes: Final = tuple(_choice_notes(items))
+    return MappingProxyType(
+        {
+            index: "\n\n".join(note for at, note in notes if at == index)
+            for index in dict.fromkeys(at for at, _ in notes)
+        }
+    )
+
+
+def _unsent_note(scanned: str, sent: str) -> str:
+    if scanned == sent:
+        return ""
+    paragraphs: Final = scanned.split("\n\n")
+    sent_count: Final = len(sent.split("\n\n")) if sent else 0
+    return "\n\n".join(paragraphs[sent_count:]) if len(paragraphs) > sent_count else scanned
+
+
+def _release_scanned_notes(item: object, scanned: Sequence[object], sent: Sequence[object]) -> None:
+    noted_choices: Final = tuple(
+        choice for choice in _chunk_choices(item) if message_commentary(stream_item_field(choice, "delta")) is not None
+    )
+    if not noted_choices:
+        return
+    scanned_notes: Final = _joined_notes(scanned)
+    sent_notes: Final = _joined_notes(sent)
+    for choice in noted_choices:
+        write_message_commentary(
+            stream_item_field(choice, "delta"),
+            _unsent_note(
+                scanned_notes.get(stream_item_field(choice, "index"), ""),
+                sent_notes.get(stream_item_field(choice, "index"), ""),
+            ),
+        )
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -836,6 +899,19 @@ class UnifiedLLMGuardrails(CustomLogger):
                 yield error_item
             raise _StreamTerminated()
 
+        if is_final and sink.commentary_per_choice:
+            notes: Final = ModelResponseStream(
+                id=getattr(reference_chunk, "id", None),
+                created=getattr(reference_chunk, "created", None),
+                model=getattr(reference_chunk, "model", None),
+                choices=[
+                    StreamingChoices(index=idx, delta=Delta(provider_specific_fields={"commentary": text}))
+                    for idx, text in sink.commentary_per_choice.items()
+                ],
+            )
+            emitted_notes: Final = _with_stream_prompt_fields(notes, responses_so_far, responses_yielded)
+            responses_yielded.append(emitted_notes)
+            yield emitted_notes
         if synthetic is not None:
             emitted: Final = _with_stream_prompt_fields(synthetic, responses_so_far, responses_yielded)
             responses_yielded.append(emitted)
@@ -1178,9 +1254,14 @@ class UnifiedLLMGuardrails(CustomLogger):
         for choice in _chunk_choices(item):
             delta = getattr(choice, "delta", None)
             content = getattr(delta, "content", None)
-            if isinstance(content, str) and content != "":
+            if (isinstance(content, str) and content != "") or message_commentary(delta):
                 return True
         return False
+
+    @staticmethod
+    def _chunk_releases_held_notes(item: object) -> bool:
+        content_is_notes: Final = content_is_commentary(item)
+        return any(_choice_releases_held_notes(choice, content_is_notes) for choice in _chunk_choices(item))
 
     @staticmethod
     def _tool_call_passthrough_chunk(
@@ -1210,7 +1291,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             idx = getattr(choice, "index", 0) or 0
             original_finish = getattr(choice, "finish_reason", None)
             has_text = isinstance(getattr(delta, "content", None), str) and getattr(delta, "content", "") != ""
-            text_pending = has_text or idx in held_choices
+            text_pending = has_text or message_commentary(delta) is not None or idx in held_choices
             if text_pending and original_finish is not None and finish_reason_per_choice is not None:
                 finish_reason_per_choice[idx] = original_finish
                 passthrough_finish: str | None = None
@@ -1530,7 +1611,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # Process chunk based on sampling rate
                 if buffer_until_moderated:
                     withheld_items.append(item)
-                if _remainder(chunk_counter, sampling_rate) == 0 and pending_scan is None:
+                if (
+                    _remainder(chunk_counter, sampling_rate) == 0 or self._chunk_releases_held_notes(item)
+                ) and pending_scan is None:
                     endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
                     if scan_key is not None:
@@ -1659,6 +1742,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         withheld_items[:] = original_items
                         continue
                     for original_item in original_items:
+                        _release_scanned_notes(original_item, responses_so_far, responses_yielded)
                         chunks_yielded = True
                         responses_yielded.append(original_item)
                         yield original_item
