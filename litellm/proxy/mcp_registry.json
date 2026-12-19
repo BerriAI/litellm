@@ -1,6 +1,19 @@
 {
   "servers": [
     {
+      "name": "ukiyo",
+      "title": "Ukiyo",
+      "description": "Browse GPU availability and pricing, rent GPUs, retrieve SSH access, and terminate rentals",
+      "icon_url": "https://pay.u-kiyo.ai/favicon.ico",
+      "category": "Cloud",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@ukiyocompute/mcp@0.2.3"],
+      "env_vars": [
+        {"name": "UKIYO_API_TOKEN", "description": "Scoped Ukiyo account token", "secret": true}
+      ]
+    },
+    {
       "name": "github",
       "title": "GitHub",
       "description": "Manage repos, issues, PRs, and workflows through natural language",
