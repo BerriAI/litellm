@@ -69,6 +69,7 @@ struct Charge<'a> {
     row: &'a RowRequest,
     cost: f64,
     customer_hierarchy: bool,
+    apply_user_budget_to_team_keys: bool,
 }
 
 /// How a built row was recorded.
@@ -503,6 +504,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             row: write.request,
             cost,
             customer_hierarchy: true,
+            apply_user_budget_to_team_keys: settings.apply_user_budget_to_team_keys,
         };
         if let Err(error) = self
             .count(
@@ -714,6 +716,19 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             "proxy_budget_name".to_owned(),
             settings.proxy_budget_name.clone(),
         ));
+        if identity.team_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            entities.push((
+                "user_budget_exempt".to_owned(),
+                Some(
+                    if settings.apply_user_budget_to_team_keys {
+                        "false"
+                    } else {
+                        "true"
+                    }
+                    .to_owned(),
+                ),
+            ));
+        }
         let charges = billable.is_some_and(|cost| cost != 0.0);
         let columns = row.ledger_columns(&LedgerInput {
             billable_cost: billable,
@@ -927,6 +942,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                     row,
                     cost,
                     customer_hierarchy: false,
+                    apply_user_budget_to_team_keys: failure.settings.apply_user_budget_to_team_keys,
                 };
                 counter_step(&charge, written, &[])
             })
@@ -974,6 +990,7 @@ fn counter_step(
                 .collect(),
         ),
         response_cost: Some(charge.cost),
+        apply_user_budget_to_team_keys: charge.apply_user_budget_to_team_keys,
         committed_tracked: written.committed_tracked,
         customer_windows: written.customer_windows,
         customer_scopes: if charge.customer_hierarchy {

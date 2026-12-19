@@ -52,6 +52,11 @@ USER: Final = "spend:user:user-1"
 END_USER: Final = "spend:end_user:customer-1"
 
 
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     key_budget: float | None = 100.0

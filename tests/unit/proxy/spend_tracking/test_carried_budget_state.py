@@ -153,7 +153,10 @@ def _committed_reader(committed: CommittedBudgetSpend):
 
 
 @pytest.mark.asyncio
-async def test_committed_spend_is_read_once_for_every_budgeted_entity():
+async def test_committed_spend_is_read_once_for_every_budgeted_entity(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     token = UserAPIKeyAuth(token="hashed", team_id="t1", user_id="u1", org_id="o1", spend=1.0, max_budget=10.0)
     token.org_budget_snapshot = OrgBudgetSnapshot(spend=40.0, max_budget=500.0)
     committed = CommittedBudgetSpend(key=1.3, team=20.3, user=5.3, org=40.3, end_user=0.8)
@@ -231,3 +234,43 @@ async def test_committed_spend_reads_the_team_org_when_the_key_has_none():
 
     assert reads == [EntitySpendCounterKeys(org="spend:org:team-org")]
     assert token.committed_budget_spend == CommittedBudgetSpend(org=41.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "toggle", "expect_user_committed_key"),
+    [
+        ("team-1", None, False),
+        ("team-1", True, True),
+        (None, None, True),
+    ],
+)
+async def test_carry_committed_budget_spend_omits_user_counter_for_exempt_team_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    toggle: bool | None,
+    expect_user_committed_key: bool,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    if toggle is None:
+        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
+    token = UserAPIKeyAuth(token="hashed-key", team_id=team_id, user_id="user-1", max_budget=50.0)
+    team_obj = LiteLLM_TeamTable(team_id=team_id, max_budget=100.0) if team_id is not None else None
+    user_obj = LiteLLM_UserTable(user_id="user-1", max_budget=25.0)
+
+    await carry_committed_budget_spend(
+        valid_token=token,
+        team_object=team_obj,
+        user_object=user_obj,
+        end_user_object=None,
+        read_committed=None,
+    )
+
+    assert token.committed_budget_spend is not None
+    tracked = set(token.committed_budget_spend.counter_keys.tracked())
+    assert ("spend:user:user-1" in tracked) is expect_user_committed_key
+    if team_id is not None:
+        assert "spend:team:team-1" in tracked

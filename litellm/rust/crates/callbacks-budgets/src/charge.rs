@@ -52,6 +52,7 @@ pub struct CounterStep {
     pub tags: Option<Vec<Option<String>>>,
     pub model_access_groups: Option<Vec<Option<String>>>,
     pub response_cost: Option<f64>,
+    pub apply_user_budget_to_team_keys: bool,
     /// The entity counters whose committed twin exists for this charge.
     #[serde(
         deserialize_with = "counters::counter_keys",

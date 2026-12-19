@@ -133,16 +133,19 @@ def _savings(row: Mapping[str, object]) -> Mapping[str, object]:
 async def _committed_tracked(request: Mapping[str, object]) -> Sequence[str]:
     from litellm.proxy.proxy_server import spend_counter_store
     from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, warm_committed_counter_keys
+    from litellm.proxy.spend_tracking.spend_counter_batch import is_team_key_exempt_from_user_budget
     from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 
     if request.get("warm_committed") is not True or not committed_spend_tracked():
         return []
+    team_id: Final = _text(request.get("team_id"))
+    user_id: Final = None if is_team_key_exempt_from_user_budget(team_id) else _text(request.get("user_id"))
     warmed: Final = await warm_committed_counter_keys(
         spend_counter_store,
         EntitySpendCounterKeys.of(
             token=_text(request.get("token")),
-            team_id=_text(request.get("team_id")),
-            user_id=_text(request.get("user_id")),
+            team_id=team_id,
+            user_id=user_id,
             org_id=_text(request.get("org_id")),
             end_user_id=_text(request.get("end_user_id")),
         ),

@@ -127,6 +127,7 @@ fn settings(config: &Json) -> Json {
         "disable_responses_id_security": false,
         "row_config": config,
         "proxy_budget_name": "litellm-proxy-budget",
+        "apply_user_budget_to_team_keys": true,
     })
 }
 
@@ -358,6 +359,38 @@ fn call<'a>(calls: &'a [(String, Json)], name: &str) -> &'a Json {
         .find(|(called, _)| called == name)
         .unwrap_or_else(|| panic!("{name} was not called"))
         .1
+}
+
+#[rstest]
+#[case::toggle_off(false, None)]
+#[case::toggle_on(true, Some(0.25))]
+#[tokio::test]
+async fn team_key_user_counter_follows_apply_user_budget_to_team_keys(
+    golden: (Json, Json),
+    #[case] apply_user_budget_to_team_keys: bool,
+    #[case] expected_user_counter: Option<f64>,
+) {
+    let (config, row) = golden;
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["settings"]["apply_user_budget_to_team_keys"] = json!(apply_user_budget_to_team_keys);
+
+    let _ = run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(0.25), None),
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        counter(&harness, "spend:user:user-1"),
+        expected_user_counter
+    );
+    assert_eq!(counter(&harness, "spend:team:team-1"), Some(0.25));
+    assert_eq!(
+        counter(&harness, "spend:team_member:user-1:team-1"),
+        Some(0.25)
+    );
 }
 
 #[rstest]

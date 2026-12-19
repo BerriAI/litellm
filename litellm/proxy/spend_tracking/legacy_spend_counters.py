@@ -31,7 +31,11 @@ from litellm.proxy.spend_tracking.committed_spend import (
     has_committed_twin,
     seed_committed_spend,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, bind_spend_counter_keys
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PendingSpendIncrement,
+    bind_spend_counter_keys,
+    is_team_key_exempt_from_user_budget,
+)
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
@@ -261,6 +265,8 @@ async def increment_spend_counters_batched(
         )
 
     async def _user_scope(scope_user_id: str) -> tuple[_SpendScopeItem, ...]:
+        if is_team_key_exempt_from_user_budget(team_id):
+            return ()
         user_counter_key: Final = user_counter(scope_user_id)
         pending: Final = (
             ()

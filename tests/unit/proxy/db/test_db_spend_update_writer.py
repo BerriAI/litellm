@@ -6713,6 +6713,50 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
     assert await totals.read("hashed-key", "minted-1") is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "toggle", "expect_user_db_update"),
+    [
+        ("team-1", None, False),
+        ("team-1", False, False),
+        ("team-1", True, True),
+        (None, None, True),
+    ],
+)
+async def test_update_user_db_skips_user_row_for_exempt_team_keys_while_keeping_proxy_budget_and_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    toggle: bool | None,
+    expect_user_db_update: bool,
+) -> None:
+    import litellm
+    import litellm.proxy.proxy_server as ps
+
+    if toggle is None:
+        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
+    monkeypatch.setattr(litellm, "max_budget", 100.0)
+    writer: Final = DBSpendUpdateWriter()
+    prisma_client: Final = MagicMock()
+
+    await writer._update_user_db(
+        response_cost=3.5,
+        user_id="user-1",
+        prisma_client=prisma_client,
+        litellm_proxy_budget_name="litellm-proxy-budget",
+        end_user_id="eu-1",
+        team_id=team_id,
+    )
+
+    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+    queued_pairs: Final = {(item["entity_type"], item["entity_id"]) for item in queued}
+
+    assert ((Litellm_EntityType.USER, "user-1") in queued_pairs) is expect_user_db_update
+    assert (Litellm_EntityType.USER, "litellm-proxy-budget") in queued_pairs
+    assert (Litellm_EntityType.END_USER, "eu-1") in queued_pairs
+
+
 _CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
 _APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
 

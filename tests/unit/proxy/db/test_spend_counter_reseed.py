@@ -549,3 +549,65 @@ async def test_from_db_still_never_reads_the_end_user_row():
 
     assert await SpendCounterReseed.from_db(prisma_client=prisma, counter_key="spend:end_user:customer-42") is None
     assert prisma.db.litellm_endusertable.where_clauses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("toggle", "expected_total"),
+    [
+        (None, 2.0),
+        (False, 2.0),
+        (True, 6.0),
+    ],
+)
+async def test_window_from_spend_logs_excludes_team_key_rows_from_user_total_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    toggle: bool | None,
+    expected_total: float,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm.proxy.proxy_server as ps
+
+    if toggle is None:
+        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
+
+    window_start: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    rows: Final = (
+        {"user": "user-1", "team_id": None, "startTime": datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc), "spend": 1.25},
+        {"user": "user-1", "team_id": "", "startTime": datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc), "spend": 0.75},
+        {"user": "user-1", "team_id": "team-1", "startTime": datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc), "spend": 4.00},
+        {"user": "user-2", "team_id": None, "startTime": datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc), "spend": 9.00},
+    )
+
+    def _matches(row: dict[str, object], clause: dict[str, object]) -> bool:
+        for key, cond in clause.items():
+            if key == "OR":
+                assert isinstance(cond, list)
+                if not any(_matches(row, sub) for sub in cond):
+                    return False
+            elif isinstance(cond, dict) and "gte" in cond:
+                if row[key] < cond["gte"]:
+                    return False
+            elif row.get(key) != cond:
+                return False
+        return True
+
+    async def fake_group_by(**kwargs: object) -> list[dict[str, object]]:
+        where_arg = kwargs["where"]
+        assert isinstance(where_arg, dict)
+        matched_spend = sum(float(r["spend"]) for r in rows if _matches(r, where_arg))
+        return [{"_sum": {"spend": matched_spend}}]
+
+    fake_prisma: Final = MagicMock()
+    fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(side_effect=fake_group_by)
+
+    result: Final = await SpendCounterReseed.window_from_spend_logs(
+        prisma_client=fake_prisma,
+        entity_type="User",
+        entity_id="user-1",
+        window_start=window_start,
+    )
+    assert result == pytest.approx(expected_total)

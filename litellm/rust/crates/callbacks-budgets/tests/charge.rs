@@ -246,6 +246,7 @@ async fn every_cold_counter_seeds_from_its_row_or_the_auth_cache_then_takes_the_
         end_user_id: Some("e".into()),
         tags: Some(vec![Some("a".into()), Some("b".into()), Some("a".into())]),
         model_access_groups: Some(vec![Some("g".into())]),
+        apply_user_budget_to_team_keys: true,
         ..step(2.0)
     };
 
@@ -491,6 +492,7 @@ async fn a_failed_sequential_scope_drops_its_charges_while_every_other_scope_is_
         user_id: Some("u".into()),
         end_user_id: Some("e".into()),
         tags: Some(vec![Some("a".into())]),
+        apply_user_budget_to_team_keys: true,
         ..step(2.0)
     };
 
@@ -739,6 +741,7 @@ async fn on_redis_the_warm_checks_share_one_mget_and_the_charges_one_pipeline() 
             counter_key: counter("spend:customer_org:c:lifetime"),
             spend: 5.0,
         }],
+        apply_user_budget_to_team_keys: true,
         ..step(2.0)
     };
     let proxy = Proxy {
