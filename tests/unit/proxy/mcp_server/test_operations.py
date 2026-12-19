@@ -503,7 +503,10 @@ async def test_resource_read_uri_match_policy(
 
 
 @pytest.mark.asyncio
-async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("rename", [False, True])
+async def test_resource_read_continuation_preserves_requested_uri(
+    monkeypatch: pytest.MonkeyPatch, rename: bool
+) -> None:
     from mcp.types import ElicitResult, InputRequiredResult, ReadResourceRequest, ReadResourceRequestParams
 
     from litellm.proxy.mcp_server.contracts import WireCompat
@@ -584,6 +587,7 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
         MCPServer(
             server_id=f"{name}-id",
             name=name,
+            alias=f"{name}-route",
             url=f"https://{name}.example/mcp",
             transport=MCPTransport.http,
             protocol_version="2026-07-28",
@@ -600,7 +604,8 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", _mcp_rate_limited_proxy_logging())
 
     caller: Final = UserAPIKeyAuth(user_id="alice", api_key=hash_token("sk-resource-continuation"))
-    context: Final = prepare_context(caller, wire_compat=WireCompat.MODERN)
+    scope: Final = ["owner-route", "other-route"] if rename else None
+    context: Final = prepare_context(caller, mcp_servers=scope, wire_compat=WireCompat.MODERN)
     initial: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri=stale_uri))
 
     suspended: Final = await GatewayOperations().execute(initial, context)
@@ -616,6 +621,17 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
             input_responses={"confirm": ElicitResult(action="accept")},
         )
     )
+    if rename:
+        servers[0].alias = "renamed-route"
+        servers[1].alias = "owner-route"
+    with monkeypatch.context() as revoked:
+        revoked.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["other-id"]))
+        with pytest.raises(HTTPException) as refusal:
+            await GatewayOperations().execute(resumed_request, context)
+        assert refusal.value.status_code == 403
+        assert refusal.value.detail == "MCP continuation target is no longer authorized"
+        assert read_calls.empty()
+
     completed: Final = await GatewayOperations().execute(resumed_request, context)
     assert completed == ReadResourceResult(contents=[TextResourceContents(uri=stale_uri, text="resumed-ok")])
     assert read_calls.get_nowait() == ("owner.example", stale_uri, "upstream-step-1")
@@ -3087,19 +3103,18 @@ async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_serves_default_when_grants_are_unreadable(
+async def test_a_server_without_profiles_refuses_unreadable_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = ProfileUpstream()
     server: Final = tickets_server(profiles=())
     install_profile_manager(monkeypatch, profile_manager(server, upstream))
 
-    result: Final = await call_tickets_add(
-        server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row")
-    )
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row"))
 
-    assert not result.is_error
-    assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
+    assert refused.value.status_code == 503
+    assert upstream.request_count() == 0
 
 
 @pytest.mark.asyncio

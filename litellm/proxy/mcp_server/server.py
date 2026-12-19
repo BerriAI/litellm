@@ -2530,7 +2530,7 @@ if MCP_AVAILABLE:
             user_api_key_auth=context.user_api_key_auth, mcp_servers=targets, client_ip=context.client_ip
         )
         if state is not None and not any(target.server_id == state.target_id for target in allowed):
-            raise HTTPException(status_code=403, detail="MCP continuation target is no longer authorized")
+            raise HTTPException(status_code=403, detail=operations.CONTINUATION_ACCESS_DENIED)
         authorized_names: Final = [target.alias or target.name for target in allowed]
         await _raise_preemptive_401_for_unauthenticated_servers(
             scope=scope,
