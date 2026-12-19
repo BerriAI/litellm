@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
+from litellm.anthropic_beta_gated_fields import split_server_side_fallbacks
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -294,7 +295,9 @@ def anthropic_messages_handler(
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
     apply_best_effort_alias(kwargs)
-    call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
+    call_args, call_kwargs = _positionals_as_keywords(
+        _MESSAGES, args, split_server_side_fallbacks(_FLAG.dropped(kwargs))
+    )
     return _DISPATCH.run(
         call_args,
         _subscription_credentials(call_kwargs),
@@ -306,7 +309,9 @@ def anthropic_messages_handler(
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
-    call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
+    call_args, call_kwargs = _positionals_as_keywords(
+        _AMESSAGES, args, split_server_side_fallbacks(_FLAG.dropped(kwargs))
+    )
     return await _ADISPATCH.arun(
         call_args,
         _subscription_credentials(call_kwargs),

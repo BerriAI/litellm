@@ -299,6 +299,8 @@ pub struct Attempt {
     pub name: String,
     /// The model group being served, after fallbacks.
     pub model_group: String,
+    /// `name` has no deployment of its own, so this attempt serves the first default fallback.
+    pub defaulted: bool,
     /// The group a pre-routing hook selected for `name`, when it differs (the tier stamp the
     /// fallback lookup keys on first).
     pub routed: Option<String>,

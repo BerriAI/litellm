@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, Validation
 import litellm
 from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
+from litellm.anthropic_beta_gated_fields import SERVER_SIDE_FALLBACKS
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
@@ -1040,7 +1041,7 @@ def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[
             yield item
         elif isinstance(item, Mapping):
             values = tuple(item.values())
-            if not (values and all(isinstance(v, list) for v in values)):
+            if SERVER_SIDE_FALLBACKS in item or not (values and all(isinstance(v, list) for v in values)):
                 yield item
             if isinstance(item.get("model"), str):
                 for field in _FALLBACK_FIELDS:
@@ -1225,6 +1226,16 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
             )
+    _check_banned_params(
+        _server_side_fallbacks_only(request_body),
+        general_settings,
+        llm_router,
+        manages_deployments=manages_deployments,
+        banned_params=("fallbacks",),
+        opt_in_groups=opt_in_groups,
+        defer_model_checks=defer_model_checks,
+        defer_s3_buckets=defer_s3_buckets,
+    )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
         if metadata is not None:
@@ -1263,7 +1274,10 @@ def is_request_body_safe(
                 defer_s3_buckets=defer_s3_buckets,
             )
             _check_banned_params(
-                _fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
+                {
+                    **_fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
+                    **_server_side_fallbacks_only(target),
+                },
                 general_settings,
                 llm_router,
                 manages_deployments=manages_deployments,
@@ -1303,6 +1317,11 @@ def is_request_body_safe(
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+def _server_side_fallbacks_only(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    server_side_fallbacks: Final = request_body.get(SERVER_SIDE_FALLBACKS)
+    return MappingProxyType({} if server_side_fallbacks is None else {"fallbacks": server_side_fallbacks})
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:

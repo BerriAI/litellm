@@ -1764,6 +1764,10 @@ pub(crate) struct AttemptShape {
     #[pyo3(get)]
     is_fallback: bool,
     #[pyo3(get)]
+    is_default_fallback: bool,
+    #[pyo3(get)]
+    is_rerouted: bool,
+    #[pyo3(get)]
     drops_mock_timeout: bool,
 }
 
@@ -1772,6 +1776,8 @@ impl From<litellm_router_core::shape::AttemptShape> for AttemptShape {
         Self {
             fallback_model_group: shape.fallback_model_group,
             is_fallback: shape.is_fallback,
+            is_default_fallback: shape.is_default_fallback,
+            is_rerouted: shape.is_rerouted,
             drops_mock_timeout: shape.drops_mock_timeout,
         }
     }

@@ -814,6 +814,18 @@ def test_cache_key_tells_apart_requests_that_differ_only_in_continuation_token()
     assert cache.get_cache_key(**request, continuation_token="") == first_segment_key
 
 
+def test_cache_key_tells_apart_messages_requests_that_differ_only_in_anthropic_server_side_fallbacks() -> None:
+    field: Final = "_anthropic_server_side_fallbacks"
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "anthropic/claude-fable-5", "messages": [{"role": "user", "content": "hi"}]}
+    plain_key: Final = cache.get_cache_key(**request)
+    opus_key: Final = cache.get_cache_key(**request, **{field: [{"model": "claude-opus-5"}]})
+
+    assert opus_key != plain_key
+    assert cache.get_cache_key(**request, **{field: "default"}) not in (plain_key, opus_key)
+    assert cache.get_cache_key(**request, **{field: None}) == plain_key
+
+
 def test_cache_key_tells_apart_requests_that_ask_for_token_ids() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     request: Final = {"model": "hosted_vllm/qwen3", "messages": [{"role": "user", "content": "count"}]}

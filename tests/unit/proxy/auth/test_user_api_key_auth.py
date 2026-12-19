@@ -15,6 +15,7 @@ from urllib.parse import parse_qs
 import httpx
 import jwt
 import pytest
+import respx
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, status
 from fastapi import Request as FastAPIRequest
@@ -3749,3 +3750,295 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     second: Final = await authenticate()
     assert (first.user_id, first.impersonated_by) == (subject_id, "litellm_proxy_master_key")
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
+
+
+_FABLE: Final = "claude-fable-5"
+_OPUS_FALLBACKS: Final = [{"model": "claude-opus-4-8"}]
+_FALLBACK_BETA: Final = (b"anthropic-beta", b"server-side-fallback-2026-07-01")
+_MESSAGES_ROUTES: Final = ("/v1/messages", "/claude_code_gateway/v1/messages")
+_SONNET: Final = "claude-sonnet-5-5"
+
+
+async def _authenticate_fable_messages_call(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opted_in: bool,
+    headers: list[tuple[bytes, bytes]],
+    route: str = "/v1/messages",
+    body_fields: Mapping[str, object] | None = None,
+    models: tuple[str, ...] = (_FABLE,),
+) -> FastAPIRequest:
+    user_key: Final = "sk-fable-only"
+    _serve_virtual_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), models=list(models)))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {
+                    "model": f"anthropic/{model}",
+                    "api_key": "<API_KEY>",
+                    "configurable_clientside_auth_params": ["fallbacks"] if opted_in else [],
+                },
+            }
+            for model in models
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    body: Final = json.dumps(
+        {
+            "model": _FABLE,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            **({"fallbacks": _OPUS_FALLBACKS} if body_fields is None else body_fields),
+        }
+    ).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body}
+
+    request: Final = FastAPIRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), *headers],
+        },
+        receive,
+    )
+    await user_api_key_auth(request=request, api_key=f"Bearer {user_key}")
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _MESSAGES_ROUTES)
+@pytest.mark.parametrize(
+    ("headers", "body_beta"),
+    [
+        pytest.param([_FALLBACK_BETA], {}, id="beta_in_the_http_headers"),
+        pytest.param(
+            [], {"extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"}}, id="beta_in_the_body"
+        ),
+    ],
+)
+async def test_messages_auth_hands_anthropic_server_side_fallbacks_to_anthropic_when_the_deployment_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    headers: list[tuple[bytes, bytes]],
+    body_beta: Mapping[str, object],
+) -> None:
+    request: Final = await _authenticate_fable_messages_call(
+        monkeypatch,
+        opted_in=True,
+        headers=headers,
+        route=route,
+        body_fields={"fallbacks": _OPUS_FALLBACKS, **body_beta},
+    )
+
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    body: Final = await read_request_body(request)
+    assert ("fallbacks" in body, body.get("_anthropic_server_side_fallbacks")) == (False, _OPUS_FALLBACKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _MESSAGES_ROUTES)
+@pytest.mark.parametrize(
+    ("headers", "body_fields"),
+    [
+        pytest.param([_FALLBACK_BETA], {"fallbacks": _OPUS_FALLBACKS}, id="list"),
+        pytest.param([_FALLBACK_BETA], {"fallbacks": "default"}, id="default"),
+        pytest.param([], {"_anthropic_server_side_fallbacks": "default"}, id="internal_field_without_the_beta"),
+        pytest.param(
+            [_FALLBACK_BETA],
+            {"_anthropic_server_side_fallbacks": None, "fallbacks": "default"},
+            id="internal_field_set_to_null_beside_the_list",
+        ),
+        pytest.param(
+            [],
+            {"fallbacks": [{"model": _FABLE, "_anthropic_server_side_fallbacks": "default"}]},
+            id="internal_field_in_a_fallback_target",
+        ),
+    ],
+)
+async def test_messages_auth_refuses_anthropic_server_side_fallbacks_without_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch, route: str, headers: list[tuple[bytes, bytes]], body_fields: Mapping[str, object]
+) -> None:
+    with pytest.raises(ProxyException, match="fallbacks is not allowed in request body"):
+        await _authenticate_fable_messages_call(
+            monkeypatch, opted_in=False, headers=headers, route=route, body_fields=body_fields
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _MESSAGES_ROUTES)
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_messages_auth_checks_fallbacks_without_the_beta_against_the_key(
+    monkeypatch: pytest.MonkeyPatch, opted_in: bool, route: str
+) -> None:
+    with pytest.raises(ProxyException) as refused:
+        await _authenticate_fable_messages_call(monkeypatch, opted_in=opted_in, headers=[], route=route)
+    assert refused.value.type == ProxyErrorTypes.key_model_access_denied
+
+
+_PROMPT_CACHING_BETA: Final = (b"anthropic-beta", b"prompt-caching-2024-07-31")
+
+
+@pytest.mark.asyncio
+async def test_messages_auth_reads_fallbacks_as_anthropics_when_the_forwarded_beta_line_unlocks_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    request: Final = await _authenticate_fable_messages_call(
+        monkeypatch, opted_in=True, headers=[_PROMPT_CACHING_BETA, _FALLBACK_BETA]
+    )
+
+    assert (await read_request_body(request)).get("_anthropic_server_side_fallbacks") == _OPUS_FALLBACKS
+
+
+@pytest.mark.asyncio
+async def test_messages_auth_checks_fallbacks_against_the_key_when_the_forwarded_beta_line_lacks_the_beta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ProxyException) as refused:
+        await _authenticate_fable_messages_call(
+            monkeypatch, opted_in=True, headers=[_FALLBACK_BETA, _PROMPT_CACHING_BETA]
+        )
+    assert refused.value.type == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_messages_auth_refuses_the_internal_field_in_a_model_group_fallback_target_without_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opus: Final = "claude-opus-4-8"
+    with pytest.raises(ProxyException, match="fallbacks is not allowed in request body"):
+        await _authenticate_fable_messages_call(
+            monkeypatch,
+            opted_in=False,
+            headers=[_FALLBACK_BETA],
+            body_fields={
+                "router_settings_override": {
+                    "fallbacks": [{_FABLE: [{"_anthropic_server_side_fallbacks": [{"model": opus}]}]}]
+                }
+            },
+            models=(_FABLE, opus),
+        )
+
+
+@pytest.mark.asyncio
+async def test_messages_auth_leaves_an_anthropic_pass_through_body_as_the_client_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    request: Final = await _authenticate_fable_messages_call(
+        monkeypatch, opted_in=False, headers=[_FALLBACK_BETA], route="/anthropic/v1/messages", body_fields={}
+    )
+
+    assert await read_request_body(request) == {
+        "model": _FABLE,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+def _fable_overloaded(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    if model == _FABLE:
+        return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+def _with_a_beta_a_pre_call_hook_restored(body: Mapping[str, object]) -> dict[str, object]:
+    return {
+        **body,
+        "provider_specific_header": {
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_beta_added_after_auth_leaves_the_clients_fallbacks_litellms_own_on_the_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native import handler as python_messages
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from litellm.proxy.route_llm_request import route_request
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    request: Final = await _authenticate_fable_messages_call(
+        monkeypatch, opted_in=False, headers=[], body_fields={"fallbacks": [_SONNET]}, models=(_FABLE, _SONNET)
+    )
+    data: Final = _with_a_beta_a_pre_call_hook_restored(await read_request_body(request))
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(url__regex=r"api\.anthropic\.com/v1/messages").mock(
+            side_effect=_fable_overloaded
+        )
+        response: Final = await (
+            await route_request(data, litellm.proxy.proxy_server.llm_router, None, "anthropic_messages")
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in upstream.calls]
+    assert [(body["model"], body.get("fallbacks")) for body in sent] == [(_FABLE, None), (_SONNET, None)]
+    assert response["model"] == _SONNET
+
+
+@pytest.mark.asyncio
+async def test_a_beta_added_after_auth_never_sends_the_clients_fallbacks_to_anthropic_on_a_direct_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native import handler as python_messages
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from litellm.proxy.route_llm_request import route_request
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    request: Final = await _authenticate_fable_messages_call(
+        monkeypatch, opted_in=False, headers=[], body_fields={"fallbacks": "default"}
+    )
+    data: Final = {
+        **_with_a_beta_a_pre_call_hook_restored(await read_request_body(request)),
+        "model": f"anthropic/{_FABLE}",
+        "api_key": "<API_KEY>",
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(url__regex=r"api\.anthropic\.com/v1/messages").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": _FABLE,
+                    "content": [],
+                    "stop_reason": "refusal",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            )
+        )
+        await (await route_request(data, None, f"anthropic/{_FABLE}", "anthropic_messages"))
+
+    assert [json.loads(call.request.content).get("fallbacks") for call in upstream.calls] == [None]

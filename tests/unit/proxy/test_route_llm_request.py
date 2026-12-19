@@ -3801,3 +3801,98 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+
+def _anthropic_messages_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"anthropic/{name}", "api_key": "<API_KEY>"}}
+            for name in ("claude-fable-5", "claude-sonnet-5-5")
+        ],
+        num_retries=0,
+    )
+
+
+def _fable_overloaded(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    if model == "claude-fable-5":
+        return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+_DECIDED_WITHOUT_AN_ANTHROPIC_LIST: Final = {"_anthropic_server_side_fallbacks": None}
+
+
+@pytest.mark.asyncio
+async def test_route_request_keeps_a_router_settings_override_fallback_as_litellms_own_under_the_fallback_beta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native import handler as python_messages
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    data: Final = {
+        "model": "claude-fable-5",
+        "max_tokens": 16,
+        "messages": list(_HELLO_MESSAGES),
+        "provider_specific_header": {
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"},
+        },
+        "router_settings_override": {"fallbacks": [{"claude-fable-5": ["claude-sonnet-5-5"]}]},
+        **_DECIDED_WITHOUT_AN_ANTHROPIC_LIST,
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(url__regex=r"api\.anthropic\.com/v1/messages").mock(
+            side_effect=_fable_overloaded
+        )
+        response: Final = await (await route_request(data, _anthropic_messages_router(), None, "anthropic_messages"))
+
+    sent: Final = [json.loads(call.request.content) for call in upstream.calls]
+    assert [(body["model"], body.get("fallbacks")) for body in sent] == [
+        ("claude-fable-5", None),
+        ("claude-sonnet-5-5", None),
+    ]
+    assert response["model"] == "claude-sonnet-5-5"
+
+
+@pytest.mark.asyncio
+async def test_route_request_never_sends_a_router_settings_override_fallback_to_anthropic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native import handler as python_messages
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    data: Final = {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 16,
+        "messages": list(_HELLO_MESSAGES),
+        "provider_specific_header": {
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"anthropic-beta": "server-side-fallback-2026-07-01"},
+        },
+        "router_settings_override": {"fallbacks": "default"},
+        **_DECIDED_WITHOUT_AN_ANTHROPIC_LIST,
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(url__regex=r"api\.anthropic\.com/v1/messages").mock(
+            side_effect=_fable_overloaded
+        )
+        await (await route_request(data, _anthropic_messages_router(), None, "anthropic_messages"))
+
+    assert [json.loads(call.request.content).get("fallbacks") for call in upstream.calls] == [None]

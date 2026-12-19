@@ -17,6 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_gated_fields import SERVER_SIDE_FALLBACKS
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config
 from litellm.constants import PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
@@ -956,6 +957,7 @@ def anthropic_messages_handler(
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:
+        kwargs.pop(SERVER_SIDE_FALLBACKS, None)  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
         # Route to Responses API for OpenAI / Azure, chat/completions for everything else.
         request_tools: Final = cast("list[dict[str, object]] | None", tools)  # cast-ok: the handler takes untyped dicts
         route_model_info: Final = model_info_with_request_base_model(kwargs)

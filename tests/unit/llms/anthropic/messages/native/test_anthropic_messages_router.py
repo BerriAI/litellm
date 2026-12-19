@@ -34,6 +34,7 @@ _OPENAI_MODEL: Final = "openai/gpt-4.1-mini"
 _JOKE: Final = "why did the chicken cross the road"
 _PROMPT: Final = "Hello, can you tell me a short joke?"
 _ANTHROPIC_URL: Final = r".*api\.anthropic\.com/v1/messages.*"
+_SERVER_SIDE_FALLBACKS: Final = "_anthropic_server_side_fallbacks"
 _OPENAI_RESPONSES_URL: Final = r".*api\.openai\.com/v1/responses.*"
 _BEDROCK_CONVERSE_URL: Final = r".*bedrock-runtime.*/converse$"
 _BEDROCK_CONVERSE_STREAM_URL: Final = r".*bedrock-runtime.*/converse-stream$"
@@ -1273,3 +1274,388 @@ async def test_native_messages_strip_empty_blocks_beside_a_non_string_tool_resul
         {"role": "assistant", "content": [tool_use]},
         {"role": "user", "content": [tool_result]},
     ]
+
+
+_FABLE: Final = "claude-fable-5"
+_OPUS_4_8: Final = "claude-opus-4-8"
+_SONNET_5_5: Final = "claude-sonnet-5-5"
+_SERVER_SIDE_FALLBACK_BETA: Final = {"anthropic-beta": "server-side-fallback-2026-07-01"}
+_ANTHROPIC_FALLBACKS: Final = [{"model": _OPUS_4_8}]
+_OVERLOADED: Final = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+_BETA_SOURCES: Final = (
+    pytest.param({"extra_headers": _SERVER_SIDE_FALLBACK_BETA}, id="extra_headers"),
+    pytest.param(
+        {"provider_specific_header": {"custom_llm_provider": "anthropic", "extra_headers": _SERVER_SIDE_FALLBACK_BETA}},
+        id="provider_specific_header",
+    ),
+)
+
+
+def _claude_router(**router_kwargs: object) -> Router:
+    return Router(
+        model_list=[
+            *(
+                {"model_name": name, "litellm_params": {"model": f"anthropic/{name}", "api_key": "<API_KEY>"}}
+                for name in (_FABLE, _OPUS_4_8, _SONNET_5_5)
+            ),
+            {"model_name": _OPENAI_MODEL, "litellm_params": {"model": _OPENAI_MODEL, "api_key": "<API_KEY>"}},
+        ],
+        num_retries=0,
+        **router_kwargs,
+    )
+
+
+def _refusal_body(model: str) -> Mapping[str, object]:
+    return {**_anthropic_body(model), "content": [], "stop_reason": "refusal"}
+
+
+def _fable_overloaded(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    return (
+        httpx.Response(529, json=_OVERLOADED) if model == _FABLE else httpx.Response(200, json=_anthropic_body(model))
+    )
+
+
+def _sent_bodies(route: respx.Route) -> list[Mapping[str, object]]:
+    return [json.loads(call.request.read()) for call in route.calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallbacks", [_ANTHROPIC_FALLBACKS, "default"], ids=["list", "default"])
+@pytest.mark.parametrize("beta", _BETA_SOURCES)
+async def test_router_sends_anthropic_server_side_fallbacks_to_anthropic_and_returns_its_refusal(
+    respx_mock: respx.MockRouter, fallbacks: object, beta: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=_refusal_body(_FABLE))
+    )
+
+    response: Final = await _claude_router().aanthropic_messages(
+        model=_FABLE, max_tokens=16, messages=[{"role": "user", "content": _PROMPT}], fallbacks=fallbacks, **beta
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [(_FABLE, fallbacks)]
+    assert isinstance(response, dict)
+    assert response["stop_reason"] == "refusal"
+
+
+@pytest.mark.asyncio
+async def test_router_keeps_anthropic_server_side_fallbacks_on_another_deployment_of_the_same_model_group(
+    respx_mock: respx.MockRouter,
+) -> None:
+    primary: Final = respx_mock.post(url__regex=r"https://primary\.example/v1/messages").mock(
+        return_value=httpx.Response(529, json=_OVERLOADED)
+    )
+    backup: Final = respx_mock.post(url__regex=r"https://backup\.example/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_body(_FABLE))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _FABLE,
+                "litellm_params": {
+                    "model": f"anthropic/{_FABLE}",
+                    "api_key": "<API_KEY>",
+                    "api_base": f"https://{name}.example",
+                    "order": order,
+                },
+            }
+            for name, order in (("primary", 1), ("backup", 2))
+        ],
+        num_retries=0,
+    )
+
+    response: Final = await router.aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [body.get("fallbacks") for body in (*_sent_bodies(primary), *_sent_bodies(backup))] == [
+        _ANTHROPIC_FALLBACKS,
+        _ANTHROPIC_FALLBACKS,
+    ]
+    _assert_anthropic_message(response, _FABLE)
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_the_model_a_complexity_router_picks(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=_anthropic_body(_SONNET_5_5))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _SONNET_5_5,
+                "litellm_params": {"model": f"anthropic/{_SONNET_5_5}", "api_key": "<API_KEY>"},
+            },
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": _SONNET_5_5,
+                    "complexity_router_config": {
+                        "tiers": {tier: _SONNET_5_5 for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}
+                    },
+                },
+            },
+        ],
+        num_retries=0,
+    )
+
+    await router.aanthropic_messages(
+        model="smart-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [(_SONNET_5_5, None)]
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_a_default_fallback_after_a_parameter_hop(
+    respx_mock: respx.MockRouter,
+) -> None:
+    responses: Final = iter(
+        (httpx.Response(529, json=_OVERLOADED), httpx.Response(200, json=_anthropic_body(_SONNET_5_5)))
+    )
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=lambda _: next(responses))
+    router: Final = Router(
+        model_list=[
+            {"model_name": _SONNET_5_5, "litellm_params": {"model": f"anthropic/{_SONNET_5_5}", "api_key": "<API_KEY>"}}
+        ],
+        default_fallbacks=[_SONNET_5_5],
+        fallbacks=[{_FABLE: [{"timeout": 30}]}],
+        num_retries=0,
+    )
+
+    await router.aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [
+        (_SONNET_5_5, None),
+        (_SONNET_5_5, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_a_silent_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        side_effect=lambda request: httpx.Response(200, json=_anthropic_body(json.loads(request.content)["model"]))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _FABLE,
+                "litellm_params": {"model": f"anthropic/{_FABLE}", "api_key": "<API_KEY>", "silent_model": _SONNET_5_5},
+            },
+            {
+                "model_name": _SONNET_5_5,
+                "litellm_params": {"model": f"anthropic/{_SONNET_5_5}", "api_key": "<API_KEY>"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    await router.aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+    for _ in range(200):
+        if len(route.calls) >= 2:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail(f"the silent model was never called: {_sent_bodies(route)}")
+
+    assert sorted((body["model"], json.dumps(body.get("fallbacks"))) for body in _sent_bodies(route)) == [
+        (_FABLE, json.dumps(_ANTHROPIC_FALLBACKS)),
+        (_SONNET_5_5, "null"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["fable-deployment", f"anthropic/{_FABLE}"], ids=["deployment_id", "litellm_model"])
+async def test_router_keeps_anthropic_server_side_fallbacks_on_a_deployment_named_another_way(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=_refusal_body(_FABLE))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "my-fable",
+                "litellm_params": {"model": f"anthropic/{_FABLE}", "api_key": "<API_KEY>"},
+                "model_info": {"id": "fable-deployment"},
+            },
+            {
+                "model_name": _SONNET_5_5,
+                "litellm_params": {"model": f"anthropic/{_SONNET_5_5}", "api_key": "<API_KEY>"},
+            },
+        ],
+        default_fallbacks=[_SONNET_5_5],
+        num_retries=0,
+    )
+
+    await router.aanthropic_messages(
+        model=model,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [(_FABLE, _ANTHROPIC_FALLBACKS)]
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_a_default_fallback(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=_anthropic_body(_SONNET_5_5))
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": _SONNET_5_5, "litellm_params": {"model": f"anthropic/{_SONNET_5_5}", "api_key": "<API_KEY>"}}
+        ],
+        default_fallbacks=[_SONNET_5_5],
+        num_retries=0,
+    )
+
+    response: Final = await router.aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [(_SONNET_5_5, None)]
+    _assert_anthropic_message(response, _SONNET_5_5)
+
+
+@pytest.mark.asyncio
+async def test_router_sends_anthropic_server_side_fallbacks_on_a_streamed_call(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_anthropic_sse_body())
+    )
+
+    stream: Final = await _claude_router().aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+        stream=True,
+    )
+    events: Final = await _stream_events(stream)
+
+    assert [(body["model"], body.get("fallbacks"), body.get("stream")) for body in _sent_bodies(route)] == [
+        (_FABLE, _ANTHROPIC_FALLBACKS, True)
+    ]
+    assert [event["type"] for event in events] == [event["type"] for event in _STREAM_EVENTS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "sent_fallbacks"),
+    [
+        pytest.param({}, None, id="no_request_fallbacks"),
+        pytest.param(
+            {"fallbacks": _ANTHROPIC_FALLBACKS, "extra_headers": _SERVER_SIDE_FALLBACK_BETA},
+            _ANTHROPIC_FALLBACKS,
+            id="anthropic_server_side_fallbacks",
+        ),
+    ],
+)
+async def test_router_configured_fallback_fires_on_an_overloaded_error(
+    respx_mock: respx.MockRouter, request_fields: Mapping[str, object], sent_fallbacks: object
+) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_fable_overloaded)
+
+    response: Final = await _claude_router(fallbacks=[{_FABLE: [_SONNET_5_5]}]).aanthropic_messages(
+        model=_FABLE, max_tokens=16, messages=[{"role": "user", "content": _PROMPT}], **request_fields
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [
+        (_FABLE, sent_fallbacks),
+        (_SONNET_5_5, None),
+    ]
+    _assert_anthropic_message(response, _SONNET_5_5)
+
+
+@pytest.mark.asyncio
+async def test_router_reads_request_fallbacks_without_the_beta_as_its_own_list(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_fable_overloaded)
+
+    response: Final = await _claude_router(fallbacks=[{_FABLE: [_SONNET_5_5]}]).aanthropic_messages(
+        model=_FABLE, max_tokens=16, messages=[{"role": "user", "content": _PROMPT}], fallbacks=[_OPUS_4_8]
+    )
+
+    assert [(body["model"], body.get("fallbacks")) for body in _sent_bodies(route)] == [
+        (_FABLE, None),
+        (_OPUS_4_8, None),
+    ]
+    _assert_anthropic_message(response, _OPUS_4_8)
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_a_bridged_fallback(
+    respx_mock: respx.MockRouter,
+) -> None:
+    anthropic: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_fable_overloaded)
+    openai: Final = respx_mock.post(url__regex=_OPENAI_RESPONSES_URL).mock(
+        return_value=httpx.Response(200, json=_OPENAI_BODY)
+    )
+
+    response: Final = await _claude_router(fallbacks=[{_FABLE: [_OPENAI_MODEL]}]).aanthropic_messages(
+        model=_FABLE,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [body["model"] for body in _sent_bodies(anthropic)] == [_FABLE]
+    assert [sorted({"fallbacks", _SERVER_SIDE_FALLBACKS} & body.keys()) for body in _sent_bodies(openai)] == [[]]
+    assert isinstance(response, dict)
+    assert response["content"][0]["text"] == _JOKE
+
+
+@pytest.mark.asyncio
+async def test_router_never_sends_anthropic_server_side_fallbacks_to_a_bridged_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    openai: Final = respx_mock.post(url__regex=_OPENAI_RESPONSES_URL).mock(
+        return_value=httpx.Response(200, json=_OPENAI_BODY)
+    )
+
+    response: Final = await _claude_router().aanthropic_messages(
+        model=_OPENAI_MODEL,
+        max_tokens=16,
+        messages=[{"role": "user", "content": _PROMPT}],
+        fallbacks=_ANTHROPIC_FALLBACKS,
+        extra_headers=_SERVER_SIDE_FALLBACK_BETA,
+    )
+
+    assert [sorted({"fallbacks", _SERVER_SIDE_FALLBACKS} & body.keys()) for body in _sent_bodies(openai)] == [[]]
+    assert isinstance(response, dict)
+    assert response["content"][0]["text"] == _JOKE
