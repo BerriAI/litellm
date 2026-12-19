@@ -2,6 +2,9 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Final, NoReturn
 
+from fastapi import HTTPException
+
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -9,6 +12,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     customer_scope,
 )
 from litellm.proxy.auth.customer_spend import current_customer_spend
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
 from litellm.proxy.management_helpers.apps import AppStore, app_scope_id
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
@@ -16,7 +20,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerScopeKey,
     app_budget_limits,
 )
-from litellm.types.proxy.management_endpoints.apps import AppFailure, AppResourceType
+from litellm.types.proxy.management_endpoints.apps import App, AppFailure, AppResourceType
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
 
 if TYPE_CHECKING:
@@ -100,7 +104,45 @@ async def resolve_app_hierarchy(
     route: str,
     authenticated: UserAPIKeyAuth,
 ) -> CustomerHierarchyAuth | None:
-    from litellm.proxy.proxy_server import get_current_spend, user_api_key_cache
+    try:
+        return await _resolve_app_hierarchy(
+            hierarchy, headers, metadata, prisma_client, llm_router, request_model, route, authenticated
+        )
+    except Exception as error:
+        if not _served_through_database_outage(error):
+            raise
+        return hierarchy
+
+
+def _served_through_database_outage(error: Exception) -> bool:
+    if isinstance(error, (HTTPException, ProxyException, CustomerBudgetExceededError)):
+        return False
+    served: Final = (
+        PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+        and PrismaDBExceptionHandler.is_database_outage_in_chain(error)
+        and not any(
+            isinstance(link, Exception) and PrismaDBExceptionHandler.is_permanent_database_fault(link)
+            for link in exception_chain(error)
+        )
+    )
+    if served:
+        verbose_proxy_logger.warning(
+            "Auth: DB unavailable, skipping app checks (allow_requests_on_db_unavailable=True)"
+        )
+    return served
+
+
+async def _resolve_app_hierarchy(
+    hierarchy: CustomerHierarchyAuth | None,
+    headers: Mapping[str, object],
+    metadata: Mapping[str, object],
+    prisma_client: "PrismaClient | None",
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+    authenticated: UserAPIKeyAuth,
+) -> CustomerHierarchyAuth | None:
+    from litellm.proxy.proxy_server import user_api_key_cache
 
     assertion: Final = selected_app_assertion(headers)
     if prisma_client is None:
@@ -119,23 +161,55 @@ async def resolve_app_hierarchy(
                 )
             )
         return hierarchy
-    app: Final = await store.by_resource(
+    bound: Final = await store.bound_to_resource(
         definition.resource_type,
         resource_id,
         authenticated_resource_alias(definition.resource_type, resource_id, authenticated),
     )
-    if app is None:
+    if bound is None:
         if assertion is not None and assertion != resource_id:
             resource: Final = await store.resource(definition.resource_type, resource_id)
             if isinstance(resource, AppFailure) or assertion != resource.alias:
                 raise_app_failure(AppFailure(403, "The app header does not match the authenticated resource."))
         return hierarchy
     if assertion is not None and assertion not in (
-        app.app_id,
-        app.resource_id,
-        app.alias,
+        bound.app_id,
+        bound.resource_id,
+        bound.alias,
     ):
         raise_app_failure(AppFailure(403, "The app header does not match the authenticated resource."))
+    try:
+        app: Final = await store.response(bound, bound.alias)
+        return await _app_scoped_hierarchy(app, store, hierarchy, metadata, llm_router, request_model, route)
+    except Exception as error:
+        if not _served_through_database_outage(error):
+            raise
+        return _with_app(hierarchy or CustomerHierarchyAuth(scopes=()), bound, ())
+
+
+def _with_app(base: CustomerHierarchyAuth, app: App, app_scopes: Sequence[CustomerScopeAuth]) -> CustomerHierarchyAuth:
+    return base.model_copy(
+        update={
+            "app_id": app.app_id,
+            "app_group_id": app.app_group_id,
+            "app_alias": app.alias,
+            "app_customer_margin": app.customer_margin,
+            "scopes": (*base.scopes, *app_scopes),
+        }
+    )
+
+
+async def _app_scoped_hierarchy(
+    app: App,
+    store: AppStore,
+    hierarchy: CustomerHierarchyAuth | None,
+    metadata: Mapping[str, object],
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+) -> CustomerHierarchyAuth:
+    from litellm.proxy.proxy_server import get_current_spend
+
     org: Final = (
         await store.organization(app, hierarchy.customer_org_id)
         if hierarchy is not None and hierarchy.customer_org_id
@@ -203,21 +277,10 @@ async def resolve_app_hierarchy(
     )
     base: Final = hierarchy or CustomerHierarchyAuth(scopes=())
 
-    def combined(app_scopes: Sequence[CustomerScopeAuth]) -> CustomerHierarchyAuth:
-        return base.model_copy(
-            update={
-                "app_id": app.app_id,
-                "app_group_id": app.app_group_id,
-                "app_alias": app.alias,
-                "app_customer_margin": app.customer_margin,
-                "scopes": (*base.scopes, *app_scopes),
-            }
-        )
-
     try:
         admitted: Final = await check_customer_hierarchy_access(
             app_hierarchy, llm_router, request_model, route, metadata
         )
     except CustomerBudgetExceededError as error:
-        raise CustomerBudgetExceededError(combined(error.customer_hierarchy.scopes), error) from error
-    return combined(admitted.scopes)
+        raise CustomerBudgetExceededError(_with_app(base, app, error.customer_hierarchy.scopes), error) from error
+    return _with_app(base, app, admitted.scopes)

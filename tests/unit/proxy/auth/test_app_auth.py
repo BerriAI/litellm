@@ -15,11 +15,13 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.app_auth import app_scope, resolve_app_hierarchy
 from litellm.proxy.auth.customer_hierarchy_auth import CustomerBudgetExceededError, check_customer_hierarchy_budget
 from litellm.proxy.auth.customer_spend import customer_spend_counter
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.management_helpers.app_groups import AppGroupStore
 from litellm.proxy.management_helpers.apps import AppStore
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
 from litellm.proxy.spend_tracking.customer_cost_margin import key_customer_cost_margin, request_customer_cost_margin
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerScopeAuth,
@@ -41,6 +43,8 @@ from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cach
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from prisma import Prisma
 
     from litellm.proxy.utils import PrismaClient
@@ -479,6 +483,157 @@ def test_app_duration_cap_uses_a_separate_current_window_not_lifetime_spend(
         now=counters[0].reset_at,
     )
     assert next_period[0].counter_key != counters[0].counter_key
+
+
+class _FailingAppDatabase:
+    def __init__(self, error: Exception) -> None:
+        self.error: Final = error
+
+    def __getattr__(self, name: str) -> "_FailingAppDatabase":
+        return self
+
+    async def find_unique(self, where: object, include: object = None) -> None:
+        raise self.error
+
+
+def _unreachable_database_error() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(
+        {"user_facing_error": {"message": "Can't reach database server", "error_code": "P1001", "meta": {}}}
+    )
+
+
+def _disconnected_client_error() -> Exception:
+    from prisma.errors import ClientNotConnectedError
+
+    return ClientNotConnectedError()
+
+
+def _rejected_query_error() -> Exception:
+    from prisma.errors import DataError
+
+    return DataError({"user_facing_error": {"message": "value too long", "error_code": "P2000", "meta": {}}})
+
+
+def _missing_query_engine_error() -> Exception:
+    from prisma.engine.errors import BinaryNotFoundError
+
+    return BinaryNotFoundError("query engine binary not found")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allow_requests", "database_error", "admitted"),
+    (
+        (True, _unreachable_database_error, True),
+        (True, _disconnected_client_error, True),
+        ("true", _unreachable_database_error, True),
+        (False, _unreachable_database_error, False),
+        (False, _disconnected_client_error, False),
+        (True, _rejected_query_error, False),
+        (True, _missing_query_engine_error, False),
+    ),
+)
+async def test_app_lookup_outage_admits_the_request_only_with_the_db_unavailable_opt_in(
+    allow_requests: bool | str,
+    database_error: "Callable[[], Exception]",
+    admitted: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    cold, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cold)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": allow_requests})
+    hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+    error: Final = database_error()
+
+    async def resolve() -> CustomerHierarchyAuth | None:
+        return await resolve_app_hierarchy(
+            hierarchy,
+            {},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=_FailingAppDatabase(error))),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat"),
+        )
+
+    if admitted:
+        assert await resolve() is hierarchy
+    else:
+        with pytest.raises(type(error)) as raised:
+            await resolve()
+        assert raised.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", ("customer organization", "app budget"))
+async def test_outage_after_the_app_is_known_keeps_its_identity_and_surcharge(
+    expired: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = AppDatabase()
+    await seed_resources(database)
+    writer: Final = AppStore(database, NOW)
+    await writer.put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
+    app: Final = await writer.create(
+        AppCreate(resource_id="chat", customer_margin=0.05, budget=Budget(max_budget=10)), "admin"
+    )
+    assert isinstance(app, App) and app.budget_id is not None
+    cache, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    hierarchy: Final = CustomerHierarchyAuth(customer_org_id="org", scopes=())
+    warmed: Final = None if expired == "customer organization" else hierarchy
+
+    async def resolve(db: object, customer: CustomerHierarchyAuth | None) -> CustomerHierarchyAuth | None:
+        return await resolve_app_hierarchy(
+            customer,
+            {},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=db)),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat", team_alias="Chat"),
+        )
+
+    await resolve(database, warmed)
+    if expired == "app budget":
+        await evict_and_broadcast((AuthObject.customer_app_budget(app.budget_id).key,), cache)
+    offline: Final = await resolve(_FailingAppDatabase(_unreachable_database_error()), hierarchy)
+
+    assert offline == hierarchy.model_copy(
+        update={"app_id": app.app_id, "app_group_id": None, "app_alias": "Chat", "app_customer_margin": 0.05}
+    )
+
+
+@pytest.mark.asyncio
+async def test_db_unavailable_opt_in_does_not_admit_an_app_header_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = AppDatabase()
+    await seed_resources(database)
+    await AppStore(database, NOW).put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
+    cache, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    with pytest.raises(ProxyException) as rejected:
+        await resolve_app_hierarchy(
+            None,
+            {"x-litellm-app": "another-team"},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=database)),  # cast-ok: external database edge
+            None,
+            None,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(team_id="chat", team_alias="Chat"),
+        )
+    assert int(rejected.value.code) == 403
 
 
 @pytest.mark.asyncio

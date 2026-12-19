@@ -546,6 +546,12 @@ class AppStore:
     async def by_resource(
         self, resource_type: AppResourceType, resource_id: str, resource_alias: str | None = None
     ) -> App | None:
+        app: Final = await self.bound_to_resource(resource_type, resource_id, resource_alias)
+        return await self.response(app, app.alias) if app is not None else None
+
+    async def bound_to_resource(
+        self, resource_type: AppResourceType, resource_id: str, resource_alias: str | None = None
+    ) -> App | None:
         async def read() -> PrismaRecord | None:
             row: Final = await self.apps.find_unique(
                 where={
@@ -569,7 +575,7 @@ class AppStore:
         if row.values is None:
             return None
         app: Final = App.model_validate(row.values)
-        return await self.response(app, resource_alias if resource_alias is not None else app.alias)
+        return app.model_copy(update={"alias": resource_alias}) if resource_alias is not None else app
 
     async def list(self, offset: int, limit: int, app_ids: frozenset[str] | None = None) -> tuple[App, ...]:
         definition: Final = await self.definition()
