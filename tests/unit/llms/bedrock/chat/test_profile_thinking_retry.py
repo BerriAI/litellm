@@ -22,7 +22,10 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+    ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
+)
 
 ACCOUNT: Final = "123456789012"
 REGION: Final = "us-east-1"
@@ -445,6 +448,30 @@ def test_retry_on_a_rejecting_profile_sends_the_beta_its_block_binding_needs(
     if lookup_answer is _control_plane:
         assert retry == named
 
+
+
+def test_denied_lookup_keeps_the_callers_betas_beside_the_thinking_beta_on_the_retry_and_later(
+    router: respx.MockRouter,
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    params: Final = {
+        "thinking": {"type": "enabled", "budget_tokens": 2048, "block_binding": {"prefix_mismatch_behavior": "error"}},
+        "anthropic_beta": [ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER],
+    }
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", params)
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", params)
+    _complete(f"bedrock/converse/{HAIKU_5_5}", params)
+
+    _, retry, later, named = bedrock.bodies()
+    named_betas: Final = _model_fields(named).get("anthropic_beta")
+    assert isinstance(named_betas, list)
+    assert {ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER, ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER} <= set(
+        named_betas
+    )
+    assert _model_fields(retry) == _model_fields(named)
+    assert _model_fields(later) == _model_fields(named)
+    assert bedrock.statuses() == (400, 200, 200, 200)
 
 @pytest.mark.parametrize(
     "tool_params",

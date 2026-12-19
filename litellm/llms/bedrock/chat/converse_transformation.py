@@ -3037,11 +3037,9 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        sent_betas: Final = (
-            anthropic_beta_list if base_model.startswith("anthropic") else list(thinking_betas) if fronts_claude else []
-        )
-        if sent_betas:
-            additional_request_params["anthropic_beta"] = sent_betas
+        sends_betas: Final = base_model.startswith("anthropic") or (fronts_claude and bool(thinking_betas))
+        if anthropic_beta_list and sends_betas:
+            additional_request_params["anthropic_beta"] = anthropic_beta_list
 
         return bedrock_tools, anthropic_beta_list
 
