@@ -12,6 +12,7 @@ import copy
 import functools
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from os.path import commonprefix
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
@@ -374,10 +375,15 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
 def _unsent_note(scanned: str, released: str, held: str) -> str:
     if not released:
         return scanned
-    position: Final = scanned.find(released)
-    if position >= 0:
-        return scanned[position + len(released) :].removeprefix("\n\n")
-    return "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
+    released_at: Final = scanned.find(released)
+    if released_at >= 0:
+        return scanned[released_at + len(released) :].removeprefix("\n\n")
+    held_at: Final = scanned.rfind(held)
+    if held_at >= 0:
+        return scanned[held_at:]
+    held_paragraphs: Final = "\n\n".join(scanned.split("\n\n")[-len(held.split("\n\n")) :])
+    unchanged: Final = len(commonprefix((scanned, released)))
+    return scanned[max(unchanged, len(scanned) - len(held_paragraphs)) :]
 
 
 def _noted_deltas(items: Sequence[object], index: object) -> Iterator[object]:

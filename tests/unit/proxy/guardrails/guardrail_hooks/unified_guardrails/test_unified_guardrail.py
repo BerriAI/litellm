@@ -2586,6 +2586,11 @@ class _LaterNoteJoiningGuardrail(_NewestMarkerGuardrail):
         return text.replace("Fetching\n\nnow.", "Fetching now.") if "Still" in text else text
 
 
+class _LaterNoteJoiningMaskingGuardrail(_LaterNoteJoiningGuardrail):
+    def rewrite(self, text: str) -> str:
+        return super().rewrite(text).replace("BLOCKME", "[masked]")
+
+
 class _StatelessNoteJoiningGuardrail(_NewestMarkerGuardrail):
     def rewrite(self, text: str) -> str:
         return " ".join(text.split("\n\n"))
@@ -3194,6 +3199,31 @@ class TestStreamingScanDedup:
                 ("\n\n  Fetching now.", None, "\n    - still\n    - fetching"),
                 "\n\n  Fetching now.\n\n\n    - still\n    - fetching",
             ),
+            (
+                _NewestMarkerGuardrail,
+                ("Looking it up.", None, "Looking it up.", "Looking it up."),
+                "Looking it up.\n\nLooking it up.\n\nLooking it up.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\n", None, "Still fetching.", "Almost done."),
+                "Fetching now.\n\n\nStill fetching.\n\n Almost done.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\n", None, "Still\n\nfetching.", "Almost done."),
+                "Fetching now.\n\n\n \nStill fetching.\n\n Almost done.",
+            ),
+            (
+                _LaterNoteJoiningMaskingGuardrail,
+                ("Fetching\n\nnow.", None, "Still BLOCKME."),
+                "Fetching\n\nnow.\n\nStill [masked].",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Looking.\n", None, "Looking."),
+                "Looking.\n\n\nLooking.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3205,6 +3235,11 @@ class TestStreamingScanDedup:
             "every-note-joined-again-by-each-scan",
             "every-note-tagged-and-joined-again-by-each-scan",
             "notes-starting-with-whitespace-left-as-the-model-wrote-them",
+            "the-same-note-repeated-by-the-model",
+            "note-ending-in-a-newline-joined-by-later-scans",
+            "note-ending-in-a-newline-joined-by-later-scans-before-a-two-paragraph-note",
+            "sent-note-joined-and-later-note-masked-by-the-same-scan",
+            "the-same-note-repeated-after-one-ending-in-a-newline",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
