@@ -24,6 +24,8 @@ class Permission(str, Enum):
     MCP_SUBMISSION_DECIDE = "mcp.submission.decide"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
+    GUARDRAIL_READ = "guardrail.read"
+    GUARDRAIL_TEST = "guardrail.test"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +62,8 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SUBMISSION_DECIDE: PermissionInfo("Approve or reject a server someone else submitted"),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
+        Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail and submission, without settings"),
+        Permission.GUARDRAIL_TEST: PermissionInfo("Run any guardrail, or sandboxed guardrail code", trusted=True),
     }
 )
 
@@ -138,6 +142,11 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("GET", "/v1/mcp/logs"): frozenset({Permission.MCP_LOGS_READ}),
         ("GET", "/audit"): frozenset({Permission.MCP_AUDIT_READ}),
         ("GET", "/audit/{id}"): frozenset({Permission.MCP_AUDIT_READ}),
+        ("GET", "/guardrails/{guardrail_id}"): frozenset({Permission.GUARDRAIL_READ}),
+        ("GET", "/guardrails/{guardrail_id}/info"): frozenset({Permission.GUARDRAIL_READ}),
+        ("POST", "/guardrails/test_custom_code"): frozenset({Permission.GUARDRAIL_TEST}),
+        ("POST", "/guardrails/apply_guardrail"): frozenset({Permission.GUARDRAIL_TEST}),
+        ("POST", "/apply_guardrail"): frozenset({Permission.GUARDRAIL_TEST}),
     }
 )
 

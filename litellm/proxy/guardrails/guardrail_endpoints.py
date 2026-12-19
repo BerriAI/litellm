@@ -62,7 +62,16 @@ from litellm.proxy.guardrails.response_handlers import (
     GuardrailEndpointResponse,
     StandardGuardrailResponseHandler,
 )
+from litellm.proxy.guardrails.role_rules import (
+    as_fields,
+    info_for_role,
+    params_for_role,
+    shown_params,
+)
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
+from litellm.proxy.management.roles.authorize import CallerRoles, Needs, NeedsPermissions, require
+from litellm.proxy.management.roles.dependency import NO_ROLES, RolesOfCaller
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
@@ -216,6 +225,19 @@ def _guardrails_table(prisma_client: "PrismaClient") -> "TableActions[LiteLLM_Gu
     return GuardrailsRepository(prisma_client).table
 
 
+async def _require_for_guardrails(
+    caller: UserAPIKeyAuth,
+    roles: CallerRoles,
+    needs: Needs,
+    refusal: str = "Admin access required to manage guardrails",
+) -> None:
+    await require(caller, roles, needs, HTTPException(status_code=403, detail=refusal))
+
+
+def _needs(permission: Permission) -> NeedsPermissions:
+    return NeedsPermissions(frozenset({permission}))
+
+
 async def _create_guardrail_row(prisma_client: "PrismaClient", data: Mapping[str, object]) -> "LiteLLM_GuardrailsTable":
     row: Final = await _guardrails_table(prisma_client).create(data=data)
     return row
@@ -318,6 +340,19 @@ async def list_guardrails():
     return _get_guardrails_list_response(_guardrails_config)
 
 
+def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
+    fields: Final = _as_str_object_mapping(guardrail)
+    return GuardrailInfoResponse(
+        guardrail_id=fields.get("guardrail_id"),
+        guardrail_name=fields.get("guardrail_name"),
+        litellm_params=BaseLitellmParams.model_validate(shown_params(as_fields(fields.get("litellm_params")))),
+        guardrail_info=info_for_role(fields.get("guardrail_info")),
+        created_at=fields.get("created_at"),
+        updated_at=fields.get("updated_at"),
+        guardrail_definition_location=location,
+    )
+
+
 @router.get(
     "/v2/guardrails/list",
     tags=["Guardrails"],
@@ -325,6 +360,7 @@ async def list_guardrails():
 )
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry
@@ -363,8 +399,10 @@ async def list_guardrails_v2(
     from litellm.proxy.proxy_server import prisma_client
 
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
+    reads_all: Final = not is_admin and await roles.holds(Permission.GUARDRAIL_READ)
 
     try:
+        other_teams: Final[list[GuardrailInfoResponse]] = []  # mutable-ok: filled beside the lists below
         guardrails = (
             await GUARDRAIL_REGISTRY.get_all_guardrails_from_db(prisma_client=prisma_client)
             if prisma_client is not None
@@ -383,6 +421,8 @@ async def list_guardrails_v2(
                     gid = g.get("guardrail_id")
                     if gid:
                         excluded_guardrail_ids.add(gid)
+                    if reads_all:
+                        other_teams.append(_listed_for_role(g, "db"))
             guardrails = allowed
 
         guardrail_configs: Final[list[GuardrailInfoResponse]] = []
@@ -434,6 +474,8 @@ async def list_guardrails_v2(
             if not is_admin:
                 g_team_id = guardrail.get("team_id")
                 if g_team_id is not None and g_team_id not in caller_team_ids:
+                    if reads_all:
+                        other_teams.append(_listed_for_role(guardrail, "config"))
                     continue
             in_memory_litellm_params_raw = guardrail.get("litellm_params")
             in_memory_litellm_params_dict = (
@@ -466,7 +508,7 @@ async def list_guardrails_v2(
             )
             seen_guardrail_ids.add(gid)
 
-        return ListGuardrailsResponse(guardrails=guardrail_configs)
+        return ListGuardrailsResponse(guardrails=[*guardrail_configs, *other_teams])
     except Exception as e:
         verbose_proxy_logger.exception("Error getting guardrails from db: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -1103,6 +1145,25 @@ def _row_to_submission_item(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissi
     )
 
 
+def _submission_for_role(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissionItem:
+    """Another team's submission, without the values of its settings."""
+    params: Final = decrypt_guardrail_litellm_params(_parse_json_field(row.litellm_params) or {})
+    return _row_to_submission_item(row).model_copy(
+        update={
+            "litellm_params": params_for_role(params),
+            "guardrail_info": info_for_role(_parse_json_field(row.guardrail_info) or {}),
+            "submitted_by_email": None,
+        }
+    )
+
+
+def _submission_matches(row: "LiteLLM_GuardrailsTable", search: str, shown_whole: bool) -> bool:
+    """Search covers only what the caller is shown, or a match would reveal the submitter's email."""
+    info: Final = row.guardrail_info if shown_whole else info_for_role(_parse_json_field(row.guardrail_info) or {})
+    described: Final = info if isinstance(info, str) else str((info or {}).get("description", ""))
+    return search in (row.guardrail_name or "").lower() or search in described.lower()
+
+
 @router.get(
     "/guardrails/submissions",
     tags=["Guardrails"],
@@ -1113,6 +1174,7 @@ async def list_guardrail_submissions(
     team_id: str | None = None,
     search: str | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     List team guardrail submissions. Returns only guardrails with a team_id.
@@ -1137,13 +1199,20 @@ async def list_guardrail_submissions(
     # elsewhere by their own per-action checks).
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
     visible_team_ids: list[str] | None = None
-    if not is_admin:
+    held: Final = frozenset[Permission]() if is_admin else await roles.held()
+    own_team_ids: Final = frozenset(
+        await _get_user_team_ids(user_api_key_dict) if Permission.GUARDRAIL_READ in held else ()
+    )
+    if not is_admin and Permission.GUARDRAIL_READ not in held:
         visible_team_ids = await _get_user_team_ids(user_api_key_dict)
         if team_id is not None and team_id not in visible_team_ids:
             raise HTTPException(
                 status_code=403,
                 detail=f"You are not a member of team {team_id!r}",
             )
+
+    def shown_whole(row: "LiteLLM_GuardrailsTable") -> bool:
+        return is_admin or visible_team_ids is not None or row.team_id in own_team_ids
 
     try:
         where_clause: Final[dict[str, object]] = {"team_id": {"not": None}}
@@ -1172,19 +1241,14 @@ async def list_guardrail_submissions(
         if team_id:
             rows = [r for r in rows if r.team_id == team_id]
         if search:
-            search_lower: Final = search.lower()
-            rows = [
-                r
-                for r in rows
-                if search_lower in (r.guardrail_name or "").lower()
-                or (
-                    isinstance(r.guardrail_info, dict)
-                    and search_lower in str((r.guardrail_info or {}).get("description", "")).lower()
-                )
-                or (isinstance(r.guardrail_info, str) and search_lower in r.guardrail_info.lower())
-            ]
+            rows = [r for r in rows if _submission_matches(r, search.lower(), shown_whole(r))]
 
-        items: Final = [_row_to_submission_item(r) for r in rows]
+        items: Final = [
+            _row_to_submission_item(r)
+            if is_admin or visible_team_ids is not None or r.team_id in own_team_ids
+            else _submission_for_role(r)
+            for r in rows
+        ]
         return ListGuardrailSubmissionsResponse(
             submissions=items,
             summary=GuardrailSubmissionSummary(
@@ -1207,6 +1271,7 @@ async def list_guardrail_submissions(
 async def get_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """Get a single guardrail submission by id. Non-admins may only access submissions for teams they belong to."""
     from litellm.proxy.proxy_server import prisma_client
@@ -1223,6 +1288,9 @@ async def get_guardrail_submission(
         if not is_admin:
             visible_team_ids: Final = await _get_user_team_ids(user_api_key_dict)
             if row.team_id is None or row.team_id not in visible_team_ids:
+                held: Final = await roles.held()
+                if Permission.GUARDRAIL_READ in held:
+                    return _submission_for_role(row)
                 raise HTTPException(
                     status_code=403,
                     detail="You are not a member of the team that owns this submission",
@@ -1608,7 +1676,7 @@ async def patch_guardrail(
     tags=["Guardrails"],
     dependencies=[Depends(user_api_key_auth)],
 )
-async def get_guardrail_info(guardrail_id: str):
+async def get_guardrail_info(guardrail_id: str, roles: RolesOfCaller = NO_ROLES):
     """
     Get detailed information about a specific guardrail by ID
 
@@ -1664,6 +1732,9 @@ async def get_guardrail_info(guardrail_id: str):
 
         if result is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+
+        if roles.opened_route:
+            return _listed_for_role(result, guardrail_definition_location.value)
 
         litellm_params: Final[LitellmParams | dict | None] = result.get("litellm_params")
         result_litellm_params_dict: Final = (
@@ -2372,6 +2443,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
 async def test_custom_code_guardrail(
     request: TestCustomCodeGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Test custom code guardrail logic without creating a guardrail.
@@ -2446,11 +2518,12 @@ async def test_custom_code_guardrail(
     ```
     """
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access required to test custom code guardrails",
-        )
+    await _require_for_guardrails(
+        user_api_key_dict,
+        roles,
+        _needs(Permission.GUARDRAIL_TEST),
+        "Admin access required to test custom code guardrails",
+    )
 
     EXECUTION_TIMEOUT_SECONDS: Final = 5
 
@@ -2724,6 +2797,7 @@ async def apply_guardrail(
     fastapi_request: Request,
     request: ApplyGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Apply a guardrail to text input and return the processed result.
@@ -2770,6 +2844,7 @@ async def apply_guardrail(
         if active_guardrail is None or not (
             user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
             or active_guardrail.team_scope_allows(caller_team)
+            or await roles.holds(Permission.GUARDRAIL_TEST)
         ):
             raise HTTPException(
                 status_code=404,
