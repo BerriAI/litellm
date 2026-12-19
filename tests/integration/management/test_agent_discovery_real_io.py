@@ -8,16 +8,17 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from fastapi import FastAPI, HTTPException, Request
+from httpx import ASGITransport, AsyncClient
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.agent_discovery.api import access
+from litellm.proxy.agent_discovery.api import access, router
 from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource
 from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Transaction, Unavailable
 from litellm.proxy.agent_discovery.inventory import inventory
@@ -26,6 +27,7 @@ from litellm.proxy.agent_discovery.scans import Claim, Failure, claim, finish, p
 from litellm.proxy.agent_discovery.scheduler import attempt_scan, execute, monitor
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, resolve, stop, sync
 from litellm.proxy.agent_discovery.supervisor import Outcome
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 pytestmark: Final = pytest.mark.asyncio
 AWS: Final = DiscoverySource(
@@ -609,6 +611,98 @@ async def test_read_only_admin_can_only_read_discovery(store: Store):
     with pytest.raises(HTTPException) as denied:
         await access(Request({**scope, "method": "POST"}), auth)
     assert denied.value.status_code == 403
+
+
+async def test_fresh_install_api_and_role_checks(store: Store):
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    def sign_in(role: LitellmUserRoles) -> None:
+        assert callable(user_api_key_auth)
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role, user_id="operator")
+
+    sign_in(LitellmUserRoles.PROXY_ADMIN)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/v1/agents/discovery/") as client:
+        disabled: Final = await client.get("sources")
+        assert disabled.status_code == 404
+        assert disabled.headers["cache-control"] == "no-store"
+        app.state.discovery = store
+        async with store.slots, store.slots:
+            invalid: Final = await client.get("inventory?source_id=not-a-uuid")
+            assert (invalid.status_code, invalid.json()) == (400, {"detail": "Invalid discovery input"})
+            assert (await client.get("sources")).status_code == 503
+        assert (await client.get("sources")).json() == {"stopped": False, "sources": []}
+        assert (await client.post(f"sources/{uuid4()}/sync")).status_code == 404
+        assert (await client.post("sources", json={})).status_code == 400
+        created: Final = await client.post("sources", json=AWS.model_dump())
+        assert created.status_code == 201, created.text
+        body: Final = TypeAdapter(dict[str, object]).validate_json(created.content)
+        assert {field: body[field] for field in DiscoverySource.model_fields} == AWS.model_dump()
+        assert body.keys() == (DiscoverySource.model_fields.keys() | Record.model_fields.keys()) - {"source"}
+        responses: Final = TypeAdapter(dict[str, object]).validate_python(
+            app.openapi()["paths"]["/v1/agents/discovery/sources"]["post"]["responses"]
+        )
+        assert set(responses) == {"201", "400", "409", "4XX", "503"}
+        assert (await client.post("sources", json=AWS.model_dump())).status_code == 409
+        source_id: Final = TypeAdapter(UUID).validate_python(body["source_id"])
+        path: Final = "sources/" + source_id.hex
+        renamed: Final = await client.patch(path, json={"revision": 1, "name": "renamed"})
+        assert renamed.status_code == 200
+        async with store.transaction(read=True) as tx:
+            saved: Final = tx.get(source_id)
+            assert renamed.json() == {
+                **saved.model_dump(mode="json", exclude={"source"}),
+                **AWS.model_dump(),
+                "name": "renamed",
+            }
+            assert saved.source == AWS.model_copy(update={"name": "renamed"})
+            assert (saved.state, saved.revision) == ("active", 2)
+        assert (await client.patch(path, json={"revision": 1})).status_code == 409
+        lost: Final = await require_claim(store)
+        recovery: Final = {"pending": str(lost.scan_id), "child_stopped": True, "retry_permitted": True}
+        assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
+        assert await finish(store, lost, failure="crash")
+        recovered: Final = await client.post(path + "/resolve-wait", json=recovery)
+        assert recovered.status_code == 200
+        assert recovered.json() == {"resolved": True}
+        async with store.transaction(read=True) as tx:
+            resolved: Final = tx.get(source_id)
+            assert resolved.pending is None
+            assert resolved.resolved_by == "operator"
+            assert resolved.resolved_at is not None
+            assert resolved.result == "cancelled"
+        assert (await client.post(path + "/resolve-wait", json=recovery)).status_code == 409
+        assert (await client.post(path + "/sync")).status_code == 202
+        assert (await client.post("stop")).json()["stopped"] is True
+        assert (await client.post(path + "/sync")).status_code == 409
+        assert (await client.post("resume")).json()["stopped"] is False
+        assert (await client.post(path + "/sync")).status_code == 202
+        assert (await client.get("inventory?state=invalid")).status_code == 400
+        assert (await client.get(f"inventory?source_id={uuid4()}")).status_code == 404
+        sign_in(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        for resource in ("sources", "inventory"):
+            readable = await client.get(resource)
+            assert (readable.status_code, readable.headers.get("cache-control")) == (200, "no-store")
+        for method, url in [
+            ("POST", "stop"),
+            ("POST", "resume"),
+            ("POST", "sources"),
+            ("PATCH", path),
+            ("POST", path + "/sync"),
+            ("POST", path + "/resolve-wait"),
+        ]:
+            response = await client.request(method, url)
+            assert response.status_code == 403
+            assert response.headers["cache-control"] == "no-store"
+        assert await finish(store, await require_claim(store), agents=ROWS)
+        listing: Final = await client.get("inventory")
+        assert listing.status_code == 200
+        assert listing.headers["cache-control"] == "no-store"
+        assert listing.json()["sources"][0]["scope"] == AWS.scope
+        assert listing.json()["rows"][0]["external_id"] == "000"
+        assert listing.json()["count"] == len(ROWS)
+        sign_in(LitellmUserRoles.INTERNAL_USER)
+        assert (await client.get("sources")).status_code == 403
 
 
 async def test_identity_with_a_hyphen_reads_variables_that_a_shell_can_export(

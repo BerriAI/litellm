@@ -9,15 +9,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
-from .contracts import Label, Name, Project, Provider
-from .database import Conflict, Store, Unavailable, Unconfigured
+from .contracts import DiscoverySource, Label, Name, Project, Provider
+from .database import Conflict, DiscoverySwitch, Store, Unavailable, Unconfigured
 from .inventory import health, inventory
+from .sources import DiscoverySourceEdit, create, edit, resolve, stop, sync
 
 
 class DiscoveryRoute(APIRoute):
@@ -75,6 +76,17 @@ async def access(request: Request, auth: Auth) -> Store:
 
 
 Database: TypeAlias = Annotated[Store, Depends(access)]
+
+
+class DiscoveryCommand(BaseModel):
+    """An optional empty object. The URL identifies the command and its target."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class DiscoverySyncQueued(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    eligible: datetime
 
 
 class DiscoverySourceRecord(BaseModel):
@@ -153,6 +165,57 @@ async def sources(store: Database) -> Mapping[str, object]:
     """List the installation's sources, scan results and provider waits."""
     async with store.transaction(read=True) as tx:
         return health(tx)
+
+
+@router.post("/sources", status_code=201, response_model=DiscoverySourceRecord)
+async def add_source(store: Database, source: DiscoverySource) -> Mapping[str, object]:
+    """Schedule the first inventory scan for a cloud scope and deployment identity."""
+    return (await create(store, source)).public()
+
+
+@router.patch("/sources/{source_id}", response_model=DiscoverySourceRecord)
+async def update_source(store: Database, source_id: UUID, patch: DiscoverySourceEdit) -> Mapping[str, object]:
+    """Edit or retire a source at the expected revision, preserving its last inventory."""
+    return (await edit(store, source_id, patch)).public()
+
+
+@router.post("/sources/{source_id}/sync", status_code=202)
+async def queue(store: Database, source_id: UUID, command: DiscoveryCommand | None = None) -> DiscoverySyncQueued:
+    """Queue one scan and return its earliest eligible time. Repeated requests coalesce."""
+    return DiscoverySyncQueued(eligible=await sync(store, source_id))
+
+
+@router.post("/stop")
+async def halt(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> DiscoverySwitch:
+    """Stop scanning on all replicas of this installation and cancel pending sync requests."""
+    return await stop(store, True, auth.user_id or "proxy_admin")
+
+
+@router.post("/resume")
+async def resume(store: Database, auth: Auth, command: DiscoveryCommand | None = None) -> DiscoverySwitch:
+    """Resume scheduling eligible sources while respecting outstanding provider waits."""
+    return await stop(store, False, auth.user_id or "proxy_admin")
+
+
+class DiscoveryRecovery(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    pending: UUID
+    child_stopped: Literal[True]
+    retry_permitted: Literal[True]
+
+    @field_validator("child_stopped", "retry_permitted", mode="before")
+    @classmethod
+    def confirmed(cls, value: object) -> bool:
+        if value is not True:
+            raise ValueError("Explicit confirmation required")
+        return True
+
+
+@router.post("/sources/{source_id}/resolve-wait")
+async def resolve_wait(store: Database, auth: Auth, source_id: UUID, body: DiscoveryRecovery) -> Mapping[str, bool]:
+    """Resolve a lost response after confirming child exit and provider permission to retry."""
+    await resolve(store, source_id, body.pending, auth.user_id or "proxy_admin")
+    return {"resolved": True}
 
 
 @router.get("/inventory", response_model=DiscoveryInventory)
