@@ -2232,6 +2232,15 @@ export const validateAutoRouterConfig = async (
   }
 };
 
+export type EmissaryRouterModelsResponse = components["schemas"]["EmissaryRouterModelsResponse"];
+
+// `model_id` lists through a saved router's stored key, which never reaches the browser.
+export const emissaryRouterModelsCall = (
+  accessToken: string,
+  body: { api_key?: string; api_base?: string; model_id?: string },
+): Promise<EmissaryRouterModelsResponse> =>
+  apiClient.post<EmissaryRouterModelsResponse>("/auto_router/emissary/router_models", { accessToken, body });
+
 // ... existing code ...
 export const keyInfoV1Call = async (accessToken: string, key: string) => {
   try {

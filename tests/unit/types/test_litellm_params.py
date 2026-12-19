@@ -183,6 +183,7 @@ OPTION_NAMES: Final = (
     "max_file_size_mb",
     "silent_model",
     "switchyard_router_config",
+    "emissary_router_config",
     "auto_router_config_path",
     "auto_router_config",
     "auto_router_default_model",

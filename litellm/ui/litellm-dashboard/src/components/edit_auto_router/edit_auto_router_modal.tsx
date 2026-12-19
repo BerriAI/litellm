@@ -10,6 +10,7 @@ export type { StoredComplexityRouterConfig } from "../add_model/build_complexity
 import { getForecastConfigError, isForecastClassifier } from "../add_model/forecast_classifier_config";
 import React, { useEffect, useMemo, useState } from "react";
 import SwitchyardRouterForm from "../add_model/SwitchyardRouterForm";
+import { EmissaryEditDialog } from "../add_model/EmissaryRouterForm";
 import { useTranslation } from "react-i18next";
 import {
   complexityRouterSchema,
@@ -37,7 +38,7 @@ import {
   getCustomTierRowsError,
   resolveComplexityDefaultModel,
 } from "../add_model/tier_rows";
-import { isComplexityRouter } from "../add_model/auto_router_strategies";
+import { autoRouterStrategy, isComplexityRouter } from "../add_model/auto_router_strategies";
 import {
   type BuildComplexityRouterConfigParams,
   type StoredComplexityRouterConfig,
@@ -875,6 +876,7 @@ const EditAutoRouterModal: React.FC<EditAutoRouterModalProps> = (props) => {
       </Dialog>
     );
   }
+  if (autoRouterStrategy(props.modelData?.litellm_params).kind === "emissary") return <EmissaryEditDialog {...props} />;
   return <ExistingEditAutoRouterModal {...props} />;
 };
 

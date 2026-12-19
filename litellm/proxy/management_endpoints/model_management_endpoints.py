@@ -535,6 +535,13 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
+    from litellm.router_strategy.emissary_router.config import validate_emissary_config_write
+
+    emissary_violation: Final = validate_emissary_config_write(
+        incoming_params.emissary_router_config
+    ) or _emissary_connection_violation(incoming_params, existing_params, removed_fields)
+    if emissary_violation is not None:
+        return emissary_violation
     carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
@@ -580,6 +587,30 @@ def _strategy_router_write_violation(
     if default_violation is None:
         return None
     return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _filled(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _emissary_connection_violation(
+    incoming_params: GenericLiteLLMParams,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str],
+) -> str | None:
+    """The server's EMISSARY_API_KEY only goes to the env or default base, so a marker with its own base and no key
+    of its own would save and then never register."""
+    touched: Final = bool(removed_fields & {"api_base", "api_key"}) or any(
+        value is not None
+        for value in (incoming_params.api_base, incoming_params.api_key, incoming_params.emissary_router_config)
+    )
+    model: Final = _effective_model(incoming_params, existing_params)
+    if not touched or model is None or classify_strategy_router_model(model) != "emissary":
+        return None
+    effective: Final = _effective_strategy_router_params(incoming_params, existing_params, tuple(removed_fields))
+    if not _filled(effective.get("api_base")) or _filled(effective.get("api_key")):
+        return None
+    return "An Emissary router with a custom api_base needs an api_key (for example os.environ/EMISSARY_API_KEY)"
 
 
 def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
@@ -873,6 +904,7 @@ _UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = Mappin
         "complexity": "Complexity-router",
         "quality": "Quality-router",
         "switchyard": "Switchyard",
+        "emissary": "Emissary",
         "adaptive": "Adaptive-router",
     }
 )

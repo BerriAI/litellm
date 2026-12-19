@@ -6,6 +6,13 @@ import i18n from "@/i18n/i18n";
 import type { ComplexityRouterConfigPayload } from "./build_complexity_router_config";
 import type { AutoRouterCompressionLitellmParams } from "./buildAutoRouterCompression";
 import { switchyardRouterPayload, switchyardSaveError, type SwitchyardConfig } from "./switchyard_config";
+import {
+  emissaryConnectionError,
+  emissaryRouterPayload,
+  emissarySaveError,
+  type EmissaryConfig,
+  type EmissaryConnection,
+} from "./emissary_config";
 
 export interface AddAutoRouterValues extends AutoRouterCompressionLitellmParams {
   auto_router_name: string;
@@ -131,6 +138,39 @@ export const handleAddSwitchyardSubmit = async (
         {
           model: payload.litellm_params.model,
           switchyard_router_config: { models: payload.litellm_params.switchyard_router_config.models },
+        },
+        draft.modelInfo.team_id,
+      ),
+    );
+  } catch (error) {
+    toast.fromError(i18n.t("addModel.handleAddAutoRouterSubmit.failed", { error: String(error) }));
+  }
+};
+
+export const handleAddEmissarySubmit = async (
+  draft: EmissaryConnection & {
+    name: string;
+    config: EmissaryConfig;
+    modelInfo: { team_id?: string; access_groups?: string[] };
+  },
+  accessToken: string,
+  resetForm: () => void,
+  callback: AutoRouterCreated,
+) => {
+  const invalid = emissaryConnectionError(draft) ?? emissarySaveError(draft.name, draft.config);
+  if (invalid) return toast.fromError(invalid);
+  try {
+    const payload = emissaryRouterPayload(draft.name, draft.config, draft);
+    const created = await modelCreateCall(accessToken, { ...payload, model_info: draft.modelInfo });
+    toast.success(i18n.t("addModel.handleAddAutoRouterSubmit.created", { name: payload.model_name }));
+    resetForm();
+    callback(
+      createdDeployment(
+        created,
+        payload.model_name,
+        {
+          model: payload.litellm_params.model,
+          emissary_router_config: { models: payload.litellm_params.emissary_router_config.models },
         },
         draft.modelInfo.team_id,
       ),
