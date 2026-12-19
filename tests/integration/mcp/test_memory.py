@@ -24,7 +24,7 @@ def memory_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = directory / "memory.yaml"
     path.write_text(
-        yaml.safe_dump({**config, "litellm_settings": {**config["litellm_settings"], "memory_v2_enabled": True}})
+        yaml.safe_dump({**config, "litellm_settings": {**config["litellm_settings"], "memory_search_enabled": True}})
     )
     with owned_proxy(session_gateway, directory, {}, config=path) as candidate:
         yield candidate
@@ -108,7 +108,7 @@ def test_jwt_team_removal_revokes_rest_and_native_memory(gateway: Gateway, tmp_p
         yaml.safe_dump(
             {
                 **config,
-                "litellm_settings": {**config["litellm_settings"], "memory_v2_enabled": True},
+                "litellm_settings": {**config["litellm_settings"], "memory_search_enabled": True},
                 "general_settings": {
                     **config["general_settings"],
                     "enable_jwt_auth": True,

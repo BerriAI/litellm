@@ -33,7 +33,7 @@ class _KeyValueRequest(LiteLLMBaseModel):
     @classmethod
     def check_memory_shape(cls, data: object) -> object:
         if _has_scoped_fields(data):
-            raise ValueError("Use content for scoped memory. Do not mix it with key/value fields.")
+            raise ValueError("Send content or a key/value pair, not both.")
         return data
 
 

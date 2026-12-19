@@ -1,4 +1,4 @@
-"""Scoped /v1/memory operations shared by REST and the native MCP tools."""
+"""/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
@@ -42,15 +42,15 @@ class MemorySpace(BaseModel, frozen=True):
     name: str
 
 
-class ScopedMemory(LiteLLM_MemoryRow):
+class MemoryFact(LiteLLM_MemoryRow):
     model_config = ConfigDict(frozen=True)
     scope: Scope
     scope_id: str
     can_edit: bool
 
 
-class ScopedMemoryList(BaseModel, frozen=True):
-    memories: tuple[ScopedMemory, ...]
+class MemorySearchResponse(BaseModel, frozen=True):
+    memories: tuple[MemoryFact, ...]
     total: int
     spaces: tuple[MemorySpace, ...]
 
@@ -58,8 +58,8 @@ class ScopedMemoryList(BaseModel, frozen=True):
 def database(auth: UserAPIKeyAuth) -> "PrismaWrapper":
     from litellm.proxy import proxy_server
 
-    if not litellm.memory_v2_enabled or not auth.user_id:
-        raise HTTPException(403, "Scoped memory requires memory_v2_enabled and a gateway user.")
+    if not litellm.memory_search_enabled or not auth.user_id:
+        raise HTTPException(403, "Memory search requires memory_search_enabled and a gateway user.")
     if proxy_server.prisma_client is None:
         raise HTTPException(503, "Memory requires a database.")
     return proxy_server.prisma_client.writer_db
@@ -98,14 +98,14 @@ async def spaces(auth: UserAPIKeyAuth) -> tuple[MemorySpace, ...]:
     return tuple(MemorySpace.model_validate(row) for row in rows)
 
 
-async def get(auth: UserAPIKeyAuth, key: str) -> ScopedMemory | None:
-    if not litellm.memory_v2_enabled or not auth.user_id or not key.startswith("fact/"):
+async def get(auth: UserAPIKeyAuth, key: str) -> MemoryFact | None:
+    if not litellm.memory_search_enabled or not auth.user_id or not key.startswith("fact/"):
         return None
     async with db_span("find_unique", "LiteLLM_MemoryTable"):
         row: Final = await database(auth).query_first(
             _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$2", auth.user_id, key
         )
-    return ScopedMemory.model_validate(row) if row else None
+    return MemoryFact.model_validate(row) if row else None
 
 
 # Reciprocal rank fusion gives keyword and cosine rankings equal weight without comparing their raw scores.
@@ -143,7 +143,7 @@ LEFT JOIN page ON true ORDER BY score DESC, updated_at DESC, memory_id
 )
 
 
-async def search(auth: UserAPIKeyAuth, request: SearchMemory) -> ScopedMemoryList:
+async def search(auth: UserAPIKeyAuth, request: SearchMemory) -> MemorySearchResponse:
     allowed: Final = await spaces(auth)
     query: Final = request.query.strip()
     vector: Final = await embed(query, auth)
@@ -179,8 +179,8 @@ async def search(auth: UserAPIKeyAuth, request: SearchMemory) -> ScopedMemoryLis
             request.page_size,
             (request.page - 1) * request.page_size,
         )
-    return ScopedMemoryList(
-        memories=tuple(ScopedMemory.model_validate(r) for r in rows if r["memory_id"]),
+    return MemorySearchResponse(
+        memories=tuple(MemoryFact.model_validate(r) for r in rows if r["memory_id"]),
         total=int(str(rows[0]["total"])),
         spaces=allowed,
     )
@@ -213,7 +213,7 @@ WHERE m.memory_id=v.memory_id AND v.key=$2 AND v.can_edit RETURNING m.vector_key
 )
 
 
-async def _destination(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> MemorySpace | ScopedMemory:
+async def _destination(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> MemorySpace | MemoryFact:
     if isinstance(request, SaveMemory):
         options: Final = [
             s for s in await spaces(auth) if s.scope == request.scope and request.scope_id in (None, s.scope_id)
@@ -227,7 +227,7 @@ async def _destination(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str
     return previous
 
 
-async def save(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> ScopedMemory:
+async def save(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> MemoryFact:
     destination: Final = await _destination(auth, request, memory_id)
     scope, scope_id = destination.scope, destination.scope_id
     vector: Final = await embed(request.content, auth)
@@ -262,7 +262,7 @@ async def save(auth: UserAPIKeyAuth, request: EditMemory, memory_id: str) -> Sco
         raise
     if result.get("old_vector"):
         await s3("DeleteVectors", {"keys": [result["old_vector"]]})
-    return ScopedMemory(
+    return MemoryFact(
         memory_id=memory_id,
         key="fact/" + memory_id,
         value=request.content,

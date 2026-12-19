@@ -1,4 +1,4 @@
-"""Native tools backed by the same scoped memory operations as /v1/memory."""
+"""Native tools backed by the same memory operations as /v1/memory."""
 
 import json
 from collections.abc import Mapping, Sequence
@@ -26,7 +26,7 @@ class BuiltinMemoryServer(BuiltinToolServer):
 def configured_memory_server() -> BuiltinMemoryServer | None:
     from litellm.proxy import proxy_server
 
-    if not litellm.memory_v2_enabled or proxy_server.prisma_client is None:
+    if not litellm.memory_search_enabled or proxy_server.prisma_client is None:
         return None
     return BuiltinMemoryServer(
         server_id=MEMORY_ID,
@@ -89,7 +89,7 @@ async def memory_tools_for_caller(key: UserAPIKeyAuth | None, server: BuiltinMem
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.utils import match_known_tool_name
 
-    if not litellm.memory_v2_enabled or (key is not None and not key.user_id):
+    if not litellm.memory_search_enabled or (key is not None and not key.user_id):
         return ()
     allowed: Final = await MCPRequestHandler.get_allowed_tools_for_server(MEMORY_ID, key) if key else None
     return tuple(t for t in _TOOLS if allowed is None or match_known_tool_name(t.name, server, allowed) is not None)
@@ -99,7 +99,7 @@ async def memory_definitions(key: UserAPIKeyAuth | None, scoped_to: Sequence[str
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager as manager
     from litellm.proxy.mcp_server.utils import server_answers_to
 
-    if not litellm.memory_v2_enabled or not key or not key.user_id:
+    if not litellm.memory_search_enabled or not key or not key.user_id:
         return ()
     server: Final = manager.get_mcp_server_by_id(MEMORY_ID)
     if not isinstance(server, BuiltinMemoryServer):

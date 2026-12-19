@@ -2358,8 +2358,8 @@
   },
   "memory": {
     "settings": {
-      "beta": "Scoped memory beta",
-      "enable": "To search personal, team, and organization memories, set memory_v2_enabled to true under litellm_settings and restart the gateway.",
+      "beta": "Memory search beta",
+      "enable": "To search personal, team, and organization memories, set memory_search_enabled to true under litellm_settings and restart the gateway.",
       "feedback": "Share feedback on GitHub",
       "title": "Memory settings",
       "demo": "MCP clients can remember personal, team and organization facts across conversations. Try asking “Remember that I prefer brief summaries.” Then open a new chat and ask “What kind of summaries do I prefer?”",

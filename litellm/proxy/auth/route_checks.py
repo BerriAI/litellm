@@ -508,7 +508,7 @@ class RouteChecks:
 
             if not route_allowed:
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
-        elif litellm.memory_v2_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
+        elif litellm.memory_search_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
             request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)

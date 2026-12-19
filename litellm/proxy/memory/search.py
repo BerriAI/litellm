@@ -1,4 +1,4 @@
-"""Optional embeddings for scoped memories. Text and permissions stay in Postgres."""
+"""Optional embeddings for memory search. Text and permissions stay in Postgres."""
 
 import asyncio
 import hashlib

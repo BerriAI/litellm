@@ -35,7 +35,7 @@ export function MemorySettings() {
           {t("memory.settings.enable")}{" "}
           <a
             className="underline"
-            href="https://github.com/BerriAI/litellm/discussions/new?category=ideas&title=Scoped+memory+feedback"
+            href="https://github.com/BerriAI/litellm/discussions/new?category=ideas&title=Memory+search+feedback"
             target="_blank"
             rel="noreferrer"
           >

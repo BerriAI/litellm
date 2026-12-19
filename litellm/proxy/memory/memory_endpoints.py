@@ -69,7 +69,7 @@ async def memory_settings(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
     if not _is_admin(auth):
         raise HTTPException(403, "Memory settings require a gateway administrator.")
     return MemorySettings(
-        enabled=litellm.memory_v2_enabled,
+        enabled=litellm.memory_search_enabled,
         embedding_model=litellm.memory_embedding_model,
         s3_vector_index=litellm.memory_s3_vector_index,
     )
@@ -77,7 +77,7 @@ async def memory_settings(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
 
 def _require_legacy_access(request: Request) -> None:
     if getattr(request.state, "scoped_memory_only", False):
-        raise HTTPException(403, "This credential can only access scoped memory.")
+        raise HTTPException(403, "This credential cannot access key-value entries.")
 
 
 def _memory_table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_MemoryTable"]:
@@ -313,7 +313,7 @@ def _resolve_scope(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=scoped.ScopedMemory | LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def create_memory(
     request: Request,
@@ -363,7 +363,7 @@ async def create_memory(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=scoped.ScopedMemoryList | MemoryListResponse,
+    response_model=scoped.MemorySearchResponse | MemoryListResponse,
 )
 async def list_memory(
     request: Request,
@@ -453,7 +453,7 @@ async def _find_visible_memory_or_none(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=scoped.ScopedMemory | LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def get_memory(
     request: Request,
@@ -473,7 +473,7 @@ async def get_memory(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=scoped.ScopedMemory | LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def upsert_memory(
     request: Request,
