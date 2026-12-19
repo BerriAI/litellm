@@ -88,47 +88,75 @@ async def _base(tx: PrismaTransaction, revision: Revision, live: LiveAgent | Non
     if revision.made_from is None:
         return None
     if live is not None and live.version == revision.made_from:
-        return live.snapshot
+        return live.snapshot()
     previous: Final = await agent_history.deployed(tx, revision.resource_id, revision.made_from)
     if previous is None:
         raise UnreadableRevision("The version a proposal was made from is missing.")
     return previous.snapshot()
 
 
+@dataclass(frozen=True, slots=True)
+class _Comparison:
+    base: AgentSnapshot | None
+    proposed: AgentSnapshot
+
+
+def _readable(revision: Revision) -> AgentSnapshot | None:
+    try:
+        return None if revision.kind == "delete" else revision.snapshot()
+    except UnreadableRevision:
+        return None
+
+
+async def _comparison(
+    tx: PrismaTransaction, revision: Revision, live: LiveAgent | None, proposed: AgentSnapshot | None
+) -> _Comparison | None:
+    """What a proposal changes. None once either side cannot be read, so that the proposal can still be closed."""
+    if not revision.is_proposal or proposed is None:
+        return None
+    try:
+        return _Comparison(await _base(tx, revision, live), proposed)
+    except UnreadableRevision:
+        return None
+
+
+def _config(actor: Actor, snapshot: AgentSnapshot | None, compared: _Comparison | None) -> FrozenJsonObject | None:
+    if actor.admin:
+        return None if snapshot is None else displayed(snapshot)
+    return None if compared is None else displayed_to_author(compared.base, compared.proposed)
+
+
 def _actions(
-    revision: Revision, actor: Actor, current_version: int | None
+    revision: Revision, actor: Actor, *, deployable: bool
 ) -> tuple[Literal["deploy", "reject", "withdraw"], ...]:
     if revision.status != "proposed":
         return ()
     if revision.created_by == actor.user_id:
         return ("withdraw",)
-    return ("deploy", "reject") if current_version == revision.made_from else ("reject",)
+    return ("deploy", "reject") if deployable else ("reject",)
 
 
 async def detail(tx: PrismaTransaction, actor: Actor, revision: Revision) -> AgentChangeDetail:
     """One change as ``actor`` may see it. Only administrators get a comparison with the version it was made from."""
-    snapshot: Final = None if revision.kind == "delete" else revision.snapshot()
     live: Final = await read_live(tx, revision.resource_id) if revision.is_proposal else None
     current_version: Final = None if live is None else live.version
     outdated: Final = revision.status == "proposed" and current_version != revision.made_from
     revisable: Final = (
         revision.is_proposal and revision.created_by == actor.user_id and (revision.status == "rejected" or outdated)
     )
-    # Only administrators see a change that is not a proposal, and only a proposal has something to compare with.
-    compared: Final = snapshot if revision.is_proposal else None
-    base: Final = None if compared is None else await _base(tx, revision, live)
-    config: Final = (
-        None if snapshot is None else displayed(snapshot) if actor.admin else displayed_to_author(base, snapshot)
-    )
+    snapshot: Final = _readable(revision)
+    compared: Final = await _comparison(tx, revision, live, snapshot)
     return _DETAIL.validate_python(
         {
             **{column.name: getattr(revision, column.name) for column in fields(AgentChangeSummary)},
             "note": revision.note,
-            "config": _plain(config),
-            "diff": _plain(review_diff(base, compared)) if compared and actor.admin else None,
-            "suggested_change": _plain(suggested_change(base, compared)) if compared and revisable else None,
+            "config": _plain(_config(actor, snapshot, compared)),
+            "diff": _plain(review_diff(compared.base, compared.proposed)) if compared and actor.admin else None,
+            "suggested_change": _plain(suggested_change(compared.base, compared.proposed))
+            if compared and revisable
+            else None,
             "current_version": current_version,
-            "actions": _actions(revision, actor, current_version),
+            "actions": _actions(revision, actor, deployable=compared is not None and not outdated),
         }
     )
 

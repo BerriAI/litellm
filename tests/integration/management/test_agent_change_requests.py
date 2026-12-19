@@ -422,6 +422,61 @@ def test_nonowners_cannot_read_or_act_and_only_the_owner_can_withdraw(review: Re
     assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
 
 
+@pytest.mark.parametrize("damage", ("proposal", "live agent"))
+@pytest.mark.parametrize("action", ("reject", "withdraw"))
+def test_a_proposal_that_can_no_longer_be_read_can_still_be_closed(review: Review, action: str, damage: str) -> None:
+    path: Final = review.propose(review.owner, "rewrite")
+    if damage == "proposal":
+        write_rows(
+            "UPDATE \"LiteLLM_AgentRevision\" SET config='v1:acr-gcm:unreadable' WHERE id=%s", (path.rpartition("/")[2],)
+        )
+    else:
+        write_rows("UPDATE \"LiteLLM_AgentsTable\" SET litellm_params='[1]' WHERE agent_id=%s", (review.agent,))
+    shown: Final = JSON_OBJECT.validate_json(review.proxy.request("GET", path, key=review.admin).content)
+    assert (shown["status"], shown["diff"], shown["actions"]) == ("proposed", None, ["reject"])
+    assert review.deploy(path).json()["detail"]["code"] == "unreadable_version"
+    closed: Final = (
+        review.proxy.request("POST", f"{path}/decide", {"deploy": False, "note": "Unreadable"}, key=review.admin)
+        if action == "reject"
+        else review.proxy.request("POST", f"{path}/withdraw", {}, key=review.owner)
+    )
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["status"] == {"reject": "rejected", "withdraw": "withdrawn"}[action]
+    assert review.marker not in closed.text
+
+
+def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Review) -> None:
+    proxy: Final = review.proxy
+    granted: Final = proxy.request(
+        "POST", "/team/update", {"team_id": review.team, "object_permission": {"agents": [review.agent]}}
+    )
+    assert granted.status_code == 200, granted.text
+
+    def visible() -> frozenset[str]:
+        listing: Final = proxy.request("GET", "/v1/agents", key=review.owner)
+        assert listing.status_code == 200, listing.text
+        return frozenset(string_value(object_value(item)["agent_id"]) for item in list_value(listing.json()))
+
+    # Both workers have to hold the team's old permission in memory before the deployment.
+    for _ in range(12):
+        assert visible() == {review.agent}
+    proposed: Final = proxy.request(
+        "POST",
+        _ROOT,
+        {"resource_type": "agent", "team_id": review.team, "change": {"agent_name": f"granted-{uuid4().hex}"}},
+        key=review.owner,
+    )
+    assert proposed.status_code == 201, proposed.text
+    body: Final = JSON_OBJECT.validate_json(proposed.content)
+    created: Final = string_value(body["resource_id"])
+    assert review.deploy(f"{_ROOT}/{string_value(body['id'])}").status_code == 200
+    try:
+        eventually(visible, lambda agents: agents == {review.agent, created}, seconds=20)
+        assert {visible() == {review.agent, created} for _ in range(12)} == {True}
+    finally:
+        assert proxy.request("DELETE", f"/v1/agents/{created}").status_code == 200
+
+
 @pytest.mark.parametrize(
     ("content_type", "raw", "status"),
     (

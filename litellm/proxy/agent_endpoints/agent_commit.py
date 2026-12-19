@@ -104,7 +104,10 @@ Record: TypeAlias = Callable[["PrismaTransaction", int], Awaitable[Revision | Re
 @dataclass(frozen=True, slots=True)
 class LiveAgent:
     version: int
-    snapshot: AgentSnapshot = field(repr=False)
+    _row: Mapping[str, object] = field(repr=False)
+
+    def snapshot(self) -> AgentSnapshot:
+        return _snapshot_of(self._row)
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +227,7 @@ def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
 
 async def read_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
     row: Final = await tx.query_first(f"SELECT * FROM {_AGENT} WHERE agent_id = $1", agent_id)
-    return None if row is None else LiveAgent(_VERSION.validate_python(row["version"]), _snapshot_of(row))
+    return None if row is None else LiveAgent(_VERSION.validate_python(row["version"]), row)
 
 
 async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | None) -> int | Refused:
@@ -278,9 +281,9 @@ async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete | Rev
     try:
         await _record_previous(tx, change.agent_id, claimed - 1)
     except UnreadableRevision:
-        if not isinstance(change, Delete):
+        if isinstance(change, Reviewed):
             raise
-        verbose_proxy_logger.warning("Deleting an agent whose stored configuration cannot be read")
+        verbose_proxy_logger.warning("History omits what agent %s was, because it cannot be read", change.agent_id)
     return claimed
 
 
@@ -365,16 +368,25 @@ def _versioned(saved: Saved) -> Saved:
     return replace(saved, row=saved.row.model_copy(update={"version": saved.version}))
 
 
+async def _record_saved(tx: PrismaTransaction, kind: SaveKind, saved: Saved, actor: str) -> None:
+    """An administrator may save what history cannot hold, as they always could. History then omits that version."""
+    try:
+        snapshot: Final = _snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None
+    except UnreadableRevision:
+        verbose_proxy_logger.warning("History omits version %s of agent %s", saved.version, saved.agent_id)
+        return
+    await agent_history.record(
+        tx, agent_id=saved.agent_id, kind=kind, version=saved.version, actor=actor, snapshot=snapshot
+    )
+
+
 async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
     """Make an administrator's change, record the version it produced, and publish it to every cache."""
 
     async def save(tx: PrismaTransaction) -> Saved | Refused:
         kind, saved = await _save(tx, registry, change, actor)
         if isinstance(saved, Saved) and not _skips_history():
-            snapshot: Final = _snapshot_of(saved.row) if isinstance(saved.row, AgentResponse) else None
-            await agent_history.record(
-                tx, agent_id=saved.agent_id, kind=kind, version=saved.version, actor=actor, snapshot=snapshot
-            )
+            await _record_saved(tx, kind, saved, actor)
         return saved
 
     first: Final = await transaction(client, save)

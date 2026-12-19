@@ -178,14 +178,15 @@ async def propose(
             return NOT_FOUND
         if live is not None and live.version != request.made_from:
             return stale(live.version)
+        base: Final = None if live is None else live.snapshot()
         candidate: Final = (
             proposal_config.created(request.change, agent_id=agent_id, proxy_url=proxy_url)
-            if live is None
-            else proposal_config.edited(live.snapshot, request.change)
+            if base is None
+            else proposal_config.edited(base, request.change, agent_id=agent_id, proxy_url=proxy_url)
         )
         if isinstance(candidate, Refused):
             return candidate
-        return _Plan(agent_id, request.made_from, None if live is None else live.snapshot, candidate, access)
+        return _Plan(agent_id, request.made_from, base, candidate, access)
 
     prepared: Final = await _resolved(client, prepare)
     if isinstance(prepared, Refused):
@@ -276,7 +277,7 @@ async def _deploy(
         )
         if isinstance(access, Refused):
             return access
-        base: Final = None if live is None else live.snapshot
+        base: Final = None if live is None else live.snapshot()
         candidate: Final = revision.snapshot()
         plan: Final = _Plan(revision.resource_id, revision.made_from, base, candidate, access)
         return check_destinations(base, candidate) or plan
@@ -334,10 +335,11 @@ async def restore(
             return NOT_FOUND
         if source.kind == "delete":
             return _INVALID_SOURCE
-        candidate: Final = restored(live.snapshot, source.snapshot())
+        current: Final = live.snapshot()
+        candidate: Final = restored(current, source.snapshot())
         if isinstance(candidate, Refused):
             return candidate
-        return _Plan(agent_id, live.version, live.snapshot, candidate)
+        return _Plan(agent_id, live.version, current, candidate)
 
     prepared: Final = await _resolved(client, prepare)
     if isinstance(prepared, Refused):

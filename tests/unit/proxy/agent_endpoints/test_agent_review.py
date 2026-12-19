@@ -17,8 +17,7 @@ from litellm.proxy.agent_endpoints.agent_review import (
 )
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.proposal_config import edited
-from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, strings
+from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, edited, strings
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
 
@@ -232,6 +231,16 @@ def test_a_restore_that_would_misplace_a_credential_is_refused(
         ),
         ("https://a.example.com:notaport/v1", MARKER),
         ("file:///etc/passwd", MARKER),
+        (
+            "https://a.example.com/x,https://user:pw@b.example.com/y",
+            f"https://a.example.com/x,https://b.example.com/y?{MARKER}",
+        ),
+        ("https://a.example.com,https://user:pw@b.example.com", f"https://a.example.com,https://b.example.com?{MARKER}"),
+        ("https://a.example.com/?to=https://b.example.com/&token=t", f"https://a.example.com/?{MARKER}"),
+        ("https://a.example.com/run;token=t/next", f"https://a.example.com/run?{MARKER}"),
+        ("/card.json?token=t", f"/card.json?{MARKER}"),
+        ("/.well-known/agent.json", "/.well-known/agent.json"),
+        ("Is it ready? Yes; mostly.", "Is it ready? Yes; mostly."),
     ],
 )
 def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(text: str, expected: str) -> None:
@@ -241,7 +250,9 @@ def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(tex
 def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from_members() -> None:
     live: Final = agent(
         agent_card_params=card(
-            "https://upstream.example.com/a", additionalInterfaces=[{"url": "https://upstream.example.com/b"}]
+            "https://upstream.example.com/a",
+            additionalInterfaces=[{"url": "https://upstream.example.com/b"}],
+            supportedInterfaces=[{"url": "https://upstream.example.com/c"}],
         ),
         litellm_params={"model": "m", "api_key": "k"},
         static_headers={"X-Internal": "v"},

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
@@ -344,6 +345,25 @@ async def test_an_agent_with_an_unreadable_configuration_can_still_be_deleted(
             await AgentRegistry().delete_agent_from_db("broken", client, "alice")
         assert db.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', ("broken",)).fetchall() == []
         assert db.execute(_HISTORY, ("broken",)).fetchall() == [(1, "delete")]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_history_cannot_hold_can_still_be_saved_and_is_recorded_once_it_can(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    too_deep: Final = {"extra_body": json.loads('{"a":' * 200 + "1" + "}" * 200)}
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db(
+            {"agent_name": "deep", "litellm_params": too_deep}, client, "alice"
+        )
+        patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 5}, client, "bob")
+        assert (patched.version, patched.rpm_limit, patched.litellm_params) == (2, 5, too_deep)
+        repaired: Final = await registry.patch_agent_in_db(saved.agent_id, {"litellm_params": {}}, client, "bob")
+        assert (repaired.version, repaired.rpm_limit) == (3, 5)
+    with psycopg.connect(agent_database) as observer:
+        assert observer.execute(_HISTORY, (saved.agent_id,)).fetchall() == [(3, "admin_edit")]
 
 
 @pytest.mark.asyncio

@@ -11,8 +11,8 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_review import displayed
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES, created, edited
-from tests.unit.proxy.agent_endpoints.agent_examples import agent, card
+from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES, created
+from tests.unit.proxy.agent_endpoints.agent_examples import agent, card, edited
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
 ADMIN_ONLY: Final = (
@@ -114,6 +114,16 @@ def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -
             {"agent_name": "a", "agent_card_params": card(supportedInterfaces="no")},
             ("invalid_field", "agent_card_params.supportedInterfaces"),
         ),
+        (
+            {
+                "agent_name": "a",
+                "agent_card_params": {
+                    **{name: value for name, value in card().items() if name != "url"},
+                    "supportedInterfaces": [{"url": "https://a.example.com/v1"}],
+                },
+            },
+            ("invalid_field", "agent_card_params"),
+        ),
         ({"agent_name": "a", "static_headers": {"X": 1}}, ("invalid_field", "static_headers")),
         ({"agent_name": "a", "extra_headers": ["  "]}, ("invalid_field", "extra_headers")),
     ],
@@ -197,6 +207,32 @@ def test_a_mistake_in_an_edit_is_named(
     live: AgentSnapshot, change: dict[str, object], refusal: tuple[str, str]
 ) -> None:
     assert _why(edited(live, change)) == refusal
+
+
+def test_header_names_ignore_case_as_http_does() -> None:
+    live: Final = agent(
+        static_headers={"Authorization": "a", "X-Old": "b"}, litellm_params={"extra_headers": {"X-Trace": "c"}}
+    )
+    stored: Final = _stored(
+        edited(
+            live,
+            {
+                "static_headers": {"authorization": "new", "x-old": None, "X-New": "d"},
+                "litellm_params": {"extra_headers": {"x-trace": "e"}},
+            },
+        )
+    )
+    assert stored["static_headers"] == {"Authorization": "new", "X-New": "d"}
+    assert stored["litellm_params"] == {"extra_headers": {"X-Trace": "e"}}
+    twice: Final = edited(live, {"static_headers": {"X-New": "1", "x-new": "2"}})
+    assert _why(twice) == ("invalid_field", "static_headers")
+
+
+def test_sending_back_the_proxys_address_keeps_the_one_it_stands_for() -> None:
+    live: Final = agent(agent_card_params=card("https://upstream.example.com/a"), static_headers={"X": "secret"})
+    served: Final = "https://proxy.example.com/a2a/agent-id"
+    stored: Final = _stored(edited(live, {"agent_card_params": {"url": served, "description": "New"}}))
+    assert stored["agent_card_params"] == card("https://upstream.example.com/a", description="New")
 
 
 def test_a_marker_keeps_the_value_it_stands_for_and_nothing_else() -> None:
@@ -313,6 +349,22 @@ B: Final = "https://b.example.com/v1"
         (
             agent(litellm_params={"model": "openai/m", "api_key": "k"}),
             {"litellm_params": {"model": "anthropic/m"}},
+        ),
+        (
+            agent(
+                agent_card_params=card(B),
+                litellm_params={
+                    "custom_llm_provider": "langgraph",
+                    "model": "langgraph/m",
+                    "api_base": A,
+                    "api_key": "k",
+                },
+            ),
+            {"litellm_params": {"custom_llm_provider": None}},
+        ),
+        (
+            agent(litellm_params={"api_base": A, "auth_mode": "cp4d", "api_key": "k"}),
+            {"litellm_params": {"auth_mode": "ibm_cloud"}},
         ),
     ],
 )

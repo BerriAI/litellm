@@ -20,7 +20,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const selected = agents.find((agent) => agent.agent_id === target);
   const missing = Boolean(target && !selected);
   const showRetry = !selected && (target || list.isError);
-  if (teams.isError) {
+  if (teams.isError && !teams.data) {
     return (
       <div role="alert">
         {t("teamsFailed")}

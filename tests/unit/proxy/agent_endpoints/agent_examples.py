@@ -3,8 +3,10 @@ from typing import Final
 
 from hypothesis import strategies as st
 
+from litellm.proxy.agent_endpoints import proposal_config
 from litellm.proxy.agent_endpoints.agent_fields import PARAMS, ParamKind
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 
 SECRET: Final = "hidden-"
 
@@ -26,6 +28,10 @@ def card(url: str = "https://a.example.com/v1", **changes: object) -> dict[str, 
 
 def agent(**columns: object) -> AgentSnapshot:
     return AgentSnapshot.from_mapping({"agent_name": "agent-one", **columns})
+
+
+def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:
+    return proposal_config.edited(live, change, agent_id="agent-id", proxy_url="https://proxy.example.com")
 
 
 def strings(value: FrozenJsonValue) -> Iterator[str]:

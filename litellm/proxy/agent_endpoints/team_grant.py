@@ -19,6 +19,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     agent_access_default_deny,
 )
 from litellm.proxy.agent_endpoints.change_refusal import RefusalCode, Refused
+from litellm.redis.stores.auth_cache import AuthObject
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -216,14 +217,15 @@ async def access_at_review(
 
 async def grant(tx: PrismaTransaction, access: TeamAccess, agent_id: str) -> tuple[str, ...] | Refused:
     """Let a team use the agent it just created, and name the cache entries that no longer hold."""
+    team_key: Final = f"team_id:{access.team.team_id}"
     if access.reaches(agent_id):
         return ()
     if access.permission_id is None:
         permission_id: Final = str(uuid.uuid4())
         await tx.execute_raw(_INSERT, permission_id, agent_id)
         await tx.execute_raw(_LINK, permission_id, access.team.team_id)
-    elif len(await tx.query_raw(_OWNERS, access.permission_id)) > 1:
+        return (team_key,)
+    if len(await tx.query_raw(_OWNERS, access.permission_id)) > 1:
         return Refused("team_changed", "This team shares its access settings. Give it its own, then review again.")
-    else:
-        await tx.execute_raw(_APPEND, agent_id, access.permission_id)
-    return (f"team_id:{access.team.team_id}",)
+    await tx.execute_raw(_APPEND, agent_id, access.permission_id)
+    return (team_key, AuthObject.object_permission(access.permission_id).key)

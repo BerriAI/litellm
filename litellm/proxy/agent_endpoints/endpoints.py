@@ -37,6 +37,7 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
+from litellm.proxy.agent_endpoints.agent_commit import is_outage
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
     AgentRegistry,
@@ -161,19 +162,20 @@ def _with_public_flag(agent: AgentResponse) -> AgentResponse:
     return agent.model_copy(update={"litellm_params": params}, deep=True)
 
 
-def _managed_agent(row: Mapping[str, object]) -> AgentResponse:
+def _managed_agent(row: Mapping[str, object]) -> AgentResponse | None:
     from prisma.models import LiteLLM_ObjectPermissionTable
 
     stored: Final = row["object_permission"]
     # Prisma's own model keeps the response shape that the A2A registry serves.
-    permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
-    return AgentResponse.model_validate({**row, "object_permission": permission})
+    try:
+        permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
+        return AgentResponse.model_validate({**row, "object_permission": permission})
+    except ValidationError:
+        verbose_proxy_logger.warning("Agent %s has a row that cannot be read", row["agent_id"])
+        return None
 
 
-async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse]:
-    # An editor sends this version back with their change, so a replica that lags behind would make it stale.
-    rows: Final = await client.writer_db.query_raw(
-        """SELECT a.agent_id, a.version, a.agent_name, a.litellm_params, a.agent_card_params,
+_AGENT_ROWS: Final = """SELECT a.agent_id, a.version, a.agent_name, a.litellm_params, a.agent_card_params,
                   a.static_headers, a.extra_headers, a.kill_switch, a.agent_access_groups, a.access_group_ids,
                   a.object_permission_id, a.spend, a.identity_managed, a.enabled, a.execution_mode,
                   a.tpm_limit, a.rpm_limit, a.session_tpm_limit, a.session_rpm_limit,
@@ -184,13 +186,23 @@ async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -
              FROM "LiteLLM_AgentsTable" a
              LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id=a.object_permission_id
              LEFT JOIN "LiteLLM_AgentIdentity" i ON i.agent_id=a.agent_id
-            WHERE a.agent_id=ANY($1::text[])""",
-        list(agent_ids),
-    )
+            WHERE a.agent_id=ANY($1::text[])"""
+
+
+async def _agent_rows(client: PrismaClient, agent_ids: tuple[str, ...]) -> Sequence[Mapping[str, object]]:
+    # An editor sends the version back with their change, so a replica that lags behind would make it stale.
     try:
-        return {agent.agent_id: agent for agent in map(_managed_agent, rows)}
-    except ValidationError:
-        raise HTTPException(503, "Agent configuration could not be loaded.") from None
+        return await client.writer_db.query_raw(_AGENT_ROWS, list(agent_ids))
+    except Exception as exc:
+        if client.db is client.writer_db or not is_outage(exc):
+            raise
+        return await client.db.query_raw(_AGENT_ROWS, list(agent_ids))
+
+
+async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse | None]:
+    """Each agent the database has, with None for one whose row this version of the proxy cannot read."""
+    rows: Final = await _agent_rows(client, agent_ids)
+    return {str(row["agent_id"]): _managed_agent(row) for row in rows}
 
 
 async def _current_agents(
@@ -207,9 +219,9 @@ async def _current_agents(
     )
     for agent in agents:
         matched_spends = tuple(
-            stored[alias_id].spend or 0
-            for alias_id in AGENT_REGISTRY.ids_for_agent(agent.agent_id)
-            if alias_id in stored
+            alias.spend or 0
+            for alias in map(stored.get, AGENT_REGISTRY.ids_for_agent(agent.agent_id))
+            if alias is not None
         )
         if matched_spends:
             agent.spend = sum(matched_spends)
@@ -869,9 +881,9 @@ async def get_agent_by_id(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        stored: Final = (await _management_agents(prisma_client, (agent_id,))).get(agent_id)
-        found: Final = stored or AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
-        if found is None or (stored is None and found.agent_name in AGENT_REGISTRY.db_agent_names):
+        stored: Final = await _management_agents(prisma_client, (agent_id,))
+        found: Final = stored.get(agent_id) or AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        if found is None or (agent_id not in stored and found.agent_name in AGENT_REGISTRY.db_agent_names):
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
         agent = _with_public_flag(found)
 

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -48,6 +49,7 @@ _HIDDEN_KINDS: Final = frozenset(("secret", "headers", "values"))
 ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
 _HIDDEN_COLUMNS: Final = frozenset(("static_headers", "kill_switch"))
 _URL_END: Final = frozenset(' \t\r\n"<>')
+_PARAMETERS: Final = re.compile("[;?#]")
 Path: TypeAlias = tuple[str, ...]
 
 
@@ -77,21 +79,27 @@ def public_url(url: str) -> str:
         return REDACTED_BY_LITELM_STRING
     host: Final = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     shown: Final = f"{parts.scheme}://{host}{port}{parts.path}"
-    return (
-        shown
-        if parts.username is None and not parts.query and not parts.fragment
-        else f"{shown}?{REDACTED_BY_LITELM_STRING}"
-    )
+    hides: Final = parts.username is not None or _PARAMETERS.search(url)
+    return f"{_PARAMETERS.split(shown)[0]}?{REDACTED_BY_LITELM_STRING}" if hides else shown
+
+
+def _scheme_start(text: str) -> int:
+    return next((i + 1 for i in range(len(text) - 1, -1, -1) if not text[i].isalnum() and text[i] not in "+-."), 0)
+
+
+def _url_length(tail: str) -> int:
+    """Where a URL ends. Another may follow it directly, but one inside its parameters is part of it."""
+    whole: Final = tail[: next((i for i, char in enumerate(tail) if char in _URL_END), len(tail))]
+    before, another, _ = whole.partition("://")
+    return _scheme_start(before) if another and not _PARAMETERS.search(before) else len(whole)
 
 
 def _public_text(text: str) -> str:
     head, separator, tail = text.partition("://")
     if not separator:
-        return text
-    start: Final = next(
-        (i + 1 for i in range(len(head) - 1, -1, -1) if not head[i].isalnum() and head[i] not in "+-."), 0
-    )
-    end: Final = next((i for i, char in enumerate(tail) if char in _URL_END), len(tail))
+        relative: Final = text.startswith("/") and _PARAMETERS.search(text)
+        return f"{_PARAMETERS.split(text)[0]}?{REDACTED_BY_LITELM_STRING}" if relative else text
+    start, end = _scheme_start(head), _url_length(tail)
     return f"{head[:start]}{public_url(f'{head[start:]}://{tail[:end]}')}{_public_text(tail[end:])}"
 
 

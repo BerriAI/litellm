@@ -87,12 +87,12 @@ def _is_allowed(url: str) -> bool:
     return is_url_destination_allowed_by_host(url, trusted) or not _is_internal(origin[1])
 
 
-def _provider(snapshot: AgentSnapshot) -> str | None:
+def _recipient(snapshot: AgentSnapshot) -> tuple[FrozenJsonValue, ...]:
+    """The settings that decide which of an agent's addresses, or of its provider's own, its credentials go to."""
     params: Final = snapshot.litellm_params or {}
     provider, model = params.get("custom_llm_provider"), params.get("model")
-    if isinstance(provider, str):
-        return provider
-    return model.partition("/")[0] if isinstance(model, str) and "/" in model else None
+    prefix: Final = model.partition("/")[0] if isinstance(model, str) and "/" in model else None
+    return provider, provider or prefix, params.get("auth_mode")
 
 
 def _strings(value: FrozenJsonValue) -> Iterator[str]:
@@ -139,7 +139,7 @@ def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> 
             return Refused("invalid_field", "Replace inherited credentials before changing origin.", field)
     remaining: Final = frozenset(map(_origin, new.values()))
     redirected: Final = any(remaining != frozenset((_origin(url),)) for field, url in old.items() if field not in new)
-    if redirected or _provider(live) != _provider(candidate):
+    if redirected or _recipient(live) != _recipient(candidate):
         return Refused("invalid_field", "The new destination requires fresh credentials.", "litellm_params")
     return None
 

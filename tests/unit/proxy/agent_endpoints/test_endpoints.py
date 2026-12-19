@@ -1106,6 +1106,44 @@ def _client_with_agent_card(
     return TestClient(test_app)
 
 
+def _card_agent(**changes: object) -> AgentResponse:
+    return AgentResponse.model_validate(
+        {"agent_id": "agent-123", "agent_name": "a", "agent_card_params": _sample_agent_card_params(), **changes}
+    )
+
+
+@pytest.mark.parametrize("path", ["/v1/agents", "/v1/agents/agent-123"])
+def test_an_agent_whose_row_cannot_be_read_is_served_as_this_worker_last_knew_it(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    agent: Final = _card_agent(rpm_limit=7)
+    test_client: Final = _client_with_agent_card(monkeypatch, LitellmUserRoles.PROXY_ADMIN, agent)
+    unreadable: Final = {**agent.model_dump(), "execution_mode": "from-a-newer-version", "version": 4}
+    proxy_server.prisma_client.writer_db.query_raw = AsyncMock(return_value=[unreadable])
+    agent_endpoints.AGENT_REGISTRY.db_agent_names = frozenset({"a"})
+    response: Final = test_client.get(path, headers={"Authorization": "Bearer k"})
+    assert response.status_code == 200, response.text
+    served: Final = response.json()[0] if path == "/v1/agents" else response.json()
+    assert (served["agent_id"], served["rpm_limit"], served["execution_mode"]) == ("agent-123", 7, "both")
+
+
+@pytest.mark.parametrize("path", ["/v1/agents", "/v1/agents/agent-123"])
+def test_agents_are_read_from_a_replica_while_the_primary_is_down(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    agent: Final = _card_agent()
+    test_client: Final = _client_with_agent_card(monkeypatch, LitellmUserRoles.PROXY_ADMIN, agent)
+    client: Final = proxy_server.prisma_client
+    client.writer_db = MagicMock()
+    client.writer_db.query_raw = AsyncMock(side_effect=httpx.ConnectError("primary is down"))
+    client.db.query_raw = AsyncMock(return_value=[{**agent.model_dump(), "version": 4}])
+    response: Final = test_client.get(path, headers={"Authorization": "Bearer k"})
+    assert response.status_code == 200, response.text
+    assert (response.json()[0] if path == "/v1/agents" else response.json())["version"] == 4
+
+
 @pytest.mark.parametrize("path", ["/v1/agents", "/v1/agents/agent-123"])
 def test_non_admin_agent_card_urls_point_at_proxy(
     monkeypatch: pytest.MonkeyPatch,
