@@ -11233,6 +11233,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/users/me/permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Permissions
+         * @description What the dashboard offers the signed-in user. A proxy admin holds everything.
+         */
+        get: operations["get_my_permissions_management_v1_users_me_permissions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/mcp": {
         parameters: {
             query?: never;
@@ -44139,6 +44159,11 @@ export interface components {
             /** Source */
             source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
+        /** MyPermissionsResponse */
+        MyPermissionsResponse: {
+            /** Permissions */
+            permissions: string[];
+        };
         /**
          * NamespaceTool
          * @description Groups function/custom tools under a shared namespace.
@@ -76011,6 +76036,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentUserResponse"];
+                };
+            };
+        };
+    };
+    get_my_permissions_management_v1_users_me_permissions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPermissionsResponse"];
                 };
             };
         };
