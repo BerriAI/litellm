@@ -2960,6 +2960,7 @@ _APPLICATION_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:applic
     "model, optional_params, litellm_params, replays_redacted",
     [
         ("us.anthropic.claude-sonnet-4-6", {}, {}, True),
+        ("in.anthropic.claude-sonnet-5", {}, {}, True),
         ("arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", {}, {}, True),
         ("anthropic.claude-sonnet-4-6", {"model_id": _APPLICATION_PROFILE_ARN}, {}, True),
         (_APPLICATION_PROFILE_ARN, {}, {"base_model": "anthropic.claude-sonnet-4-6"}, True),
@@ -7931,6 +7932,20 @@ def test_field_count_limit_sends_the_json_tool_only_on_the_bedrock_native_key(
 
     assert "outputConfig" in at_limit
     assert ("outputConfig" in past_limit) is native_past_limit
+
+
+@pytest.mark.parametrize(
+    "profile",
+    ["in.anthropic.claude-sonnet-5", "in.anthropic.claude-opus-5", "ca.anthropic.claude-haiku-5-5"],
+)
+def test_geo_inference_profile_sends_native_output_past_the_field_limit_like_the_global_profile(profile: str) -> None:
+    schema: Final = _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES + 1, True)
+    global_profile: Final = "global." + profile.split(".", 1)[1]
+
+    request: Final = _converse_request_for_schema(profile, schema)
+
+    assert request == _converse_request_for_schema(global_profile, schema)
+    assert "outputConfig" in request
 
 
 NUMERIC_FORMAT_SCHEMA: Final = {
@@ -13622,6 +13637,29 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
     assert request["messages"] == [
         {"role": "user", "content": [{"text": "Hello"}, {"cachePoint": {"type": "default"}}]}
     ]
+
+
+def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile() -> None:
+    def transform(model: str) -> RequestObject:
+        return litellm.AmazonConverseConfig()._transform_request(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "You are terse.", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+            optional_params={},
+            litellm_params={},
+        )
+
+    india: Final = transform("in.anthropic.claude-haiku-4-5-20251001-v1:0")
+
+    assert india == transform("global.anthropic.claude-haiku-4-5-20251001-v1:0")
+    assert india["system"] == [{"text": "You are terse."}, {"cachePoint": {"type": "default"}}]
 
 
 def test_converse_keeps_the_first_and_last_prompt_cache_breakpoints_within_the_cap():
