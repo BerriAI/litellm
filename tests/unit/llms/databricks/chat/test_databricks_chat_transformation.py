@@ -822,7 +822,7 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
             id="blank-text-part-still-dropped",
         ),
         pytest.param(
-            "databricks-meta-llama-3-3-70b-instruct",
+            "databricks-gpt-oss-120b",
             {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
             [
                 {"role": "user", "content": _TWO_TEXT_BLOCKS},
@@ -831,7 +831,7 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
             id="hosted-thinking-only-turn-is-replayed-not-dropped",
         ),
         pytest.param(
-            "databricks-meta-llama-3-3-70b-instruct",
+            "databricks-gpt-oss-120b",
             {"role": "assistant", "content": None, "reasoning_content": "Plan."},
             [
                 {"role": "user", "content": _TWO_TEXT_BLOCKS},
@@ -877,7 +877,7 @@ def test_transform_request_json_object_keeps_a_system_run_split_by_a_replayed_as
         {"role": "system", "content": _TWO_TEXT_BLOCKS},
     ]
 
-    assert _outgoing_messages("databricks-meta-llama-3-3-70b-instruct", messages, _JSON_OBJECT) == [
+    assert _outgoing_messages("databricks-gpt-oss-120b", messages, _JSON_OBJECT) == [
         earlier_turn,
         system_alpha,
         {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
@@ -1040,6 +1040,9 @@ _NO_REPLAY_MODELS: Final = [
     "databricks-gpt-5",
     "databricks-o3",
     "gpt-5-mini",
+    "databricks-qwen3-next-80b-a3b-instruct",
+    "databricks-meta-llama-3-3-70b-instruct",
+    "my-custom-serving-endpoint",
 ]
 
 
@@ -1322,13 +1325,15 @@ def test_transform_request_strips_reasoning_content_from_user_messages(model: st
     [
         ("databricks-glm-5-4", True),
         ("system.ai.kimi-k3-1-pro", True),
-        ("databricks-qwen-3-235b", True),
-        ("databricks-deepseek-r1-0528", True),
+        ("databricks-qwen35-122b-a10b", True),
+        ("databricks-deepseek-v4-pro-0813", True),
         ("databricks-gpt-oss-120b", True),
         ("system.ai.gpt-oss-120b", True),
         ("gpt-oss-20b", True),
-        ("databricks-llama-4-maverick", True),
-        ("databricks-cohere-embed-english", True),
+        ("databricks-llama-4-maverick", False),
+        ("databricks-qwen3-next-80b-a3b-instruct", False),
+        ("databricks-cohere-embed-english", False),
+        ("my-custom-serving-endpoint", False),
         ("databricks-claude-opus-5", False),
         ("databricks-gemini-2-5-pro", False),
         ("databricks-gpt-5", False),
@@ -1343,7 +1348,7 @@ def test_transform_request_strips_reasoning_content_from_user_messages(model: st
     ],
 )
 def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool):
-    """`gpt-oss` and unrelated names like `cohere` must not be mistaken for OpenAI partner models."""
+    """Only hosted models known to reason replay it, and `gpt-oss` must not be mistaken for an OpenAI partner model."""
     assert _should_replay_reasoning_as_content_block(model) is expected
 
 

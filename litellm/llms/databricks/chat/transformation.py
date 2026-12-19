@@ -113,12 +113,28 @@ def _is_openai_partner_model(normalized_model: str) -> bool:
     return bool(_OPENAI_PARTNER_MODEL_NAME.match(_normalized_hosted_model_name(normalized_model)))
 
 
+def _is_hosted_reasoning_model(normalized_model: str) -> bool:
+    from litellm.utils import supports_reasoning
+
+    bare: Final = _normalized_hosted_model_name(normalized_model)
+    return bare.startswith("gpt-oss") or any(
+        supports_reasoning(model=name, custom_llm_provider="databricks")
+        for name in (normalized_model, f"databricks-{bare}")
+    )
+
+
 def _should_replay_reasoning_as_content_block(model: str) -> bool:
-    """Databricks's hosted FMAPI models accept prior assistant reasoning as a public `reasoning` content
-    block, but its Claude and Gemini translators mint empty signatures for unsigned reasoning (which their
-    upstreams 400 on), and OpenAI partner models reject replayed reasoning outright."""
+    """Only hosted models known to reason get prior reasoning replayed as a public `reasoning` content block.
+    Text-only hosted models 400 on any non-text content part, Databricks's Claude and Gemini translators mint
+    empty signatures for unsigned reasoning (which their upstreams 400 on), and OpenAI partner models reject
+    replayed reasoning outright."""
     normalized: Final = model.lower()
-    return not ("claude" in normalized or "gemini" in normalized or _is_openai_partner_model(normalized))
+    return (
+        "claude" not in normalized
+        and "gemini" not in normalized
+        and not _is_openai_partner_model(normalized)
+        and _is_hosted_reasoning_model(normalized)
+    )
 
 
 def _reasoning_text_to_replay(message: Mapping[str, object]) -> str | None:
@@ -852,8 +868,9 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         - the `prefix` prefill flag Mistral and DeepSeek read, which Claude does not need to continue an assistant turn.
         - non-Claude json_object "json" checks read only string content, so a single text block is sent as a string.
 
-        Hosted FMAPI models replay prior assistant reasoning as a public `reasoning` content block; Claude,
-        Gemini, and OpenAI partner models 400 on unsigned replayed reasoning, so it stays stripped.
+        Hosted FMAPI reasoning models replay prior assistant reasoning as a public `reasoning` content block.
+        Claude, Gemini, and OpenAI partner models 400 on unsigned replayed reasoning and text-only models 400 on
+        any non-text content part, so it stays stripped for them and for models not known to reason.
         """
         new_messages = []
         for idx, message in enumerate(messages):
