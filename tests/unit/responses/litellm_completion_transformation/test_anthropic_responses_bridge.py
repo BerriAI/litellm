@@ -2307,6 +2307,48 @@ async def test_previous_response_id_back_to_claude_without_computer_use_sends_th
     assert [block["type"] for block in sent[-1]["content"]] == ["image", "text"]
 
 
+@pytest.mark.asyncio
+async def test_previous_response_id_after_a_reply_that_got_a_late_code_result_sends_that_result_back_to_claude(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tools: Final = [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER]
+    waiting_turn: Final = _stored_claude_turn(respx_mock, tools, (_CODE_EXECUTION_USE, _SCREENSHOT_MEMBER_CALL))
+    late_turn: Final = {
+        **_stored_claude_turn(respx_mock, tools, (_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)),
+        "request_id": "chatcmpl-late-result-turn",
+        "proxy_server_request": {
+            "model": _MODEL,
+            "input": [
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_shot",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            "tools": tools,
+        },
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([waiting_turn, late_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-late-result-turn",
+            input=[{"role": "user", "content": "What did the Python step print?"}],
+            tools=tools,
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert [message["role"] for message in sent] == ["user", "assistant", "user", "assistant", "user"]
+    assert sorted(block["type"] for block in sent[1]["content"]) == ["server_tool_use", "tool_use"]
+    assert [block["type"] for block in sent[3]["content"]] == ["bash_code_execution_tool_result", "text"]
+    assert sent[3]["content"][0]["tool_use_id"] == _CODE_EXECUTION_USE["id"]
+
+
 _OPENAI_SDK_BASE_URL: Final = "http://openai-sdk.test/v1"
 _CODE_EXECUTION_PREAMBLE: Final = {"type": "text", "text": "I will compute it with Python. "}
 _CLICK_NARRATION: Final = {"type": "text", "text": "Clicking the search box."}
@@ -2358,6 +2400,48 @@ def test_streamed_code_interpreter_call_starts_and_runs_between_the_texts_around
     ]
 
 
+_EARLIER_STEP_LATE_RESULT: Final = {**_CODE_EXECUTION_RESULT, "tool_use_id": "srvtoolu_earlier"}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_code_result_claude_returns_a_response_late_comes_back_as_a_completed_code_interpreter_call(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(stream, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], stream=stream, api_key="mock_api_key"
+    )
+
+    output: Final = tuple(response)[-1].response.output if stream else response.output
+    late_calls: Final = [item for item in output if item.type == "code_interpreter_call"]
+    assert [(call.id, call.status) for call in late_calls] == [(_CODE_EXECUTION_USE["id"], "completed")]
+    assert _CODE_EXECUTION_RESULT["content"]["stdout"] in late_calls[0].outputs[0].logs
+
+
+def _kinds_and_step_ids(output: Sequence[BaseModel]) -> list[tuple[str, str | None]]:
+    return [(item.type, item.id if item.type == "code_interpreter_call" else None) for item in output]
+
+
+def test_a_late_code_result_lands_at_the_same_output_position_streamed_or_not(respx_mock: respx.MockRouter) -> None:
+    content: Final = (_EARLIER_STEP_LATE_RESULT, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_turn(False, *content), _anthropic_turn(True, *content)]
+    )
+
+    non_streamed: Final = litellm.responses(
+        model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], api_key="mock_api_key"
+    )
+    streamed: Final = tuple(
+        litellm.responses(model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], stream=True, api_key="mock_api_key")
+    )[-1].response
+
+    assert "srvtoolu_earlier" in {step_id for _, step_id in _kinds_and_step_ids(non_streamed.output)}
+    assert _kinds_and_step_ids(streamed.output) == _kinds_and_step_ids(non_streamed.output)
+
+
 class _SnapshotKeepingResponseStreamState(ResponseStreamState[None]):
     snapshot: ParsedResponse[object] | None = None
 
@@ -2388,6 +2472,12 @@ def _message_texts(items: Sequence[BaseModel]) -> list[list[str]]:
             id="text_before_code",
         ),
         pytest.param([_CODE_INTERPRETER], (_CODE_EXECUTION_USE,), id="code_without_result"),
+        pytest.param([_CODE_INTERPRETER], (_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER), id="late_code_result"),
+        pytest.param(
+            [_CODE_INTERPRETER],
+            (_EARLIER_STEP_LATE_RESULT, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            id="late_code_result_then_code",
+        ),
         pytest.param([_COMPUTER_USE_PREVIEW], (_CTRL_CLICK_MEMBER_CALL, _CLICK_NARRATION), id="computer_call_first"),
         pytest.param([_COMPUTER_USE_PREVIEW], (_CLICK_NARRATION, _CTRL_CLICK_MEMBER_CALL), id="text_first"),
     ],

@@ -461,6 +461,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         results: Final = self._accumulated_provider_specific_fields.get("code_interpreter_results")
         for call in code_interpreter_calls_in(results):
+            if call.id not in self._code_interpreter_calls_added:
+                continue
             output_index = self._get_or_assign_tool_output_index(call.id)
             self._queue_code_interpreter_call_added(call.id, output_index)
             self._queue_code_interpreter_call_code(call.id, output_index, call.code or "")
@@ -805,7 +807,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._final_tool_events_queued:
             return
         self._final_tool_events_queued = True
+        self._queue_tool_calls_done(litellm_complete_object)
+        for call in LiteLLMCompletionResponsesConfig.late_code_interpreter_calls(litellm_complete_object):
+            self._queue_code_interpreter_call_done(self._get_or_assign_tool_output_index(call.id), call)
 
+    def _queue_tool_calls_done(self, litellm_complete_object: ModelResponse) -> None:
         try:
             message: Final = litellm_complete_object.choices[0].message
             server_tool_calls: Final = anthropic_server_tool_calls(message)

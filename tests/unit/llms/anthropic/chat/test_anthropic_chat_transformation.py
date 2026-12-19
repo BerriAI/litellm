@@ -4209,6 +4209,50 @@ def test_new_user_message_after_a_turn_waiting_on_a_server_call_drops_the_server
     assert [block["type"] for block in replayed[2]["content"]] == ["tool_result", "text"]
 
 
+_BASH_STILL_WAITING_ON_ITS_RESULT: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01LateBash",
+    "name": "bash_code_execution",
+    "input": {"command": "python3 -c 'print(2 + 2)'"},
+}
+_LATE_BASH_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01LateBash",
+    "content": {"type": "bash_code_execution_result", "stdout": "4\n", "stderr": "", "return_code": 0},
+}
+_LATE_FETCH_RESULT: Final = {
+    "type": "web_fetch_tool_result",
+    "tool_use_id": "srvtoolu_01Fetch",
+    "content": {"type": "web_fetch_result", "url": "https://example.com/", "content": {"type": "document"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("server_call", "late_result"),
+    [
+        pytest.param(_BASH_STILL_WAITING_ON_ITS_RESULT, _LATE_BASH_RESULT, id="code_execution"),
+        pytest.param(_FETCH_STILL_WAITING_ON_ITS_RESULT, _LATE_FETCH_RESULT, id="web_fetch"),
+    ],
+)
+def test_server_result_claude_returned_a_response_late_is_replayed_in_that_later_turn(
+    server_call: Mapping[str, object], late_result: Mapping[str, object]
+):
+    waiting_turn: Final = _parsed_assistant_message([server_call, _WEATHER_TOOL_USE], "tool_use")
+    late_turn: Final = _parsed_assistant_message([late_result, _CHECKING_BOTH], "end_turn")
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Run that, then tell me the weather in Paris"},
+        waiting_turn.model_dump(),
+        {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+        late_turn.model_dump(),
+        {"role": "user", "content": "Is that warm for December?"},
+    )
+
+    assert [turn["role"] for turn in replayed] == ["user", "assistant", "user", "assistant", "user"]
+    assert sorted(replayed[1]["content"], key=lambda block: block["id"]) == [server_call, _WEATHER_TOOL_USE]
+    assert replayed[3]["content"] == [late_result, _CHECKING_BOTH]
+
+
 _PARIS_TEXT: Final = "Paris is the capital of France."
 _PARIS_ANSWER: Final[Mapping[str, str]] = {"type": "text", "text": _PARIS_TEXT}
 

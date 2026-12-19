@@ -4539,6 +4539,7 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
         )
         responses_output.extend(client_tool_items)
+        responses_output.extend(LiteLLMCompletionResponsesConfig.late_code_interpreter_calls(chat_completion_response))
 
         server_tool_call_ids: Final = LiteLLMCompletionResponsesConfig._server_tool_call_ids(choices)
         return [
@@ -4615,6 +4616,24 @@ class LiteLLMCompletionResponsesConfig:
                 **{call.id: call for call in _code_execution_calls_awaiting_result(chat_completion_response)},
                 **{item.id: item for item in extracted if isinstance(item, OutputCodeInterpreterCall)},
             }
+        )
+
+    @staticmethod
+    def late_code_interpreter_calls(chat_completion_response: ModelResponse) -> tuple[OutputCodeInterpreterCall, ...]:
+        """
+        Claude returns a code step's result one response after the step when the step
+        shared its response with a client tool call.
+        """
+        steps_in_response: Final = frozenset(
+            call.id
+            for call in chain.from_iterable(
+                anthropic_server_tool_calls(choice.message) for choice in chat_completion_response.choices
+            )
+        )
+        return tuple(
+            call
+            for call in LiteLLMCompletionResponsesConfig.code_interpreter_calls_by_id(chat_completion_response).values()
+            if call.id not in steps_in_response
         )
 
     @staticmethod

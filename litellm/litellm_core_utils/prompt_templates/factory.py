@@ -2535,9 +2535,12 @@ def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
     return tuple(filter(None, map(as_str_mapping, validated)))
 
 
-def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _server_tool_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
-    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+    return (
+        *_str_mappings_in(provider_specific_fields.get("web_search_results")),
+        *_str_mappings_in(provider_specific_fields.get("tool_results")),
+    )
 
 
 def _results_of_earlier_server_tool_uses(
@@ -4138,7 +4141,7 @@ def anthropic_messages_pt(
         )
         late_server_tool_results = _results_of_earlier_server_tool_uses(
             unanswered_server_tool_use_ids - answered_in_turn,
-            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+            tuple(itertools.chain.from_iterable(map(_server_tool_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
             new_messages.append(
