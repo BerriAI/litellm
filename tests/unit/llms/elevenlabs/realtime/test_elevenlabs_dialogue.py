@@ -82,6 +82,7 @@ def test_dialogue_uses_the_deployed_model_and_only_the_supported_query_fields(lo
         "language_code": ["es"],
         "enable_logging": ["false"],
         "output_format": ["mp3_44100_128"],
+        "sync_alignment": ["true"],
     }
     setup, text = config.transform_realtime_request(_append("One", " two"), MODEL)
     assert json.loads(setup) == {"voices": ["speaker"]}
@@ -371,6 +372,32 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
     first_only: Final = queued.unbilled_response_on_session_close(MODEL)
     assert first_only is not None
     assert first_only["response"]["usage"]["input_characters"] == len("First")
+
+
+async def test_a_turn_cut_off_mid_speech_bills_only_the_unflushed_text_elevenlabs_spoke(logger: Logging) -> None:
+    spoken: Final = "The tide keeps rolling in. "
+    unspoken: Final = "The gulls keep circling the pier until the boats come home. "
+
+    async def cut_off(end: str, aligned: str) -> int:
+        config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+        backend: Final = await config.open_backend("wss://example.test", {})
+        async with backend:
+            await _send(config, backend, _append("Hello there. "))
+            await _send(config, backend, '{"type":"response.create"}')
+            _events(config, logger, json.dumps({"audio": "AQI=", "alignment": {"chars": list("Hello there. ")}}))
+            _events(config, logger, '{"is_final_audio_for_turn":true}')
+            await _send(config, backend, _append(spoken, unspoken))
+            _events(config, logger, json.dumps({"audio": "AQI=", "alignment": {"chars": list(aligned)}}))
+            if end == "error":
+                events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
+                return next(e for e in events if e["type"] == "response.done")["response"]["usage"]["input_characters"]
+        closed: Final = config.unbilled_response_on_session_close(MODEL)
+        assert closed is not None
+        return closed["response"]["usage"]["input_characters"]
+
+    assert await cut_off("error", spoken) == len(spoken)
+    assert await cut_off("hang-up", spoken) == len(spoken)
+    assert await cut_off("hang-up", f"{spoken}{unspoken}Five dollars.") == len(spoken + unspoken)
 
 
 async def test_a_failed_write_does_not_count_as_synthesized_text() -> None:

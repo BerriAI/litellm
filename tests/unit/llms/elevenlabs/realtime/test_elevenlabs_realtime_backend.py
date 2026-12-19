@@ -21,10 +21,11 @@ KEEPALIVE: Final = '{"message_type":"input_audio_chunk","audio_base_64":"","comm
 
 
 class FakeUpstream:
-    def __init__(self) -> None:
+    def __init__(self, close_gate: asyncio.Event | None = None) -> None:
         self.sent: list[str | bytes] = []
         self.incoming: asyncio.Queue[str | bytes] = asyncio.Queue()
         self.closed = False
+        self.close_gate = close_gate
 
     async def __aenter__(self) -> "FakeUpstream":
         return self
@@ -41,6 +42,8 @@ class FakeUpstream:
         return await self.incoming.get()
 
     async def close(self) -> None:
+        if self.close_gate is not None:
+            await self.close_gate.wait()
         self.closed = True
 
 
@@ -235,6 +238,30 @@ async def test_dialogue_prewarm_registers_on_a_fresh_socket_once_elevenlabs_may_
     assert first.closed
     assert first.sent == []
     assert second.sent == ['{"voices":["speaker"]}', '{"inputs":[{"text":"Hello","voice_id":"speaker"}]}']
+    await backend.close()
+
+
+async def test_a_late_first_message_connects_again_while_the_stale_socket_is_still_closing():
+    reconnecting: Final = asyncio.Event()
+    stale: Final = FakeUpstream(close_gate=reconnecting)
+    fresh: Final = FakeUpstream()
+    opened: Final = ConnectSequence(stale, fresh)
+
+    async def connect(url: str, headers: Mapping[str, str]) -> FakeUpstream:
+        if opened.calls == 1:
+            reconnecting.set()
+        return await opened(url, headers)
+
+    backend: Final = ElevenLabsRealtimeBackend(
+        URL, HEADERS, connect=connect, on_dialogue_event=lambda _: None, prewarm_max_age_seconds=0.01
+    )
+    backend.start_prewarm()
+    await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(backend.send('{"voices":["speaker"]}'), timeout=1)
+
+    assert stale.closed
+    assert fresh.sent == ['{"voices":["speaker"]}']
     await backend.close()
 
 
@@ -474,6 +501,24 @@ async def test_client_text_keeps_a_dialogue_open_past_the_idle_limit() -> None:
             await asyncio.sleep(0.02)
 
     assert '{"close_socket":true}' not in upstream.sent
+
+
+async def test_a_dialogue_client_that_never_sends_text_is_closed_once_the_idle_limit_passes() -> None:
+    prewarmed: Final = FakeUpstream()
+    backend: Final = ElevenLabsRealtimeBackend(
+        URL,
+        HEADERS,
+        connect=RecordingConnect(prewarmed),
+        on_dialogue_event=lambda _: None,
+        keepalive_seconds=0.01,
+        max_idle_seconds=0.05,
+    )
+    backend.start_prewarm()
+
+    with pytest.raises(ConnectionClosedOK):
+        await asyncio.wait_for(backend.recv(), timeout=1)
+    assert prewarmed.closed
+    assert prewarmed.sent == []
 
 
 async def test_closing_a_dialogue_ends_a_pending_recv_with_a_normal_closure() -> None:

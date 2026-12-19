@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
@@ -171,6 +172,7 @@ class ElevenLabsRealtimeBackend:
             self._connection_task.add_done_callback(self._close_late_connection)
             self._prewarming = True
             self._prewarm_started_at = asyncio.get_running_loop().time()
+            self.note_client_activity()
 
     def _prewarm_went_stale(self) -> bool:
         return (
@@ -225,13 +227,13 @@ class ElevenLabsRealtimeBackend:
 
     async def _reconnect(self, url: str) -> RealtimeBackend | None:
         stale: Final = self._upstream or self._connection_to_close(self._connection_task)
-        if stale is not None:
-            await stale.close()
         self._upstream = None
         self._failure = None
         self._ready.clear()
         self._connection_task = asyncio.create_task(self._connect_upstream(url))
         self._connection_task.add_done_callback(self._close_late_connection)
+        if stale is not None:
+            await stale.close()
         return await self._ensure_upstream(url)
 
     async def _send_registration(self, message: str | bytes, url: str) -> RealtimeBackend | None:
@@ -339,7 +341,18 @@ class ElevenLabsRealtimeBackend:
             self._on_dialogue_event(DIALOGUE_CLOSE)
         return not idle_too_long
 
+    async def _registered_before_idle_limit(self) -> bool:
+        while not self._ready.is_set():
+            if self._idle_too_long():
+                return False
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._ready.wait(), self._keepalive_seconds)
+        return True
+
     async def recv(self, decode: bool | None = None) -> str | bytes:
+        if self._prewarming and not await self._registered_before_idle_limit():
+            await self.close()
+            raise self._closure()
         await self._ready.wait()
         upstream: Final = self._upstream
         if upstream is None:
