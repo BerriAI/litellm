@@ -6423,8 +6423,9 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_API_KEY", "key-operator")
 
     @classmethod
-    def _team_destination(cls, service_name: str | None = None) -> OtelDestination:
-        destination: Final = destination_for("arize", dict(cls.TEAM_PARAMS), service_name=service_name)
+    def _team_destination(cls, service_name: str | None = None, project: str | None = None) -> OtelDestination:
+        params: Final = {**cls.TEAM_PARAMS, **({} if project is None else {"arize_project_name": project})}
+        destination: Final = destination_for("arize", params, service_name=service_name)
         assert destination is not None, "the team names a space and a key, so it must resolve"
         return destination
 
@@ -6434,13 +6435,13 @@ class TestArizeProjectRouting:
         assert dict(self._team_destination().resource_attributes) == {"model_id": "gateway-prod"}
 
     @classmethod
-    def _forwarded_projects(cls, resource: Resource | None = None) -> set[str]:
+    def _forwarded_projects(cls, resource: Resource | None = None, project: str | None = None) -> set[str]:
         dest = InMemorySpanExporter()
         provider = TracerProvider(resource=resource)
         provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _d: SimpleSpanProcessor(dest)))
 
         def run():
-            set_request_destinations((cls._team_destination(),))
+            set_request_destinations((cls._team_destination(project=project),))
             emit(provider)
 
         in_fresh_context(run)
@@ -6478,6 +6479,31 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
 
         assert self._forwarded_projects() == {"gateway-prod"}
+
+    @pytest.mark.parametrize(
+        ("key_project", "expected"),
+        [
+            ("proj-a", "proj-a"),
+            ("  proj-a  ", "proj-a"),
+            ("", "gateway-prod"),
+            ("   ", "gateway-prod"),
+            ("None", "gateway-prod"),
+        ],
+        ids=["set", "padded", "empty", "blank", "stringified-null"],
+    )
+    def test_the_keys_own_project_wins_over_arize_project_name_unless_blank(
+        self, monkeypatch: pytest.MonkeyPatch, key_project: str, expected: str
+    ) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        assert self._forwarded_projects(Resource({"model_id": "chosen"}), project=key_project) == {expected}
+
+    def test_a_key_project_replaces_only_the_model_id_the_env_path_sets(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        keyed: Final = self._team_destination(service_name="team-checkout", project="proj-a")
+
+        assert dict(keyed.resource_attributes) == {"service.name": "team-checkout", "model_id": "proj-a"}
 
 
 _LANGFUSE_REQUEST_METADATA_SPAN: Final = MappingProxyType(
