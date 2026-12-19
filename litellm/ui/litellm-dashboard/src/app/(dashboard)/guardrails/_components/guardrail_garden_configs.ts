@@ -411,4 +411,10 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  trendai: {
+    provider: "Trendai",
+    guardrailNameSuggestion: "TrendAI",
+    mode: ["pre_call", "post_call"],
+    defaultOn: false,
+  },
 };
