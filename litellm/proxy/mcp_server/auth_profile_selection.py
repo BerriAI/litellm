@@ -139,6 +139,10 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
     return profile_credentials_error(server_id, (profile,)) is None
 
 
+def has_auth_profiles(server: MCPServer) -> bool:
+    return server.additional_auth is not None or server.auth_profiles_unreadable
+
+
 def _takes_profiles(server: MCPServer) -> bool:
     return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
 
@@ -343,14 +347,13 @@ async def resolve_effective_server(
     if server.uses_auth_profile:
         return server
     # A key can still name a profile after the last one was removed.
-    carriers: Final = await _read_grants(caller, source)
+    grants: Final = await _read_grants(caller, source)
+    carriers: Final = (
+        grants.other_carriers
+        if isinstance(grants, OmittedCustomAuthGrants) and not has_auth_profiles(server)
+        else grants
+    )
     if isinstance(carriers, UnreadableGrants):
-        if (
-            isinstance(carriers, OmittedCustomAuthGrants)
-            and server.additional_auth is None
-            and not server.auth_profiles_unreadable
-        ):
-            return server
         return carriers
     selection: Final = select_auth_profile(server, carriers)
     if isinstance(selection, _REFUSALS):
