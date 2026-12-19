@@ -4991,22 +4991,50 @@ def model_cost_registration_write(
 
 _replaying_onto_a_fresh_table: Final[ContextVar[bool]] = ContextVar("_replaying_onto_a_fresh_table", default=False)
 
+# None outside a batch, False while the batch's first registration still has to heal the name
+# index, True once it has and the rest of the batch can trust the index it keeps current
+_registration_batch_index_healed: Final[ContextVar[bool | None]] = ContextVar(
+    "_registration_batch_index_healed", default=None
+)
+
+
+@contextmanager
+def model_cost_registration_batch() -> Generator[None]:
+    """Register many entries as one batch, as a router registering its deployments does.
+
+    A registration drops the name index over ``litellm.model_cost`` so it heals what the
+    dict's stamp missed, and the next lookup rebuilds it by scanning every key. Inside a
+    batch only the first registration pays that, since each registration after it keeps the
+    rebuilt index current as it appends, so registering N deployments scans the table once
+    instead of N times. A key swapped into the dict by hand mid-batch, in a way the stamp
+    cannot see, is found by the first registration after the batch, as it was before.
+    """
+    if _registration_batch_index_healed.get() is not None:
+        yield
+        return
+    token: Final = _registration_batch_index_healed.set(False)
+    try:
+        yield
+    finally:
+        _registration_batch_index_healed.reset(token)
+
 
 def _register_on_current_map(
     entries: Mapping[str, Mapping[str, object]], persist: bool, custom_llm_provider: str | None
 ) -> Mapping[str, Mapping[str, object]]:
     """Writes ``entries`` into the live table and returns those no built-in row matched."""
-    for _ in range(_REGISTRATION_ATTEMPTS - 1):
-        live = litellm.model_cost
-        written = model_cost_inputs.register(
-            live, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
-        )
-        if isinstance(written, RustRegistered) and litellm.model_cost is live:
-            return written.unmatched
-    last: Final = model_cost_inputs.register(
-        None, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
-    )
-    return last.unmatched if isinstance(last, RustRegistered) else {}
+    trust_index: Final = _replaying_onto_a_fresh_table.get() or _registration_batch_index_healed.get() is True
+    try:
+        for _ in range(_REGISTRATION_ATTEMPTS - 1):
+            live = litellm.model_cost
+            written = model_cost_inputs.register(live, entries, persist, custom_llm_provider, trust_index)
+            if isinstance(written, RustRegistered) and litellm.model_cost is live:
+                return written.unmatched
+        last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider, trust_index)
+        return last.unmatched if isinstance(last, RustRegistered) else {}
+    finally:
+        if _registration_batch_index_healed.get() is False:
+            _registration_batch_index_healed.set(True)
 
 
 @dataclass(frozen=True, slots=True)
