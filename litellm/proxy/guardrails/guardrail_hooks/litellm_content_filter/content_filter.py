@@ -187,6 +187,7 @@ class _StreamedChoiceState:
     latest_detections: tuple[ContentFilterDetection, ...] = ()
     next_trim_len: int = 0
     finished: bool = False
+    excused_categories: frozenset[str] = frozenset()
 
 
 def _end_of_stream_chunk(
@@ -245,7 +246,6 @@ async def _stream_then_end_of_stream_chunk(
 class _StreamedScanPlan:
     context_chars: int
     holdback_chars: int
-    exception_phrases: tuple[str, ...]
     conditional_words: tuple[str, ...]
 
 
@@ -311,7 +311,11 @@ def _redacted_text(spans: tuple[_RedactionSpan, ...], redaction_format: str) -> 
 @cache
 def _exception_finder(exceptions: frozenset[str]) -> Pattern[str]:
     alternatives: Final = "|".join(map(re.escape, sorted(exceptions, key=len, reverse=True)))
-    return re.compile(f"(?=({alternatives}))", re.IGNORECASE | re.ASCII)
+    return re.compile(f"(?=({alternatives}))")
+
+
+def _lower_keeping_positions(text: str) -> str:
+    return "".join(char.lower() if len(char.lower()) == 1 else char for char in text)
 
 
 class CategoryFileData(TypedDict, total=False):
@@ -352,7 +356,7 @@ class CategoryConfig:
         # New fields for conditional child safety logic
         self.identifier_words = [w.lower() for w in identifier_words] if identifier_words else []
         self.always_block_keywords = always_block_keywords or []
-        self.listed_keywords = frozenset(
+        self.enforced_keywords = frozenset(
             entry["keyword"].lower() for entry in itertools.chain(keywords, always_block_keywords or ())
         )
         self.inherit_from = inherit_from
@@ -680,6 +684,13 @@ class ContentFilterGuardrail(CustomGuardrail):
 
             try:
                 category_config_obj = self._load_category_file(category_file_path)
+                category_config_obj.enforced_keywords = frozenset(
+                    entry["keyword"].lower()
+                    for entry in itertools.chain(
+                        category_config_obj.keywords, category_config_obj.always_block_keywords
+                    )
+                    if self._should_apply_severity(entry.get("severity", "high"), severity_threshold)
+                )
                 self.loaded_categories[category_name] = category_config_obj
 
                 # Use action from config, or default from category file
@@ -1113,7 +1124,9 @@ class ContentFilterGuardrail(CustomGuardrail):
                 return (matched_text, pattern_name, action)
         return None
 
-    def _check_conditional_categories(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
+    def _check_conditional_categories(
+        self, text: str, excused_categories: frozenset[str] = frozenset()
+    ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for conditional category matches (identifier + block word in same sentence).
 
@@ -1122,6 +1135,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
+            excused_categories: Categories an exception phrase seen earlier in a stream excuses
 
         Returns:
             Tuple of (matched_phrase, category, severity, action) if match found, None otherwise
@@ -1133,6 +1147,8 @@ class ContentFilterGuardrail(CustomGuardrail):
         sentences: Final = SENTENCE_TERMINATORS.split(text)
 
         for category_name, config in self.conditional_categories.items():
+            if category_name in excused_categories:
+                continue
             identifier_words = config["identifier_words"]
             block_words = config["block_words"]
             action = config["action"]
@@ -1193,7 +1209,9 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return None
 
-    def _check_phrase_patterns(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
+    def _check_phrase_patterns(
+        self, text: str, excused_categories: frozenset[str] = frozenset()
+    ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text against phrase patterns from loaded categories.
 
@@ -1202,6 +1220,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
+            excused_categories: Categories an exception phrase seen earlier in a stream excuses
 
         Returns:
             Tuple of (matched_pattern, category, severity, action) if match found, None otherwise
@@ -1209,7 +1228,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         text_lower: Final = text.lower()
 
         for category_name, config in self.loaded_categories.items():
-            if not config.phrase_patterns:
+            if not config.phrase_patterns or category_name in excused_categories:
                 continue
 
             # Check category-specific exceptions
@@ -1239,16 +1258,27 @@ class ContentFilterGuardrail(CustomGuardrail):
         pattern: Final = self._keyword_to_regex_pattern(keyword)
         return tuple(re.finditer(pattern if " " in keyword else rf"\b{pattern}\b", text_lower))
 
+    def _categories_listing(self, keyword: str) -> Iterator[str]:
+        return (name for name, category in self.loaded_categories.items() if keyword in category.enforced_keywords)
+
+    def _categories_excused_anywhere(self, text: str) -> frozenset[str]:
+        text_lower: Final = text.lower()
+        return frozenset(
+            name
+            for name, category in self.loaded_categories.items()
+            if any(exception in text_lower for exception in category.exceptions)
+        )
+
     def _exception_positions(self, keyword: str, text: str) -> frozenset[int]:
         """
-        The character positions an exception phrase covers, taking the phrases of every
-        loaded category that lists the keyword, so the order categories load in never matters.
+        The positions in the lowercased text an exception phrase covers, taking the phrases of every
+        loaded category that enforces the keyword, so the order categories load in never matters.
         """
         exceptions: Final = frozenset(
             itertools.chain.from_iterable(
                 category.exceptions
                 for category in self.loaded_categories.values()
-                if keyword in category.listed_keywords
+                if keyword in category.enforced_keywords
             )
         )
         if not exceptions:
@@ -1264,15 +1294,18 @@ class ContentFilterGuardrail(CustomGuardrail):
         covered: Final = self._exception_positions(keyword, text_lower) if matches else frozenset[int]()
         return any(covered.isdisjoint(range(*found.span())) for found in matches)
 
-    def _check_category_keywords(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
+    def _check_category_keywords(
+        self, text: str, excused_categories: frozenset[str] = frozenset()
+    ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
 
-        An always-block keyword is excused when a category that lists it has an exception phrase anywhere in the text.
+        An always-block keyword is excused when a category that enforces it has an exception phrase anywhere in the text.
         Any other keyword occurrence is excused only when such an exception phrase overlaps it.
 
         Args:
             text: Text to check
+            excused_categories: Categories an exception phrase seen earlier in a stream excuses
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
@@ -1280,7 +1313,11 @@ class ContentFilterGuardrail(CustomGuardrail):
         text_lower: Final = text.lower()
 
         for keyword, (category, severity, action) in self.always_block_category_keywords.items():
-            if self._keyword_matches(keyword, text_lower) and not self._exception_positions(keyword, text_lower):
+            if (
+                self._keyword_matches(keyword, text_lower)
+                and not self._exception_positions(keyword, text_lower)
+                and excused_categories.isdisjoint(self._categories_listing(keyword))
+            ):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
@@ -1414,7 +1451,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             )
         elif action == ContentFilterAction.MASK:
             keyword_pattern_for_masking: Final = self._keyword_to_regex_pattern(keyword)
-            covered: Final = self._exception_positions(keyword, text)
+            covered: Final = self._exception_positions(keyword, _lower_keeping_positions(text))
             text = re.sub(
                 keyword_pattern_for_masking,
                 lambda found: self.keyword_redaction_tag if covered.isdisjoint(range(*found.span())) else found.group(),
@@ -1539,7 +1576,12 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return text
 
-    def _filter_single_text(self, text: str, detections: list[ContentFilterDetection] | None = None) -> str:
+    def _filter_single_text(
+        self,
+        text: str,
+        detections: list[ContentFilterDetection] | None = None,
+        excused_categories: frozenset[str] = frozenset(),
+    ) -> str:
         """
         Apply all content filtering checks to a single text.
 
@@ -1551,6 +1593,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Args:
             text: Text to filter
             detections: Optional list to append detection information
+            excused_categories: Categories an exception phrase seen earlier in a stream excuses
 
         Returns:
             Filtered text (with masking applied if action is MASK)
@@ -1559,19 +1602,19 @@ class ContentFilterGuardrail(CustomGuardrail):
             HTTPException: If sensitive content is detected and action is BLOCK
         """
         # Check conditional categories first
-        conditional_match: Final = self._check_conditional_categories(text)
+        conditional_match: Final = self._check_conditional_categories(text, excused_categories)
         if conditional_match:
             matched_phrase, category_name, severity, action = conditional_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check phrase patterns (regex-based paraphrase detection)
-        phrase_match: Final = self._check_phrase_patterns(text)
+        phrase_match: Final = self._check_phrase_patterns(text, excused_categories)
         if phrase_match:
             matched_phrase, category_name, severity, action = phrase_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text)
+        category_keyword_match: Final = self._check_category_keywords(text, excused_categories)
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
@@ -2146,9 +2189,8 @@ class ContentFilterGuardrail(CustomGuardrail):
         Per-stream inputs for buffer trimming: the retained tail length (the default
         context, widened to the longest configured keyword), the unreleased tail length
         (widened to the longest holdback a configured prebuilt pattern declares, since
-        provider keys run longer than the default), the exception phrases of categories
-        whose exceptions excuse matches anywhere in the text, and the conditional category
-        words, which only match when paired inside one sentence.
+        provider keys run longer than the default), and the conditional category words,
+        which only match when paired inside one sentence.
         """
         longest_keyword: Final = max(
             map(len, (*self.blocked_words, *self.category_keywords, *self.always_block_category_keywords)),
@@ -2163,13 +2205,6 @@ class ContentFilterGuardrail(CustomGuardrail):
                 ),
                 default=CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
             ),
-            exception_phrases=tuple(
-                itertools.chain.from_iterable(
-                    category.exceptions
-                    for name, category in self.loaded_categories.items()
-                    if category.always_block_keywords or category.phrase_patterns or name in self.conditional_categories
-                )
-            ),
             conditional_words=tuple(
                 word
                 for config in self.conditional_categories.values()
@@ -2178,13 +2213,9 @@ class ContentFilterGuardrail(CustomGuardrail):
         )
 
     @staticmethod
-    def _cut_breaks_wider_context(buffered_text: str, head: str, tail: str, plan: _StreamedScanPlan) -> bool:
-        buffered_lower: Final = buffered_text.lower()
-        tail_lower: Final = tail.lower()
-        if any(phrase in buffered_lower and phrase not in tail_lower for phrase in plan.exception_phrases):
-            return True
+    def _cut_breaks_wider_context(head: str, tail: str, plan: _StreamedScanPlan) -> bool:
         cut_sentence: Final = (
-            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail_lower, maxsplit=1)[0]
+            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail.lower(), maxsplit=1)[0]
         )
         return any(word in cut_sentence for word in plan.conditional_words)
 
@@ -2195,8 +2226,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Bound the per-choice buffer rescanned on every streamed chunk.
 
         Once the buffer exceeds twice the scan context, drop everything but the last
-        context-sized tail, provided no exception phrase or unfinished conditional sentence
-        would leave the buffer, the two halves mask to the same output as the whole (so no
+        context-sized tail, provided no unfinished conditional sentence would leave the buffer, the two halves mask to the same output as the whole (so no
         match or phrase straddles the cut), and the dropped prefix has already been yielded.
         Otherwise keep the buffer and retry once it has grown by another context length.
 
@@ -2207,12 +2237,14 @@ class ContentFilterGuardrail(CustomGuardrail):
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
         head: Final = state.buffered_text[: -plan.context_chars]
         tail: Final = state.buffered_text[-plan.context_chars :]
-        if self._cut_breaks_wider_context(state.buffered_text, head, tail, plan):
+        if self._cut_breaks_wider_context(head, tail, plan):
             return deferred
         head_detections: Final[list[ContentFilterDetection]] = []  # mutable-ok: filled by _filter_single_text
         try:
-            masked_head: Final = self._filter_single_text(head, detections=head_detections)
-            masked_tail: Final = self._filter_single_text(tail)
+            masked_head: Final = self._filter_single_text(
+                head, detections=head_detections, excused_categories=state.excused_categories
+            )
+            masked_tail: Final = self._filter_single_text(tail, excused_categories=state.excused_categories)
         except Exception:
             return deferred
         if masked_head + masked_tail != masked_text or len(masked_head) > state.yielded_masked_text_len:
@@ -2282,11 +2314,16 @@ class ContentFilterGuardrail(CustomGuardrail):
 
                     # Add a space at the end if it's the final chunk to trigger word boundaries (\b)
                     text_to_scan = buffered_text + (" " if is_final else "")
+                    excused_categories = previous_state.excused_categories | self._categories_excused_anywhere(
+                        buffered_text
+                    )
                     choice_detections: list[ContentFilterDetection] = []
                     scan_started = time.perf_counter()
 
                     try:
-                        masked_text = self._filter_single_text(text_to_scan, detections=choice_detections)
+                        masked_text = self._filter_single_text(
+                            text_to_scan, detections=choice_detections, excused_categories=excused_categories
+                        )
                         if is_final and masked_text.endswith(" "):
                             masked_text = masked_text[:-1]
                         latest_detections = tuple(choice_detections)
@@ -2314,6 +2351,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                         buffered_text=buffered_text,
                         yielded_masked_text_len=safe_to_yield_len,
                         latest_detections=latest_detections,
+                        excused_categories=excused_categories,
                     )
                     if is_final:
                         state_by_choice[state_key] = replace(next_state, finished=True)
