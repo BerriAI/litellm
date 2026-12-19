@@ -76,6 +76,15 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "responseFormat",
         "generationConfig",
         "generation_config",
+        "state",
+        "questions",
+        "images",
+        "assets",
+        "audio",
+        "videos",
+        "safety_identifier",
+        "prompt_cache_key",
+        "prompt_cache_options",
     }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
