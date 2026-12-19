@@ -1,0 +1,66 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
+import type { components } from "@/lib/http/schema";
+import { toast } from "@/lib/toast";
+
+import { createQueryKeys } from "../common/queryKeysFactory";
+
+export type Role = components["schemas"]["RoleResponse"];
+export type AssignedRole = components["schemas"]["AssignedRoleResponse"];
+type RoleList = components["schemas"]["RolesResponse"];
+
+interface UserRoleVariables {
+  readonly userId: string;
+  readonly roleId: string;
+}
+
+const roleKeys = createQueryKeys("roles");
+const userRoleKeys = createQueryKeys("userRoles");
+
+const fetchRoles = async (): Promise<RoleList> => {
+  const { data } = await backgroundFetchClient.GET("/management/v1/roles");
+  return data ?? { roles: [], permissions: [] };
+};
+
+export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });
+
+const fetchUserRoles = async (userId: string): Promise<readonly AssignedRole[]> => {
+  const { data } = await backgroundFetchClient.GET("/management/v1/users/{user_id}/roles", {
+    params: { path: { user_id: userId } },
+  });
+  return data?.roles ?? [];
+};
+
+export const useUserRoles = (userId: string) =>
+  useQuery({ queryKey: userRoleKeys.detail(userId), queryFn: () => fetchUserRoles(userId) });
+
+const assignRole = async ({ userId, roleId }: UserRoleVariables): Promise<void> => {
+  await fetchClient.PUT("/management/v1/users/{user_id}/roles/{role_id}", {
+    params: { path: { user_id: userId, role_id: roleId } },
+  });
+};
+
+const unassignRole = async ({ userId, roleId }: UserRoleVariables): Promise<void> => {
+  await fetchClient.DELETE("/management/v1/users/{user_id}/roles/{role_id}", {
+    params: { path: { user_id: userId, role_id: roleId } },
+  });
+};
+
+export const useAssignRole = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: assignRole,
+    onError: (error) => toast.fromError(error),
+    onSuccess: (_, { userId }) => queryClient.invalidateQueries({ queryKey: userRoleKeys.detail(userId) }),
+  });
+};
+
+export const useUnassignRole = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: unassignRole,
+    onError: (error) => toast.fromError(error),
+    onSuccess: (_, { userId }) => queryClient.invalidateQueries({ queryKey: userRoleKeys.detail(userId) }),
+  });
+};

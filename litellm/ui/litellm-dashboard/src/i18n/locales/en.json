@@ -22311,6 +22311,13 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add a role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available"
       }
     },
     "editView": {

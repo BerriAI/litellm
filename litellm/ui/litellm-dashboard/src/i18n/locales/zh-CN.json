@@ -21900,6 +21900,13 @@
         "memberRole": "成员角色",
         "submit": "添加到团队",
         "submitting": "正在添加..."
+      },
+      "roles": {
+        "title": "角色",
+        "none": "未分配角色",
+        "add": "添加角色",
+        "remove": "移除 {{name}}",
+        "unknown": "不可用"
       }
     },
     "editView": {

@@ -532,6 +532,7 @@ describe("UserInfoView auto-router usage", () => {
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
       if (url.includes("/telemetry/")) return Promise.resolve(Response.json({ enabled: false }));
+      if (url.includes("/management/v1/")) return Promise.resolve(Response.json({ roles: [], permissions: [] }));
       return mockFetch(input, init);
     });
   });
