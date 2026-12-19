@@ -407,6 +407,8 @@ func TestTeamMemberPlanShowsBudgetChanges(t *testing.T) {
 		{"still unset", `null`, cty.NullVal(cty.Number), false},
 		{"budget from an older provider", `2`, cty.NumberIntVal(2), false},
 		{"zero from an older provider", `0`, cty.NumberIntVal(0), false},
+		{"same budget spelled differently", `2`, cty.StringVal("2.00"), false},
+		{"unset to zero spelled as a decimal", `null`, cty.StringVal("0.0"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prior, planned := planTeamMemberBudget(t, tc.priorBudgetJSON, tc.configBudget)
@@ -418,7 +420,7 @@ func TestTeamMemberPlanShowsBudgetChanges(t *testing.T) {
 }
 
 func TestTeamMemberRejectsNonNumericBudget(t *testing.T) {
-	for budget, wantErr := range map[string]bool{"2.5": false, "0": false, "lots": true} {
+	for budget, wantErr := range map[string]bool{"2.5": false, "0": false, "lots": true, "NaN": true, "Inf": true} {
 		diags := resourceLiteLLMTeamMember().Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
 			"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": budget,
 		}))

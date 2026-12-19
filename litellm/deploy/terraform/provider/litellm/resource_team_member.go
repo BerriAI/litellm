@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -47,6 +48,11 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 				Type:         schema.TypeString,
 				Optional:     true,
 				ValidateFunc: validateTeamMemberBudget,
+				DiffSuppressFunc: func(_, old, new string, _ *schema.ResourceData) bool {
+					oldBudget, oldErr := parseTeamMemberBudget(old)
+					newBudget, newErr := parseTeamMemberBudget(new)
+					return oldErr == nil && newErr == nil && oldBudget == newBudget
+				},
 			},
 		},
 	}
@@ -109,9 +115,17 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 	return resourceLiteLLMTeamMemberRead(d, m)
 }
 
-func validateTeamMemberBudget(v interface{}, k string) ([]string, []error) {
-	if _, err := strconv.ParseFloat(v.(string), 64); err != nil {
-		return nil, []error{fmt.Errorf("%s must be a number, got %q", k, v)}
+func parseTeamMemberBudget(raw string) (float64, error) {
+	budget, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(budget) || math.IsInf(budget, 0) {
+		return 0, fmt.Errorf("max_budget_in_team must be a finite number, got %q", raw)
+	}
+	return budget, nil
+}
+
+func validateTeamMemberBudget(v interface{}, _ string) ([]string, []error) {
+	if _, err := parseTeamMemberBudget(v.(string)); err != nil {
+		return nil, []error{err}
 	}
 	return nil, nil
 }
@@ -121,9 +135,9 @@ func teamMemberBudget(d *schema.ResourceData) (*float64, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	budget, err := strconv.ParseFloat(raw, 64)
+	budget, err := parseTeamMemberBudget(raw)
 	if err != nil {
-		return nil, fmt.Errorf("max_budget_in_team must be a number, got %q", raw)
+		return nil, err
 	}
 	return &budget, nil
 }
