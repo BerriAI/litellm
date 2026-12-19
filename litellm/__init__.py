@@ -743,6 +743,7 @@ resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shar
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+maple_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -935,6 +936,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "resetdata": resetdata_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
+            "maple": maple_models,
             "lyceum": lyceum_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
@@ -1280,6 +1282,7 @@ def _known_models() -> frozenset[str]:
         | streamlake_models
         | resetdata_models
         | wally_models
+        | maple_models
         | huawei_maas_models
         | lyceum_models
         | zerogpu_models
@@ -1433,6 +1436,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
+        "maple": maple_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
