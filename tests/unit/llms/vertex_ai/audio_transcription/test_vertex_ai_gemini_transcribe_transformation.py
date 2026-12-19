@@ -274,6 +274,87 @@ class TestTransformRequest:
         assert round_tripped["contents"][0]["role"] == "user"
 
 
+@pytest.mark.parametrize(
+    "keywords,drop_params,expected_config",
+    [
+        (["Kubernetes", "LiteLLM"], None, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        (["Kubernetes", "LiteLLM"], True, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        ("Kubernetes", None, {"customVocabulary": ("Kubernetes",)}),
+        (["Kubernetes", " "], None, {"customVocabulary": ("Kubernetes",)}),
+        ([], None, {}),
+    ],
+)
+def test_keywords_reach_vertex_as_custom_vocabulary(
+    config: VertexGeminiAudioTranscriptionConfig,
+    keywords: str | list[str],
+    drop_params: bool | None,
+    expected_config: dict[str, tuple[str, ...]],
+) -> None:
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1",
+        custom_llm_provider="vertex_ai",
+        keywords=keywords,
+        drop_params=drop_params,
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1",
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
+
+
+def test_keywords_combine_with_language_and_word_timestamps(config: VertexGeminiAudioTranscriptionConfig) -> None:
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1",
+        custom_llm_provider="vertex_ai",
+        language="en",
+        keywords=["Kubernetes"],
+        timestamp_granularities=["word"],
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1",
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {
+        "audioTranscriptionConfig": {
+            "languageCodes": ("en-US",),
+            "customVocabulary": ("Kubernetes",),
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+    }
+
+
+@pytest.mark.parametrize("keywords", [["Kubernetes", 7], {"term": "Kubernetes"}])
+def test_keywords_that_are_not_strings_are_rejected(config: VertexGeminiAudioTranscriptionConfig, keywords: object) -> None:
+    with pytest.raises(VertexAIError, match="keywords") as error:
+        config.transform_audio_transcription_request(
+            model="gemini-transcribe-1",
+            audio_file=AUDIO_BYTES,
+            optional_params={"keywords": keywords},
+            litellm_params={},
+        )
+    assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize("keywords", [["Kubernetes", 7], {"term": "Kubernetes"}])
+def test_keywords_that_are_not_strings_raise_unless_params_are_dropped(config: VertexGeminiAudioTranscriptionConfig, keywords: object) -> None:
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="keywords") as error:
+        get_optional_params_transcription(model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords)
+    assert error.value.status_code == 400
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords, drop_params=True
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1", audio_file=AUDIO_BYTES, optional_params=optional_params, litellm_params={}
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": {}}
+
+
 class TestTransformResponse:
     def test_generate_content_response(self, config):
         raw_response = httpx.Response(status_code=200, json=GENERATE_CONTENT_RESPONSE)
