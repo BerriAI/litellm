@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
@@ -8,7 +9,7 @@ from typing import Final
 import pytest
 
 from litellm.proxy.mcp_server.auth import access_rule
-from litellm.proxy.mcp_server.auth.access_rule import ServerGrants, reachable_servers
+from litellm.proxy.mcp_server.auth.access_rule import ServerGrants, ToolSources, reachable_servers
 from tests.unit.proxy.mcp_server.auth import rule_prover
 from tests.unit.proxy.mcp_server.auth.last_release.record import Baseline, Declared
 from tests.unit.proxy.mcp_server.auth.rule_prover import (
@@ -81,6 +82,25 @@ def test_a_false_claim_is_refuted_with_real_sets(claim: Callable[[Lists, str], b
 )
 def test_a_true_claim_is_proved(claim: Callable[[Lists, str], bool]) -> None:
     assert counterexample(claim, Lists) is None
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [None, ("named[0].union(", "named[0].intersection("), ("MCP_ALL_TOOLS_WILDCARD in sources.direct", "False")],
+)
+def test_the_prover_agrees_with_trying_every_small_input(broken: tuple[str, str] | None) -> None:
+    rule: Final = rule_from(SOURCE, *([broken] if broken else []))
+    sizes: Final = (itertools.combinations(("*", "a", "b"), size) for size in range(4))
+    lists: Final = (None, *map(frozenset, itertools.chain.from_iterable(sizes)))
+
+    def claim(g: ToolSources, tool: str) -> bool:
+        new, old = rule.level_tools(g), access_rule.level_tools(g)
+        return new is old if new is None or old is None else among(tool, new) == among(tool, old)
+
+    tried: Final = all(
+        claim(ToolSources(*sources), tool) for *sources, tool in itertools.product(lists, lists, lists, ("*", "a", "b"))
+    )
+    assert (counterexample(claim, ToolSources) is None) is tried is (broken is None)
 
 
 @pytest.mark.parametrize(
