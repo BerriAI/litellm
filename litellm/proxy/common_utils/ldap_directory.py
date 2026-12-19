@@ -90,6 +90,7 @@ _INCOMPLETE_RANGE: Final = DirectoryError("LDAP ranged membership read was incom
 _REFERRED: Final = DirectoryError("LDAP member entry is in a referred partition")
 _AMBIGUOUS: Final = DirectoryError("LDAP member lookup was ambiguous")
 _MEMBER_SEARCH_FAILED: Final = "LDAP member search did not complete successfully"
+_FAILED_SEARCH: Final = DirectoryError(_MEMBER_SEARCH_FAILED)
 _MEMBER_READ_FAILED: Final = DirectoryError("LDAP member read did not complete successfully")
 
 
@@ -715,7 +716,7 @@ def _next_level(
     missed: Final = tuple(
         (key, spellings[key])
         for key in dict.fromkeys(dn.key for dn in candidates)
-        if key not in searched and not isinstance(found_groups.get(key), _Entry)
+        if searched.get(key, _FAILED_SEARCH) == _FAILED_SEARCH and not isinstance(found_groups.get(key), _Entry)
     )
     users: Final = MappingProxyType({**searched, **_read_members(client, settings, missed, stop)})
     known: Final = MappingProxyType(

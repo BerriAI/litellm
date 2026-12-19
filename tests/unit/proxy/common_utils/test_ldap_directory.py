@@ -446,6 +446,16 @@ def test_member_entry_read_that_fails_fails_only_its_group(failure: Answer):
     )
 
 
+def test_member_search_that_fails_falls_back_to_reading_each_member_entry():
+    connection: Final = Connection(
+        [group(member=[ALICE, BOB, CAROL])],
+        [person("alice"), person("bob")],
+        failing={"(uid=": LDAPNoSuchObjectResult(result=32)},
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob", ignored=(CAROL,)),)
+    assert entry_reads(connection) == [ALICE, BOB, CAROL]
+
+
 def test_member_entry_reads_stop_at_the_first_one_that_fails():
     connection: Final = Connection(
         [group(member=[ALICE, BOB, CAROL])], [], failing={ALICE: LDAPInsufficientAccessRightsResult(result=50)}
@@ -516,7 +526,7 @@ def test_failed_member_search_fails_only_the_groups_that_needed_it(failure: Answ
     connection: Final = Connection(
         [group("project-a", member=[ALICE]), group("project-b", member=[group_dn("staff")]), group("project-c")],
         [person("alice"), person("bob"), group("staff", member=[BOB])],
-        failing={"(uid=alice)": failure},
+        failing={"(uid=alice)": failure, ALICE: failure},
     )
     result: Final = read_directory(SETTINGS, connection)
     assert isinstance(result, tuple) and isinstance(result[0], DirectoryError), result
@@ -962,7 +972,7 @@ def test_failed_batch_is_not_masked_by_an_entry_a_later_batch_returned():
             group("project-b", member=[f"uid={uid},{PEOPLE}" for uid in later]),
         ],
         [person("user000", uid=["user000", "user100"]), *(person(uid) for uid in later)],
-        failing={"(uid=user000)": 50},
+        failing={"(uid=user000)": 50, f"uid=user000,{PEOPLE}": 50},
     )
     result: Final = read_directory(SETTINGS, connection)
     assert isinstance(result, tuple)
