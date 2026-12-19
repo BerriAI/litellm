@@ -59,7 +59,7 @@ class Submit(BaseModel):
     @field_validator("resource_id")
     @classmethod
     def _named_agent(cls, value: str | None) -> str | None:
-        if not (value or "").strip():
+        if value is not None and not value.strip():
             raise explain("Select an agent.")
         return value
 

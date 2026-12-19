@@ -181,7 +181,7 @@ async def promote(
 async def close(
     tx: PrismaTransaction, proposal_id: str, *, status: Literal["rejected", "withdrawn"], actor: str, note: str | None
 ) -> Revision | None:
-    """End a pending proposal without deploying it. None when it is no longer pending."""
+    """End a pending proposal without deploying it. A rejection must say why. None when it is no longer pending."""
     return _loaded(await tx.query_first(_DECIDE, proposal_id, status, None, actor, note))
 
 

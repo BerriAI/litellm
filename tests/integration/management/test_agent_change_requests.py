@@ -199,6 +199,21 @@ def test_delegated_proposals_require_membership_in_the_selected_team(proxy: Gate
         assert proxy.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (agent,)) == []
 
 
+def test_a_create_may_send_null_for_the_agent_it_does_not_have_yet(review: Review) -> None:
+    body: Final[dict[str, JsonValue]] = {
+        "resource_type": "agent",
+        "team_id": review.team,
+        "resource_id": None,
+        "made_from": None,
+        "change": {"agent_name": f"new-{uuid4()}"},
+    }
+    created: Final = review.proxy.request("POST", _ROOT, body, key=review.owner)
+    assert created.status_code == 201, created.status_code
+    assert JSON_OBJECT.validate_json(created.content)["kind"] == "proposal_create"
+    blank: Final = review.proxy.request("POST", _ROOT, {**body, "resource_id": " "}, key=review.owner)
+    assert (blank.status_code, blank.json()["detail"]["message"]) == (400, "Select an agent.")
+
+
 def test_deployment_cannot_replace_a_configured_agent(review: Review) -> None:
     name: Final = "configuration-only"
     listing = review.proxy.request("GET", "/v1/agents", key=review.admin)
