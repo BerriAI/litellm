@@ -1049,8 +1049,8 @@ def test_ungranted_key_gets_no_gateway_tools_and_the_peer_is_never_reached(gatew
 
 @pytest.mark.parametrize(
     ("surface", "names_the_gateway"),
-    [("chat", True), ("responses", True), ("chat", False)],
-    ids=["named_in_chat_tools", "named_in_responses_tools", "added_by_the_deployment"],
+    [("chat", True), ("responses", True), ("messages", True), ("chat", False)],
+    ids=["named_in_chat_tools", "named_in_responses_tools", "named_in_messages_tools", "added_by_the_deployment"],
 )
 def test_a_personal_access_token_reaches_no_gateway_mcp_tool_where_its_owners_key_runs_one(
     gateway: Gateway, surface: Surface, names_the_gateway: bool

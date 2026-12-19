@@ -1,4 +1,5 @@
 import json
+import os
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -457,6 +458,47 @@ def test_a_token_is_held_to_its_owners_budget_exactly_as_the_owners_key_is(gatew
         refused_token: Final = _chat(gateway, model, token.secret, "the token meets the spent budget")
         assert refused_token.status_code == refused_key.status_code, refused_token.text
         assert _error(refused_token).type == _error(refused_key).type, refused_token.text
+
+
+def _assert_tokens_are_refused_as_the_members_key_is(
+    owned: Gateway, path: str, params: Mapping[str, str] | None, member_key: str, tokens: Sequence[str]
+) -> None:
+    by_the_members_key: Final = owned.request("GET", path, key=member_key, params=params)
+    assert by_the_members_key.status_code != 200, by_the_members_key.text
+    by_the_tokens: Final = tuple(owned.request("GET", path, key=token, params=params) for token in tokens)
+    answers: Final = [refused.text for refused in by_the_tokens]
+    assert {refused.status_code for refused in by_the_tokens} == {by_the_members_key.status_code}, answers
+    assert {_error(refused).type for refused in by_the_tokens} == {_error(by_the_members_key).type}, answers
+
+
+def test_an_admins_token_is_refused_an_admin_only_route_exactly_as_an_internal_users_key_is(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: admin_only_routes is an enterprise feature"
+    base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    general_settings: Final = base["general_settings"]
+    assert isinstance(general_settings, dict)
+    config: Final = tmp_path / "admin-only-routes.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "general_settings": {**general_settings, "admin_only_routes": ["/v1/models", "/user/daily/activity"]},
+            }
+        )
+    )
+    window: Final = {"start_date": DAY, "end_date": DAY}
+    with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        admin_key: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        member_key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
+        admin_token: Final = _mint(owned, scenario, admin_key, scopes=(MODELS, USAGE))
+        member_token: Final = _mint(owned, scenario, member_key, scopes=(MODELS, USAGE))
+        for path, params in (("/v1/models", None), ("/user/daily/activity", window)):
+            _assert_tokens_are_refused_as_the_members_key_is(
+                owned, path, params, member_key, (admin_token.secret, member_token.secret)
+            )
+            assert owned.request("GET", path, key=admin_key, params=params).status_code == 200, path
+        assert owned.request("GET", "/models", key=admin_token.secret).status_code == 200
 
 
 def test_an_admins_token_reads_and_calls_only_what_an_internal_user_would(gateway: Gateway) -> None:

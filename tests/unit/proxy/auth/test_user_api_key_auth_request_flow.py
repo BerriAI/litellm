@@ -77,7 +77,7 @@ from litellm.proxy._types import (
     JWTRoutingOverride,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
-from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.utils import InternalUsageCache, ProxyLogging
 from litellm.proxy.deps.database import get_database
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
@@ -13460,6 +13460,25 @@ async def test_a_personal_access_token_refused_a_route_reaches_the_failure_hook_
     assert (refused.value.code, refused.value.message) == ("403", "Personal access tokens cannot call GET /key/info")
     assert failure_hook.await_args.kwargs["user_api_key_dict"].api_key == proxy_utils.hash_token(secret)
     assert secret not in repr(failure_hook.await_args)
+
+
+async def test_an_admins_personal_access_token_is_held_to_admin_only_routes_and_the_admins_own_key_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret, owner, _, _ = await _proxy_holding_an_admins_token(monkeypatch)
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "general_settings", {"admin_only_routes": ["/v1/models"]})
+    monkeypatch.setattr(server, "premium_user", True)
+    monkeypatch.setattr(server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=server.user_api_key_cache))
+    by_the_token: Final = _token_request("GET", "/v1/models")
+    token_caller: Final = await _authenticate_with_bearer(by_the_token, secret)
+    with pytest.raises(HTTPException) as refused:
+        await run_centralized_common_checks(token_caller, by_the_token, {}, "/v1/models")
+    assert refused.value.status_code == 403
+    assert "Route=/v1/models is an admin only route" in str(refused.value.detail)
+
+    admins_key: Final = UserAPIKeyAuth(api_key="sk-admin", user_id=owner, user_role=LitellmUserRoles.PROXY_ADMIN)
+    await run_centralized_common_checks(admins_key, _token_request("GET", "/v1/models"), {}, "/v1/models")
 
 
 @pytest.mark.parametrize(("prefix", "token_store_reads"), [("sk-", 0), ("sk-pat-", 1)], ids=["key", "token_shaped"])

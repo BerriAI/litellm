@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 Refusal: TypeAlias = Expired | OwnerGone | OwnerDeactivated | Denied
+_ACTS_AS: Final = LitellmUserRoles.INTERNAL_USER
 
 
 class _Fill:
@@ -216,7 +217,16 @@ async def _project(
         route=host.route,
         start_time=host.call().start_time,
     )
-    return key.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER, "via_virtual_key": True})
+    return key.model_copy(update={"user_role": _ACTS_AS, "via_virtual_key": True})
+
+
+def owner_as_checked(request: Request, owner: LiteLLM_UserTable | None) -> LiteLLM_UserTable | None:
+    """The caller's user row as the checks after authentication read it. On a token request it carries the role
+    the token acts with, so a check that reads a role from the row never finds the owner's own. Every other field
+    stays the owner's, and any other credential gets its row back as it is."""
+    if owner is None or not isinstance(getattr(request.state, "authv2", None), Authenticated):
+        return owner
+    return owner.model_copy(update={"user_role": _ACTS_AS.value})
 
 
 async def _authentication(secret: str, host: "PythonAuthHost", deadline_seconds: float | None) -> Authentication:

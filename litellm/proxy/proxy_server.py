@@ -377,7 +377,7 @@ from litellm._logging import (
     verbose_router_logger,
 )
 from litellm.caching.caching import DualCache, RedisCache
-from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError, is_redis_timeout_failure
 from litellm.caching.redis_cluster_cache import RedisClusterCache
@@ -3196,6 +3196,7 @@ def _resize_the_auth_cache(max_size: int | None) -> None:
     user_api_key_cache.update_in_memory_max_size(max_size)
     for split_cache in _caches_split_from_the_auth_cache():
         split_cache.update_in_memory_max_size(max_size)
+    PERSONAL_ACCESS_TOKEN_CACHE.max_size_in_memory = DEFAULT_MAX_SIZE_IN_MEMORY if max_size is None else max_size
 
 
 spend_counter_cache: Final = DualCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)

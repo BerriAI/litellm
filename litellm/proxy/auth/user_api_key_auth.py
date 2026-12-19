@@ -3268,7 +3268,9 @@ async def run_centralized_common_checks(
             _team_obj_from_token(user_api_key_auth_obj) if user_api_key_auth_obj.team_id == UI_TEAM_ID else team_result
         )
 
-    user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    user_object: LiteLLM_UserTable | None = personal_access_tokens.owner_as_checked(
+        request, user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))

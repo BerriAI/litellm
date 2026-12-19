@@ -28,6 +28,7 @@ from litellm.proxy.auth.v2.bridge import (
     authenticate_request,
     cache_key,
     evict,
+    owner_as_checked,
     stored_owner,
     void_fill,
 )
@@ -97,6 +98,28 @@ async def _refusal(secret: str, request: Request, host: PythonAuthHost) -> Proxy
     with pytest.raises(ProxyException) as refused:
         await authenticate_request(secret, request, host)
     return refused.value
+
+
+async def test_the_checks_after_authentication_read_a_token_owners_row_with_the_tokens_role_and_nothing_else_changed(
+    auth_host: HostFactory,
+) -> None:
+    owner: Final = LiteLLM_UserTable(
+        user_id=_owner_id(), user_role="proxy_admin", max_budget=2.5, models=["gpt-4o"], teams=["team-a"]
+    )
+    database: Final = TokenDatabase()
+    secret: Final = await _stored_token(database, owner.user_id, "models.read")
+    by_the_token: Final = _request("GET", "/v1/models")
+    assert await authenticate_request(secret, by_the_token, _host(auth_host, database, by_the_token, owner)) is not None
+
+    checked: Final = owner_as_checked(by_the_token, owner)
+    assert checked is not None
+    assert checked.user_role == LitellmUserRoles.INTERNAL_USER.value
+    assert checked.model_dump(exclude={"user_role"}) == owner.model_dump(exclude={"user_role"})
+    assert owner.user_role == "proxy_admin"
+    assert owner_as_checked(by_the_token, None) is None
+
+    by_another_credential: Final = _request("GET", "/v1/models")
+    assert owner_as_checked(by_another_credential, owner) is owner
 
 
 async def test_a_token_authenticates_as_an_internal_user_with_its_owners_limits_whatever_role_the_owner_holds(
