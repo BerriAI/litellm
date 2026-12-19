@@ -28,6 +28,7 @@ from litellm.proxy.auth.v2.bridge import (
     authenticate_request,
     cache_key,
     evict,
+    may_be_stored,
     owner_as_checked,
     stored_owner,
     void_fill,
@@ -554,3 +555,26 @@ async def test_a_token_store_that_never_answers_leaves_the_request_to_the_key_pa
     database.table.answers_released.set()
     assert isinstance(await authenticate_request(secret, request, host), UserAPIKeyAuth)
     assert database.table.finds == 2
+
+
+async def test_a_bearer_counts_as_a_stored_token_only_when_the_table_holds_it_or_cannot_answer() -> None:
+    database: Final = TokenDatabase()
+    cache: Final = UserApiKeyCache()
+    owner: Final = _owner_id()
+    secret: Final = await _stored_token(database, owner, "models.read", expires_at=LONG_AGO)
+    assert await may_be_stored(secret, database, cache)
+    assert await may_be_stored(secret, database, cache)
+    assert database.table.finds == 1
+
+    assert not await may_be_stored(mint(), database, cache)
+    assert database.table.finds == 2
+    assert not await may_be_stored(f"sk-{uuid.uuid4().hex}", database, cache)
+    assert not await may_be_stored(secret, None, cache)
+    assert database.table.finds == 2
+
+    await database.table.delete({"token_hash": hash_token(secret)})
+    await evict(hash_token(secret))
+    assert not await may_be_stored(secret, database, cache)
+
+    database.table.failure = RuntimeError("the token table is unreachable")
+    assert await may_be_stored(mint(), database, cache)

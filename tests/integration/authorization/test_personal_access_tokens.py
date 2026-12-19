@@ -830,6 +830,49 @@ def test_the_personal_key_policy_hook_and_duration_cap_govern_token_creation(gat
         assert before + timedelta(hours=1) <= expires_at <= datetime.now(timezone.utc) + timedelta(hours=1)
 
 
+def test_the_key_generate_hook_is_asked_about_a_tokens_request_as_sent_exactly_as_it_is_for_a_key(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    base: Final = CONFIG.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    litellm_settings: Final = base["litellm_settings"]
+    general_settings: Final = base["general_settings"]
+    assert isinstance(litellm_settings, dict) and isinstance(general_settings, dict)
+    message: Final = "A key needs a duration its caller chose"
+    (tmp_path / "duration_hook.py").write_text(
+        "async def refuse_a_request_that_sends_no_duration(data):\n"
+        f"    return {{'decision': data.duration is not None, 'message': {message!r}}}\n"
+    )
+    config: Final = tmp_path / "duration-hook.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                **base,
+                "general_settings": {
+                    **general_settings,
+                    "custom_key_generate": "duration_hook.refuse_a_request_that_sends_no_duration",
+                },
+                "litellm_settings": {**litellm_settings, "default_key_generate_params": {"duration": "30d"}},
+            }
+        )
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
+        member: Final = scenario.user(user_role="internal_user")
+        member_key: Final = string_value(owned.post("/key/generate", {"user_id": member, "duration": "1h"})["key"])
+        scenario.cleanups.callback(owned.post, "/key/delete", {"keys": [member_key]})
+        key_without: Final = owned.request("POST", "/key/generate", {"user_id": member}, key=member_key)
+        token_without: Final = _create(owned, member_key)
+        assert key_without.status_code != 200, key_without.text
+        assert token_without.status_code == key_without.status_code
+        assert message in key_without.text and message in token_without.text
+        assert owned.rows('SELECT token_id FROM "LiteLLM_PersonalAccessToken" WHERE user_id=%s', (member,)) == []
+
+        key_with: Final = owned.post("/key/generate", {"user_id": member, "duration": "2h"}, key=member_key)
+        scenario.cleanups.callback(owned.post, "/key/delete", {"keys": [key_with["key"]]})
+        token_with: Final = _create(owned, member_key, duration="2h")
+        assert token_with.status_code == 201, token_with.text
+        scenario.cleanups.callback(_revoke_if_present, owned, string_value(token_with.json()["token_id"]))
+
+
 def test_a_proxy_that_caps_every_new_key_refuses_a_token_that_cannot_carry_the_cap(
     gateway: Gateway, tmp_path: Path
 ) -> None:

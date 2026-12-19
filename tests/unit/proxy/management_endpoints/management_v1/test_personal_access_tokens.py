@@ -278,29 +278,34 @@ class _OnlyAlicesOneHourKeys:
         self.seen = ()
 
     async def decide(self, data: GenerateKeyRequest) -> Mapping[str, object]:
-        self.seen = (*self.seen, data.key_alias)
+        self.seen = (*self.seen, (data.key_alias, data.duration))
         return {
             "decision": (data.user_id, data.duration) == ("alice", "1h"),
             "message": "Only alice's one hour keys may be created",
         }
 
 
-def test_the_operators_key_generate_hook_decides_on_the_personal_key_a_token_stands_for(
+def test_the_operators_key_generate_hook_decides_on_the_request_as_sent_before_key_defaults_and_caps_fill_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hook: Final = _OnlyAlicesOneHourKeys()
+    refusal: Final = _refused_by_the_key_policy(403, "Only alice's one hour keys may be created")
     monkeypatch.setattr(proxy_server, "user_custom_key_generate", hook.decide)
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"duration": "1h"})
     monkeypatch.setattr(litellm, "upperbound_key_generate_params", LiteLLM_UpperboundKeyGenerateParams(duration="1h"))
     database: Final = TokenDatabase()
-    refused: Final = _client(BOB, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
-    assert _problem(refused) == _refused_by_the_key_policy(403, "Only alice's one hour keys may be created")
+    one_hour: Final = {"name": "laptop", "scopes": ALL_SCOPES, "duration": "1h"}
+    assert _problem(_client(BOB, database).post(TOKENS, json=one_hour)) == refusal
+    unsent: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    assert _problem(unsent) == refusal
+    assert hook.seen[-1][1] is None
     shorter: Final = {"name": "laptop", "scopes": ALL_SCOPES, "duration": "30m"}
     assert _client(ALICE, database).post(TOKENS, json=shorter).status_code == 403
     assert database.table.records == ()
-    allowed: Final = _client(ALICE, database).post(TOKENS, json={"name": "laptop", "scopes": ALL_SCOPES})
+    allowed: Final = _client(ALICE, database).post(TOKENS, json=one_hour)
     assert allowed.status_code == 201, allowed.text
-    assert hook.seen[-1] == f"pat-{allowed.json()['token_id']}"
-    assert "laptop" not in hook.seen
+    assert hook.seen[-1] == (f"pat-{allowed.json()['token_id']}", "1h")
+    assert "laptop" not in tuple(alias for alias, _ in hook.seen)
 
 
 class _NoKeyOutlivesAnHour:
