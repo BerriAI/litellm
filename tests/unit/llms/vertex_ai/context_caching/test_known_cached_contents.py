@@ -341,17 +341,23 @@ async def test_async_listed_cache_past_its_expire_time_is_not_used(endpoints: Co
 
 
 @pytest.mark.asyncio
-async def test_async_create_http_error_surfaces_its_status_code(endpoints: ContextCachingEndpoints):
+async def test_async_create_http_error_falls_back_uncached_and_logs_status_code(
+    endpoints: ContextCachingEndpoints, caplog: pytest.LogCaptureFixture
+):
     client: Final = MagicMock(spec=AsyncHTTPHandler)
     client.get = AsyncMock(return_value=_response({}))
     request: Final = httpx.Request("POST", "https://vertex.test/v1/projects/p/locations/us/cachedContents")
     failed: Final = httpx.Response(429, request=request, text="RESOURCE_EXHAUSTED")
     client.post = AsyncMock(return_value=failed)
 
-    with pytest.raises(VertexAIError) as raised:
-        await _async_call(endpoints, client)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        returned_messages, returned_params, returned_cache = await _async_call(endpoints, client)
 
-    assert raised.value.status_code == 429
+    assert returned_messages == _messages()
+    assert returned_params == {}
+    assert returned_cache is None
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("429" in msg and "RESOURCE_EXHAUSTED" in msg for msg in warnings), warnings
 
 
 @pytest.mark.asyncio
@@ -374,7 +380,7 @@ async def test_waiters_resolve_on_their_own_when_the_first_request_fails(endpoin
         _async_call(endpoints, client), _async_call(endpoints, client), return_exceptions=True
     )
 
-    assert isinstance(results[0], VertexAIError)
+    assert results[0] == (_messages(), {}, None)
     assert results[1][2] == "cachedContents/2"
 
 
@@ -788,6 +794,42 @@ async def test_rejected_cache_retry_reports_recovered_error_logs_warning_and_pre
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
+async def test_rejected_cache_rebuild_falls_back_uncached_without_rerunning_pre_call(
+    respx_mock: respx.MockRouter,
+    fake_provider_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get(url__regex=r".*/cachedContents.*").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.post(url__regex=r".*/cachedContents$").mock(
+        side_effect=[
+            httpx.Response(200, json=_created("cachedContents/deleted", _FAR_FUTURE)),
+            httpx.Response(500, text="cache rebuild unavailable"),
+        ]
+    )
+    generate_route: Final = respx_mock.post(url__regex=r".*:(stream)?[gG]enerateContent.*").mock(
+        side_effect=[_generated(False), _rejected(404, "CachedContent not found"), _generated(False)]
+    )
+
+    assert await _complete(sync_mode, False) == "ok"
+
+    generate_pre_call_count = 0
+
+    def fail_if_generate_pre_call_repeats(details: dict) -> None:
+        nonlocal generate_pre_call_count
+        api_base: Final = details.get("litellm_params", {}).get("api_base", "")
+        if details.get("log_event_type") == "pre_api_call" and "enerateContent" in str(api_base):
+            generate_pre_call_count += 1
+            if generate_pre_call_count > 1:
+                raise RuntimeError("pre_call re-invoked for generateContent")
+
+    assert await _complete(sync_mode, False, logger_fn=fail_if_generate_pre_call_repeats) == "ok"
+    assert generate_pre_call_count == 1
+    assert "cachedContent" not in json.loads(generate_route.calls[-1].request.content)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
 async def test_rejected_cache_rebuild_does_not_rerun_pre_call_or_mask_rebuild_failure(
     respx_mock: respx.MockRouter,
     fake_provider_credentials: None,
@@ -803,7 +845,11 @@ async def test_rejected_cache_rebuild_does_not_rerun_pre_call_or_mask_rebuild_fa
         ]
     )
     respx_mock.post(url__regex=r".*:(stream)?[gG]enerateContent.*").mock(
-        side_effect=[_generated(False), _rejected(404, "CachedContent not found")]
+        side_effect=[
+            _generated(False),
+            _rejected(404, "CachedContent not found"),
+            _rejected(500, "generate backend unavailable"),
+        ]
     )
 
     assert await _complete(sync_mode, False) == "ok"
@@ -813,7 +859,7 @@ async def test_rejected_cache_rebuild_does_not_rerun_pre_call_or_mask_rebuild_fa
     def fail_if_generate_pre_call_repeats(details: dict) -> None:
         nonlocal generate_pre_call_count
         api_base: Final = details.get("litellm_params", {}).get("api_base", "")
-        if "enerateContent" in str(api_base):
+        if details.get("log_event_type") == "pre_api_call" and "enerateContent" in str(api_base):
             generate_pre_call_count += 1
             if generate_pre_call_count > 1:
                 raise RuntimeError("pre_call re-invoked for generateContent")
@@ -871,5 +917,3 @@ async def test_rejected_cache_rebuild_restores_classifier_input_and_model_info_a
     assert attempts == ["cachedContents/deleted", "cachedContents/fresh"]
     assert logging_obj.classifier_input == {"messages": [{"role": "user", "content": "classify me"}]}
     assert logging_obj.model_info_api_key == "original-api-key"
-
-
