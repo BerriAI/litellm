@@ -163,12 +163,13 @@ async def _vertex_answer(
     handler: Callable[[httpx.Request], httpx.Response],
     credentials: str,
     extra_headers: Mapping[str, str] | None = None,
+    max_tokens: int | None = 100_000,
 ) -> tuple[str, list[str], list[object]]:
     kwargs: Final = {
         "model": "vertex_ai/gemini-3.8-flash",
         "extra_headers": extra_headers,
         "messages": list(MESSAGES),
-        "max_tokens": 100_000,
+        "max_tokens": max_tokens,
         "stream": stream,
         "vertex_project": "p",
         "vertex_location": "global",
@@ -241,6 +242,28 @@ async def test_vertex_long_decode_keeps_the_callers_own_authorization_header_on_
 
     assert answer == ("hello world", ["stop"], [])
     assert seen == ["Bearer mine", "Bearer mine"]
+
+
+def _google_continuing_only_a_request_with_its_token(stream: bool) -> Callable[[httpx.Request], httpx.Response]:
+    first, rest = _two_hops(stream)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return rest if "continuationToken" in json.loads(request.content) else first
+
+    return handler
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_answer_google_cut_off_with_no_output_cap_ends_with_length_and_its_token_from_one_request(
+    is_async: bool, stream: bool, token_endpoint: _TokenEndpoint
+) -> None:
+    google: Final = _google_continuing_only_a_request_with_its_token(stream)
+
+    answer: Final = await _vertex_answer(is_async, stream, google, token_endpoint.credentials, max_tokens=None)
+
+    assert answer == ("hello", ["length"], ["dG9rLTE="])
 
 
 BUDGET_ENV: Final = "LITELLM_GEMINI_DEFAULT_MAX_OUTPUT_TOKENS"
