@@ -66,18 +66,24 @@ class RouterDynamicConfig:
 _versions: Final = itertools.count(1)
 
 
-def detached(value: object) -> object:
+def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
     """``value`` with its plain containers (dict, list, tuple, set) copied, all the way down, so the
     caller's own objects can't change the router afterwards. Other objects (clients, caches,
     callbacks, pydantic models) are kept as they are."""
+    identity: Final = id(value)
+    if identity in ancestors:
+        raise ValueError("Circular reference detected")
+    if not isinstance(value, (dict, list, tuple, set)):
+        return value
+    path: Final = ancestors | {identity}
     if isinstance(value, dict):
-        return {key: detached(item) for key, item in value.items()}
+        return {key: detached(item, path) for key, item in value.items()}
     if isinstance(value, list):
-        return [detached(item) for item in value]
+        return [detached(item, path) for item in value]
     if isinstance(value, tuple) and type(value) is tuple:
-        return tuple(detached(item) for item in value)
+        return tuple(detached(item, path) for item in value)
     if isinstance(value, set):
-        return {detached(item) for item in value}
+        return {detached(item, path) for item in value}
     return value
 
 
