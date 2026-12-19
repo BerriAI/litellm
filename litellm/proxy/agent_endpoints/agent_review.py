@@ -1,8 +1,9 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Final
 
-from litellm.proxy.agent_endpoints.agent_destinations import destinations
+from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, destinations
 from litellm.proxy.agent_endpoints.agent_fields import (
     ADMIN_PARAMS,
     PROXY_CARD_FIELDS,
@@ -19,7 +20,9 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     FrozenJsonValue,
     canonical_json_bytes,
 )
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 
+_HALF_CREDENTIALS: Final = frozenset(("client_id", "username", "auth_mode"))
 _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
 _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
@@ -153,3 +156,36 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
             if resubmittable(path, after)
         }
     )
+
+
+def _survives_restore(path: Path) -> bool:
+    """A credential cannot be shown for review, so a restore keeps the live one and the account it belongs to."""
+    if path[0] != "litellm_params" or len(path) == 1:
+        return not is_public(path)
+    return not is_public(path) or path[1] in ADMIN_PARAMS or path[-1] in _HALF_CREDENTIALS
+
+
+def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refused:
+    """The agent with its earlier card and parameters, its current credentials, and everything else as it is now."""
+
+    def restorable(snapshot: AgentSnapshot) -> Mapping[Path, Leaf]:
+        return {
+            path: leaf for path, leaf in leaves(snapshot).items() if path[0] in ("agent_card_params", "litellm_params")
+        }
+
+    current, earlier = restorable(live), restorable(source)
+    chosen: Final = _nested(
+        {
+            **{path: leaf.value for path, leaf in earlier.items() if not _survives_restore(path)},
+            **{path: leaf.value for path, leaf in current.items() if _survives_restore(path)},
+        }
+    )
+    card, params = chosen.get("agent_card_params", {}), chosen.get("litellm_params", {})
+    candidate: Final = replace(
+        live,
+        agent_card_params=card if isinstance(card, Mapping) else None,
+        litellm_params=params if isinstance(params, Mapping) else None,
+    ).normalized()
+    if any(_hidden(before) or _hidden(after) for _, before, after in _changes(live, candidate)):
+        return Refused("review_required", "Restoring this version would change protected values.")
+    return check_destinations(live, candidate) or candidate

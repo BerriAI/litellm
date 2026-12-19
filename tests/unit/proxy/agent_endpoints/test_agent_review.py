@@ -10,10 +10,12 @@ from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_o
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
     displayed_to_author,
+    restored,
     review_diff,
     suggested_change,
 )
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, edited, strings
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
@@ -53,6 +55,33 @@ def test_an_unchanged_agent_has_an_empty_review(snapshot: AgentSnapshot) -> None
     diff: Final = review_diff(snapshot, snapshot)
     assert (diff["changed_public_fields"], diff["protected_changes"]) == ({}, ())
     assert suggested_change(snapshot, snapshot) == {}
+
+
+@given(agents, agents)
+def test_a_restore_returns_the_old_card_and_parameters_without_any_old_credential(
+    live: AgentSnapshot, source: AgentSnapshot
+) -> None:
+    result: Final = restored(live, source)
+    if isinstance(result, Refused):
+        assert result.code in ("review_required", "invalid_field")
+        return
+    before, earlier, after = leaves(live), leaves(source), leaves(result)
+    sealed: Final = {path: leaf.value for path, leaf in before.items() if leaf.hides_something}
+    assert {path: leaf.value for path, leaf in after.items() if leaf.hides_something} == sealed
+    described: Final = {
+        path for path in earlier if path[0] == "agent_card_params" and not earlier[path].hides_something
+    }
+    assert {path: after[path].value for path in described} == {path: earlier[path].value for path in described}
+    for column in ("agent_name", "static_headers", "extra_headers", "kill_switch", "tpm_limit", "enabled"):
+        assert getattr(result, column) == getattr(live.normalized(), column)
+
+
+@given(agents)
+def test_restoring_the_current_version_changes_nothing(live: AgentSnapshot) -> None:
+    result: Final = restored(live, live)
+    assert isinstance(result, AgentSnapshot)
+    assert canonical_json_bytes(result.litellm_params or {}) == canonical_json_bytes(live.litellm_params or {})
+    assert canonical_json_bytes(result.agent_card_params or {}) == canonical_json_bytes(live.agent_card_params or {})
 
 
 @pytest.mark.parametrize(("old", "new"), [(False, 0), (1, True), (1, 1.0), (10**20, 10**20 + 1)])
@@ -128,6 +157,62 @@ def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
     }
     again: Final = edited(base, {**suggestion, "litellm_params": {**suggestion["litellm_params"], "api_key": "k2"}})
     assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
+
+
+def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
+    live: Final = agent(
+        agent_card_params=card(description="now"),
+        litellm_params={
+            "model": "new",
+            "api_key": "live",
+            "client_id": "live-id",
+            "make_public": True,
+            "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live"},
+        },
+        rpm_limit=9,
+    )
+    source: Final = agent(
+        agent_card_params=card(description="then"),
+        litellm_params={
+            "model": "old",
+            "timeout": 3,
+            "api_key": "old",
+            "client_id": "old-id",
+            "make_public": False,
+            "extra_body": {"k": "old"},
+            "databricks_oauth": {"client_id": "old-oauth", "client_secret": "old", "scope": "all"},
+        },
+        rpm_limit=1,
+    )
+    result: Final = restored(live, source)
+    assert isinstance(result, AgentSnapshot)
+    assert json.loads(canonical_json_bytes(result)) == {
+        **json.loads(canonical_json_bytes(live)),
+        "agent_card_params": card(description="then"),
+        "litellm_params": {
+            "model": "old",
+            "timeout": 3,
+            "api_key": "live",
+            "client_id": "live-id",
+            "make_public": True,
+            "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live", "scope": "all"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("live", "source"),
+    [
+        ({"api_base": "https://new.example.com", "api_key": "k"}, {"api_base": "https://old.example.com"}),
+        ({"api_base": "https://a.example.com/v1"}, {"api_base": "https://a.example.com/v1?token=t"}),
+        ({"api_base": "https://a.example.com/v1?token=t"}, {"api_base": "https://a.example.com/v1"}),
+        ({"api_base": "https://a.example.com/v1"}, {"api_base": "http://127.0.0.1/v1"}),
+    ],
+)
+def test_a_restore_that_would_misplace_a_credential_is_refused(
+    live: dict[str, object], source: dict[str, object]
+) -> None:
+    assert isinstance(restored(agent(litellm_params=live), agent(litellm_params=source)), Refused)
 
 
 @pytest.mark.parametrize(

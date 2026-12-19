@@ -12,7 +12,7 @@ from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.change_refusal import EXPLAINED, Refused
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
-from litellm.proxy.agent_endpoints.change_requests import Decision, Submit
+from litellm.proxy.agent_endpoints.change_requests import Decision, Restore, Submit
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail
 from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, check_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -136,3 +136,9 @@ async def decide_agent_change(id: str, request: Request, caller: Caller) -> Agen
 async def withdraw_agent_change(id: str, request: Request, caller: Caller) -> AgentChangeDetail:
     await _body(request, _Withdraw)
     return _result(await change_requests.withdraw(caller.client, caller.actor, id))
+
+
+@router.post("/v1/agents/{agent_id}/rollback", openapi_extra=_schema(Restore))
+async def rollback_agent(agent_id: str, request: Request, caller: Caller) -> AgentChangeDetail:
+    wanted: Final = await _body(request, Restore)
+    return _result(await change_requests.restore(caller.client, global_agent_registry, caller.actor, agent_id, wanted))

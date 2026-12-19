@@ -20,6 +20,7 @@ from litellm.proxy.agent_endpoints import agent_commit, agent_history, proposal_
 from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, read_live, transaction
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_resolution
 from litellm.proxy.agent_endpoints.agent_history import Revision, TeamIdentity, Version
+from litellm.proxy.agent_endpoints.agent_review import restored
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused, explain, stale, storable
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, detail
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 _ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")
 _REVIEW_REQUIRED: Final = Refused("review_required", "The reviewed configuration is no longer valid. Review it again.")
 _WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
+_INVALID_SOURCE: Final = Refused("invalid_source", "Select an earlier deployed configuration.", "version")
 
 Text: TypeAlias = Annotated[StrictStr, AfterValidator(storable)]
 
@@ -80,6 +82,12 @@ class Decision(BaseModel):
         if info.data.get("deploy") is False and not (value or "").strip():
             raise explain("Enter a reason for rejection.")
         return value
+
+
+class Restore(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    version: Version
+    expected_version: Version
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,3 +289,62 @@ async def _deploy(
         return _Deployed(await detail(tx, actor, promoted), saved, granted)
 
     return await transaction(client, save)
+
+
+async def restore(
+    client: PrismaClient, registry: AgentRegistry, actor: Actor, agent_id: str, request: Restore
+) -> AgentChangeDetail | Refused:
+    """Bring back an earlier version's card and parameters as a new version, with the agent's current credentials."""
+    if not actor.admin:
+        return NOT_FOUND
+
+    async def prepare(tx: PrismaTransaction) -> _Plan | Refused:
+        live: Final = await read_live(tx, agent_id)
+        if live is None:
+            return NOT_FOUND
+        if live.version != request.expected_version:
+            return stale(live.version)
+        if request.version >= live.version:
+            return _INVALID_SOURCE
+        source: Final = await agent_history.deployed(tx, agent_id, request.version)
+        if source is None:
+            return NOT_FOUND
+        if source.kind == "delete":
+            return _INVALID_SOURCE
+        current: Final = live.snapshot()
+        candidate: Final = restored(current, source.snapshot())
+        if isinstance(candidate, Refused):
+            return candidate
+        return _Plan(agent_id, live.version, current, candidate)
+
+    prepared: Final = await _resolved(client, prepare)
+    if isinstance(prepared, Refused):
+        return _needs_review(prepared)
+
+    async def save(tx: PrismaTransaction) -> _Deployed | Refused:
+        plan: Final = await prepared(tx)
+        if plan == NOT_FOUND:
+            return stale(None)  # it was there a moment ago, so someone has deleted it
+        if isinstance(plan, Refused):
+            return plan
+
+        async def record(tx: PrismaTransaction, version: int) -> Revision:
+            return await agent_history.record(
+                tx,
+                agent_id=agent_id,
+                kind="rollback",
+                version=version,
+                actor=actor.user_id,
+                snapshot=plan.candidate,
+                restored_from=request.version,
+            )
+
+        reviewed: Final = Reviewed(agent_id, plan.made_from, plan.candidate)
+        outcome: Final = await agent_commit.deploy(tx, registry, reviewed, actor.user_id, record)
+        if isinstance(outcome, Refused):
+            return outcome
+        saved, revision = outcome
+        return _Deployed(await detail(tx, actor, revision), saved)
+
+    deployed: Final = await transaction(client, save)
+    return _needs_review(deployed) if isinstance(deployed, Refused) else await deployed.publish(client, registry)

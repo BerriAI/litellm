@@ -864,6 +864,7 @@
 {"path": "/v1/agents/{agent_id}/identity", "methods": ["GET"], "category": "management"},
 {"path": "/v1/agents/{agent_id}/kill_switch", "methods": ["POST"], "category": "management"},
 {"path": "/v1/agents/{agent_id}/make_public", "methods": ["POST"], "category": "management"},
+{"path": "/v1/agents/{agent_id}/rollback", "methods": ["POST"], "category": "management"},
 {"path": "/v1/audio/speech", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/audio/transcriptions", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/batches", "methods": ["GET"], "category": "inference"},
