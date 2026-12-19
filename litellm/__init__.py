@@ -715,6 +715,7 @@ nvidia_riva_models: Set[str] = set()
 gnani_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 soniox_models: Set[str] = set()
 zoom_ai_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
+aircaps_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 sambanova_models: Set[str] = set()
 scaledown_models: Final[Set[str]] = set()  # Price reloads update this registry through existing references.
 sambanova_embedding_models: Set[str] = set()
@@ -906,6 +907,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "gnani": gnani_models,
             "soniox": soniox_models,
             "zoom_ai": zoom_ai_models,
+            "aircaps": aircaps_models,
             "sambanova": sambanova_models,
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
@@ -1255,6 +1257,7 @@ def _known_models() -> frozenset[str]:
         | gnani_models
         | soniox_models
         | zoom_ai_models
+        | aircaps_models
         | sambanova_models
         | scaledown_models
         | azure_text_models
@@ -1403,6 +1406,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "gnani": gnani_models,
         "soniox": soniox_models,
         "zoom_ai": zoom_ai_models,
+        "aircaps": aircaps_models,
         "sambanova": sambanova_models | sambanova_embedding_models,
         "scaledown": scaledown_models,
         "novita": novita_models,
