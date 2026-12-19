@@ -1,0 +1,31 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import type { Agent } from "@/components/agents/types";
+import { backgroundFetchClient as client } from "@/lib/http/api";
+import type { components } from "@/lib/http/schema";
+
+export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
+export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
+
+export type ManagedAgent = Agent & { version: number };
+
+const readOptions = { retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+const pageOptions = {
+  ...readOptions,
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
+};
+
+export function useChanges(status?: ChangeSummary["status"]) {
+  const options = { ...pageOptions, queryKey: ["agentChanges", status] };
+  return useInfiniteQuery({
+    ...options,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data } = await client.GET("/v1/change_requests", {
+        params: { query: { status, cursor: pageParam } },
+        signal,
+      });
+      if (!data) throw new Error("Missing change request page");
+      return data;
+    },
+  });
+}
