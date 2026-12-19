@@ -120,6 +120,8 @@ function mockApi({
       },
     ],
     [`${prefix}/roles`, { items: [] }],
+    [`${prefix}/fleet/models/managed`, []],
+    [`${prefix}/fleet/keys`, []],
     [
       `${prefix}/fleet/models`,
       {
@@ -401,7 +403,10 @@ describe("control plane dashboard mode", () => {
     expect(within(account).queryByText("Could not load your Lens preference.")).not.toBeInTheDocument();
     expect(fetcher.mock.calls.some(([url]) => url.includes("/lens/privacy/me"))).toBe(false);
   });
-  it("commits the dataplane query before leaving a Fleet page", async () => {
+  it.each([
+    ["fleet-models", "models-and-endpoints"],
+    ["fleet-keys", "api-keys"],
+  ])("commits the dataplane query before leaving %s", async (section, dataplaneRoute) => {
     mockApi({ scopes: ["dataplanes:read", "proxy:read", "fleet:read"], bindings: null });
     const urlUpdates: string[] = [];
     const router = { ...testRouter, replace: (href: string) => urlUpdates.push(href) };
@@ -412,11 +417,11 @@ describe("control plane dashboard mode", () => {
         hasMemory
       >
         <AppRouterContext.Provider value={router}>
-          <PathnameContext.Provider value="/ui/control-plane/fleet-models/">
+          <PathnameContext.Provider value={`/ui/control-plane/${section}/`}>
             <SearchParamsContext.Provider value={new URLSearchParams()}>
               <DashboardMode>
                 <DashboardLayout>
-                  <ControlPlanePage section="fleet-models" />
+                  <ControlPlanePage section={section} />
                 </DashboardLayout>
               </DashboardMode>
             </SearchParamsContext.Provider>
@@ -428,10 +433,10 @@ describe("control plane dashboard mode", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Search or jump to…" }));
     const palette = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(palette).getByRole("option", { name: /^Models/ })).not.toHaveAttribute("aria-disabled", "true");
-    expect(within(palette).queryByRole("option", { name: /^Virtual Keys/ })).not.toBeInTheDocument();
+    expect(within(palette).getByRole("option", { name: /^Virtual Keys/ })).toBeVisible();
     await userEvent.keyboard("{Escape}");
     fireEvent.change(await screen.findByRole("combobox", { name: "Dashboard mode" }), { target: { value: "east" } });
-    await waitFor(() => expect(urlUpdates).toEqual(["?dataplane=east", "/ui/models-and-endpoints/?dataplane=east"]));
+    await waitFor(() => expect(urlUpdates).toEqual(["?dataplane=east", `/ui/${dataplaneRoute}/?dataplane=east`]));
     fireEvent.click(screen.getByRole("button", { name: "Search or jump to…" }));
     const eastPalette = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(eastPalette).getByRole("option", { name: /^Virtual Keys/ })).toBeVisible();
@@ -449,9 +454,13 @@ describe("control plane dashboard mode", () => {
     expect(sidebar().getByRole("link", { name: "Models" })).toHaveAttribute("href", "/ui/control-plane/fleet-models");
     expect(sidebar().getByRole("link", { name: "Teams" })).toHaveAttribute("href", "/ui/control-plane/fleet-teams");
     expect(sidebar().getByRole("link", { name: "Dataplanes" })).toBeInTheDocument();
-    expect(sidebar().queryByText("Virtual Keys", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("Usage", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
+    expect(sidebar().getByRole("link", { name: "Virtual Keys" })).toHaveAttribute(
+      "href",
+      "/ui/control-plane/fleet-keys",
+    );
+    expect(sidebar().queryByRole("link", { name: /^Fleet (Models|Keys|Teams)$/ })).not.toBeInTheDocument();
     expect(fetcher.mock.calls.some(([url]) => url.includes("/proxy/"))).toBe(false);
 
     fireEvent.change(picker(), { target: { value: "west" } });
@@ -462,6 +471,10 @@ describe("control plane dashboard mode", () => {
       "/ui/models-and-endpoints?dataplane=west",
     );
     expect(sidebar().getByRole("link", { name: "Teams" })).toHaveAttribute("href", "/ui/teams?dataplane=west");
+    expect(sidebar().getByRole("link", { name: "Virtual Keys" })).toHaveAttribute(
+      "href",
+      "/ui/api-keys?dataplane=west",
+    );
     expect(sidebar().queryByRole("link", { name: "Dataplanes" })).not.toBeInTheDocument();
     expect(sidebar().queryByText("Tools", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
@@ -473,6 +486,10 @@ describe("control plane dashboard mode", () => {
     fireEvent.change(picker(), { target: { value: "" } });
     await waitFor(() =>
       expect(sidebar().getByRole("link", { name: "Models" })).toHaveAttribute("href", "/ui/control-plane/fleet-models"),
+    );
+    expect(sidebar().getByRole("link", { name: "Virtual Keys" })).toHaveAttribute(
+      "href",
+      "/ui/control-plane/fleet-keys",
     );
   });
 
@@ -1070,6 +1087,384 @@ describe("control plane dashboard mode", () => {
     expect(screen.getByRole("cell", { name: "east-model" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/fleet/models"))).toHaveLength(2));
+  });
+
+  it("defines a fleet model and shows synchronization failures per dataplane", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: ["east"] });
+    const model = { fleet_model_id: "fleet-chat", model_name: "Fleet chat", revision: "r2" };
+    overrideResponse(fetcher, "/fleet/models/fleet-chat", () => Response.json(model));
+    overrideResponse(fetcher, "/fleet/models/fleet-chat/status", () =>
+      Response.json({
+        ...model,
+        dataplanes: [
+          {
+            dataplane_id: "east",
+            model_id: "deployment",
+            state: "unreachable",
+            desired_revision: "r2",
+            attempted_revision: "r2",
+            applied_revision: "r1",
+            last_error: "Connection refused",
+          },
+        ],
+      }),
+    );
+    await signIn("fleet-models");
+    fireEvent.click(screen.getByRole("button", { name: "Define model" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Define model" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Fleet model ID" }), { target: { value: "fleet-chat" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: "Model name" }), { target: { value: "Fleet chat" } });
+    const params = { model: "openai/mock", api_key: "os.environ/MOCK_API_KEY" };
+    fireEvent.change(dialog.getByRole("textbox", { name: /LiteLLM parameters/ }), {
+      target: { value: JSON.stringify(params) },
+    });
+    fireEvent.change(dialog.getByRole("textbox", { name: "TPM" }), { target: { value: "0" } });
+    expect(dialog.queryByRole("checkbox", { name: "west" })).not.toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("checkbox", { name: "east" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const row = within(await screen.findByRole("row", { name: /east unreachable/i }));
+    expect(row.getByRole("cell", { name: "r1" })).toBeInTheDocument();
+    expect(row.getAllByRole("cell", { name: "r2" })).toHaveLength(2);
+    expect(row.getByRole("cell", { name: "Connection refused" })).toBeInTheDocument();
+    const expectedModel = { model_name: "Fleet chat", litellm_params: params, tpm: 0, dataplanes: ["east"] };
+    expect(fetcher).toHaveBeenCalledWith(
+      `${prefix}/fleet/models/fleet-chat?create_only=true`,
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify(expectedModel),
+      }),
+    );
+  });
+
+  it("shows dataplane reasons when defining a fleet model fails", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const problem = {
+      type: "urn:litellm:error:fleet-model-conflict",
+      title: "Conflict",
+      status: 409,
+      detail: "Fleet model target selection failed.",
+      conflicts: [{ dataplane_id: "east", reason: "Deployment is already managed." }],
+    };
+    overrideResponse(fetcher, "/fleet/models/fleet-chat", () => Response.json(problem, { status: 409 }));
+    await signIn("fleet-models");
+    fireEvent.click(await screen.findByRole("button", { name: "Define model" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Define model" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Fleet model ID" }), { target: { value: "fleet-chat" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: "Model name" }), { target: { value: "Fleet chat" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: /LiteLLM parameters/ }), {
+      target: { value: '{"model":"openai/mock"}' },
+    });
+    fireEvent.click(dialog.getByRole("checkbox", { name: "east" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent("Save failed on the following dataplanes.");
+    expect(alert).toHaveTextContent("east: Deployment is already managed.");
+  });
+
+  it("rejects a duplicate model ID without falling back to an overwrite", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const path = "/fleet/models/fleet-chat";
+    const write = vi.fn((url: string) =>
+      url.endsWith("?create_only=true")
+        ? Response.json({ type: "urn:litellm:error:fleet-model-id-exists" }, { status: 409 })
+        : Response.json({ fleet_model_id: "fleet-chat", model_name: "Replacement" }),
+    );
+    const originalFetch = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, options) =>
+      url.split("?")[0] === `${prefix}${path}` && options?.method === "PUT" ? write(url) : originalFetch(url, options),
+    );
+    await signIn("fleet-models");
+    fireEvent.click(screen.getByRole("button", { name: "Define model" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Define model" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Fleet model ID" }), { target: { value: "fleet-chat" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: "Model name" }), { target: { value: "Replacement" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: /LiteLLM parameters/ }), {
+      target: { value: '{"model":"openai/mock"}' },
+    });
+    fireEvent.click(dialog.getByRole("checkbox", { name: "east" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "This fleet model ID already exists. Choose another ID.",
+    );
+    expect(dialog.getByRole("textbox", { name: "Fleet model ID" })).toHaveValue("fleet-chat");
+    expect(write.mock.calls).toEqual([[`${prefix}${path}?create_only=true`]]);
+  });
+
+  it.each([
+    {
+      resources: "models",
+      kind: "model",
+      field: "Model name",
+      missing: "Exactly one deployment must match the exact model name.",
+      managed: "Deployment is already managed.",
+    },
+    {
+      resources: "keys",
+      kind: "key",
+      field: "Key alias",
+      missing: "No matching regional key.",
+      managed: "Key is already managed.",
+    },
+  ])("shows adoption failure reasons for fleet $resources", async ({ resources, kind, field, missing, managed }) => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const problem = {
+      type: `urn:litellm:error:fleet-${kind}-conflict`,
+      title: "Conflict",
+      status: 409,
+      detail: `Fleet ${kind} target selection failed.`,
+      conflicts: [
+        { dataplane_id: "west", reason: missing },
+        { dataplane_id: "east", reason: managed },
+      ],
+    };
+    overrideResponse(fetcher, `/fleet/${resources}/adopt`, () =>
+      Response.json(problem, { status: 409, headers: { "Content-Type": "application/problem+json" } }),
+    );
+    await signIn(`fleet-${resources}`);
+    fireEvent.click(screen.getByRole("button", { name: `Adopt ${kind}` }));
+    const dialog = within(screen.getByRole("dialog", { name: `Adopt ${kind}` }));
+    fireEvent.change(dialog.getByRole("textbox", { name: field }), { target: { value: "Retail" } });
+    fireEvent.click(dialog.getByRole("checkbox", { name: "east" }));
+    fireEvent.click(dialog.getByRole("checkbox", { name: "west" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent(`west: ${missing}`);
+    expect(alert).toHaveTextContent(`east: ${managed}`);
+  });
+
+  it("adopts a key by alias and loads desired limits for edits", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const key = { fleet_key_id: "abc", key_alias: "Retail key", revision: "r1", dataplanes: ["east"] };
+    let adopted = false;
+    overrideResponse(fetcher, "/fleet/keys", () => Response.json(adopted ? [key] : []));
+    overrideResponse(fetcher, "/fleet/keys/adopt", () => {
+      adopted = true;
+      return Response.json(key);
+    });
+    overrideResponse(fetcher, "/fleet/keys/abc/desired", () =>
+      Response.json({ ...key, adopted_dataplanes: ["east"], desired: { tpm_limit: 100, models: [] } }),
+    );
+    overrideResponse(fetcher, "/fleet/keys/abc/status", () =>
+      Response.json({
+        ...key,
+        dataplanes: [
+          {
+            dataplane_id: "west",
+            state: "deleted",
+            desired_revision: null,
+            attempted_revision: null,
+            applied_revision: null,
+            last_error: null,
+          },
+        ],
+      }),
+    );
+    overrideResponse(fetcher, "/fleet/keys/abc", () => Response.json(key));
+    await signIn("fleet-keys");
+    fireEvent.click(screen.getByRole("button", { name: "Adopt key" }));
+    const adoption = within(screen.getByRole("dialog", { name: "Adopt key" }));
+    fireEvent.change(adoption.getByRole("textbox", { name: "Key alias" }), { target: { value: "Retail key" } });
+    fireEvent.click(adoption.getByRole("checkbox", { name: "east" }));
+    fireEvent.click(adoption.getByRole("button", { name: "Save" }));
+    const row = within(await screen.findByRole("row", { name: /Retail key/ }));
+    expect(fetcher).toHaveBeenCalledWith(
+      `${prefix}/fleet/keys/adopt`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ key_alias: "Retail key", dataplanes: ["east"] }),
+      }),
+    );
+    fireEvent.click(row.getByRole("button", { name: "Edit key limits" }));
+    const editor = within(await screen.findByRole("dialog", { name: "Edit key limits" }));
+    expect(editor.getByRole("textbox", { name: "TPM" })).toHaveValue("100");
+    expect(editor.queryByRole("checkbox", { name: "west" })).not.toBeInTheDocument();
+    fireEvent.change(editor.getByRole("textbox", { name: "TPM" }), { target: { value: "null" } });
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("row", { name: /west deleted/i })).toBeInTheDocument();
+    const update = { models: [], tpm_limit: null, dataplanes: ["east"], expected_revision: "r1" };
+    await waitFor(() =>
+      expect(fetcher).toHaveBeenCalledWith(
+        `${prefix}/fleet/keys/abc`,
+        expect.objectContaining({
+          method: "PUT",
+          body: JSON.stringify(update),
+        }),
+      ),
+    );
+  });
+
+  it.each([
+    {
+      section: "fleet-models",
+      list: "/fleet/models/managed",
+      resource: "/fleet/models/abc",
+      item: { fleet_model_id: "abc", model_name: "Fleet model", desired: { litellm_params: { model: "openai/mock" } } },
+      edit: "Edit model",
+      warning: "This will delete the model from these dataplanes:",
+      payload: { model_name: "Fleet model", litellm_params: { model: "openai/mock" }, dataplanes: ["east"] },
+    },
+    {
+      section: "fleet-keys",
+      list: "/fleet/keys",
+      resource: "/fleet/keys/abc",
+      item: {
+        fleet_key_id: "abc",
+        key_alias: "Fleet key",
+        adopted_dataplanes: ["east", "west"],
+        desired: { tpm_limit: 100 },
+      },
+      edit: "Edit key limits",
+      warning: "This will delete the virtual key from these dataplanes:",
+      payload: { tpm_limit: 100, dataplanes: ["east"] },
+    },
+  ])(
+    "confirms regional deletion before updating $section",
+    async ({ section, list, resource, item, edit, warning, payload }) => {
+      const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+      const detail = { ...item, revision: "r1", dataplanes: ["east", "west"] };
+      overrideResponse(fetcher, list, () => Response.json([detail]));
+      overrideResponse(fetcher, `${resource}/desired`, () => Response.json(detail));
+      overrideResponse(fetcher, resource, () => Response.json(detail));
+      overrideResponse(fetcher, `${resource}/status`, () => Response.json({ dataplanes: [] }));
+      await signIn(section);
+      fireEvent.click(await screen.findByRole("button", { name: edit }));
+      const editor = within(await screen.findByRole("dialog", { name: edit }));
+      fireEvent.click(editor.getByRole("checkbox", { name: "west" }));
+      fireEvent.click(editor.getByRole("button", { name: "Save" }));
+      const confirmation = within(await screen.findByRole("dialog", { name: "Remove target dataplanes?" }));
+      expect(confirmation.getByText(warning)).toBeVisible();
+      expect(confirmation.getByRole("list")).toHaveTextContent(/^west$/);
+      const puts = () =>
+        fetcher.mock.calls.filter(([url, init]) => url === `${prefix}${resource}` && init?.method === "PUT");
+      expect(puts()).toHaveLength(0);
+      fireEvent.click(confirmation.getByRole("button", { name: "Back" }));
+      const reopened = within(screen.getByRole("dialog", { name: edit }));
+      expect(reopened.getByRole("checkbox", { name: "west" })).not.toBeChecked();
+      expect(puts()).toHaveLength(0);
+      fireEvent.click(reopened.getByRole("button", { name: "Save" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove and save" }));
+      await waitFor(() => expect(puts()).toHaveLength(1));
+      expect(puts()[0][1]?.body).toBe(JSON.stringify({ ...payload, expected_revision: "r1" }));
+    },
+  );
+
+  it("shows dataplane reasons when saving fleet key limits fails", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const key = { fleet_key_id: "abc", key_alias: "Retail key", revision: "r1", dataplanes: ["east"] };
+    const reason = "The regional key was deleted. Release this dataplane and adopt it again.";
+    const problem = {
+      type: "urn:litellm:error:fleet-key-conflict",
+      title: "Conflict",
+      status: 409,
+      detail: "Fleet key target selection failed.",
+      conflicts: [{ dataplane_id: "east", reason }],
+    };
+    overrideResponse(fetcher, "/fleet/keys", () => Response.json([key]));
+    overrideResponse(fetcher, "/fleet/keys/abc/desired", () =>
+      Response.json({ ...key, adopted_dataplanes: ["east"], desired: { tpm_limit: 100 } }),
+    );
+    overrideResponse(fetcher, "/fleet/keys/abc", () => Response.json(problem, { status: 409 }));
+    await signIn("fleet-keys");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit key limits" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit key limits" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "TPM" }), { target: { value: "200" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent("Save failed on the following dataplanes.");
+    expect(alert).toHaveTextContent(`east: ${reason}`);
+  });
+
+  it("tells the operator to reload when saving stale fleet key limits", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const key = { fleet_key_id: "abc", key_alias: "Retail key", revision: "r1", dataplanes: ["east"] };
+    const problem = {
+      type: "urn:litellm:error:fleet-revision-conflict",
+      title: "Conflict",
+      status: 409,
+      detail: "The fleet resource changed. Reload and try again.",
+    };
+    overrideResponse(fetcher, "/fleet/keys", () => Response.json([key]));
+    overrideResponse(fetcher, "/fleet/keys/abc/desired", () =>
+      Response.json({ ...key, adopted_dataplanes: ["east"], desired: { tpm_limit: 100 } }),
+    );
+    overrideResponse(
+      fetcher,
+      "/fleet/keys/abc",
+      () =>
+        new Response(JSON.stringify(problem), { status: 409, headers: { "Content-Type": "application/problem+json" } }),
+    );
+    await signIn("fleet-keys");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit key limits" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit key limits" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "TPM" }), { target: { value: "200" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+
+    expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "This resource changed since you opened it. Close and reopen the editor to reload it.",
+    );
+  });
+
+  it.each([
+    { removeTarget: false, dialogName: "Edit model" },
+    { removeTarget: true, dialogName: "Remove target dataplanes?" },
+  ])("shows model save conflicts in the $dialogName dialog", async ({ removeTarget, dialogName }) => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const resource = "/fleet/models/abc";
+    const detail = {
+      fleet_model_id: "abc",
+      model_name: "Fleet model",
+      revision: "r1",
+      dataplanes: ["east", "west"],
+      desired: { litellm_params: { model: "openai/mock" } },
+    };
+    overrideResponse(fetcher, "/fleet/models/managed", () => Response.json([detail]));
+    overrideResponse(fetcher, `${resource}/desired`, () => Response.json(detail));
+    overrideResponse(fetcher, resource, () =>
+      Response.json(
+        {
+          type: "urn:litellm:error:fleet-model-conflict",
+          detail: "Fleet model target selection failed.",
+          conflicts: [{ dataplane_id: "east", reason: "Deployment is already managed." }],
+        },
+        { status: 409 },
+      ),
+    );
+    await signIn("fleet-models");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit model" }));
+    const editor = within(await screen.findByRole("dialog", { name: "Edit model" }));
+    if (removeTarget) fireEvent.click(editor.getByRole("checkbox", { name: "west" }));
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+    const dialog = within(await screen.findByRole("dialog", { name: dialogName }));
+    if (removeTarget) fireEvent.click(dialog.getByRole("button", { name: "Remove and save" }));
+
+    const alert = await dialog.findByRole("alert");
+    expect(alert).toHaveTextContent("Save failed on the following dataplanes.");
+    expect(alert).toHaveTextContent("east: Deployment is already managed.");
+  });
+
+  it("tells the operator to reload when saving a stale fleet model", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const resource = "/fleet/models/abc";
+    const detail = {
+      fleet_model_id: "abc",
+      model_name: "Fleet model",
+      revision: "r1",
+      dataplanes: ["east"],
+      desired: { litellm_params: { model: "openai/mock" } },
+    };
+    overrideResponse(fetcher, "/fleet/models/managed", () => Response.json([detail]));
+    overrideResponse(fetcher, `${resource}/desired`, () => Response.json(detail));
+    overrideResponse(fetcher, resource, () =>
+      Response.json({ type: "urn:litellm:error:fleet-revision-conflict" }, { status: 409 }),
+    );
+    await signIn("fleet-models");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit model" }));
+    const editor = within(await screen.findByRole("dialog", { name: "Edit model" }));
+    fireEvent.click(editor.getByRole("button", { name: "Save" }));
+
+    expect(await editor.findByRole("alert")).toHaveTextContent(
+      "This resource changed since you opened it. Close and reopen the editor to reload it.",
+    );
   });
 
   it("leaves legacy worker mode on the existing dashboard", async () => {

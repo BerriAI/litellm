@@ -10,6 +10,7 @@ export function controlPlaneRoute(pathname: string) {
 }
 
 const sharedPages = [
+  ["api-keys", "fleet-keys"],
   ["models-and-endpoints", "fleet-models"],
   ["teams", "fleet-teams"],
   ["usage", "fleet-usage"],
@@ -27,6 +28,11 @@ export const controlPlanePages: Record<string, { label: ParseKeys; description: 
   "fleet-models": {
     label: "controlPlane.models",
     description: "controlPlane.fleetModelsDescription",
+    scope: "fleet:read",
+  },
+  "fleet-keys": {
+    label: "shell.nav.items.virtualKeys",
+    description: "controlPlane.fleetKeysDescription",
     scope: "fleet:read",
   },
   "fleet-teams": {
