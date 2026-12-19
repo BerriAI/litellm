@@ -182,21 +182,21 @@ ignoreUntil = 2027-01-05
 reason = "Fixed in filelock 4.3.0 (2026-11-22), which requires Python >= 3.11. Python 3.11+ locks 4.3.2. Python 3.10 has no fixed release, and 3.20.3 has no SoftReadWriteLock. Remove when a Python 3.10 fix is available or 3.10 support ends"
 
 [[IgnoredVulns]]
-id = "GHSA-8w9h-qcf8-jg86"
-ignoreUntil = 2026-12-15
-reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-01-19
+reason = "GHSA-8w9h-qcf8-jg86: orjson loads can substitute colliding JSON keys; no fixed release exists as of 2026-12-19. Only the CI dependency group brings in orjson via langgraph-sdk and langsmith; the proxy uses meteorjson. Remove when the CI dependencies drop orjson or a fixed release is lockable"
 
 [[IgnoredVulns]]
-id = "GHSA-gxwc-9pfr-x84p"
-ignoreUntil = 2026-12-15
-reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-01-19
+reason = "GHSA-gxwc-9pfr-x84p: orjson dumps can corrupt memory when serializing mixed strings and numbers; no fixed release exists as of 2026-12-19. Only the CI dependency group brings in orjson via langgraph-sdk and langsmith; the proxy uses meteorjson. Remove when the CI dependencies drop orjson or a fixed release is lockable"
 
 [[IgnoredVulns]]
-id = "GHSA-xx49-6mph-j9xm"
-ignoreUntil = 2026-12-15
-reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-01-19
+reason = "GHSA-xx49-6mph-j9xm: orjson loads can read freed memory when given a released memoryview; no fixed release exists as of 2026-12-19. Only the CI dependency group brings in orjson via langgraph-sdk and langsmith; the proxy uses meteorjson. Remove when the CI dependencies drop orjson or a fixed release is lockable"
 
 [[IgnoredVulns]]
-id = "GHSA-x24x-6cph-g679"
-ignoreUntil = 2026-12-15
-reason = "orjson has no patched release and is only in the ci dependency group. langgraph-sdk 0.4.16 and langsmith 0.16.11 switch to meteorjson. Both were published 2026-12-10 and clear uv's 3-day window on 2026-12-13 for Python 3.11+. Python 3.10 still has no compatible release that removes orjson. Recheck both resolutions before this exception expires."
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-01-19
+reason = "GHSA-x24x-6cph-g679: orjson dumps can corrupt memory when serializing nested arrays; no fixed release exists as of 2026-12-19. Only the CI dependency group brings in orjson via langgraph-sdk and langsmith; the proxy uses meteorjson. Remove when the CI dependencies drop orjson or a fixed release is lockable"
