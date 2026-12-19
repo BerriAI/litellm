@@ -1,6 +1,6 @@
 # LiteLLM All Prometheus Metrics dashboard
 
-Every `litellm_*` metric family the proxy can expose on `/metrics` (143 families across 98 panels), grouped into rows: proxy traffic, latency, spend and tokens, cache, LLM API deployments, key and team rate limits, budgets, guardrails, MCP, managed files and batches, users and teams, the Redis circuit breaker, the spend log cleanup job, the `prometheus_system` service callback metrics (per-service latency, request and failure rates, spend update queue sizes), project model rate limits, and the agent tracing export to Lens. Panel titles are the metric names so you can grep the JSON for the metric you care about
+Every `litellm_*` metric family the proxy can expose on `/metrics` is grouped by function in this dashboard, including proxy traffic, latency, spend and tokens, cache, LLM API deployments, key and team rate limits, budgets, guardrails, MCP, managed files and batches, users and teams, the Redis circuit breaker, the spend log cleanup job, `prometheus_system` service callback metrics, project and provider rate limits, and the agent tracing export to Lens. Panel titles include the metric names so you can grep the JSON for the metric you care about
 
 Import `grafana_dashboard.json` from **Dashboards > New > Import** and pick your Prometheus data source when prompted (the `DS_PROMETHEUS` variable). Counters are plotted as `rate()` over `$__rate_interval`, histograms as p50 / p95 / p99, gauges as the raw value grouped by the most useful label. Every query names the metric exactly as the proxy emits it (counters carry the `_total` suffix the Prometheus client adds), and `tests/unit/integrations/test_prometheus_metric_name_consistency.py` fails if a metric is renamed without updating this dashboard
 
@@ -9,3 +9,5 @@ The first eleven rows and the project model rate limits row need only `callbacks
 ## Pre-requisites
 
 Prometheus metrics on the proxy: https://docs.litellm.ai/docs/proxy/prometheus
+
+The Provider rate limits row shows `litellm_provider_ratelimit_limit`, the latest quota reported by a live worker, and p99 from `litellm_provider_ratelimit_utilization`. The histogram records `(limit - remaining) / limit` when the same provider response supplies both values and the limit is positive. The default labels are `api_provider`, `model`, `api_base`, `model_id`, and `quota_type` (`tokens` or `requests`). LiteLLM cache hits and proxy or router rate limits do not contribute to these metrics
