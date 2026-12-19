@@ -46,6 +46,12 @@ class OpenAILikeHandlerStreamCall:
             status_code=status_code, message=error_message
         )
 
+    # FIXME: the handler raised every failure without an HTTP status as a 500, so a refused connection
+    # reaches the caller as `InternalServerError`
+    @property
+    def marks_statusless_errors_as_synthesized(self) -> bool:
+        return False
+
     @property
     def attaches_provider_reply_to_errors(self) -> bool:
         return False
@@ -155,12 +161,6 @@ class OpenAILikeHandlerCall(OpenAILikeHandlerStreamCall):
     """The whole handler call, for providers whose dispatch function passed it a key and a base and nothing else."""
 
     _handler_provider: str
-
-    # FIXME: the handler raised every failure without an HTTP status as a 500, so a refused connection
-    # reaches the caller as `InternalServerError`
-    @property
-    def marks_statusless_errors_as_synthesized(self) -> bool:
-        return False
 
     # FIXME: the dispatch functions passed the handler no headers, so call headers and `litellm.headers` are dropped
     def validate_environment(

@@ -920,3 +920,25 @@ def test_the_old_watsonx_chat_handler_still_sends_a_project_id_given_only_as_a_p
             },
         )
     ]
+
+
+def test_watsonx_chat_refused_connection_keeps_the_500_as_its_provider_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=[{"role": "user", "content": "hello"}],
+            num_retries=0,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(refuse))),
+        )
+
+    assert getattr(raised.value, "litellm_provider_origin_status", None) == 500
