@@ -30541,6 +30541,27 @@ export interface components {
              */
             turns: number;
         };
+        /** AvailableTeam */
+        AvailableTeam: {
+            /** Max Budget */
+            max_budget: number | null;
+            /** Members With Roles */
+            members_with_roles: components["schemas"]["AvailableTeamMember"][];
+            /** Models */
+            models: string[];
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
+        };
+        /** AvailableTeamMember */
+        AvailableTeamMember: {
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "admin" | "user";
+        };
         /** AwsSessionTag */
         AwsSessionTag: {
             /** Key */
@@ -86983,9 +87004,7 @@ export interface operations {
     };
     list_available_teams_team_available_get: {
         parameters: {
-            query?: {
-                response_model?: unknown;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -86998,16 +87017,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AvailableTeam"][];
                 };
             };
         };
