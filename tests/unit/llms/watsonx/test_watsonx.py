@@ -942,3 +942,30 @@ def test_watsonx_chat_refused_connection_keeps_the_500_as_its_provider_status(
         )
 
     assert getattr(raised.value, "litellm_provider_origin_status", None) == 500
+
+
+def test_watsonx_chat_403_is_raised_from_the_old_handlers_error_with_no_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+
+    def forbid(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"errors": [{"message": "forbidden"}]}, request=request)
+
+    with pytest.raises(litellm.PermissionDeniedError) as raised:
+        litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=[{"role": "user", "content": "hello"}],
+            num_retries=0,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(forbid))),
+        )
+
+    handler_error: Final = raised.value.__context__
+    assert (
+        type(handler_error).__name__,
+        handler_error.__cause__,
+        str(raised.value.response.request.url),
+    ) == ("OpenAILikeError", None, "https://www.litellm.ai")

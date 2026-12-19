@@ -28,13 +28,11 @@ from ....utils import (
     remove_additional_properties,
     remove_strict_from_schema,
 )
-from ...base_llm.chat.transformation import BaseLLMException
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ...openai_like.chat.handler_call import OpenAILikeHandlerStreamCall
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import (
     IBMWatsonXMixin,
-    WatsonXAIError,
     get_api_params,  # pyright: ignore[reportUnknownVariableType]  # its `params` is an unparameterized dict
 )
 
@@ -232,12 +230,6 @@ class IBMWatsonXChatConfig(OpenAILikeHandlerStreamCall, IBMWatsonXMixin, OpenAIG
 
     def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
         return "" if model.startswith("deployment/") else model
-
-    def get_error_class(
-        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
-    ) -> BaseLLMException:
-        # FIXME: the watsonx chat handler dropped the provider's response headers from its errors
-        return WatsonXAIError(status_code=status_code, message=error_message)
 
     def get_complete_url(
         self,

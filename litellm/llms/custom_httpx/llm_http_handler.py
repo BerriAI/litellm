@@ -7424,7 +7424,8 @@ class BaseLLMHTTPHandler:
         ):
             provider_error.status_code_is_synthesized = True
         if not getattr(provider_config, "attaches_provider_reply_to_errors", True):
-            raise provider_error from error
+            # the provider's own handler raised its error with no cause set
+            raise provider_error
         raise with_provider_reply(provider_error, error_response) from error
 
     def handle_error(
