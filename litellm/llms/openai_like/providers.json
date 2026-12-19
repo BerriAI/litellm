@@ -416,5 +416,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "modelry": {
+    "base_url": "https://api.tokenaimodels.com/v1",
+    "api_key_env": "MODELRY_API_KEY"
   }
 }
