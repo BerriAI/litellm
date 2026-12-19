@@ -7,13 +7,14 @@ from itertools import accumulate
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY,
     ZOOM_AI_BYOL_LLM_KEY,
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
@@ -434,6 +435,17 @@ def _transcription_addon_pricing_models(litellm_logging_obj: LitellmLoggingObjec
         return ()
 
 
+def _transcription_addon_usage(litellm_logging_obj: LitellmLoggingObject | None) -> tuple[tuple[str, float], ...]:
+    if litellm_logging_obj is None:
+        return ()
+    try:
+        return _ADDON_USAGE.validate_python(
+            litellm_logging_obj.model_call_details.get(REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY, ())
+        )
+    except ValidationError:
+        return ()
+
+
 def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> RealtimeMeteredUsage | None:
     if litellm_logging_obj is None:
         return None
@@ -635,6 +647,7 @@ def handle_realtime_stream_cost_calculation(
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
+            addon_usage=_transcription_addon_usage(litellm_logging_obj),
             deployment_model_info=token_model_info,
         )
         if custom_llm_provider != LlmProviders.ZOOM_AI.value
@@ -792,6 +805,7 @@ def handle_realtime_transcription_cost_calculation(
     litellm_model_name: str,
     custom_pricing_model: str | None = None,
     addon_pricing_models: Sequence[str] = (),
+    addon_usage: Sequence[tuple[str, float]] = (),
     deployment_model_info: ModelInfo | None = None,
 ) -> float:
     """
@@ -832,7 +846,39 @@ def handle_realtime_transcription_cost_calculation(
         (_clips_cost(clips, _cost_map_model_info(addon, custom_llm_provider)) for addon in addon_pricing_models),
         0.0,
     )
-    return base_cost + addon_cost
+    metered_addon_cost: Final = sum(
+        (
+            _transcription_addon_usage_cost(addon, seconds, custom_llm_provider, deployment_model_info)
+            for addon, seconds in addon_usage
+        ),
+        0.0,
+    )
+    return base_cost + addon_cost + metered_addon_cost
+
+
+def _transcription_addon_usage_cost(
+    addon_model: str,
+    seconds: float,
+    custom_llm_provider: str,
+    deployment_model_info: ModelInfo | None,
+) -> float:
+    usage: Final = {"type": "duration", "seconds": seconds}
+    try:
+        addon_entry: Final = _PRICE_ENTRY.validate_python(
+            litellm.model_cost.get(addon_model)  # pyright: ignore[reportUnknownMemberType]  # cost map rows are untyped JSON
+        )
+    except ValidationError:
+        return _transcription_usage_cost(usage, _cost_map_model_info(addon_model, custom_llm_provider))
+    metadata: Final = as_str_mapping(addon_entry.get("metadata")) or {}
+    premium_fraction: Final = metadata.get("premium_fraction")
+    base_model: Final = addon_model.removesuffix("/transcript_edit")
+    if addon_model != base_model and isinstance(premium_fraction, float):
+        return _transcription_usage_cost(
+            usage,
+            _cost_map_model_info(base_model, custom_llm_provider),
+            deployment_model_info,
+        ) * float(premium_fraction)
+    return _transcription_usage_cost(usage, _cost_map_model_info(addon_model, custom_llm_provider))
 
 
 def _clips_cost(clips: Sequence[tuple[Mapping[str, object], str | None]], model_info: ModelInfo | None) -> float:
@@ -842,6 +888,8 @@ def _clips_cost(clips: Sequence[tuple[Mapping[str, object], str | None]], model_
 _TRANSCRIPTION_SESSION_EVENT_TYPES: Final = frozenset(
     {"transcription_session.created", "transcription_session.updated", "session.created", "session.updated"}
 )
+_ADDON_USAGE: Final = TypeAdapter[tuple[tuple[str, float], ...]](tuple[tuple[str, float], ...])
+_PRICE_ENTRY: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 
 
 def _str_field(mapping: Mapping[str, object] | None, key: str) -> str | None:

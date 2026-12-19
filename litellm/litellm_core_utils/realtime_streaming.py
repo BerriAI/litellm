@@ -31,6 +31,7 @@ from litellm.constants import (
     REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY,
 )
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import (
@@ -906,6 +907,9 @@ class RealTimeStreaming:
                 self.logging_obj.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY] = (
                     self.provider_config.transcription_addon_pricing_models()
                 )
+                addon_usage: Final = self.provider_config.transcription_addon_usage()
+                if addon_usage:
+                    self.logging_obj.model_call_details[REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY] = addon_usage
             if self.input_messages:
                 self.logging_obj.model_call_details["messages"] = self.input_messages
             if self.session_tools or self.tool_calls:
@@ -1236,7 +1240,13 @@ class RealTimeStreaming:
         return self.provider_config.builds_setup_from_session_update()
 
     def _holds_session_updates_until_first_content(self) -> bool:
-        return self.session_configuration_request is None and self._builds_setup_lazily()
+        provider_config: Final = self.provider_config
+        return (
+            self.session_configuration_request is None
+            and self._builds_setup_lazily()
+            and provider_config is not None
+            and provider_config.defer_setup_until_first_content()
+        )
 
     async def _rejected_setup_session_update(self, message: str) -> bool:
         provider_config: Final = self.provider_config
@@ -2100,12 +2110,13 @@ class RealTimeStreaming:
                 event, logged=index in logged_before_send
             ) or self._should_drop_event_from_client(event):
                 continue
-            if isinstance(event, dict):
-                self._detect_transcription_session_from_backend(event)
-                self._capture_translation_output_audio(event)
-                if await self._session_ended_by_turn_limits(event):
+            if (event_mapping := as_str_mapping(event)) is not None:
+                self._detect_transcription_session_from_backend(event_mapping)
+                self._capture_translation_output_audio(event_mapping)
+                if await self._session_ended_by_turn_limits(event_mapping):
                     continue
-            is_session_created_event = isinstance(event, dict) and event.get("type") == "session.created"
+            is_session_created_event = event_mapping is not None and event_mapping.get("type") == "session.created"
+            is_session_updated_event = event_mapping is not None and event_mapping.get("type") == "session.updated"
             if is_session_created_event:
                 if self._awaiting_setup_complete:
                     await self._release_content_held_for_setup_complete()
@@ -2124,6 +2135,10 @@ class RealTimeStreaming:
                     event = {**event, "type": "session.updated"}
                 else:
                     self.session_created_sent_to_client = True
+            elif is_session_updated_event:
+                if self._awaiting_setup_complete:
+                    await self._release_content_held_for_setup_complete()
+                await self._complete_deferred_backend_setup()
             event_str = json.dumps(event)
             ## For audio/VAD guardrail path: forward the (possibly retyped)
             ## session.created first, then invoke the one-time guardrail

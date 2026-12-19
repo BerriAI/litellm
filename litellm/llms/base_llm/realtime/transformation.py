@@ -118,6 +118,9 @@ class BaseRealtimeConfig(ABC):
     def builds_setup_from_session_update(self) -> bool:
         return False
 
+    def defer_setup_until_first_content(self) -> bool:
+        return True
+
     def setup_must_complete_before_content(self, setup_message: Mapping[str, object]) -> bool:
         return False
 
@@ -136,6 +139,9 @@ class BaseRealtimeConfig(ABC):
         return None
 
     def transcription_addon_pricing_models(self) -> tuple[str, ...]:
+        return ()
+
+    def transcription_addon_usage(self) -> tuple[tuple[str, float], ...]:
         return ()
 
     def session_refusal(self) -> Exception | None:
