@@ -25,6 +25,19 @@ const fetchRoles = async (): Promise<RoleList> => {
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });
 
+const deleteRole = async (roleId: string): Promise<void> => {
+  await fetchClient.DELETE("/management/v1/roles/{role_id}", { params: { path: { role_id: roleId } } });
+};
+
+export const useDeleteRole = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: deleteRole,
+    onError: (error) => toast.fromError(error),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: roleKeys.all }),
+  });
+};
+
 const fetchUserRoles = async (userId: string): Promise<readonly AssignedRole[]> => {
   const { data } = await backgroundFetchClient.GET("/management/v1/users/{user_id}/roles", {
     params: { path: { user_id: userId } },

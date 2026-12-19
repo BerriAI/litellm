@@ -22132,7 +22132,8 @@
       },
       "tabs": {
         "users": "Users",
-        "defaultSettings": "Default User Settings"
+        "defaultSettings": "Default User Settings",
+        "roles": "Roles"
       },
       "defaultSettingsLoading": "Loading default user settings",
       "deleteModal": {
@@ -22361,6 +22362,26 @@
       "actions": {
         "cancel": "Cancel",
         "save": "Save Changes"
+      }
+    },
+    "roles": {
+      "intro": "A role is a named list of permissions. Assign one from a user's page.",
+      "trusted": "Trusted",
+      "trustedHint": "Permissions marked trusted give real power over the gateway, so grant them with care.",
+      "loading": "Loading roles",
+      "builtIn": "Built in",
+      "delete": "Delete {{name}}",
+      "columns": {
+        "role": "Role",
+        "permissions": "Permissions",
+        "actions": "Actions"
+      },
+      "deleteModal": {
+        "title": "Delete role",
+        "message": "Delete {{name}}? A role that users still hold cannot be deleted."
+      },
+      "toasts": {
+        "deleted": "Deleted {{name}}"
       }
     }
   },

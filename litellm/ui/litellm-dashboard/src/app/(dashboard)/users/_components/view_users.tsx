@@ -38,6 +38,7 @@ import DeleteResourceModal from "@/components/common_components/DeleteResourceMo
 import { toast } from "@/lib/toast";
 import { modelAvailableCall, userDeleteCall } from "@/components/networking";
 import { DefaultUserSettingsForm } from "./default-user-settings/DefaultUserSettingsForm";
+import { RolesTab } from "./roles/RolesTab";
 import { UsersTable } from "./view_users/UsersTable";
 import UserInfoView from "./view_users/user_info_view";
 import { UserInfo } from "@/components/networking";
@@ -50,6 +51,7 @@ interface ViewUserDashboardProps {
   teams: any[] | null;
   orgAdminOrgIds?: Array<{ organization_id: string; organization_alias: string }> | null;
   premiumUser?: boolean;
+  isViewOnly?: boolean;
 }
 
 const DEFAULT_PAGE_SIZE = 25;
@@ -66,10 +68,12 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
   teams,
   orgAdminOrgIds,
   premiumUser = false,
+  isViewOnly = false,
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const isProxyAdmin = userRole ? isProxyAdminRole(userRole) : false;
+  const managesRoles = !controlPlane && !isViewOnly;
   const canLoadUsers = Boolean(accessToken && (controlPlane || token) && userRole && userID);
   const queryClient = useQueryClient();
 
@@ -406,6 +410,11 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
                       {t("users.page.tabs.defaultSettings")}
                     </PageTabsTrigger>
                   </ControlPlaneActionTooltip>
+                  {managesRoles && (
+                    <PageTabsTrigger value="roles" className="data-active:text-primary after:bg-primary">
+                      {t("users.page.tabs.roles")}
+                    </PageTabsTrigger>
+                  )}
                 </PageTabsBar>
               ) : (
                 <div className="flex flex-wrap gap-2">{userActions}</div>
@@ -437,6 +446,12 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
                   ) : (
                     <DefaultUserSettingsForm possibleUIRoles={possibleUIRoles} />
                   )}
+                </TabsContent>
+              )}
+
+              {managesRoles && (
+                <TabsContent value="roles">
+                  <RolesTab />
                 </TabsContent>
               )}
             </>

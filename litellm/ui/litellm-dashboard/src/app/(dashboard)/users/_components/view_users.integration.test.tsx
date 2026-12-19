@@ -97,6 +97,7 @@ const defaultProps = {
   userRole: "Admin",
   userID: "admin-user-id",
   teams: [],
+  isViewOnly: false,
 };
 
 const renderDashboard = (
@@ -408,5 +409,14 @@ describe("ViewUserDashboard", () => {
       expect(await screen.findByText("Loading users…")).toBeInTheDocument();
       expect(screen.queryByText("test@example.com")).not.toBeInTheDocument();
     });
+  });
+
+  it.each([
+    [false, 1],
+    [true, 0],
+  ])("offers the Roles tab only to an admin who can write (view only: %s)", async (isViewOnly, tabs) => {
+    renderDashboard({ isViewOnly });
+    expect(await screen.findByRole("tab", { name: "Default User Settings" })).toBeInTheDocument();
+    expect(screen.queryAllByRole("tab", { name: "Roles" })).toHaveLength(tabs);
   });
 });
