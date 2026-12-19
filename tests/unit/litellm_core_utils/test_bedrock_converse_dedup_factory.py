@@ -252,8 +252,8 @@ async def test_bedrock_converse_tool_use_sync_async_parity():
 
 
 def test_deduplicate_bedrock_content_blocks_tool_result():
-    """Direct unit test: first occurrence wins, duplicates dropped, non-tool
-    blocks preserved."""
+    """Direct unit test: duplicate toolResults merge into the first block so
+    distinct outputs are preserved in order, non-tool blocks are kept."""
     blocks = [
         {"toolResult": {"toolUseId": "id_1", "content": [{"text": "a"}]}},
         {"cachePoint": {"type": "default"}},
@@ -266,8 +266,83 @@ def test_deduplicate_bedrock_content_blocks_tool_result():
     assert len(result) == 3  # id_1, cachePoint, id_2
     tool_ids = [b["toolResult"]["toolUseId"] for b in result if "toolResult" in b]
     assert tool_ids == ["id_1", "id_2"]
-    # First-wins: content "a" is kept, "b" is dropped
-    assert result[0]["toolResult"]["content"] == [{"text": "a"}]
+    assert result[0]["toolResult"]["content"] == [{"text": "a"}, {"text": "b"}]
+    # Input blocks are not mutated by the merge.
+    assert blocks[0]["toolResult"]["content"] == [{"text": "a"}]
+
+
+def _make_interleaved_tool_result_messages():
+    """One tool call with two outputs separated by a user message."""
+    return [
+        {"role": "user", "content": "Run foo"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "a",
+                    "type": "function",
+                    "function": {"name": "foo", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "A"},
+        {"role": "user", "content": "Continue"},
+        {"role": "tool", "tool_call_id": "a", "content": "B"},
+    ]
+
+
+def test_bedrock_converse_merges_adjacent_distinct_tool_outputs():
+    messages = _make_interleaved_tool_result_messages()
+    # Drop the intervening user message for the adjacent case.
+    del messages[3]
+    result = _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
+
+    tool_results = _extract_blocks(result, "user", "toolResult")
+    assert len(tool_results) == 1
+    assert tool_results[0]["toolResult"]["content"] == [
+        {"text": "A"},
+        {"text": "B"},
+    ]
+
+
+def test_bedrock_converse_merges_tool_outputs_across_user_text():
+    """Interleaved user text must not produce two toolResult blocks with the
+    same toolUseId in one message, which Bedrock rejects with a 400."""
+    result = _bedrock_converse_messages_pt(
+        _make_interleaved_tool_result_messages(), MODEL, PROVIDER
+    )
+
+    for msg in result:
+        ids = [
+            block["toolResult"]["toolUseId"]
+            for block in msg["content"]
+            if "toolResult" in block
+        ]
+        assert len(ids) == len(set(ids))
+    tool_results = _extract_blocks(result, "user", "toolResult")
+    assert len(tool_results) == 1
+    assert tool_results[0]["toolResult"]["content"] == [
+        {"text": "A"},
+        {"text": "B"},
+    ]
+    assert {"text": "Continue"} in [
+        block for msg in result for block in msg["content"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_merges_tool_outputs_across_user_text_async():
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+        _make_interleaved_tool_result_messages(), MODEL, PROVIDER
+    )
+
+    tool_results = _extract_blocks(result, "user", "toolResult")
+    assert len(tool_results) == 1
+    assert tool_results[0]["toolResult"]["content"] == [
+        {"text": "A"},
+        {"text": "B"},
+    ]
 
 
 def test_deduplicate_bedrock_content_blocks_tool_use():
