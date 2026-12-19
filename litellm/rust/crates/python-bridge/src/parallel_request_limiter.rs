@@ -737,11 +737,16 @@ impl PyParallelRequestLimiter {
             .rate_limit_response
             .as_ref()
             .map(|response| {
+                let windows: Option<Vec<Value>> = response
+                    .windows
+                    .as_ref()
+                    .map(|windows| windows_json(windows));
                 to_py(
                     py,
                     &json!({
                         "overall_code": response.overall,
                         "statuses": response.statuses,
+                        "windows": windows,
                     }),
                 )
             })
