@@ -40102,6 +40102,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -58268,6 +58270,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */

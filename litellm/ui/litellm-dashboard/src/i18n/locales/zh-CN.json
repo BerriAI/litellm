@@ -18885,6 +18885,14 @@
       "extraction": "信息提取 - /v1/extraction"
     },
     "providerAuthTypes": {
+      "anthropicApiKey": {
+        "description": "使用 Anthropic API 密钥或转发调用者的密钥。"
+      },
+      "claudeSubscription": {
+        "label": "Claude 订阅 OAuth",
+        "token": "订阅 OAuth 令牌",
+        "description": "请使用自己的 Claude Code 设置令牌。在 Claude 中关闭额外用量以避免超额费用。"
+      },
       "sharedDeviceLogin": {
         "label": "共享设备登录",
         "description": "代理主机上的一次 GitHub 设备登录（存储在其令牌文件中）将用于此凭据下模型的所有调用方。"
