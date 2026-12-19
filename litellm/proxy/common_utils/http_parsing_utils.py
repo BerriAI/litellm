@@ -22,7 +22,6 @@ from typing import (
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
-from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import parse_options_header
 from starlette._utils import get_route_path
 from starlette.datastructures import FormData, Headers
@@ -714,7 +713,7 @@ async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[
         form: Final = await MultiPartParser(Headers({"content-type": content_type}), _single_chunk(body)).parse()
     except MultiPartException as e:
         raise _invalid_form_payload(e.message) from e
-    except FormParserError as e:
+    except ValueError as e:
         raise _invalid_form_payload(str(e)) from e
     try:
         return MappingProxyType(
@@ -722,6 +721,26 @@ async def multipart_form_text_fields(content_type: str, body: bytes) -> Mapping[
         )
     finally:
         await form.close()
+
+
+def _client_disconnected(request: Request) -> HTTPException:
+    from litellm.proxy.proxy_server import (
+        _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; the Starlette HTTPException handler does not stamp the OTel server span opened at auth time, so the body reader must before it aborts
+    )
+
+    verbose_proxy_logger.info("Client disconnected before the request body was fully received")
+    disconnected: Final = HTTPException(
+        status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+    )
+    _close_dangling_otel_server_span(request, LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, exc=disconnected)
+    return disconnected
+
+
+async def read_raw_request_body(request: Request) -> bytes:
+    try:
+        return await request.body()
+    except ClientDisconnect as e:
+        raise _client_disconnected(request) from e
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
@@ -832,16 +851,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
         verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
         raise
     except ClientDisconnect as e:
-        from litellm.proxy.proxy_server import (
-            _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; the Starlette HTTPException handler does not stamp the OTel server span opened at auth time, so the body reader must before it aborts
-        )
-
-        verbose_proxy_logger.info("Client disconnected before the request body was fully received")
-        disconnected: Final = HTTPException(
-            status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
-        )
-        _close_dangling_otel_server_span(request, LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, exc=disconnected)
-        raise disconnected from e
+        raise _client_disconnected(request) from e
     except Exception as e:
         # Catch unexpected errors to avoid crashes
         _reraise_request_size_error(e)

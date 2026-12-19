@@ -15082,12 +15082,16 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     "query, logged_query",
     [
         (
-            "upload_id=u1&key={key}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
-            f"?upload_id=u1&key={REDACTED_HEADER_VALUE}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
+            "upload_id={session}&key={key}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
+            f"?upload_id={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}&q=a%20b&path=%2Fx%2Fy&tag=2&tag=1",
         ),
         ("k%65y={key}&upload_protocol=resumable", f"?k%65y={REDACTED_HEADER_VALUE}&upload_protocol=resumable"),
         ("key={key}&key={key}", f"?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
-        ("upload_id=u1&q=a+b%2Bc&upload_protocol=resumable", "?upload_id=u1&q=a+b%2Bc&upload_protocol=resumable"),
+        (
+            "upload_id={session}&q=a+b%2Bc&upload_protocol=resumable",
+            f"?upload_id={REDACTED_HEADER_VALUE}&q=a+b%2Bc&upload_protocol=resumable",
+        ),
+        ("upload_idx=u1&q=a+b%2Bc", "?upload_idx=u1&q=a+b%2Bc"),
         (None, ""),
     ],
 )
@@ -15097,6 +15101,7 @@ async def test_logged_request_urls_hide_a_query_key_and_keep_every_other_param(
     from litellm.proxy.proxy_server import ProxyConfig
 
     caller_key: Final = "-".join(("sk", "upload", "caller"))
+    upload_session: Final = "-".join(("upload", "session", "a1"))
     request: Final = Request(
         {
             "type": "http",
@@ -15105,7 +15110,11 @@ async def test_logged_request_urls_hide_a_query_key_and_keep_every_other_param(
             "scheme": "http",
             "server": ("localhost", 4000),
             "headers": [],
-            **({"query_string": query.format(key=caller_key).encode()} if query is not None else {}),
+            **(
+                {"query_string": query.format(key=caller_key, session=upload_session).encode()}
+                if query is not None
+                else {}
+            ),
         }
     )
     enriched: Final = await add_litellm_data_to_request(

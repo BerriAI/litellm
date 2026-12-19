@@ -3673,9 +3673,12 @@ def logging_safe_request_headers(
     )
 
 
-def _query_param_with_key_redacted(param: str) -> str:
+_CREDENTIAL_QUERY_PARAMS: Final = frozenset({"key", "upload_id"})
+
+
+def _query_param_with_credential_redacted(param: str) -> str:
     name, separator, _ = param.partition("=")
-    return f"{name}={REDACTED_HEADER_VALUE}" if separator and unquote_plus(name) == "key" else param
+    return f"{name}={REDACTED_HEADER_VALUE}" if separator and unquote_plus(name) in _CREDENTIAL_QUERY_PARAMS else param
 
 
 def logging_safe_request_url(request: Request) -> str:
@@ -3683,7 +3686,7 @@ def logging_safe_request_url(request: Request) -> str:
     path, separator, query = url.partition("?")
     if not separator:
         return url
-    return f"{path}?{'&'.join(_query_param_with_key_redacted(param) for param in query.split('&'))}"
+    return f"{path}?{'&'.join(_query_param_with_credential_redacted(param) for param in query.split('&'))}"
 
 
 async def add_litellm_data_to_request(

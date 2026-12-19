@@ -850,11 +850,17 @@ def _prompt_management_hooks_run_without_prompt_id(
     )
 
 
+_UPLOAD_SESSION_ID_VALUE: Final = re.compile(r"(?<=[?&]upload_id=)[^&#]*")
+
+
 def mask_api_base_credentials(api_base: str) -> str:
-    if "key=" not in api_base:
-        return api_base
-    key_end: Final = api_base.find("key=") + 4
-    return api_base[:key_end] + "*" * 5 + api_base[-4:]
+    without_upload_session: Final = (
+        _UPLOAD_SESSION_ID_VALUE.sub("*" * 5, api_base) if "upload_id=" in api_base else api_base
+    )
+    if "key=" not in without_upload_session:
+        return without_upload_session
+    key_end: Final = without_upload_session.find("key=") + 4
+    return without_upload_session[:key_end] + "*" * 5 + without_upload_session[-4:]
 
 
 @dataclass(frozen=True, slots=True)

@@ -387,6 +387,7 @@ async def _call_gemini_pass_through(
     query_string: bytes = f"key={_CALLER_KEY}".encode(),
     headers: Sequence[tuple[bytes, bytes]] = ((b"content-type", b"application/json"),),
     scheme: str = "http",
+    client_disconnects: bool = False,
 ) -> object:
     from fastapi import Request, Response
 
@@ -411,6 +412,8 @@ async def _call_gemini_pass_through(
     }
 
     async def receive() -> dict:
+        if client_disconnects:
+            return {"type": "http.disconnect"}
         default_body: Final = b"{}" if method == "POST" else b""
         return {"type": "http.request", "body": default_body if body is None else body, "more_body": False}
 
@@ -767,6 +770,7 @@ def _upload_request_recorder() -> object:
             super().__init__()
             self.hook_bodies: tuple[Mapping[str, object], ...] = ()
             self.logged_urls: tuple[object, ...] = ()
+            self.logged_api_bases: tuple[object, ...] = ()
 
         async def async_pre_call_hook(
             self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
@@ -777,6 +781,7 @@ def _upload_request_recorder() -> object:
             self, kwargs: dict, response_obj: object, start_time: object, end_time: object
         ) -> None:
             self.logged_urls = (*self.logged_urls, kwargs["litellm_params"]["proxy_server_request"]["url"])
+            self.logged_api_bases = (*self.logged_api_bases, kwargs["litellm_params"].get("api_base"))
 
     return _UploadRequestRecorder()
 
@@ -1020,8 +1025,10 @@ async def test_gemini_upload_refuses_proxy_only_fields_google_would_apply(
         (b"multipart/form-data; boundary=part", _form_upload_body({}).replace(b"--part", b"--other")),
         (b"multipart/form-data; boundary=part", b"not a form at all"),
         (b"multipart/form-data; boundary=" + b"b" * 300, _form_upload_body({}).replace(b"--part", b"--" + b"b" * 300)),
+        (b"multipart/form-data; boundary=part; charset=undefined", _form_upload_body({})),
+        (b"multipart/form-data; boundary=part; charset=punycode", _form_upload_body({})),
     ],
-    ids=["no-boundary", "mismatched-boundary", "no-parts", "over-long-boundary"],
+    ids=["no-boundary", "mismatched-boundary", "no-parts", "over-long-boundary", "undefined-charset", "punycode-charset"],
 )
 async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
     content_type: bytes,
@@ -1047,6 +1054,33 @@ async def test_malformed_gemini_form_upload_is_refused_before_it_reaches_google(
 
     assert refused.value.code == "400"
     assert refused.value.message.startswith("Invalid form payload")
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_upload_from_a_client_that_hangs_up_answers_client_disconnected(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from fastapi import HTTPException
+
+    from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_API_BASE", raising=False)
+    upstream: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"file": {"name": "files/f1"}})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_gemini_pass_through(
+            "POST", "upload/v1beta/files", headers=(_FORM_UPLOAD_CONTENT_TYPE,), client_disconnects=True
+        )
+
+    assert refused.value.status_code == LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
     assert upstream.call_count == 0
 
 
@@ -1299,13 +1333,14 @@ async def test_gemini_upload_is_refused_when_a_guardrail_could_not_inspect_the_f
 
 
 @pytest.mark.asyncio
-async def test_gemini_upload_logs_the_request_url_with_the_callers_key_redacted(
+async def test_gemini_upload_logs_its_urls_with_the_key_and_upload_session_redacted(
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
 
+    upload_session: Final = "-".join(("upload", "session", "a1"))
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
     monkeypatch.delenv("GEMINI_API_BASE", raising=False)
     recorder: Final = _upload_request_recorder()
@@ -1318,7 +1353,7 @@ async def test_gemini_upload_logs_the_request_url_with_the_callers_key_redacted(
         "POST",
         "upload/v1beta/files",
         body=_TWO_LINE_JSONL,
-        query_string=f"upload_id=u1&upload_protocol=resumable&key={_CALLER_KEY}".encode(),
+        query_string=f"upload_id={upload_session}&upload_protocol=resumable&key={_CALLER_KEY}".encode(),
         headers=((b"content-type", b"application/octet-stream"), (b"x-goog-upload-command", b"upload, finalize")),
     )
 
@@ -1327,9 +1362,14 @@ async def test_gemini_upload_logs_the_request_url_with_the_callers_key_redacted(
     assert [(url.path, sorted(url.params.multi_items())) for url in logged] == [
         (
             "/gemini/upload/v1beta/files",
-            [("key", REDACTED_HEADER_VALUE), ("upload_id", "u1"), ("upload_protocol", "resumable")],
+            [("key", REDACTED_HEADER_VALUE), ("upload_id", REDACTED_HEADER_VALUE), ("upload_protocol", "resumable")],
         )
     ]
+    assert len(recorder.logged_api_bases) == 1
+    assert all(
+        isinstance(api_base, str) and upload_session not in api_base and "gemini-test-key" not in api_base
+        for api_base in recorder.logged_api_bases
+    )
 
 
 @pytest.mark.asyncio

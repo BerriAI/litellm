@@ -157,6 +157,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     is_opaque_pass_through_request,
     json_object_from_bytes,
     multipart_form_text_fields,
+    read_raw_request_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -837,7 +838,7 @@ async def _prepare_gemini_upload(
     forwarded_upload_headers: Final = _gemini_forwarded_upload_headers(request.headers)
     if _is_unsupported_gemini_multipart_upload(forwarded_upload_headers, query_params):
         raise HTTPException(status_code=400, detail=_GEMINI_MULTIPART_UPLOAD_DETAIL)
-    upload_body: Final = await request.body()
+    upload_body: Final = await read_raw_request_body(request)
     start_metadata: Final = _gemini_resumable_start_metadata(forwarded_upload_headers, query_params, upload_body)
     _refuse_proxy_only_upload_fields(request, start_metadata)
     _refuse_proxy_only_upload_fields(
