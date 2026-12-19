@@ -325,6 +325,21 @@ def _claude_settings_blank_auth_token(
     return next((token for token in tokens if token is not None), None) == ""
 
 
+def _claude_settings_override_proxy(
+    read_settings: Callable[[Path], Mapping[str, JsonValue]],
+    environ: Mapping[str, str],
+    project_dir: Path,
+    base_url: str,
+) -> bool:
+    """Whether Claude Code's settings files pin a different ANTHROPIC_BASE_URL than this launch's proxy."""
+    urls: Final = (
+        _settings_env(settings).get(ANTHROPIC_BASE_URL_ENV)
+        for settings in _readable_settings_files(read_settings, environ, project_dir)
+    )
+    saved: Final = next((url for url in urls if isinstance(url, str) and url.strip()), None)
+    return saved is not None and saved.rstrip("/") != base_url.rstrip("/")
+
+
 def _launch_key_overlay_args(
     command: Sequence[str],
     base_url: str,
@@ -1328,6 +1343,7 @@ def run_agent(
         and (
             is_lite_api_key_helper(settings_helper)
             or _claude_settings_blank_auth_token(read_settings, env_before_sync, project)
+            or _claude_settings_override_proxy(read_settings, env_before_sync, project, base_url)
         )
     )
     synced: Final = (

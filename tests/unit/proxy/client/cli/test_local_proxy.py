@@ -214,7 +214,7 @@ def test_local_model_launch_overrides_maps_each_harness() -> None:
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "openai/gpt-4o",
         "ANTHROPIC_DEFAULT_OPUS_MODEL": "openai/gpt-4o",
     }
-    assert claude_args == ()
+    assert claude_args == ("--model", "openai/gpt-4o")
 
     codex_env, codex_args = local_model_launch_overrides("codex", "anthropic/claude-sonnet-4-6")
     assert codex_env == {}
@@ -272,3 +272,54 @@ def test_resolve_up_target_forwards_explicit_api_key_in_local_mode() -> None:
     assert key == "explicit-up-key"
     assert proc is None
     mock_ensure.assert_called_once_with(port=4000, explicit_api_key="explicit-up-key")
+
+
+def test_run_agent_overlays_saved_remote_claude_proxy_for_local_launch(tmp_path: object) -> None:
+    import json
+    from pathlib import Path
+
+    from litellm.proxy.client.cli.commands.agents import run_agent
+
+    assert isinstance(tmp_path, Path)
+    written: dict[str, str] = {}
+    launched: dict[str, object] = {}
+
+    def _read_settings(_path: Path) -> dict[str, object]:
+        return {
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://remote-proxy.example.test",
+                "ANTHROPIC_AUTH_TOKEN": "saved-remote-token",
+            },
+            "model": "remote-pinned-model",
+        }
+
+    def _write_overlay(name: str, text: str, _env: object) -> Path:
+        overlay_path = tmp_path / name
+        written[name] = text
+        return overlay_path
+
+    def _launcher(_binary: str, argv: list[str], env: object) -> None:
+        launched["argv"] = argv
+        launched["env"] = env
+
+    run_agent(
+        "http://127.0.0.1:4000",
+        "local-session-token",
+        ["claude", "--model", "openai/gpt-4o"],
+        skip_verify=True,
+        which=lambda _name: "/usr/bin/claude",
+        read_settings=_read_settings,
+        write_overlay=_write_overlay,
+        launcher=_launcher,
+        project_dir=tmp_path,
+    )
+
+    assert len(written) == 1
+    overlay = json.loads(next(iter(written.values())))
+    assert overlay["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:4000"
+    assert overlay["env"]["ANTHROPIC_AUTH_TOKEN"] == "local-session-token"
+    argv = launched["argv"]
+    assert isinstance(argv, list)
+    assert "--settings" in argv
+    assert "--model" in argv
+    assert "openai/gpt-4o" in argv

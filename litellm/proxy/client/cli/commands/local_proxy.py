@@ -342,7 +342,7 @@ def local_model_launch_overrides(binary: str, model: str) -> tuple[Mapping[str, 
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
             },
-            (),
+            ("--model", model),
         )
     if name == "codex":
         return ({}, ("--model", model))
