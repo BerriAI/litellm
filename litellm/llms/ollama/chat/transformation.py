@@ -359,6 +359,7 @@ class OllamaChatConfig(BaseConfig):
         litellm_params: dict[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:
+        optional_params = optional_params.copy()
         stream: Final = optional_params.pop("stream", False)
         format: Final = optional_params.pop("format", None)
         keep_alive: Final = optional_params.pop("keep_alive", None)
