@@ -16,10 +16,13 @@ from typing import TYPE_CHECKING, Final
 import httpx
 
 from litellm._internal_context import with_service_target
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd
+from litellm.router_rust.invoke.distributed_slots import DeploymentLease, acquire_deployment_lease
 from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET, as_dict
 
 if TYPE_CHECKING:
+    from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
     from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 
@@ -96,6 +99,25 @@ def _current_slot_counter(
     model_id: Final = as_dict(deployment.get("model_info")).get("id")
     current: Final = core.registry().deployment_dict(model_id) if isinstance(model_id, str) else None
     return _slot_counter(core, deployment if current is None else current, kwargs)
+
+
+async def shared_slot(
+    core: "EndpointCore", plan: "Plan", deployment: Mapping[str, object], owner: str, pod: "PodAttemptLease | None"
+) -> DeploymentLease | None:
+    if plan.sync or plan.kind not in _SLOTTED_KINDS:
+        return None
+    params: Final = as_str_mapping(deployment.get("litellm_params"))
+    limit: Final = params.get("distributed_max_parallel_requests") if params else None
+    if limit is None:
+        return None
+    return await acquire_deployment_lease(
+        core.routing_cache.redis_cache,
+        as_dict(deployment.get("model_info")).get("id"),
+        str(deployment.get("model_name")),
+        limit,
+        owner,
+        pod,
+    )
 
 
 def enter_deployment_slot(
