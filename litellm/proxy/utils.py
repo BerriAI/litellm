@@ -12092,6 +12092,7 @@ async def get_available_models_for_user(
             include_model_access_groups=include_model_access_groups,
             only_model_access_groups=only_model_access_groups,
             team_id=effective_team_id,
+            team_model_aliases=user_api_key_dict.team_model_aliases,
         )
     )
     owner_filtered_models: Final = (

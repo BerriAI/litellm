@@ -7,10 +7,14 @@ looking up deployments — matching the behavior of the auth path in
 auth_checks.py:model_in_access_group().
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from prisma.errors import PrismaError
 
+from litellm._logging import verbose_proxy_logger
 
 from litellm.proxy.proxy_server import _filter_models_by_team_id
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -213,9 +217,7 @@ async def test_filter_db_fallback_receives_resolved_model_names():
 
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
-    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
-        return_value=[mock_db_model]
-    )
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[mock_db_model])
 
     result = await _filter_models_by_team_id(
         all_models=all_models,
@@ -232,3 +234,87 @@ async def test_filter_db_fallback_receives_resolved_model_names():
         "gpt-5",
     }, f"DB query should receive resolved model names, got {queried_names}"
     assert "Group-A" not in queried_names, "Raw access group name should not be in DB query"
+
+
+@pytest.mark.asyncio
+async def test_filter_resolves_unified_access_group_ids():
+    model_a = _make_model("model-A", "id-a")
+    model_b = _make_model("model-B", "id-b")
+    model_c = _make_model("model-C", "id-c")
+    all_models = [model_a, model_b, model_c]
+
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {}
+    mock_router.get_model_list = MagicMock(
+        side_effect=lambda model_name=None, team_id=None: [m for m in all_models if m["model_name"] == model_name]
+    )
+
+    team_db = _make_team(models=["no-default-models"])
+    team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
+
+    assigned_group = MagicMock()
+    assigned_group.access_group_id = "ag-1"
+    assigned_group.access_model_names = ["model-B"]
+
+    unassigned_group = MagicMock()
+    unassigned_group.access_group_id = "ag-other"
+    unassigned_group.access_model_names = ["model-C"]
+
+    stored_groups = [assigned_group, unassigned_group]
+
+    async def _find_access_groups(*, where=None):
+        requested_ids = set((where or {}).get("access_group_id", {}).get("in", []))
+        return [group for group in stored_groups if group.access_group_id in requested_ids]
+
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=_find_access_groups)
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+
+    result = await _filter_models_by_team_id(
+        all_models=all_models,
+        team_id="team_alpha",
+        prisma_client=mock_prisma,
+        llm_router=mock_router,
+    )
+
+    assert [m["model_name"] for m in result] == ["model-B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database_error",
+    [PrismaError("database unavailable"), httpx.ReadTimeout("database read timed out")],
+)
+async def test_filter_warns_and_keeps_team_models_when_access_groups_cannot_be_read(caplog, database_error):
+    model_a = _make_model("model-A", "id-a")
+    model_b = _make_model("model-B", "id-b")
+    all_models = [model_a, model_b]
+
+    mock_router = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_access_groups.return_value = {}
+    mock_router.get_model_list = MagicMock(
+        side_effect=lambda model_name=None, team_id=None: [m for m in all_models if m["model_name"] == model_name]
+    )
+
+    team_db = _make_team(models=["model-A"])
+    team_db.model_dump.return_value["access_group_ids"] = ["ag-1"]
+
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_db)
+    mock_prisma.db.litellm_accessgrouptable.find_many = AsyncMock(side_effect=database_error)
+    mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        result = await _filter_models_by_team_id(
+            all_models=all_models,
+            team_id="team_alpha",
+            prisma_client=mock_prisma,
+            llm_router=mock_router,
+        )
+
+    assert [m["model_name"] for m in result] == ["model-A"]
+    assert any(
+        record.levelno == logging.WARNING and "team_alpha" in record.getMessage() and "ag-1" in record.getMessage()
+        for record in caplog.records
+    )
