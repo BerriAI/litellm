@@ -2918,3 +2918,36 @@ def test_redact_standard_logging_payload_keeps_provider_json_string_format(raw: 
     assert error_info["provider_specific_fields"] == {
         "metadata": {"raw": raw.replace('"secret prompt"', '"REDACTED_BY_LITELM"')}
     }
+
+
+@pytest.mark.parametrize(
+    ("provider_fields", "expected"),
+    [
+        ({"errors": ['{"input":"secret prompt"}']}, {"errors": ['{"input":"REDACTED_BY_LITELM"}']}),
+        ({"metadata": {"raw": '[{"input":"secret prompt"}]'}}, {"metadata": {"raw": '[{"input":"REDACTED_BY_LITELM"}]'}}),
+    ],
+    ids=["json-string-in-list", "top-level-json-array-string"],
+)
+def test_redact_standard_logging_payload_redacts_prompts_in_json_strings(
+    provider_fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields(provider_fields))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == expected
+
+
+def test_redact_standard_logging_payload_keeps_json_string_without_prompt_unchanged() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    raw: Final = '{\n  "detail": "bad role",\n  "temperature": 1e-7\n}'
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {"metadata": {"raw": raw}}
