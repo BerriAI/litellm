@@ -165,32 +165,17 @@ def _pinned_tool(tool: MCPTool, pinned: PinnedMCPTool) -> MCPTool:
     return _with_served_entry(tool, entry)
 
 
-_LOCAL_REGISTRY_CALL_EVENTS: Final = MCP_TOOL_CALL_EVENTS - {GuardrailEventHooks.during_mcp_call}
-
-
-# interface-ok: shared by the config-load warning and its tests
-def guardrails_skipped_on_openapi_tools(server: MCPServer) -> tuple[str, ...]:
-    """Listed guardrails that /mcp and REST skip on an OpenAPI server's tools, which have no during-call phase there."""
-    if not server.spec_path:
-        return ()
-    return _listed_guardrails_not_run_on(server, _LOCAL_REGISTRY_CALL_EVENTS)
-
-
-def _listed_guardrails_not_run_on(server: MCPServer, events: frozenset[GuardrailEventHooks]) -> tuple[str, ...]:
-    if not server.guardrails:
-        return ()
-    runnable: Final = frozenset(
-        callback.guardrail_name
-        for callback in litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
-        if isinstance(callback, CustomGuardrail) and callback.runs_on_mcp_events(events)
-    )
-    return tuple(name for name in server.guardrails or () if name not in runnable)
-
-
 # interface-ok: shared by the tools/list scan, the call-time refusal and the config-load warning
 def unresolved_guardrails_reason(server: MCPServer) -> str | None:
     """Why a server's tools can't be served: a guardrail it lists is not loaded or has no MCP mode."""
-    unresolved: Final = _listed_guardrails_not_run_on(server, MCP_TOOL_CALL_EVENTS)
+    if not server.guardrails:
+        return None
+    runnable: Final = frozenset(
+        callback.guardrail_name
+        for callback in litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
+        if isinstance(callback, CustomGuardrail) and callback.runs_on_mcp_events(MCP_TOOL_CALL_EVENTS)
+    )
+    unresolved: Final = tuple(name for name in server.guardrails if name not in runnable)
     if not unresolved:
         return None
     return (
