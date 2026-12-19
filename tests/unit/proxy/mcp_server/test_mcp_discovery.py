@@ -148,6 +148,18 @@ class TestMCPRegistryFile:
         assert entry["category"] == "Productivity"
         assert "ms-365-mcp-server" in entry["registry_url"]
 
+    def test_perplexity_uses_streamable_http_with_its_api_key(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+
+        perplexity: Final = next(server for server in data["servers"] if server["name"] == "perplexity")
+        assert perplexity["category"] == "Search"
+        assert perplexity["transport"] == "http"
+        # Perplexity's MCP server docs (checked 2026-12-02) name this Streamable HTTP URL and accept the API key
+        # as a bearer token https://docs.perplexity.ai/docs/getting-started/integrations/mcp-server
+        assert perplexity["url"] == "https://api.perplexity.ai/mcp"
+        assert any(item["name"] == "PERPLEXITY_API_KEY" and item["secret"] is True for item in perplexity["env_vars"])
+
     def test_bundled_icons_exist(self, registry_path):
         """Icons served from the proxy's own assets must exist in the dashboard source."""
         with open(registry_path, "r") as f:
