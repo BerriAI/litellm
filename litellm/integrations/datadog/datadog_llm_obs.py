@@ -500,7 +500,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if dd_base_url:
                 self.intake_url = f"{dd_base_url}/api/intake/llm-obs/v1/trace/spans"
 
-            asyncio.create_task(self.periodic_flush())
+            self._periodic_flush_task: asyncio.Task[None] | None = asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
 
@@ -510,6 +510,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             dict_datadog_llm_obs_params: Final = self._get_datadog_llm_obs_params()
             kwargs.update(dict_datadog_llm_obs_params)
             CustomBatchLogger.__init__(self, **kwargs, flush_lock=self.flush_lock)
+            self._effective_config_key: Final[tuple[object, ...]] = self._current_config_key(
+                turn_off_message_logging=bool(self.turn_off_message_logging),
+                message_logging=self.message_logging is True,
+            )
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error initializing - %s", e)
             raise e
@@ -556,6 +560,51 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                     **litellm.datadog_llm_observability_params
                 ).model_dump(exclude_unset=True)
         return dict_datadog_llm_obs_params
+
+    def _current_config_key(
+        self,
+        *,
+        turn_off_message_logging: bool | None = None,
+        message_logging: bool | None = None,
+    ) -> tuple[object, ...]:
+        dd_agent_host: Final = os.getenv("LITELLM_DD_AGENT_HOST")
+        raw_params: Final = self._get_datadog_llm_obs_params()
+        effective_turn_off: Final = (
+            bool(raw_params.get("turn_off_message_logging", False))
+            if turn_off_message_logging is None
+            else turn_off_message_logging
+        )
+        effective_msg_logging: Final = (
+            raw_params.get("message_logging", True) is True if message_logging is None else message_logging
+        )
+        extra_params: Final = tuple(
+            sorted((k, v) for k, v in raw_params.items() if k not in {"turn_off_message_logging", "message_logging"})
+        )
+        return (
+            should_use_datadog_mock(),
+            dd_agent_host,
+            os.getenv("LITELLM_DD_LLM_OBS_PORT", "8126") if dd_agent_host else None,
+            os.getenv("DD_API_KEY"),
+            None if dd_agent_host else os.getenv("DD_SITE"),
+            get_datadog_base_url_from_env(),
+            effective_turn_off,
+            effective_msg_logging,
+            extra_params,
+        )
+
+    def matches_current_config(self) -> bool:
+        """Return True when this cached logger matches the active Datadog LLM Obs configuration."""
+        try:
+            return getattr(self, "_effective_config_key", None) == self._current_config_key()
+        except ValidationError:
+            return False
+
+    def retire(self) -> None:
+        """Cancel the background periodic flush task when retiring a replaced logger."""
+        task: Final[asyncio.Task[None] | None] = getattr(self, "_periodic_flush_task", None)
+        if task is not None:
+            task.cancel()
+            self._periodic_flush_task = None
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
