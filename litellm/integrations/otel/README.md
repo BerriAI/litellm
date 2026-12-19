@@ -417,6 +417,18 @@ lives in [`plumbing/`](./plumbing):
   later requests are recorded without the listed keys, so the setting adds at most 100
   series per metric, 200 on token usage, which records input and output apart. Values
   over 128 characters are dropped.
+  With `LITELLM_OTEL_V2=1` and `LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=1`, successful
+  requests also increment `litellm.cache.hits`, `litellm.cache.misses` and
+  `litellm.cache.tokens`. They come from the standard logging payload's explicit
+  `cache_hit`: an answered lookup that found no response records `False`, a replay
+  records `True`, and a bypassed, unsupported, or absent lookup records neither, so
+  a missing or unknown value moves no counter. `litellm.cache.tokens` adds the prompt
+  and completion tokens a hit served, including repeated uses of the same cached
+  response. These describe LiteLLM's own response cache, not a provider's prompt
+  caching, and they carry the same capped, filtered attribute set as the histograms,
+  so a cache key never becomes a label and the existing team and model labels support
+  cache-effectiveness breakdowns. Failed requests and management reads that replay
+  the original response's usage increment nothing.
   Header paths and identity names are refused there. The
   `hidden_params` label carries only `model_id`, the deployment identity a
   per-deployment panel joins on. `api_base` is excluded despite naming the same
