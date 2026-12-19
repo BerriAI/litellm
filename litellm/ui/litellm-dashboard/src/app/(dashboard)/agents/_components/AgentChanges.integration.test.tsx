@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Team } from "@/components/key_team_helpers/key_list";
@@ -67,14 +67,17 @@ const row: ChangeDetail = {
     },
     protected_changes: [{ path: "litellm_params.api_key", change: "modified" }],
     destinations: { "agent_card_params.url": { old: "/old", proposed: "/new", changed: true } },
-    header_names: { static_headers: { added: ["X-Project"], removed: [], changed: [] } },
+    header_names: {
+      static_headers: { added: ["X-Project"], removed: [], changed: [] },
+      extra_headers: { added: [], removed: [], changed: [] },
+    },
   },
 };
 
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
 const onRefresh = vi.fn();
-const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] };
+const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] as Team[] | null };
 const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
 const ui = <AgentChanges onRefresh={onRefresh} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
@@ -92,7 +95,7 @@ function surroundings(pathname: string) {
   if (pathname.endsWith("/get/ui_settings")) {
     return Response.json({ values: {}, ...(server.enabled && { enable_change_requests: true }) });
   }
-  if (pathname.endsWith("/team/list")) return Response.json(server.teams);
+  if (pathname.endsWith("/team/list")) return Response.json(server.teams ?? {}, { status: server.teams ? 200 : 503 });
   if (pathname.endsWith("/v1/agents")) return Response.json(server.agents ?? {}, { status: server.agents ? 200 : 503 });
   return undefined;
 }
@@ -172,6 +175,7 @@ describe("agent change requests", () => {
     expect(screen.getByText('"after"')).toBeInTheDocument();
     expect(screen.getByText("litellm_params.api_key")).toBeInTheDocument();
     expect(screen.getByText(/X-Project/)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Header names/)).toHaveLength(1);
     expect(screen.getByText(/\/new/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
     requested.mockImplementationOnce(() =>
@@ -308,6 +312,17 @@ describe("agent change requests", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeEnabled();
+  });
+
+  it("keeps the member's draft when their teams fail to refresh", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    fireEvent.change(screen.getByLabelText("Agent name"), { target: { value: "my draft" } });
+    server.teams = null;
+    await act(() => testQueryClient.refetchQueries());
+    expect(screen.getByLabelText("Agent name")).toHaveValue("my draft");
   });
 
   it("does not offer to revise a change to an agent that was deleted", async () => {

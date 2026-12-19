@@ -17,6 +17,7 @@ export const reviewDiff = z.object(diffFields);
 
 export function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const headers = Object.entries(diff.header_names).filter(([, names]) => Object.values(names).some((n) => n?.length));
   return (
     <section className="grid min-w-0 gap-3">
       <h3 className="font-semibold">{t("differences")}</h3>
@@ -43,7 +44,7 @@ export function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
           <ChangeValue value={destination} />
         </div>
       ))}
-      {Object.entries(diff.header_names).map(([key, value]) => (
+      {headers.map(([key, value]) => (
         <div key={key}>
           <h4 className="font-medium">
             {t("headers")} · {key}
