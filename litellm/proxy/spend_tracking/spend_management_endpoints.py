@@ -59,6 +59,10 @@ from litellm.proxy.common_utils.client_disconnect import stops_when_client_disco
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    SPEND_RECONCILIATION_DISABLED_DETAIL,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -1343,6 +1347,8 @@ async def get_spend_capture_rate(
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
+    if not spend_reconciliation_flag_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=SPEND_RECONCILIATION_DISABLED_DETAIL)
     if prisma_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=CommonProxyErrors.db_not_connected_error.value

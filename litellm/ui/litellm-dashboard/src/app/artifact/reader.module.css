@@ -199,6 +199,9 @@
   border-radius: 3px;
   background: var(--muted);
 }
+.reader :global(::highlight(artifact-comments)) {
+  background-color: rgb(250 204 21 / 32%);
+}
 .status {
   position: fixed;
   bottom: 16px;
@@ -223,6 +226,14 @@
   .bar {
     padding-inline: 14px;
     gap: 8px;
+    flex-wrap: wrap;
+  }
+  .notice {
+    order: 1;
+    min-width: 100%;
+  }
+  .bar > button:last-child {
+    margin-inline-start: auto;
   }
   .reader {
     width: calc(100% - 44px);

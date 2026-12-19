@@ -1809,6 +1809,10 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or _priced_another_way(request):
         return None
+    # Let the same logger price stream events and final spend. The native meter only
+    # knows token rates and cannot tell covered usage from paid overage.
+    if request.get("anthropic_auth_type") == "claude_subscription":
+        return None
     provider: Final = _resolved_provider(request)
     data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)

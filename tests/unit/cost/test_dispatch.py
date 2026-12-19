@@ -3876,7 +3876,7 @@ def _cost_on_a_deployment_of_a_catalog_model(
                     completion_tokens=200,
                     total_tokens=1200,
                     server_tool_use=ServerToolUse(web_search_requests=2),
-                )
+                ),
             ),
             id="another-providers-catalog-row-and-a-web-search-fee-of-its-own",
         ),
@@ -17164,3 +17164,245 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     )
 
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
+
+
+async def test_router_huggingface_rerank_bills_the_deployment_query_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_query_price: Final = 0.001
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rerank",
+                "litellm_params": {
+                    "model": "huggingface/tei-reranker",
+                    "api_base": "http://tei.test",
+                    "input_cost_per_query": per_query_price,
+                },
+            }
+        ]
+    )
+
+    with respx.mock() as tei:
+        tei.post(host="tei.test").mock(return_value=httpx.Response(200, json=[{"index": 0, "score": 0.9}]))
+        response: Final = await router.arerank(model="rerank", query="capital of France", documents=["Paris"])
+
+    assert response._hidden_params["response_cost"] == pytest.approx(per_query_price)
+
+
+def test_huggingface_row_with_only_unset_prices_keeps_the_free_chat_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "huggingface/tei-shared"
+    monkeypatch.setitem(
+        litellm.model_cost, model, {"litellm_provider": "huggingface", "input_cost_per_query": None, "mode": None}
+    )
+
+    with respx.mock() as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        info: Final = litellm.get_model_info(model)
+
+    assert (info["mode"], info["input_cost_per_token"]) == ("chat", 0)
+
+
+async def test_router_huggingface_embedding_bills_the_deployment_token_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    per_token_price: Final = 0.00001
+
+    with respx.mock(assert_all_called=False) as http:
+        http.get(host="huggingface.co").mock(return_value=httpx.Response(404))
+        http.post(host="tei.test").mock(return_value=httpx.Response(200, json=[[0.1, 0.2]]))
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "embed",
+                    "litellm_params": {
+                        "model": "huggingface/tei-embedder",
+                        "api_base": "http://tei.test",
+                        "input_type": "feature-extraction",
+                        "input_cost_per_token": per_token_price,
+                    },
+                }
+            ]
+        )
+        response: Final = await router.aembedding(model="embed", input=["Paris is the capital of France"])
+        string_response: Final = await router.aembedding(model="embed", input="Paris is the capital of France")
+
+    assert response.usage.prompt_tokens > 0
+    assert string_response.usage.prompt_tokens == response.usage.prompt_tokens
+    assert response._hidden_params["response_cost"] == pytest.approx(response.usage.prompt_tokens * per_token_price)
+
+
+def test_claude_subscription_does_not_charge_anthropic_api_token_prices() -> None:
+    assert cost_per_token(
+        model="claude-sonnet-5-5",
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+    ) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("signals", "api_rates", "billable"),
+    (
+        ({}, False, False),
+        ({"status": "allowed"}, False, False),
+        ({"status": "allowed", "overage-status": "allowed"}, False, False),
+        ({"overage-in-use": "true"}, False, True),
+        ({"status": "rejected", "overage-status": "allowed_warning"}, False, True),
+        ({"status": "allowed"}, True, True),
+    ),
+)
+def test_claude_subscription_reports_overage_and_respects_api_rate_reporting(
+    signals: Mapping[str, str], api_rates: bool, billable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    model: Final = "claude-sonnet-5-5"
+    api_cost: Final = cost_per_token(
+        model=model, custom_llm_provider="anthropic", prompt_tokens=1000, completion_tokens=100
+    )
+    assert sum(api_cost) > 0
+    expected: Final = api_cost if billable else (0.0, 0.0)
+    headers: Final = {f"anthropic-ratelimit-unified-{key}": value for key, value in signals.items()}
+    response: Final = litellm.ModelResponse(model=model)
+    response._hidden_params["additional_headers"] = {f"llm_provider-{key}": value for key, value in headers.items()}
+    assert cost_per_token(
+        model=f"anthropic/{model}",
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        response=response,
+    ) == pytest.approx(expected)
+
+    logger: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="subscription",
+        function_id="subscription",
+    )
+    logger.update_environment_variables(
+        model=model,
+        optional_params={},
+        custom_llm_provider="anthropic",
+        litellm_params={"anthropic_auth_type": "claude_subscription"},
+    )
+    logger.model_call_details["response_headers"] = headers
+    body: Final = {
+        "id": "msg_subscription",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1000, "output_tokens": 100},
+    }
+    assert logger.response_cost_calculator(result=body) == pytest.approx(sum(expected))
+
+
+def test_claude_subscription_preserves_explicit_prices() -> None:
+    model: Final = "claude-sonnet-5-5"
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    response._hidden_params.update({"custom_llm_provider": "anthropic", "anthropic_auth_type": "claude_subscription"})
+    row: Final = ModelInfo(
+        key=model, litellm_provider="anthropic", mode="chat", input_cost_per_token=0.001, output_cost_per_token=0.002
+    )
+    assert completion_cost(completion_response=response) == 0
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    ) == pytest.approx(1.2)
+    assert completion_cost(completion_response=response, requested_model_info_override=row) == pytest.approx(1.2)
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+    ) == pytest.approx((1.0, 0.2))
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        requested_model_info_override=row,
+    ) == pytest.approx((1.0, 0.2))
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        response_time_ms=2000,
+        custom_cost_per_second=0.25,
+    ) == pytest.approx((0.0, 0.5))
+
+
+def test_claude_subscription_logger_uses_per_call_prices() -> None:
+    model: Final = "claude-sonnet-5-5"
+    logger: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="subscription-priced",
+        function_id="subscription",
+    )
+    logger.update_environment_variables(
+        model=model,
+        optional_params={},
+        custom_llm_provider="anthropic",
+        litellm_params={
+            "anthropic_auth_type": "claude_subscription",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+        },
+    )
+    logger.custom_cost_per_token = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    response: Final = ModelResponse(
+        model=model, usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    assert logger.response_cost_calculator(response) == pytest.approx(1.2)
+    assert logger.response_cost_calculator(response, cache_hit=True) == 0
+
+
+def test_claude_subscription_prices_cached_input_once() -> None:
+    # LiteLLM has already folded Anthropic's cache reads and writes into the SDK prompt total.
+    model: Final = "claude-sonnet-5-5"
+    usage: Final = Usage(
+        prompt_tokens=1517,
+        completion_tokens=11,
+        total_tokens=1528,
+        cache_read_input_tokens=1500,
+        cache_creation_input_tokens=8,
+    )
+    response: Final = ModelResponse(model=model, usage=usage)
+    response._hidden_params.update({"custom_llm_provider": "anthropic", "anthropic_auth_type": "claude_subscription"})
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+    ) == pytest.approx(1.528)
+    assert completion_cost(
+        completion_response=response,
+        custom_cost_per_token={
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "cache_read_input_token_cost": 0.0001,
+            "cache_creation_input_token_cost": 0.00125,
+        },
+    ) == pytest.approx(9 * 0.001 + 1500 * 0.0001 + 8 * 0.00125 + 11 * 0.002)
+    # A direct caller passing separate counters still supplies uncached prompt tokens.
+    assert cost_per_token(
+        model=model,
+        custom_llm_provider="anthropic",
+        anthropic_auth_type="claude_subscription",
+        prompt_tokens=9,
+        completion_tokens=11,
+        cache_read_input_tokens=1500,
+        cache_creation_input_tokens=8,
+        custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+    ) == pytest.approx((1.517, 0.011))
