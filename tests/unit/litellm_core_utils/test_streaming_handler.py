@@ -918,6 +918,95 @@ async def test_usage_chunk_has_empty_choices_only_for_callers_that_asked(
     assert chunks[-1].usage.total_tokens == 6
 
 
+def test_concurrent_eof_only_emits_one_usage_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    stream = completion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hi",
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    assert next(stream).choices[0].delta.content == "hi"
+    assert next(stream).choices[0].finish_reason == "stop"
+    entered, release, logged = threading.Event(), threading.Event(), threading.Event()
+
+    def pause_first_write(**kwargs: object) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=5)
+
+    cache = Mock(side_effect=pause_first_write)
+    success = Mock(side_effect=lambda *_: logged.set())
+    monkeypatch.setattr(stream, "cache_streaming_response", cache)
+    monkeypatch.setattr(stream.logging_obj, "stream_end_success_handler", success)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(next, stream)
+        try:
+            assert entered.wait(timeout=5)
+            assert next(stream, None) is None
+        finally:
+            release.set()
+        assert first.result().choices == []
+    assert next(stream, None) is None
+    assert logged.wait(timeout=5)
+    cache.assert_called_once()
+    success.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_draining_an_async_stream_after_usage_keeps_the_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = await litellm.acompletion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hi",
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    cache, success = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(stream, "async_cache_streaming_response", cache)
+    monkeypatch.setattr(stream.logging_obj, "dispatch_success_handlers", success)
+    content = await anext(stream)
+    assert content.choices[0].delta.content == "hi"
+    assert (await anext(stream)).choices[0].finish_reason == "stop"
+    assert (await anext(stream)).choices == []
+    content.choices[0].delta.content = "caller edit"
+    assert await anext(stream, None) is None
+    await asyncio.sleep(0)
+    cache.assert_awaited_once()
+    success.assert_awaited_once()
+    assert cache.call_args.kwargs["processed_chunk"].choices[0].message.content == "hi"
+    assert success.call_args.args[0].choices[0].message.content == "hi"
+
+
+def test_draining_a_sync_stream_after_usage_keeps_the_original_cached_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = litellm.Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {
+        "model": "openai/test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": "hi",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    stream: Final = completion(**request)
+    assert isinstance(stream, CustomStreamWrapper)
+    content: Final = next(stream)
+    assert content.choices[0].delta.content == "hi"
+    assert next(stream).choices[0].finish_reason == "stop"
+    usage: Final = next(stream)
+    assert usage.choices == [] and usage.usage is not None
+    cached: Final = cache.get_cache(**request)
+    assert cached["choices"][0]["message"]["content"] == "hi"
+
+    content.choices[0].delta.content = "caller edit"
+    assert next(stream, None) is None
+    assert cache.get_cache(**request) == cached
+
+
 @pytest.mark.asyncio
 async def test_plain_iterator_stream_keeps_usage_on_its_chunk_when_usage_was_not_requested():
     usage: Final = Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6)
