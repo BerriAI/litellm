@@ -443,6 +443,38 @@ class TestLaunchProxy:
         assert proxy_settings["FROM_HOME_DOTENV"] == "home"
         assert proxy_settings["LANGFUSE_HOST"] == "http://langfuse.invalid"
 
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("PYTHON_GC_THRESHOLD", "12345,11,12"), ("PYTHONASYNCIODEBUG", "1"), ("PYTHONBREAKPOINT", "0")],
+    )
+    def test_python_settings_read_after_start_in_home_dotenv_still_reach_the_proxy(
+        self, monkeypatch, home, setting, value
+    ):
+        _write_home_dotenv(home, monkeypatch, {setting: value})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings[setting] == value
+
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("HF_HOME", "$HOME/hf-cache"), ("HF_HOME", "%USERPROFILE%/hf-cache"), ("AWS_DATA_PATH", "$HOME/aws-data")],
+    )
+    def test_paths_in_home_dotenv_that_start_from_a_variable_reach_the_proxy_unchanged(
+        self, monkeypatch, home, setting, value
+    ):
+        _write_home_dotenv(home, monkeypatch, {setting: value})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings[setting] == value
+
     def test_an_unreadable_home_dotenv_stops_start_with_an_error_naming_it(self, monkeypatch, home):
         (home / ".env").write_bytes(b"FROM_HOME_DOTENV=caf\xe9\n")
         monkeypatch.chdir(home)

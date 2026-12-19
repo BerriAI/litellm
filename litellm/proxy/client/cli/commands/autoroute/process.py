@@ -148,7 +148,7 @@ _PATH_OR_VALUE_SETTINGS: Final = frozenset(
 
 
 def _anchor(start_folder: Path, value: str) -> str:
-    return value if not value or value.startswith("~") else str(start_folder / value)
+    return value if not value or value.startswith(("~", "$", "%")) else str(start_folder / value)
 
 
 def _anchor_relative_path(start_folder: Path, name: str, value: str) -> str:
@@ -181,6 +181,7 @@ def _search_reaches_home_dotenv(start_folder: Path) -> bool:
 _DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
 _PROCESS_START_PREFIXES: Final = ("PYTHON", "LC_", "LD_", "DYLD_", "MALLOC_")
 _PROCESS_START_SETTINGS: Final = frozenset(("LANG", "LANGUAGE", "GLIBC_TUNABLES"))
+_READ_AFTER_START_SETTINGS: Final = frozenset(("PYTHON_GC_THRESHOLD", "PYTHONASYNCIODEBUG", "PYTHONBREAKPOINT"))
 _SLOW_DOTENV_NOTICE_SECONDS: Final = 3.0
 
 
@@ -204,7 +205,9 @@ def _read_home_dotenv() -> Mapping[str, str | None]:
 
 
 def _shapes_process_start(name: str) -> bool:
-    return name in _PROCESS_START_SETTINGS or name.startswith(_PROCESS_START_PREFIXES)
+    return name not in _READ_AFTER_START_SETTINGS and (
+        name in _PROCESS_START_SETTINGS or name.startswith(_PROCESS_START_PREFIXES)
+    )
 
 
 def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
