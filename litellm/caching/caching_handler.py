@@ -283,6 +283,42 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+def _is_messages_entry(cached: Mapping[str, object]) -> bool:
+    return (
+        CACHED_STREAM_EVENTS_KEY in cached
+        or cached.get("type") == "message"
+        or (cached.get("role") == "assistant" and isinstance(cached.get("content"), list))
+    )
+
+
+def _cached_entry_does_not_fit(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> bool:
+    cached: Final = as_str_mapping(cached_result)
+    if cached is None:
+        return False
+    if call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+        return _is_messages_entry(cached)
+    return not _is_messages_entry(cached)
+
+
+def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
+    cached: Final = as_str_mapping(cached_result)
+    streamed: Final = kwargs.get("stream") is True
+    if (
+        cached is None
+        or call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
+        or (CACHED_STREAM_EVENTS_KEY in cached) == streamed
+    ):
+        return cached_result
+    from litellm.llms.anthropic.messages.native.response_cache import (
+        message_from_stream_entry,
+        stream_entry_from_message,
+    )
+
+    stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
+    replayed: Final = stream_entry_from_message(cached) if streamed else message_from_stream_entry(cached)
+    return None if replayed is None else {**replayed, **stored}
+
+
 def _text_choice_carries_output(choice: TextChoices) -> bool:
     text: Final[object] = choice.text
     return text != ""
@@ -747,6 +783,14 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
+            if _cached_entry_does_not_fit(original_function.__name__, new_kwargs, cached_result):
+                verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            requested_mode_result: Final = _in_requested_stream_mode(
+                original_function.__name__, new_kwargs, cached_result
+            )
+            if requested_mode_result is None and cached_result is not None:
+                return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
@@ -767,7 +811,7 @@ class LLMCachingHandler:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
                     converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=_without_stored_entry_fields(cached_result)
+                        cached_result=_without_stored_entry_fields(requested_mode_result)
                         if expanded_entry is None
                         else expanded_entry,
                         call_type=call_type,
@@ -1255,31 +1299,38 @@ class LLMCachingHandler:
             request_kwargs: Final = new_kwargs.copy()
             request_cache_key: Final = _request_cache_key(request_kwargs)
             request_kwargs.pop("cache_key", None)
-            if litellm.cache.supports_async() is True:
-                ## check if dual cache is supported ##
-                self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-                with response_cache_phase("get"):
-                    cached_result = await litellm.cache.async_get_cache(
-                        dynamic_cache_object=self.dual_cache,
-                        cache_key=self.preset_cache_key,
-                        **request_kwargs,
-                    )
-            else:  # fallback for caches that don't support async
-                self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-                with response_cache_phase("get"):
-                    cached_result = litellm.cache.get_cache(
-                        dynamic_cache_object=self.dual_cache,
-                        cache_key=self.preset_cache_key,
-                        **request_kwargs,
-                    )
+            self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
+            worker_entry: Final = await self._read_cache_entry(request_kwargs)
+            if self.dual_cache is not None and _cached_entry_does_not_fit(call_type, new_kwargs, worker_entry):
+                self._forget_worker_copy()
+                cached_result = await self._read_cache_entry(request_kwargs)
+            else:
+                cached_result = worker_entry
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        return cached_result
+        if _cached_entry_does_not_fit(call_type, new_kwargs, cached_result):
+            verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
+            self._forget_worker_copy()
+            return None
+        return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
+
+    async def _read_cache_entry(self, request_kwargs: Mapping[str, object]) -> object:
+        cache: Final = litellm.cache
+        if cache is None:
+            return None
+        with response_cache_phase("get"):
+            if cache.supports_async() is True:
+                return await cache.async_get_cache(
+                    dynamic_cache_object=self.dual_cache, cache_key=self.preset_cache_key, **request_kwargs
+                )
+            return cache.get_cache(
+                dynamic_cache_object=self.dual_cache, cache_key=self.preset_cache_key, **request_kwargs
+            )
 
     def _forget_worker_copy(self) -> None:
-        """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis,
+        """Drop this worker's memory copy of a stored response it cannot serve, so the next read reaches Redis,
         where the refill lands: the text completion and messages writers skip the memory tier."""
         if self.dual_cache is None or self.preset_cache_key is None:
             return

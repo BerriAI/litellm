@@ -7,11 +7,16 @@ import pytest_asyncio
 
 
 import datetime
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+
+import httpx
+import respx
 
 import litellm
 from litellm._internal_context import in_post_response_phase
 from litellm.caching.caching import Cache, LiteLLMCacheType
-from litellm.caching.caching_handler import LLMCachingHandler
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -490,3 +495,462 @@ def test_cache_writer_forwards_has_buffered_provider_output(request_kwargs):
     assert held_back.has_buffered_provider_output is True
     replayable = AnthropicMessagesStreamCacheWriter(stream=_byte_stream(STREAM_EVENTS), caching_handler=caching_handler)
     assert replayable.has_buffered_provider_output is False
+
+
+_OPENAI_MODEL: Final = {"model": "openai/gpt-5.4-mini", "api_key": "fake-key"}
+_SELF_HOSTED_MODEL: Final = {
+    "model": "hosted_vllm/my-model",
+    "api_base": "https://vllm.example.test/v1",
+    "api_key": "fake-key",
+}
+_RESPONSES_URL: Final = r"https://api\.openai\.com/v1/responses"
+_VLLM_CHAT_URL: Final = r"https://vllm\.example\.test/v1/chat/completions"
+_RESPONSES_BODY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.4-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ALPHA", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+_CHAT_BODY: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "my-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ALPHA"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_BRIDGED_MODELS: Final = [
+    pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses-bridge"),
+    pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat-bridge"),
+]
+
+
+@pytest.fixture
+def caller_cache_key() -> str:
+    return f"caller-chosen-key-{uuid.uuid4().hex}"
+
+
+async def _await_cache_writes() -> None:
+    await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
+
+
+async def _bridged_messages_call(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
+    response: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+    await _await_cache_writes()
+    return response
+
+
+@pytest.mark.usefixtures("router_redis")
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_caller_cache_key_hit_on_a_bridged_model_returns_an_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cached: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], cached["type"]) == ("message", "message")
+    assert cached["content"] == fresh["content"]
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.asyncio
+async def test_bridged_model_keeps_its_own_response_cache_when_messages_calls_are_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, excluded_call_types=["anthropic_messages", "aanthropic_messages"]),
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cached: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert (fresh["type"], cached["type"]) == ("message", "message")
+    assert cached["content"] == fresh["content"]
+
+
+_QDRANT_URL: Final = "https://qdrant.example.test"
+_QDRANT_COLLECTION: Final = f"{_QDRANT_URL}/collections/messages-cache"
+_EMBEDDING_BODY: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "text-embedding-3-small",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_on_a_semantic_cache_a_bridged_messages_call_stores_only_the_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+    respx_mock.get(f"{_QDRANT_COLLECTION}/exists").mock(
+        return_value=httpx.Response(200, json={"result": {"exists": True}})
+    )
+    respx_mock.get(_QDRANT_COLLECTION).mock(return_value=httpx.Response(200, json={"result": {}}))
+    respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/index").mock(return_value=httpx.Response(200, json={"result": {}}))
+    respx_mock.post(url__regex=rf"{_QDRANT_COLLECTION}/points/search").mock(
+        return_value=httpx.Response(200, json={"result": []})
+    )
+    stored_points: Final = respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/points(\?.*)?$").mock(
+        return_value=httpx.Response(200, json={"result": {}})
+    )
+    respx_mock.post(url__regex=r"https://api\.openai\.com/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=_EMBEDDING_BODY)
+    )
+    respx_mock.post(url__regex=upstream_url).mock(return_value=httpx.Response(200, json=dict(upstream_body)))
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.QDRANT_SEMANTIC,
+            qdrant_api_base=_QDRANT_URL,
+            qdrant_collection_name="messages-cache",
+            similarity_threshold=0.9,
+            qdrant_semantic_cache_embedding_model="openai/text-embedding-3-small",
+        ),
+    )
+
+    response: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    stored: Final = tuple(json.loads(call.request.content)["points"][0]["payload"] for call in stored_points.calls)
+    assert response["type"] == "message"
+    assert len(stored) == 1
+    assert "'type': 'message'" in stored[0]["response"]
+
+
+async def _cache_a_responses_api_entry(cache_key: str) -> None:
+    await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
+
+
+async def _cache_a_chat_completion_entry(cache_key: str) -> None:
+    await litellm.acompletion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+@pytest.mark.parametrize(
+    "cache_other_endpoints_entry, model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_cache_a_responses_api_entry, _OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses"),
+        pytest.param(_cache_a_chat_completion_entry, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_another_endpoints_entry_under_the_caller_cache_key_is_served_as_an_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    cache_other_endpoints_entry: Callable[[str], Awaitable[None]],
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    await cache_other_endpoints_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    response: Final = await _bridged_messages_call(model_params, caller_cache_key)
+
+    assert response["type"] == "message"
+    assert response["content"][0]["text"] == "ALPHA"
+    assert upstream.call_count == 1
+
+
+async def _responses_call(cache_key: str) -> object:
+    return await litellm.aresponses(**_OPENAI_MODEL, input="which greek letter?", cache_key=cache_key)
+
+
+async def _chat_call(cache_key: str) -> object:
+    return await litellm.acompletion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+async def _sync_chat_call(cache_key: str) -> object:
+    return litellm.completion(
+        **_SELF_HOSTED_MODEL,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+    )
+
+
+@pytest.mark.parametrize(
+    "call_other_endpoint, model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_responses_call, _OPENAI_MODEL, _RESPONSES_URL, _RESPONSES_BODY, id="responses"),
+        pytest.param(_chat_call, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="chat"),
+        pytest.param(_sync_chat_call, _SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _CHAT_BODY, id="sync-chat"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_messages_entry_under_the_caller_cache_key_is_a_cache_miss_for_other_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    call_other_endpoint: Callable[[str], Awaitable[object]],
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    await _bridged_messages_call(model_params, caller_cache_key)
+
+    response: Final = await call_other_endpoint(caller_cache_key)
+
+    assert getattr(response, "object", None) == upstream_body["object"]
+    assert upstream.call_count == 2
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_without_a_caller_cache_key_a_bridged_messages_call_still_caches_its_chat_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=dict(_CHAT_BODY))
+    )
+    prompt: Final = [{"role": "user", "content": "which greek letter?"}]
+
+    messages_reply: Final = await handler.anthropic_messages(**_SELF_HOSTED_MODEL, max_tokens=16, messages=prompt)
+    await _await_cache_writes()
+    chat_reply: Final = await litellm.acompletion(**_SELF_HOSTED_MODEL, messages=prompt, max_tokens=16)
+
+    assert messages_reply["type"] == "message"
+    assert chat_reply.choices[0].message.content == "ALPHA"
+    assert upstream.call_count == 1
+
+
+_ANTHROPIC_URL: Final = r"https://api\.anthropic\.com/v1/messages"
+_NATIVE_MODEL: Final = {"model": "anthropic/claude-sonnet-4-5", "api_key": "fake-key"}
+
+
+def _anthropic_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        return httpx.Response(200, content=b"".join(STREAM_EVENTS), headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json=_anthropic_response("msg_json", "BRAVO"))
+
+
+async def _native_json_call(**cache_params: str) -> Mapping[str, object]:
+    response: Final = await handler.anthropic_messages(
+        **_NATIVE_MODEL,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        **cache_params,
+    )
+    await _await_cache_writes()
+    return response
+
+
+def _sse_payloads(events: bytes) -> tuple[Mapping[str, Any], ...]:
+    data_lines: Final = tuple(line for line in events.split(b"\n") if line.startswith(b"data: "))
+    return tuple(json.loads(line.removeprefix(b"data: ")) for line in data_lines)
+
+
+def _text_deltas(payloads: tuple[Mapping[str, Any], ...]) -> tuple[str, ...]:
+    deltas: Final = tuple(payload.get("delta", {}) for payload in payloads)
+    return tuple(delta["text"] for delta in deltas if delta.get("type") == "text_delta")
+
+
+async def _native_stream_call(**cache_params: str) -> bytes:
+    events: Final = b"".join(
+        await _collect(
+            await handler.anthropic_messages(
+                **_NATIVE_MODEL,
+                max_tokens=16,
+                messages=[{"role": "user", "content": "which greek letter?"}],
+                stream=True,
+                **cache_params,
+            )
+        )
+    )
+    await _await_cache_writes()
+    return events
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_messages_entry_under_the_caller_cache_key_is_replayed_to_a_json_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await _native_stream_call(cache_key=caller_cache_key)
+
+    response: Final = await _native_json_call(cache_key=caller_cache_key)
+
+    assert response["type"] == "message"
+    assert response["content"] == [{"type": "text", "text": "ALPHA"}]
+    assert upstream.call_count == 1
+
+
+def _sse(event: Mapping[str, Any]) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+_SEARCH_CITATION: Final = {
+    "type": "web_search_result_location",
+    "url": "https://example.test/alpha",
+    "title": "Alpha",
+    "cited_text": "alpha",
+    "encrypted_index": "abc",
+}
+_WEB_SEARCH_STREAM_EVENTS: Final = (
+    STREAM_EVENTS[0],
+    _sse(
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+        }
+    ),
+    _sse(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": "greek letters"})},
+        }
+    ),
+    _sse({"type": "content_block_stop", "index": 0}),
+    _sse({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+    _sse(
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "citations_delta", "citation": _SEARCH_CITATION},
+        }
+    ),
+    _sse({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ALPHA"}}),
+    _sse({"type": "content_block_stop", "index": 1}),
+    STREAM_EVENTS[4],
+    STREAM_EVENTS[5],
+)
+
+
+def _anthropic_web_search_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        return httpx.Response(
+            200, content=b"".join(_WEB_SEARCH_STREAM_EVENTS), headers={"content-type": "text/event-stream"}
+        )
+    return httpx.Response(200, json=_anthropic_response("msg_json", "BRAVO"))
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_web_search_reply_replayed_to_a_json_call_keeps_its_search_input_and_citations(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_web_search_reply)
+    await _native_stream_call(cache_key=caller_cache_key)
+
+    response: Final = await _native_json_call(cache_key=caller_cache_key)
+
+    assert response["content"] == [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "greek letters"}},
+        {"type": "text", "text": "ALPHA", "citations": [_SEARCH_CITATION]},
+    ]
+    assert upstream.call_count == 1
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_json_messages_entry_under_the_caller_cache_key_is_replayed_to_a_streamed_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await _native_json_call(cache_key=caller_cache_key)
+
+    events: Final = _sse_payloads(await _native_stream_call(cache_key=caller_cache_key))
+
+    assert _text_deltas(events) == ("BRAVO",)
+    assert events[-1]["type"] == "message_stop"
+    assert upstream.call_count == 1
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_messages_reply_without_a_type_field_is_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    typeless_reply: Final = {key: value for key, value in _anthropic_response("msg_1", "ALPHA").items() if key != "type"}
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(
+        return_value=httpx.Response(200, json=typeless_reply)
+    )
+
+    fresh: Final = await _native_json_call()
+    cached: Final = await _native_json_call()
+
+    assert cached["content"] == fresh["content"]
+    assert upstream.call_count == 1

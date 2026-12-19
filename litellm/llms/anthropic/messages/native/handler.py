@@ -274,6 +274,19 @@ def _without_forced_native_tool_search(
     )
 
 
+def _without_duplicate_bridge_cache(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    cache: Final = litellm.cache
+    if cache is None or not cache.is_semantic_cache():
+        return kwargs
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    messages_cache: Final = logging_obj.llm_caching_handler if isinstance(logging_obj, LiteLLMLoggingObj) else None
+    if messages_cache is None or not messages_cache.should_store_result_in_cache(
+        original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+    ):
+        return kwargs
+    return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
+
+
 async def _with_native_safeguard_results(
     pending: Coroutine[object, object, AnthropicMessagesResponse | AsyncIterator[bytes]],
     proxy_classifies: Callable[[], Awaitable[bool]],
@@ -985,6 +998,7 @@ def anthropic_messages_handler(
             request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
         )
         bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
+        bridged_kwargs: Final = _without_duplicate_bridge_cache(kwargs)
         if kwargs.get("compaction") is None and _should_route_to_responses_api(
             custom_llm_provider,
             original_model,
@@ -1021,11 +1035,11 @@ def anthropic_messages_handler(
                 api_base=bridge.api_base,
                 client=client,
                 custom_llm_provider=custom_llm_provider,
-                **kwargs,
+                **bridged_kwargs,  # pyright: ignore[reportArgumentType]  # the handler's **kwargs is untyped
             )
             return responses_result if emulation is None else emulation.restored(responses_result)
 
-        chat_kwargs: Final = bridged_audio_output_request(kwargs, model, custom_llm_provider)
+        chat_kwargs: Final = bridged_audio_output_request(bridged_kwargs, model, custom_llm_provider)
         if isinstance(chat_kwargs, AudioOnlyModel | AudioRequested):
             raise_audio_output_refusal(chat_kwargs, "/v1/messages")
         # The in-gateway context_management polyfill runs inside
