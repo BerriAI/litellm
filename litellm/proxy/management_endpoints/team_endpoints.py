@@ -3374,6 +3374,11 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
+        if "metadata" in patch_fields and patch_fields["metadata"] is None:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "metadata must be an object. To delete a key, set that key to null"},
+            )
         cleared_block: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
             {"blocked_ai_tools": ()} if _merge_patch_clears_blocked_ai_tools(patch_fields.get("metadata")) else {}
         )

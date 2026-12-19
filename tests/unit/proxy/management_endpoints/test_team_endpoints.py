@@ -14518,13 +14518,6 @@ _METADATA_MAPPING = [
         {},  # POST replaces with an empty object
         {"a": 1},  # PATCH: an empty patch is a no-op
     ),
-    (
-        "metadata-null-clears-in-both",
-        {"a": 1},
-        {"metadata": None},
-        None,  # POST clears the column
-        None,  # PATCH: an RFC 7386 null patch clears the column too (parity)
-    ),
 ]
 
 
@@ -14611,10 +14604,9 @@ async def test_team_member_key_duration_only_update_preserves_stored_metadata(ki
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["post", "patch"])
-async def test_explicit_null_metadata_with_budget_field_still_clears_metadata(kind):
+async def test_explicit_null_metadata_with_budget_field_still_clears_metadata():
     """``metadata: null`` is an explicit clear, so only the server-owned budget link survives."""
-    written = await _written_metadata_with_budget(kind, {"metadata": None, "team_member_budget": 7.0})
+    written = await _written_metadata_with_budget("post", {"metadata": None, "team_member_budget": 7.0})
 
     assert written == {"team_member_budget_id": "budget-existing-123"}
 
@@ -19555,6 +19547,30 @@ async def test_patch_team_null_clears_the_team_blocked_ai_tools(
     body: dict[str, object], written: dict[str, object]
 ) -> None:
     assert await _written_metadata("patch", {"region": "us", "blocked_ai_tools": ["copilot"]}, body) == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "payload", "caller"),
+    [
+        ({"region": "us", "blocked_ai_tools": ["copilot"]}, {"metadata": None}, _PROXY_ADMIN_CALLER),
+        ({"region": "us"}, {"metadata": None}, _PROXY_ADMIN_CALLER),
+        ({"region": "us", "blocked_ai_tools": ["copilot"]}, {"metadata": None}, _TEAM_ADMIN_CALLER),
+        (_STORED_METADATA_WITH_BUDGET, {"metadata": None, "team_member_budget": 7.0}, _PROXY_ADMIN_CALLER),
+    ],
+    ids=["blocked-team", "unblocked-team", "non-proxy-admin", "with-team-member-budget"],
+)
+async def test_patch_team_rejects_a_null_metadata_and_writes_nothing(
+    stored: dict[str, object], payload: dict[str, object], caller: UserAPIKeyAuth
+) -> None:
+    sink = {}
+    exc: Final[pytest.ExceptionInfo[ProxyException]]
+    with pytest.raises(ProxyException) as exc:
+        await _drive_team_write("patch", existing_metadata=dict(stored), payload=payload, user=caller, mock_sink=sink)
+
+    assert str(exc.value.code) == "400"
+    assert "metadata must be an object. To delete a key, set that key to null" in str(exc.value.message)
+    sink["update"].assert_not_awaited()
 
 
 @pytest.mark.asyncio

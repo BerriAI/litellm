@@ -95,6 +95,7 @@ ROLLOVER_BUDGET_FIELDS: Final = frozenset({"max_budget", "budget_duration", "rol
 _ROLLOVER_AMOUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _AI_TOOL_IDS: Final = TypeAdapter(list[str])
+_DEFAULT_INTERNAL_USER_PARAMS: Final = TypeAdapter(dict[str, object])
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -158,6 +159,24 @@ def validate_blocked_ai_tools(requested: Sequence[str] | None, metadata: object)
     error: Final = next((message for message in errors if message is not None), None)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
+
+
+def configured_default_internal_user_params() -> Mapping[str, object]:
+    return _DEFAULT_INTERNAL_USER_PARAMS.validate_python(litellm.default_internal_user_params or {})
+
+
+def default_blocked_ai_tools(default_params: Mapping[str, object]) -> tuple[str, ...]:
+    configured: Final = default_params.get(BLOCKED_AI_TOOLS_METADATA_KEY)
+    error: Final = _blocked_ai_tools_error(configured)
+    if error is not None:
+        raise HTTPException(status_code=400, detail={"error": f"default_internal_user_params.{error}"})
+    return tuple(_AI_TOOL_IDS.validate_python(configured)) if configured is not None else ()
+
+
+def blocked_ai_tools_or_default(
+    requested: Sequence[str] | None, metadata: object, default_params: Mapping[str, object]
+) -> tuple[str, ...]:
+    return tuple(requested or ()) or blocked_ai_tools(metadata) or default_blocked_ai_tools(default_params)
 
 
 def with_blocked_ai_tools(metadata: object, tools: Sequence[str]) -> Mapping[str, object]:

@@ -6367,6 +6367,51 @@ async def test_only_a_proxy_admin_sets_blocked_ai_tools_on_a_new_user(
     assert json.loads(str(dict(admin_writes.rows)["user"]["metadata"]))["blocked_ai_tools"] == ["copilot"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "caller_role", "stored"),
+    [
+        ({"metadata": {"region": "us"}}, LitellmUserRoles.PROXY_ADMIN, {"region": "us", "blocked_ai_tools": ["copilot"]}),
+        ({}, LitellmUserRoles.ORG_ADMIN, {"blocked_ai_tools": ["copilot"]}),
+        ({"blocked_ai_tools": []}, LitellmUserRoles.ORG_ADMIN, {"blocked_ai_tools": ["copilot"]}),
+        ({"blocked_ai_tools": ["cursor"]}, LitellmUserRoles.PROXY_ADMIN, {"blocked_ai_tools": ["cursor"]}),
+        ({"metadata": {"blocked_ai_tools": ["cursor"]}}, LitellmUserRoles.PROXY_ADMIN, {"blocked_ai_tools": ["cursor"]}),
+    ],
+    ids=["proxy-admin-gets-default", "org-admin-gets-default", "org-admin-empty-gets-default", "own-field-wins", "own-metadata-wins"],
+)
+async def test_new_user_gets_the_default_blocked_ai_tools_unless_the_request_sends_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    request_fields: dict[str, object],
+    caller_role: LitellmUserRoles,
+    stored: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot"]})
+    recorder: Final = _recording_new_user_database(monkeypatch)
+
+    await new_user(
+        data=NewUserRequest.model_validate({"user_id": "u-1", **request_fields}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller", user_role=caller_role),
+    )
+
+    assert json.loads(str(dict(recorder.rows)["user"]["metadata"])) == stored
+
+
+@pytest.mark.asyncio
+async def test_new_user_rejects_an_unknown_default_blocked_ai_tool_before_writing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot", "Cursor"]})
+    recorder: Final = _recording_new_user_database(monkeypatch)
+
+    with pytest.raises(ProxyException) as caught:
+        await new_user(
+            data=NewUserRequest(user_id="u-1"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert str(caught.value.code) == "400"
+    assert "default_internal_user_params.blocked_ai_tools has unknown AI tool ids 'Cursor'" in caught.value.message
+    assert recorder.rows == ()
+
+
 @pytest.fixture
 def _admin_prisma(mocker):
     """A mocked prisma_client wired in as proxy_server's module globals, for

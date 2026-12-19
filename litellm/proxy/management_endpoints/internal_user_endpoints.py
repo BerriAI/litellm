@@ -72,7 +72,9 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    blocked_ai_tools_or_default,
     check_opted_out_global_guardrails_caller_permission,
+    configured_default_internal_user_params,
     enforce_blocked_ai_tools_change_admin,
     enforce_new_blocked_ai_tools_admin,
     metadata_keeping_blocked_ai_tools,
@@ -296,11 +298,13 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
     if auto_create_key is False:
         data_json["table_name"] = "user"  # only create a user, don't create key if 'auto_create_key' set to False
 
-    if litellm.default_internal_user_params and (
+    default_params: Final = configured_default_internal_user_params()
+    applies_defaults: Final = bool(default_params) and (
         data.user_role != LitellmUserRoles.PROXY_ADMIN.value and data.user_role != LitellmUserRoles.PROXY_ADMIN
-    ):
-        for key, value in litellm.default_internal_user_params.items():
-            if key == "available_teams":
+    )
+    if applies_defaults:
+        for key, value in default_params.items():
+            if key in ("available_teams", "blocked_ai_tools"):
                 continue
             elif (
                 key not in data_json
@@ -320,7 +324,14 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
             data_json["budget_duration"] = litellm.internal_user_budget_duration
 
     data_json.pop("teams", None)  # handled separately
-    return data_json
+    if not applies_defaults:
+        return data_json
+    return {
+        **data_json,
+        "blocked_ai_tools": list(
+            blocked_ai_tools_or_default(data.blocked_ai_tools, attribute_or_none(data, "metadata"), default_params)
+        ),
+    }
 
 
 async def _check_duplicate_user_field(
@@ -749,7 +760,7 @@ async def new_user(
             llm_router=None,
             actor=actor,
             key_writer=None,
-            blocked_ai_tools=data.blocked_ai_tools or (),
+            blocked_ai_tools=data_json.get("blocked_ai_tools") or (),
         )
         created_user_id: Final = cast(str | None, response.get("user_id", None))
         if created_user_id is not None:

@@ -3308,6 +3308,10 @@ async def get_user_object(
             _response = None
 
         if _response is None and user_id_upsert:
+            from litellm.proxy.management_endpoints.common_utils import (
+                default_blocked_ai_tools,
+                with_blocked_ai_tools,
+            )
             from litellm.proxy.management_endpoints.internal_user_endpoints import (
                 add_new_user_to_default_team,
                 check_if_default_team_set,
@@ -3315,7 +3319,15 @@ async def get_user_object(
             from litellm.proxy.management_helpers.utils import initial_budget_windows_json
 
             default_params: Final = _default_internal_user_params()
-            defaults: Final = NewUserDefaults.model_validate(default_params)
+            default_block: Final = default_blocked_ai_tools(default_params)
+            configured_defaults: Final = NewUserDefaults.model_validate(default_params)
+            defaults: Final = (
+                configured_defaults.model_copy(
+                    update={"metadata": with_blocked_ai_tools(configured_defaults.metadata, default_block)}
+                )
+                if default_block
+                else configured_defaults
+            )
             unstored: Final = unstored_default_keys(default_params)
             if unstored:
                 verbose_proxy_logger.warning(
