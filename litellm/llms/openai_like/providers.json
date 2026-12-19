@@ -416,5 +416,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "niuron": {
+    "base_url": "https://api.niuron.ai/v1",
+    "api_key_env": "NIURON_API_KEY"
   }
 }
