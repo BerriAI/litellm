@@ -1794,6 +1794,12 @@ def test_resolve_llm_passthrough_timeout_precedence():
         assert resolve_llm_passthrough_timeout() == 6.0
 
 
+@pytest.mark.parametrize("blank", ("", "   "))
+def test_resolve_llm_passthrough_timeout_skips_a_blank_timeout(blank: str):
+    assert resolve_llm_passthrough_timeout(kwargs={"timeout": blank}, litellm_params={"timeout": "300"}) == 300.0
+    assert resolve_llm_passthrough_timeout(litellm_params={"timeout": blank}, router_timeout=120) == 120.0
+
+
 def test_resolve_llm_passthrough_timeout_honors_explicit_global_request_timeout(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("litellm.request_timeout", 44.0, raising=False)
     monkeypatch.setattr("litellm.request_timeout_explicitly_set", True, raising=False)

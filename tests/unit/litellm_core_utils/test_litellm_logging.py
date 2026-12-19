@@ -7519,6 +7519,25 @@ def test_logged_messages_gain_no_extra_system_entry(
     assert result == messages
 
 
+def test_claude_subscription_pricing_clears_on_api_key_retry() -> None:
+    logger: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="subscription",
+        function_id="fn",
+    )
+    response: Final = litellm.ModelResponse(
+        model="claude-sonnet-4-5", usage=litellm.Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+    logger.update_from_kwargs(kwargs={"anthropic_auth_type": "claude_subscription"}, custom_llm_provider="anthropic")
+    assert logger.response_cost_calculator(response) == 0
+    logger.update_from_kwargs(kwargs={}, custom_llm_provider="anthropic")
+    assert logger.response_cost_calculator(response) > 0
+
+
 class _SubscriptionUsageRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -7542,9 +7561,13 @@ class _SubscriptionUsageRecorder(CustomLogger):
         ({}, False),
     ),
 )
+@pytest.mark.parametrize("saved_credential", (False, True))
 async def test_native_messages_logs_subscription_cost_from_upstream_headers(
-    monkeypatch: pytest.MonkeyPatch, stream: bool, signals: dict[str, str], covered: bool
+    monkeypatch: pytest.MonkeyPatch, stream: bool, signals: dict[str, str], covered: bool, saved_credential: bool
 ) -> None:
+    from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+    from litellm.types.utils import CredentialItem
+
     model: Final = "claude-subscription-native-test"
     monkeypatch.setitem(
         litellm.model_cost,
@@ -7552,6 +7575,28 @@ async def test_native_messages_logs_subscription_cost_from_upstream_headers(
         {"input_cost_per_token": 0.01, "output_cost_per_token": 0.02, "litellm_provider": "anthropic", "mode": "chat"},
     )
     recorder: Final = _SubscriptionUsageRecorder()
+    token: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
+    if saved_credential:
+        credential: Final = CredentialItem(
+            credential_name="personal",
+            credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token},
+            credential_info={"custom_llm_provider": "anthropic"},
+        )
+        monkeypatch.setattr(litellm, "credential_list", [credential])
+        # The proxy creates the logger before the Router selects a deployment.
+        proxy_logger: Final = Logging(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=stream,
+            call_type="anthropic_messages",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="subscription",
+            function_id="fn",
+            dynamic_async_success_callbacks=[recorder],
+        )
+        auth: Mapping[str, object] = {"litellm_credential_name": "personal", "litellm_logging_obj": proxy_logger}
+    else:
+        auth = {"api_key": token}
     reply: Final = {
         "id": "msg_subscription_native",
         "type": "message",
@@ -7599,11 +7644,11 @@ async def test_native_messages_logs_subscription_cost_from_upstream_headers(
             model=f"anthropic/{model}",
             max_tokens=16,
             messages=[{"role": "user", "content": "hi"}],
-            api_key="sk-ant-oat-subscription-test",
             client=upstream,
             stream=stream,
-            metadata={"used_client_oauth_token": True},
+            metadata=None if saved_credential else {"used_client_oauth_token": True},
             callbacks=[recorder],
+            **auth,
         )
         if stream:
             async for _ in result:
@@ -7613,14 +7658,15 @@ async def test_native_messages_logs_subscription_cost_from_upstream_headers(
         await upstream.close()
     payload: Final = recorder.payload
     assert payload is not None
-    assert payload["response_cost"] == pytest.approx(0.0 if covered else 100 * 0.01 + 10 * 0.02)
+    subscription_covered: Final = covered or (saved_credential and not signals)
+    assert payload["response_cost"] == pytest.approx(0.0 if subscription_covered else 100 * 0.01 + 10 * 0.02)
     assert payload["metadata"].get("claude_subscription_usage") == (
         {
-            "is_overage": not covered,
-            "status": signals["status"],
+            "is_overage": not subscription_covered,
+            "status": signals.get("status"),
             "overage_status": None,
         }
-        if signals
+        if signals or saved_credential
         else None
     )
 
@@ -10602,6 +10648,35 @@ def test_handle_anthropic_messages_response_logging_passes_model_response_throug
     logging_obj = _anthropic_messages_logging_obj()
     model_response = ModelResponse()
     assert logging_obj._handle_anthropic_messages_response_logging(result=model_response) is model_response
+
+
+def test_handle_anthropic_messages_response_logging_logs_the_response_inside_a_replayed_stream():
+    """A web-search-only Messages stream is served as a replay of a finished response, and success
+    logging is handed that replay, so it must log the response inside it and leave the caller's
+    stream unread."""
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+
+    logging_obj = _anthropic_messages_logging_obj()
+    logging_obj.optional_params = {}
+    stream = FakeAnthropicMessagesStreamIterator(
+        response={
+            "id": "msg_replayed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "fake search result"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 12, "output_tokens": 7},
+        }
+    )
+
+    logged = logging_obj._handle_anthropic_messages_response_logging(result=stream)
+
+    assert logged.id == "msg_replayed"
+    assert logged.choices[0].message.content == "fake search result"
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 7)
+    assert b"fake search result" in b"".join(stream)
 
 
 def test_anthropic_messages_logged_response_tolerates_a_stream_that_assembled_nothing():

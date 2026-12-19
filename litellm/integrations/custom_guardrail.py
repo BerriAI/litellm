@@ -2177,8 +2177,6 @@ class CustomGuardrail(CustomLogger):
         # User/System messages are stored in the "input" key, use litellm transformation to get the messages
         #########################################################
         if call_type == CallTypes.responses.value or call_type == CallTypes.aresponses.value:
-            from typing import cast
-
             from litellm.litellm_core_utils.tool_fields import qualified_member_name
             from litellm.responses.litellm_completion_transformation.transformation import (
                 LiteLLMCompletionResponsesConfig,
@@ -2194,6 +2192,22 @@ class CustomGuardrail(CustomLogger):
                 member_name=qualified_member_name,
             )
             return cast(list[AllMessageValues], messages)
+
+        if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value):
+            from litellm.llms.openai.embeddings.guardrail_translation.handler import embedding_input_texts
+            from litellm.types.llms.openai import ChatCompletionTextObject, ChatCompletionUserMessage
+
+            texts: Final = embedding_input_texts(
+                cast("Mapping[str, object]", data).get("input")  # cast-ok: request bodies are keyed by field name
+            )
+            if not texts:
+                return None
+            return [
+                ChatCompletionUserMessage(
+                    role="user",
+                    content=[ChatCompletionTextObject(type="text", text=text) for text in texts],
+                )
+            ]
         return None
 
 

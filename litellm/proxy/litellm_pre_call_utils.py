@@ -105,6 +105,7 @@ from litellm.llms.anthropic.messages.utils import (
     prompt_cache_key_from_user_id,
 )
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     CommonProxyErrors,
     LitellmDataForBackendLLMCall,
@@ -1571,7 +1572,9 @@ def convert_key_logging_metadata_to_callback(
 
 def _is_valid_logging_callback_var(name: str, value: object) -> bool:
     try:
-        AddTeamCallback.model_validate({"callback_name": "", "callback_vars": {name: value}})
+        AddTeamCallback.model_validate(
+            {"callback_name": "", "callback_vars": {name: value}}, context={STORED_CALLBACK_ENTRY: True}
+        )
     except PydanticValidationError:
         return False
     return True
@@ -1606,7 +1609,7 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         )
         return None
     try:
-        return AddTeamCallback.model_validate(_detached_logging_entry(entry))
+        return AddTeamCallback.model_validate(_detached_logging_entry(entry), context={STORED_CALLBACK_ENTRY: True})
     except PydanticValidationError as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, invalid fields: %s",

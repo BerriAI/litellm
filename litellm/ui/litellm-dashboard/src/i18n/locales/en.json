@@ -15896,6 +15896,7 @@
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",
+          "intervened": "INTERVENED",
           "failed": "FAILED",
           "notRun": "NOT RUN"
         },
@@ -16567,12 +16568,14 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation"
+        "providerCostReconciliation": "Provider Cost Reconciliation",
+        "more": "More"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
         "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
         "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
+        "moreFlagged": "+{{count}} more",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",
@@ -16824,8 +16827,24 @@
       }
     },
     "overview": {
+      "viewAll": "View all",
+      "selectedPeriod": "For the selected period",
+      "description": "Understand spend, traffic, and request health.",
+      "viewModels": "View all models",
+      "viewKeys": "View all virtual keys",
+      "viewUsers": "View all users",
+      "successRate": "Success rate",
+      "successDescription": "Successful requests / total requests",
+      "notAvailable": "N/A",
+      "noRequests": "No requests in this period",
+      "investigateFailures_one": "Investigate {{count}} failed request",
+      "investigateFailures_other": "Investigate {{count}} failed requests",
+      "metricHint": "Select a metric to explore the trend below",
+      "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
+      "requestCount_one": "{{total}} request",
+      "requestCount_other": "{{total}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },
@@ -17024,6 +17043,7 @@
         "remove": "Remove",
         "noDeployments": "None",
         "notTracked": "Fixed cost not tracked",
+        "feeNotSet": "No monthly fee is set for {{provider}} subscription account {{accountId}}, so its fixed cost is not tracked",
         "noPeriodsInRange": "None in range",
         "title": "Subscription fixed costs",
         "loadFailed": "Could not load subscription accounts for this range.",
@@ -17346,6 +17366,13 @@
       "loadMore": "Load more",
       "panelTitle": "User activity",
       "noUser": "(no user)"
+    },
+    "topTeams": {
+      "title": "Top Teams by Spend",
+      "viewAll": "View all teams",
+      "loading": "Loading top teams",
+      "failed": "Couldn't load team usage.",
+      "empty": "No team usage in this range"
     },
     "topUsers": {
       "failed": "Could not load top users.",
@@ -19264,6 +19291,14 @@
       "extraction": "Extraction - /v1/extraction"
     },
     "providerAuthTypes": {
+      "anthropicApiKey": {
+        "description": "Use an Anthropic API key or forward the caller’s key."
+      },
+      "claudeSubscription": {
+        "label": "Claude subscription OAuth",
+        "token": "Subscription OAuth token",
+        "description": "Use your own Claude Code setup token. Turn off extra usage in Claude to prevent overage charges."
+      },
       "sharedDeviceLogin": {
         "label": "Shared device login",
         "description": "One GitHub device login on the proxy host, stored in its token file, is used for every caller of models on this credential."

@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -127,21 +127,25 @@ class UserConfigRouters:
 user_config_routers: Final = UserConfigRouters(max_size=32)
 
 
-async def _route_user_config_request(data: dict, route_type: str) -> object:
+async def _route_user_config_request(
+    data: dict, route_type: str, checked_config: Mapping[str, object] | None = None
+) -> object:
     """Route a request using the user-provided router config."""
-    router_config: Final = data.pop("user_config")
-
-    # Filter router_config to only include valid Router.__init__ arguments
-    # This prevents TypeError when invalid parameters are stored in the database
-    valid_args: Final = router_init_args()
-    filtered_config: Final = {k: v for k, v in router_config.items() if k in valid_args}
-
+    sent_config: Final = data.pop("user_config")
+    filtered_config: Final = _router_init_config(sent_config if checked_config is None else checked_config)
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    # Filter router_config to only include valid Router.__init__ arguments
+    # This prevents TypeError when invalid parameters are stored in the database
+    valid_args: Final = router_init_args()
+    return {k: v for k, v in router_config.items() if k in valid_args}
 
 
 def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
@@ -1116,6 +1120,11 @@ async def _route_request_single_attempt(
         )
 
     def direct_litellm_endpoint() -> Callable[..., Awaitable[object]]:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import validate_router_connection
+
+            request: Final = direct_litellm_kwargs()
+            validate_router_connection(str(request.get("model")), provider_for_generic_call(request), request)
         return without_global_fallbacks_around(_named_endpoint(litellm, route_type))
 
     team_id: Final = get_team_id_from_data(data)
@@ -1154,6 +1163,13 @@ async def _route_request_single_attempt(
         return batch_router.abatch_completion(models=models, **data)
 
     elif "user_config" in data:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import user_config_for_decisions
+
+            request: Final = direct_litellm_kwargs()
+            return _route_user_config_request(
+                data, route_type, user_config_for_decisions(request.get("user_config"), request.get("model"))
+            )
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:
