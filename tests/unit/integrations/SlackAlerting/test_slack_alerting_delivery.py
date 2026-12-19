@@ -133,7 +133,6 @@ async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
-    monkeypatch.setattr(ChangeAlerts, "ANSWER_SECONDS", 0.2)
     answered: Final = asyncio.Event()
     received: Final[list[int]] = []
 
@@ -147,9 +146,10 @@ async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
 
     respx_mock.post(_WEBHOOK).mock(side_effect=receive)
     sender: Final = SlackAlerting(alerting=["webhook"])
+    changes: Final = ChangeAlerts(sender, answer_seconds=0.2)
 
     def enqueue(number: int) -> None:
-        sender.change_alerts.enqueue(
+        changes.enqueue(
             AgentChangeEvent(
                 event=AlertType.agent_change_proposed, proposal_id=UUID(int=number), status="proposed", version=None
             )
@@ -173,7 +173,6 @@ async def test_a_slow_slack_holds_up_no_webhook_and_still_gets_every_message(
 ) -> None:
     webhook: Final = "https://receiver.example/changes"
     monkeypatch.setenv("WEBHOOK_URL", webhook)
-    monkeypatch.setattr(ChangeAlerts, "ANSWER_SECONDS", 0.2)
     proposals: Final = (UUID(int=1), UUID(int=2))
     slack_answers: Final = asyncio.Event()
     both_received: Final = asyncio.Event()
@@ -193,8 +192,9 @@ async def test_a_slow_slack_holds_up_no_webhook_and_still_gets_every_message(
     chat: Final = respx_mock.post(_WEBHOOK).mock(side_effect=slack)
     respx_mock.post(webhook).mock(side_effect=receive)
     sender: Final = SlackAlerting(alerting=["slack", "webhook"], batch_size=1)
+    changes: Final = ChangeAlerts(sender, answer_seconds=0.2)
     for proposal in proposals:
-        sender.change_alerts.enqueue(
+        changes.enqueue(
             AgentChangeEvent(
                 event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
             )

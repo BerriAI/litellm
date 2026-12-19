@@ -277,7 +277,10 @@ async def _race(
         pending: Final = asyncio.create_task(asyncio.wait_for(save(registry, client, agent), timeout=20))
         held_by: Final = (winner.info.backend_pid,)
         await asyncio.to_thread(
-            eventually, lambda: observer.execute(_BLOCKED_BY, held_by).fetchall(), lambda rows: len(rows) == 1, seconds=2.5
+            eventually,
+            lambda: observer.execute(_BLOCKED_BY, held_by).fetchall(),
+            lambda rows: len(rows) == 1,
+            seconds=2.5,
         )
         winner.execute(first, (agent,))
         winner.commit()

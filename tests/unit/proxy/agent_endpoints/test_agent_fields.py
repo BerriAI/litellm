@@ -25,7 +25,11 @@ def test_no_setting_displays_a_secret_and_one_that_hides_something_says_so(snaps
         (("litellm_params", "model"), "m", "m"),
         (("litellm_params", "agent_card_path"), "card.json", "card.json"),
         (("litellm_params", "agent_card_path"), "card.json?token=t", f"card.json?{MARKER}"),
-        (("litellm_params", "agent_card_path"), "/card.json?token=t&next=https://b.example.com", f"/card.json?{MARKER}"),
+        (
+            ("litellm_params", "agent_card_path"),
+            "/card.json?token=t&next=https://b.example.com",
+            f"/card.json?{MARKER}",
+        ),
         (("litellm_params", "api_key"), "k", MARKER),
         (("litellm_params", "api_key"), None, None),
         (("litellm_params", "a_setting_nobody_has_listed"), "v", MARKER),

@@ -219,6 +219,7 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled());
     expect(screen.getByLabelText(/Reviewer note/)).toHaveValue("Please revise");
+    expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a");
   });
 
   it("prevents self review even for a full admin and withdraws without a body", async () => {

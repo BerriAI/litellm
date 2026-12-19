@@ -48,7 +48,7 @@ class Receiver:
     def respond(self, request: Request) -> Reply:
         if self.unavailable.is_set():
             return Reply(status=503)
-        return Reply(gate_before_first=self.release)
+        return Reply(chunks=(b"{}",), gate_before_first=self.release)
 
 
 @pytest.fixture(scope="module")

@@ -3,6 +3,23 @@ import { Button } from "@/components/ui/button";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { type ChangeSummary, useChanges } from "./changeRequests";
 
+function LoadFailed({ page }: { page: ReturnType<typeof useChanges> }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const retry = page.isFetchNextPageError ? page.fetchNextPage : page.refetch;
+  return (
+    <div role="alert">
+      {t("loadFailed")}
+      <Button variant="link" disabled={page.isFetching} onClick={() => void retry()}>
+        {t("retry")}
+      </Button>
+    </div>
+  );
+}
+
+function headVersion(latest?: ChangeSummary) {
+  return latest?.kind === "delete" ? null : latest?.version ?? null;
+}
+
 export function ChangeList({
   resourceId,
   status,
@@ -18,19 +35,9 @@ export function ChangeList({
   const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
   if (detail && !resourceId) return detail(null);
-  const retry = page.isFetchNextPageError ? page.fetchNextPage : page.refetch;
-  const failed = page.isError && (
-    <div role="alert">
-      {t("loadFailed")}
-      <Button variant="link" disabled={page.isFetching} onClick={() => void retry()}>
-        {t("retry")}
-      </Button>
-    </div>
-  );
-  if (failed && (detail || !page.data)) return failed;
+  if (page.isError && (detail || !page.data)) return <LoadFailed page={page} />;
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
-  const latest = rows[0];
-  if (detail) return detail(latest?.kind === "delete" ? null : latest?.version ?? null);
+  if (detail) return detail(headVersion(rows[0]));
   return (
     <div className="grid min-w-0 gap-2">
       {resourceId && (
@@ -59,8 +66,8 @@ export function ChangeList({
           </span>
         </button>
       ))}
-      {failed}
-      {page.hasNextPage && !failed && (
+      {page.isError && <LoadFailed page={page} />}
+      {page.hasNextPage && !page.isError && (
         <Button disabled={page.isFetching} variant="outline" onClick={() => void page.fetchNextPage()}>
           {t("more")}
         </Button>

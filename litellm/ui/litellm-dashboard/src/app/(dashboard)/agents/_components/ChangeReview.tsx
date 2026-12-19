@@ -24,7 +24,7 @@ type ReviewProps = {
   historyAgent: string | null;
   onSuccess: (result: ChangeDetail) => void;
   onRevise: (result: ChangeDetail) => void;
-  onRefresh: () => void;
+  onRefresh: (agentId: string) => void;
   onBusy: (busy: boolean) => void;
 };
 
@@ -165,7 +165,7 @@ function ReviewBody({
     }
   };
   const refresh = () => {
-    onRefresh();
+    onRefresh(row.resource_id);
     action.clearError();
   };
   const controls = { row, blocked: action.blocked, send };
