@@ -123,3 +123,161 @@ def test_watsonx_passthrough_spends_the_proxy_key_only_for_a_virtual_key_granted
                 assert granted.status_code == 200, granted.text
         forwarded: Final = tuple((request.method, request.target.split("?")[0]) for request in wire.drain())
         assert forwarded == (("POST", "/identity/token"), ("POST", "/ml/v1/text/generation")), forwarded
+
+
+def _two_project_config(directory: Path, wire_url: str) -> Path:
+    stock: Final = object_value(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    config: Final[dict[str, JsonValue]] = {
+        **stock,
+        "model_list": [
+            {
+                "model_name": f"wx-{project}",
+                "litellm_params": {
+                    "model": "watsonx/ibm/granite-4-h-small",
+                    "api_key": f"synthetic-key-{project}",
+                    "api_base": f"{wire_url}/{project}",
+                    "project_id": project,
+                    "use_in_pass_through": True,
+                },
+            }
+            for project in ("project-a", "project-b")
+        ],
+    }
+    path: Final = directory / "watsonx-two-projects.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_watsonx_passthrough_sends_project_b_with_its_own_key_and_checks_the_keys_models(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method == "POST" and request.target == "/identity/token":
+            project: Final = "project-b" if b"apikey=synthetic-key-project-b" in request.body else "project-a"
+            return Reply(body=json.dumps({"access_token": f"token-{project}", "expires_in": 3600}).encode())
+        if request.method == "POST" and request.target.startswith("/project-b/ml/v1/text/generation?"):
+            assert request.headers["authorization"] == "Bearer token-project-b", request.headers
+            return Reply(
+                body=json.dumps({"model_id": "ibm/granite-4-h-small", "results": [{"generated_text": "b"}]}).encode()
+            )
+        return Reply(status=404)
+
+    body: Final[dict[str, JsonValue]] = {
+        "model_id": "ibm/granite-4-h-small",
+        "input": "which project",
+        "project_id": "project-b",
+    }
+    with wire_server(respond) as wire:
+        with owned_proxy(
+            gateway,
+            tmp_path,
+            {"WATSONX_IAM_URL": f"{wire.url}/identity/token"},
+            config=_two_project_config(tmp_path, wire.url),
+            remove_environment=_WATSONX_ENV,
+        ) as candidate:
+            with candidate.scenario() as scenario:
+                refused: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(models=["something-else"], allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert refused.status_code == 403, refused.text
+                assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
+                assert wire.drain() == (), "a key without the deployment's model reached the upstream"
+
+                wrapped_in_query: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(models=["something-else"], allowed_passthrough_routes=["/watsonx"]),
+                    params={"query_params": "1"},
+                )
+                assert wrapped_in_query.status_code == 400, wrapped_in_query.text
+                assert wire.drain() == (), "a query string wrapper skipped the key's model check"
+
+                wrapped: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    {**body, "custom_body": {**body, "model_id": "meta-llama/llama-3-3-70b-instruct"}},
+                    key=scenario.key(models=["wx-project-b"], allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert wrapped.status_code == 400, wrapped.text
+                assert wire.drain() == (), "a custom_body naming another model reached the upstream"
+
+                served: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(models=["wx-project-b"], allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert served.status_code == 200, served.text
+                assert served.json()["results"][0]["generated_text"] == "b"
+        forwarded: Final = tuple(wire.drain())
+        assert tuple((request.method, request.target.split("?")[0]) for request in forwarded) == (
+            ("POST", "/identity/token"),
+            ("POST", "/project-b/ml/v1/text/generation"),
+        ), forwarded
+        assert b"apikey=synthetic-key-project-b" in forwarded[0].body, forwarded[0].body
+
+
+def _env_only_config(directory: Path) -> Path:
+    stock: Final = object_value(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    path: Final = directory / "watsonx-env-only.yaml"
+    path.write_text(yaml.safe_dump({**stock, "model_list": []}))
+    return path
+
+
+def test_watsonx_passthrough_checks_the_keys_models_against_the_requested_model_in_env_mode(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method == "POST" and request.target == "/identity/token":
+            assert b"apikey=synthetic-env-key" in request.body, request.body
+            return Reply(body=json.dumps({"access_token": _IAM_TOKEN, "expires_in": 3600}).encode())
+        if request.method == "POST" and request.target.startswith("/ml/v1/text/generation?"):
+            assert request.headers["authorization"] == f"Bearer {_IAM_TOKEN}", request.headers
+            return Reply(
+                body=json.dumps({"model_id": "ibm/granite-4-h-small", "results": [{"generated_text": "env"}]}).encode()
+            )
+        return Reply(status=404)
+
+    body: Final[dict[str, JsonValue]] = {
+        "model_id": "ibm/granite-4-h-small",
+        "input": "env mode",
+        "project_id": "synthetic-project",
+    }
+    with wire_server(respond) as wire:
+        with owned_proxy(
+            gateway,
+            tmp_path,
+            {
+                "WATSONX_IAM_URL": f"{wire.url}/identity/token",
+                "WATSONX_API_KEY": "synthetic-env-key",
+                "WATSONX_API_BASE": wire.url,
+            },
+            config=_env_only_config(tmp_path),
+            remove_environment=_WATSONX_ENV,
+        ) as candidate:
+            with candidate.scenario() as scenario:
+                refused: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(models=["something-else"], allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert refused.status_code == 403, refused.text
+                assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
+                assert "watsonx/ibm/granite-4-h-small" in refused.json()["error"]["message"], refused.text
+                assert wire.drain() == (), "a key without the requested model reached the upstream"
+
+                served: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert served.status_code == 200, served.text
+                assert served.json()["results"][0]["generated_text"] == "env"
+        forwarded: Final = tuple((request.method, request.target.split("?")[0]) for request in wire.drain())
+        assert forwarded == (("POST", "/identity/token"), ("POST", "/ml/v1/text/generation")), forwarded
