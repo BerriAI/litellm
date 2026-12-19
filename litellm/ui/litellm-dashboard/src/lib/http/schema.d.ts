@@ -1412,13 +1412,13 @@ export interface paths {
         };
         /**
          * List Artifact Comments
-         * @description Return up to 100 comments in posting order for a signed-in reader.
+         * @description List comments and replies in posting order for a signed-in reader.
          */
         get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
         put?: never;
         /**
          * Add Artifact Comment
-         * @description Comment on the document, a Markdown passage, or an open thread.
+         * @description Comment on the document or a Markdown passage, or reply to an existing thread.
          */
         post: operations["add_artifact_comment_artifact__artifact_id__comments_post"];
         delete?: never;
@@ -1437,12 +1437,16 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete Artifact Comment
+         * @description Delete your comment and its replies. Artifact editors may also remove other readers' comments.
+         */
+        delete: operations["delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete"];
         options?: never;
         head?: never;
         /**
          * Resolve Artifact Comment
-         * @description Allow the thread starter, artifact owner, or administrator to resolve or reopen a discussion.
+         * @description Resolve or reopen a thread as a signed-in reader.
          */
         patch: operations["resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch"];
         trace?: never;
@@ -29900,8 +29904,8 @@ export interface components {
             author: string | null;
             /** Body */
             body: string;
-            /** Can Resolve */
-            can_resolve: boolean;
+            /** Can Delete */
+            can_delete: boolean;
             /** Comment Id */
             comment_id: string;
             /**
@@ -29913,6 +29917,8 @@ export interface components {
             parent_id: string | null;
             /** Passage */
             passage: string | null;
+            /** Quote */
+            quote: string | null;
             /** Resolved */
             resolved: boolean;
         };
@@ -29924,6 +29930,8 @@ export interface components {
             parent_id?: string | null;
             /** Passage */
             passage?: string | null;
+            /** Quote */
+            quote?: string | null;
         };
         /** ArtifactDomains */
         ArtifactDomains: {
@@ -61136,9 +61144,7 @@ export interface operations {
     };
     list_artifact_comments_artifact__artifact_id__comments_get: {
         parameters: {
-            query?: {
-                offset?: number;
-            };
+            query?: never;
             header?: never;
             path: {
                 artifact_id: string;
@@ -61184,6 +61190,40 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

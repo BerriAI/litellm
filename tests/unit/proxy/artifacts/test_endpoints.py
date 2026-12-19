@@ -575,35 +575,7 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
 
 
 @pytest.mark.asyncio
-async def test_artifact_discussion_follows_access_and_only_thread_authors_or_editors_can_resolve(gateway):
-    from uuid import uuid4
-
-    from tests.unit.proxy.artifacts.fakes import UPDATED_AT, matches
-
-    class Comments:
-        def __init__(self) -> None:
-            self.rows: list[SimpleNamespace] = []
-
-        async def create(self, data: dict[str, object]) -> SimpleNamespace:
-            row: Final = SimpleNamespace(
-                **data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None
-            )
-            self.rows.append(row)
-            return row
-
-        async def find_many(self, where: dict[str, object], **kwargs: object) -> list[SimpleNamespace]:
-            return [row for row in self.rows if matches(row, where)]
-
-        async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
-            return next(iter(await self.find_many(where)), None)
-
-        async def update_many(self, where: dict[str, object], data: dict[str, bool]) -> int:
-            found: Final = await self.find_many(where)
-            for row in found:
-                row.resolved = data["resolved"]
-            return len(found)
-
-    gateway.prisma.db.litellm_artifactcommenttable = Comments()
+async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_delete(gateway):
     artifact: Final = await _publish(gateway.prisma, visibility="team", format="markdown", content="Review")
     path: Final = f"/artifact/{artifact.artifact_id}"
     comments: Final = f"{path}/comments"
@@ -612,20 +584,26 @@ async def test_artifact_discussion_follows_access_and_only_thread_authors_or_edi
     assert gateway.post(comments, json={"body": "Check", "passage": passage[:-3] + "6-0"}).status_code == 409
     stale: Final = f"#passage-{'0' * 64}-0-6"
     assert gateway.post(comments, json={"body": "Stale", "passage": stale}).status_code == 409
-    thread: Final = gateway.post(comments, json={"body": "Check", "passage": passage}).json()["comment_id"]
+    request: Final = {"body": "Check", "passage": passage, "quote": "Review"}
+    thread: Final = gateway.post(comments, json=request).json()["comment_id"]
     gateway.sign_in("mate")
     listed: Final = gateway.get(comments)
     assert listed.headers["cache-control"] == "private, no-store"
-    assert [(row["passage"], row["can_resolve"]) for row in listed.json()] == [(passage, False)]
+    assert [(row["passage"], row["quote"], row["can_delete"]) for row in listed.json()] == [(passage, "Review", False)]
     resolve: Final = f"{comments}/{thread}"
-    assert gateway.patch(resolve, json={"resolved": True}).status_code == 404
+    assert gateway.delete(resolve).status_code == 404
+    assert gateway.patch(resolve, json={"resolved": True}).status_code == 200
     reply: Final = gateway.post(comments, json={"body": "Done", "parent_id": thread}).json()["comment_id"]
     assert gateway.post(comments, json={"body": "Nested", "parent_id": reply}).status_code == 404
+    assert gateway.delete(f"{comments}/{reply}").status_code == 200
     gateway.sign_in("owner")
-    assert gateway.patch(resolve, json={"resolved": True}).status_code == 200
-    assert gateway.post(comments, json={"body": "Late", "parent_id": thread}).status_code == 409
     assert gateway.patch(resolve, json={"resolved": False}).status_code == 200
     assert gateway.patch(path, json={"visibility": "private"}).status_code == 200
     gateway.sign_in("mate")
     assert gateway.get(comments).status_code == 404
     assert gateway.post(comments, json={"body": "Denied"}).status_code == 404
+    assert gateway.patch(resolve, json={"resolved": False}).status_code == 404
+    assert gateway.delete(resolve).status_code == 404
+    gateway.sign_in("owner")
+    assert gateway.delete(resolve).status_code == 200
+    assert gateway.get(comments).json() == []

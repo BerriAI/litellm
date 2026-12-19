@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { MessageSquare, Share2 } from "lucide-react";
+import { Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -32,7 +32,7 @@ import { getRequestBaseUrl } from "@/lib/http/runtime";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
-import { Comments } from "./Comments";
+import { Comments, CommentsButton } from "./Comments";
 import { MarkdownReader } from "./MarkdownReader";
 
 function Message({ title, body }: { title: string; body?: string }) {
@@ -118,16 +118,15 @@ function ArtifactFrameView({
   const share = (
     <>
       {signedIn && (
-        <Button
-          variant="outline"
-          size="xs"
-          aria-expanded={showComments}
-          aria-label={t("artifacts.comments.title")}
-          onClick={() => (showComments ? setDiscussion(undefined) : openDiscussion(""))}
-        >
-          <MessageSquare />
-          <span className="hidden sm:inline">{t("artifacts.comments.title")}</span>
-        </Button>
+        <CommentsButton
+          id={artifact.artifact_id}
+          scope={scope}
+          article={article}
+          fingerprint={artifact.content_hash}
+          markdown={artifact.source.format === "markdown"}
+          open={showComments}
+          toggle={() => (showComments ? setDiscussion(undefined) : openDiscussion(""))}
+        />
       )}
       {artifact.can_edit && (
         <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>

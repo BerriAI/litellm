@@ -89,7 +89,7 @@ describe("Artifact viewer page", () => {
     expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice@example.com");
     expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
-    expect(asked).toEqual(["/artifact/art-1"]);
+    expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
   });
 
   it("requires the active inner frame and pins the confirmed URL to the first allowed request", async () => {
@@ -330,7 +330,23 @@ describe("Artifact viewer page", () => {
 
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
     expect(askedWhileLoading).toEqual([]);
-    expect(asked).toEqual(["/artifact/art-1"]);
+    expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
+  });
+
+  it("offers the hint once and accepts the keyboard shortcut for a page comment", async () => {
+    const user = userEvent.setup();
+    localStorage.removeItem("artifact-comments-tip-dismissed");
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["/artifact/art-1/comments"] = { status: 200, body: [] };
+    answers["POST /artifact/art-1/comments"] = { status: 201, body: { comment_id: "first" } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Add a comment" }));
+    await user.type(await screen.findByRole("textbox"), "Check the numbers");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(screen.queryByText("Discuss this artifact")).not.toBeInTheDocument();
+    expect(localStorage.getItem("artifact-comments-tip-dismissed")).toBe("1");
   });
 
   it.each([201, 409])("keeps the new selection and clears text only on success (POST %i)", async (status) => {
@@ -376,7 +392,7 @@ describe("Artifact viewer page", () => {
       author: "Sam",
       passage: `#passage-${ARTIFACT.content_hash}-10-21`,
       created_at: ARTIFACT.updated_at,
-      can_resolve: true,
+      can_delete: true,
       resolved: false,
     };
     const reply = {
@@ -392,6 +408,12 @@ describe("Artifact viewer page", () => {
     await user.click(await screen.findByRole("button", { name: "Comments" }));
     expect(await screen.findByRole("button", { name: "sample size" })).toBeVisible();
     expect(screen.getByText("One hundred.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Ask agent to apply" }));
+    const prompt = await navigator.clipboard.readText();
+    expect(prompt).toContain("art-1");
+    expect(prompt).toContain("litellm_list_artifact_comments");
+    expect(prompt).toContain("litellm_resolve_artifact_comments");
+    expect(prompt).not.toContain("How many?");
     answers[path + "/first"] = { status: 200, body: { resolved: true } };
     answers[path] = { status: 200, body: [{ ...root, resolved: true }, reply] };
     await user.click(screen.getByRole("button", { name: "Resolve" }));

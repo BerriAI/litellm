@@ -37,7 +37,7 @@ from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import ArtifactRepository
+from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
@@ -1188,6 +1188,124 @@ async def visible_artifact(
     if not can_view(row, viewer, sharing):
         return None
     return row, sharing
+
+
+_COMMENT_LIMIT: Final = 500
+
+
+class _MissingThread(Exception):
+    """Roll back a batch if even one thread was deleted or belongs to another artifact."""
+
+
+class ArtifactComment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    comment_id: str
+    parent_id: str | None
+    author: str | None
+    body: str
+    created_at: datetime
+    passage: str | None
+    quote: str | None
+    resolved: bool
+    can_delete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Discussion:
+    client: "PrismaClient"
+    viewer: Viewer
+    artifact_id: str
+    editor: bool
+
+    @property
+    def table(self) -> "TableActions[prisma_models.LiteLLM_ArtifactCommentTable]":
+        return ArtifactCommentRepository(self.client, use_writer=True).table
+
+    def _comment(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> ArtifactComment:
+        # The fragment is a single line. Everything after its first newline is the original, possibly multiline quote.
+        fragment, _, quote = (row.passage or "").partition("\n")
+        return ArtifactComment(
+            comment_id=row.comment_id,
+            parent_id=row.parent_id,
+            author=(row.author.user_alias or row.user_id) if row.author else None,
+            body=row.body,
+            created_at=row.created_at,
+            passage=fragment or None,
+            quote=quote or None,
+            resolved=row.resolved,
+            can_delete=self.editor or row.user_id == self.viewer.user_id,
+        )
+
+    async def comments(self) -> tuple[ArtifactComment, ...]:
+        rows: Final = await self.table.find_many(
+            where={"artifact_id": self.artifact_id},
+            include={"author": True},
+            order=({"created_at": "asc"}, {"comment_id": "asc"}),
+            take=_COMMENT_LIMIT,
+        )
+        return tuple(self._comment(row) for row in rows)
+
+    async def add(self, body: str, parent_id: str | None, passage: str | None, quote: str | None) -> str | Refused:
+        from prisma.errors import ForeignKeyViolationError
+
+        try:
+            async with self.client.tx() as tx:
+                if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+                    return NOT_FOUND
+                table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
+                if parent_id and not await table.find_first(
+                    where={"artifact_id": self.artifact_id, "comment_id": parent_id, "parent_id": None}
+                ):
+                    return NOT_FOUND
+                if await table.count(where={"artifact_id": self.artifact_id}) >= _COMMENT_LIMIT:
+                    return Refused(f"Each artifact can have up to {_COMMENT_LIMIT} comments and replies.")
+                row: Final = await table.create(
+                    data={
+                        "artifact_id": self.artifact_id,
+                        "user_id": self.viewer.user_id,
+                        "parent_id": parent_id,
+                        "body": body,
+                        "passage": f"{passage}\n{quote}" if passage and quote else passage,
+                    }
+                )
+                return row.comment_id
+        except ForeignKeyViolationError:
+            return NOT_FOUND
+
+    async def resolve(self, ids: tuple[str, ...], resolved: bool) -> bool:
+        try:
+            async with self.client.tx() as tx:
+                changed: Final = await ArtifactCommentRepository(_OpenTransaction(tx)).table.update_many(
+                    where={"artifact_id": self.artifact_id, "comment_id": {"in": ids}, "parent_id": None},
+                    data={"resolved": resolved},
+                )
+                if changed != len(ids):
+                    raise _MissingThread
+        except _MissingThread:
+            return False
+        return True
+
+    async def remove(self, comment_id: str) -> bool:
+        deleted: Final = await self.table.delete_many(
+            where={
+                "artifact_id": self.artifact_id,
+                "comment_id": comment_id,
+                **({} if self.editor else {"user_id": self.viewer.user_id}),
+            }
+        )
+        return bool(deleted)
+
+
+async def discussion_for(
+    client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str
+) -> Discussion | None:
+    if not viewer.has_user_row:
+        return None
+    visible: Final = await visible_artifact(client, artifact_id, viewer, await sharing_for(client, settings))
+    if visible is None:
+        return None
+    return Discussion(client, viewer, artifact_id, can_edit(visible[0], viewer))
 
 
 async def _visible_page(

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final
+from uuid import uuid4
 
 from prisma.errors import ForeignKeyViolationError
 
@@ -85,6 +86,39 @@ def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
         return _field_matches(getattr(row, field), condition)
 
     return all(accepts(field, condition) for field, condition in (where or {}).items())
+
+
+class FakeComments:
+    def __init__(self) -> None:
+        self.rows: list[SimpleNamespace] = []
+
+    async def create(self, data: dict[str, object]) -> SimpleNamespace:
+        row: Final = SimpleNamespace(
+            **data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None
+        )
+        self.rows.append(row)
+        return row
+
+    async def find_many(self, where: dict[str, object], **kwargs: object) -> list[SimpleNamespace]:
+        return [row for row in self.rows if matches(row, where)]
+
+    async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
+        return next(iter(await self.find_many(where)), None)
+
+    async def update_many(self, where: dict[str, object], data: dict[str, bool]) -> int:
+        found: Final = await self.find_many(where)
+        for row in found:
+            row.resolved = data["resolved"]
+        return len(found)
+
+    async def count(self, where: dict[str, object]) -> int:
+        return len(await self.find_many(where))
+
+    async def delete_many(self, where: dict[str, object]) -> int:
+        found: Final = await self.find_many(where)
+        for row in found:
+            self.rows.remove(row)
+        return len(found)
 
 
 class FakeArtifacts:
@@ -322,6 +356,7 @@ class FakeTransaction:
     among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
     def __init__(self, database: SimpleNamespace, users: dict[str, dict[str, object]]) -> None:
+        self.litellm_artifactcommenttable = database.litellm_artifactcommenttable
         self.litellm_artifacttable = database.litellm_artifacttable
         self.litellm_config = database.litellm_config
         self.litellm_teamtable = database.litellm_teamtable
@@ -391,6 +426,7 @@ def fake_prisma(
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
     config = FakeConfig()
     database = SimpleNamespace(
+        litellm_artifactcommenttable=FakeComments(),
         litellm_artifacttable=FakeArtifacts(people, organizations),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
