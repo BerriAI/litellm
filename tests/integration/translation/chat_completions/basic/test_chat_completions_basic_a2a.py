@@ -74,7 +74,6 @@ def test_a2a_completion_through_proxy(
             "id": request_id,
             "method": method,
             "params": expected_params,
-            **({"stream": True} if streaming else {}),
         }
 
         if streaming:

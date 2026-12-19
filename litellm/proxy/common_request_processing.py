@@ -22,7 +22,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache, partial
+from functools import lru_cache, partial, reduce
 from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
@@ -66,6 +66,7 @@ from litellm.constants import (
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
+    MAX_MODEL_NAME_HEADER_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
@@ -80,6 +81,7 @@ from litellm.cost.shared.guardrail_cost import (
     is_str_keyed_dict,
     object_items,
     object_mapping,
+    proxy_recorded_entries,
 )
 from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
@@ -424,6 +426,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     customer_request_auth,
     get_metadata_variable_name,
     global_then_key_alias_target,
+    is_custom_guardrail_billing_prepared,
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
@@ -533,6 +536,28 @@ def _guardrail_entries_for_headers(
         )
     )
     return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
+
+
+def _failed_finalization_guardrail_cost(
+    data: Mapping[str, object],
+    metadata_bucket: object,
+    logging_obj: LiteLLMLoggingObj,
+    general_settings: Mapping[str, object],
+) -> float:
+    include_custom: Final = general_settings.get("bill_all_guardrail_entries_on_failure") is True and (
+        is_custom_guardrail_billing_prepared(data)
+    )
+    params: Final = object_mapping(logging_obj.model_call_details.get("litellm_params")) or {}
+    buckets: Final = (metadata_bucket, params.get("metadata"), params.get("litellm_metadata"))
+
+    def append_bucket(billed: tuple[object, ...], bucket: object) -> tuple[object, ...]:
+        raw: Final = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
+        entries: Final = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
+        # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
+        return billed + tuple(entry for entry in entries if entry not in billed)
+
+    billed: Final = reduce(append_bucket, buckets, ())
+    return guardrail_information_cost(billed)
 
 
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
@@ -2645,6 +2670,7 @@ def _override_openai_response_model(
     log_context: str,
     return_raw_model_name: bool = False,
     litellm_model_prefix: str | None = None,
+    routed_model: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2661,8 +2687,10 @@ def _override_openai_response_model(
     including dict responses with no `model` key.
 
     Exceptions:
-    1. If a fallback occurred (indicated by x-litellm-attempted-fallbacks header),
-       we preserve the actual model that was used (the fallback model).
+    1. If a fallback to another model group occurred (x-litellm-attempted-fallbacks > 0 and
+       x-litellm-model-group is neither the requested model nor routed_model, the group a
+       proxy alias mapped it to), we preserve the actual model that was used (the fallback
+       model). An order fallback stays in the requested group.
     2. If the request was to an Azure Model Router, we preserve the actual model
        that was used (e.g., gpt-5-nano-2025-08-07) instead of the router model.
     3. If this was a fastest_response batch completion, use the winning model's
@@ -2678,7 +2706,12 @@ def _override_openai_response_model(
         # Check if a fallback occurred - if so, preserve the actual model used
         fallback_headers: Final = hidden_params.get("additional_headers", {}) or {}
         attempted_fallbacks: Final = fallback_headers.get("x-litellm-attempted-fallbacks", None)
-        if attempted_fallbacks is not None and attempted_fallbacks > 0:
+        serving_model_group: Final = fallback_headers.get("x-litellm-model-group")
+        if (
+            attempted_fallbacks is not None
+            and attempted_fallbacks > 0
+            and serving_model_group not in (requested_model, routed_model or requested_model)
+        ):
             verbose_proxy_logger.debug(
                 "%s: fallback detected (attempted_fallbacks=%d), preserving actual model used instead of overriding to requested model.",
                 log_context,
@@ -2689,15 +2722,14 @@ def _override_openai_response_model(
         # For fastest_response batch completions, use the winning model's group
         # name rather than the comma-separated list the client sent.
         if hidden_params.get("fastest_response_batch_completion"):
-            winning_model: Final = fallback_headers.get("x-litellm-model-group")
-            if winning_model:
+            if serving_model_group:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected, using winning model group=%r instead of requested=%r.",
                     log_context,
-                    winning_model,
+                    serving_model_group,
                     requested_model,
                 )
-                requested_model = winning_model
+                requested_model = serving_model_group
             else:
                 verbose_proxy_logger.debug(
                     "%s: fastest_response detected but no model group header found, preserving actual model from response.",
@@ -2714,6 +2746,11 @@ def _override_openai_response_model(
         return response_obj
 
     return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _routed_model(data: Mapping[str, object]) -> str | None:
+    model: Final = data.get("model")
+    return model if isinstance(model, str) else None
 
 
 def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
@@ -4446,8 +4483,8 @@ class ProxyBaseLLMRequestProcessing:
         for key in ("litellm_metadata", "metadata"):
             metadata = litellm_params.get(key, {}) or {}
             deployment = metadata.get("deployment")
-            if deployment:
-                return deployment
+            if isinstance(deployment, str) and deployment:
+                return deployment if len(deployment) <= MAX_MODEL_NAME_HEADER_LENGTH else None
         return None
 
     @staticmethod
@@ -5020,11 +5057,15 @@ class ProxyBaseLLMRequestProcessing:
             _exception_raised = True
             if logging_obj.prepared_cost is not None:
                 with anyio.CancelScope(shield=True):
+                    failure_data: Final = cast("dict[str, object]", self.data)  # cast-ok: untyped request body
                     await finalize_proxy_response_cost(
                         logging_obj,
                         response,
-                        guardrail_information_cost(
-                            _guardrail_entries_for_headers(get_or_create_metadata_bucket(self.data)[1], logging_obj)
+                        _failed_finalization_guardrail_cost(
+                            failure_data,
+                            get_or_create_metadata_bucket(failure_data)[1],
+                            logging_obj,
+                            general_settings,
                         ),
                     )
                     if isinstance(exc, asyncio.CancelledError) and not _total_timeout_expired():
@@ -5104,6 +5145,7 @@ class ProxyBaseLLMRequestProcessing:
                     if general_settings.get("return_raw_model_name") is True
                     else None
                 ),
+                routed_model=_routed_model(self.data),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             )
 
         fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
