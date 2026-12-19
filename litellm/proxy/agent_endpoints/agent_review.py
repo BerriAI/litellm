@@ -169,8 +169,8 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
         gone: Final = (section for section in _sections(path) if leaf is None and section not in kept)
         return next(gone, path)
 
-    def replaced(path: Path) -> bool:
-        return any(_has_content(new.get(section)) for section in _sections(path))
+    def changed_shape(path: Path, leaf: Leaf | None) -> bool:
+        return (leaf is None and path in kept) or any(_has_content(new.get(section)) for section in _sections(path))
 
     def listed(path: Path) -> bool:
         return path[1] in PARAMS and (len(path) == 2 or PARAMS[path[1]] != "oauth" or path[2] in OAUTH_PARAMS)
@@ -190,7 +190,7 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
         return base is not None or not unused
 
     found: Final = _changes(base, proposed)
-    changes: Final = ((target(path, after), after) for path, _, after in found if not replaced(path))
+    changes: Final = ((target(path, after), after) for path, _, after in found if not changed_shape(path, after))
     return _nested(
         {path: None if after is None else after.value for path, after in changes if resubmittable(path, after)}
     )

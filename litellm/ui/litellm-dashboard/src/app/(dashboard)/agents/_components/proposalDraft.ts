@@ -129,6 +129,7 @@ export function buildProposal(
     ...params.fields,
     ...headers.fields,
   };
+  if (!agent && !("agent_card_params" in change || "litellm_params" in change)) return { invalid: "url" };
   if (!Object.keys(change).length) return { invalid: "empty" };
   return {
     body: {

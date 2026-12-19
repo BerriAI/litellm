@@ -106,7 +106,7 @@ describe("proposal drafts", () => {
       made_from: 3,
       config: { litellm_params: { model: "obsolete" } },
       suggested_change: { agent_card_params: { description: "new" } },
-    } as ChangeDetail;
+    } as unknown as ChangeDetail;
     const latest = { ...agent, version: 4 };
     const draft = proposalDraft(latest, earlier);
     expect(draft.model).toBe("original");
@@ -131,13 +131,20 @@ describe("proposal drafts", () => {
     });
   });
 
+  it("asks where a new agent lives unless its provider settings say so", () => {
+    const named = { ...proposalDraft(), name: "new agent" };
+    expect(buildProposal(named, "team")).toEqual({ invalid: "url" });
+    expect(buildProposal({ ...named, headers: '{"X-Project":"a"}' }, "team")).toEqual({ invalid: "url" });
+    expect(buildProposal({ ...named, model: "bedrock/agentcore/example" }, "team")).toHaveProperty("body");
+  });
+
   it("keeps the existing skills when the field is left blank", () => {
     expect(buildProposal({ ...proposalDraft(agent), skills: " " }, "team", agent)).toEqual({ invalid: "empty" });
   });
 
   it("keeps explicit clears when revising a rejected or stale edit", () => {
     const clears = { model: null, cost_per_query: null };
-    const earlier = { made_from: 2, suggested_change: { litellm_params: clears } } as ChangeDetail;
+    const earlier = { made_from: 2, suggested_change: { litellm_params: clears } } as unknown as ChangeDetail;
     const draft = proposalDraft(agent, earlier);
     expect(draft.model).toBe("");
     expect(draft.cost).toBe("");

@@ -213,12 +213,18 @@ def test_a_suggestion_removes_exactly_what_its_author_removed(base: AgentSnapsho
     assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
 
 
-@pytest.mark.parametrize(("before", "after"), [([], {"a": 1}), ({"a": 1}, [1]), ({"a": 1}, {}), ({"a": 1, "b": 2}, {"b": 2})])
-def test_a_suggestion_repeats_a_section_that_changed_shape(before: object, after: object) -> None:
+@pytest.mark.parametrize(
+    ("before", "after", "suggested"),
+    [
+        ([], {"a": 1}, {}),
+        ({"a": {"b": 1}}, {"a": [1]}, {}),
+        ({"a": 1}, {}, {"litellm_params": {"custom_inputs": {"a": None}}}),
+        ({"a": {"b": 1}, "c": 2}, {"c": 2}, {"litellm_params": {"custom_inputs": {"a": None}}}),
+    ],
+)
+def test_a_suggestion_removes_nothing_that_was_only_replaced(before: object, after: object, suggested: object) -> None:
     base: Final = agent(litellm_params={"custom_inputs": before})
-    proposed: Final = agent(litellm_params={"custom_inputs": after})
-    again: Final = edited(base, json.loads(canonical_json_bytes(suggested_change(base, proposed))))
-    assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
+    assert suggested_change(base, agent(litellm_params={"custom_inputs": after})) == suggested
 
 
 def test_a_suggestion_does_not_clear_settings_because_a_hidden_one_was_added() -> None:
