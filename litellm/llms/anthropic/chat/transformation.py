@@ -3093,7 +3093,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
-        self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
+        self._apply_output_config(data=request_body, model=model, optional_params=optional_params, drop_params=drop_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
             raise admitted
@@ -3116,7 +3116,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             raise admitted
         return admitted
 
-    def _apply_output_config(self, data: dict[str, object], model: str, optional_params: dict[str, object]) -> None:
+    def _apply_output_config(
+        self, data: dict[str, object], model: str, optional_params: dict[str, object], drop_params: bool = False
+    ) -> None:
         """Validate and apply output_config to the request data.
 
         The ``drop_params`` gate here is an effort gate: ``format`` is a
@@ -3130,7 +3132,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if not output_config or not isinstance(output_config, dict):
             return
         if (
-            litellm.drop_params is True
+            (litellm.drop_params is True or drop_params)
             and any(key != "format" for key in output_config)
             and not self._model_supports_effort_param(model, self._resolved_provider)
         ):
