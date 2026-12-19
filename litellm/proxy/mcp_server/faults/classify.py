@@ -71,6 +71,8 @@ def _classify_oauth_error_code(
     error_uri: str | None,
     credential_source: CredentialSource,
     log_context: str,
+    *,
+    grant_type: str | None = None,
 ) -> UpstreamOAuthFault:
     """Blame assignment for a contract-conformant OAuth error code, shared by the token and DCR
     classifiers. Codes by which the upstream blames itself keep that blame; ``invalid_target`` is a
@@ -92,6 +94,13 @@ def _classify_oauth_error_code(
             log_context,
         )
         return GatewayRejected(code=code)
+    if (
+        grant_type == "refresh_token"
+        and code in GATEWAY_CREDENTIAL_CODES
+        and description is not None
+        and "refresh" in description.lower()
+    ):
+        return CallerRejected(code="invalid_grant", description=description, error_uri=error_uri)
     if credential_source == "gateway_stored" and code in GATEWAY_CREDENTIAL_CODES:
         verbose_logger.warning(
             "MCP server %s: upstream authorization server rejected the gateway's configured client "
@@ -108,6 +117,8 @@ def classify_upstream_token_rejection(
     response: httpx.Response,
     credential_source: CredentialSource,
     log_context: str,
+    *,
+    grant_type: str | None = None,
 ) -> UpstreamOAuthFault:
     """Classify a token-endpoint rejection into exactly one fault: a body with an RFC 6749 §5.2
     ``error`` field goes through blame assignment (:func:`_classify_oauth_error_code`); anything
@@ -124,6 +135,7 @@ def classify_upstream_token_rejection(
         error_uri=_bounded_field(fields.get("error_uri")),
         credential_source=credential_source,
         log_context=log_context,
+        grant_type=grant_type,
     )
 
 
