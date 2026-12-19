@@ -2084,7 +2084,7 @@ def test_sync_delete_responses_omits_body_for_azure():
 
 
 @pytest.mark.parametrize("is_async", [False, True])
-def test_delete_responses_logs_an_empty_input(is_async: bool) -> None:
+def test_delete_responses_logs_the_response_id(is_async: bool) -> None:
     transport: Final = httpx.MockTransport(
         lambda request: httpx.Response(200, json={"id": "resp_xyz", "object": "response", "deleted": True})
     )
@@ -2109,7 +2109,7 @@ def test_delete_responses_logs_an_empty_input(is_async: bool) -> None:
     else:
         litellm.delete_responses(client=HTTPHandler(client=httpx.Client(transport=transport)), **delete_kwargs)
 
-    assert logging_obj.model_call_details["input"] == ""
+    assert logging_obj.model_call_details["input"] == "resp_xyz"
 
 
 def _content_type(headers: dict) -> str:
