@@ -27,6 +27,7 @@ from httpx._config import DEFAULT_LIMITS
 from httpx._types import CertTypes, QueryParamTypes, RequestFiles
 from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # narrows an httpx or httpx2 client to the async handler
 
 import litellm
 from litellm._logging import verbose_logger
@@ -58,6 +59,7 @@ from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connecti
 from litellm.types.llms.custom_http import *
 
 if TYPE_CHECKING:
+    import httpx2
     from botocore.awsrequest import HTTPHeaders
 
     from litellm import LlmProviders
@@ -92,6 +94,16 @@ def _query_params_of(params: _RequestParams | None) -> httpx.QueryParams:
     return httpx.QueryParams(params)  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
 
 
+def _request_timeout(
+    client: httpx.Client | httpx.AsyncClient, timeout: float | httpx.Timeout | UseClientDefault | None
+) -> float | httpx.Timeout | tuple[float | None, float | None, float | None, float | None] | None:
+    if isinstance(timeout, UseClientDefault):
+        return client.timeout
+    if isinstance(timeout, httpx.Timeout):
+        return (timeout.connect, timeout.read, timeout.write, timeout.pool)
+    return timeout
+
+
 def _build_request(
     client: httpx.Client | httpx.AsyncClient,
     method: str,
@@ -114,7 +126,7 @@ def _build_request(
         json=json,
         files=files,
         content=content,
-        timeout=timeout,
+        timeout=_request_timeout(client, timeout),
     )
 
 
@@ -776,7 +788,7 @@ def decode_streamed_error_body(body: bytes) -> str:
     return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
 
 
-def _safe_get_response_text(response: httpx.Response) -> str:
+def _safe_get_response_text(response: "httpx.Response | httpx2.Response") -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
         return response.text
@@ -789,7 +801,7 @@ def header_value(headers: Mapping[str, str], name: str) -> str | None:
     return headers.get(name)
 
 
-async def _safe_aread_response(response: httpx.Response, timeout: float | None = None) -> bytes:
+async def _safe_aread_response(response: "httpx.Response | httpx2.Response", timeout: float | None = None) -> bytes:
     """Safely read async response body, falling back to empty bytes on errors."""
     try:
         if timeout is not None:
@@ -799,7 +811,7 @@ async def _safe_aread_response(response: httpx.Response, timeout: float | None =
         return b""
 
 
-def _safe_read_response(response: httpx.Response, timeout: float | None = None) -> bytes:
+def _safe_read_response(response: "httpx.Response | httpx2.Response", timeout: float | None = None) -> bytes:
     """Safely read sync response body, falling back to empty bytes on errors."""
     try:
         if timeout is not None:
@@ -814,7 +826,27 @@ def _safe_read_response(response: httpx.Response, timeout: float | None = None) 
         return b""
 
 
-def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn:
+def _status_errors() -> (
+    tuple[type[httpx.HTTPStatusError]] | tuple[type[httpx.HTTPStatusError], type["httpx2.HTTPStatusError"]]
+):
+    if "httpx2" not in sys.modules:
+        return (httpx.HTTPStatusError,)
+    import httpx2
+
+    return (httpx.HTTPStatusError, httpx2.HTTPStatusError)
+
+
+def _timeout_errors() -> (
+    tuple[type[httpx.TimeoutException]] | tuple[type[httpx.TimeoutException], type["httpx2.TimeoutException"]]
+):
+    if "httpx2" not in sys.modules:
+        return (httpx.TimeoutException,)
+    import httpx2
+
+    return (httpx.TimeoutException, httpx2.TimeoutException)
+
+
+def _raise_masked_sync_error(e: "httpx.HTTPStatusError | httpx2.HTTPStatusError", stream: bool) -> NoReturn:
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
@@ -866,7 +898,7 @@ async def _with_refreshed_bearer(
     )
 
 
-async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn:
+async def _raise_masked_async_error(e: "httpx.HTTPStatusError | httpx2.HTTPStatusError", stream: bool) -> NoReturn:
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
@@ -886,25 +918,25 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
-_TIMEOUT_PHASES: Final[Mapping[type[httpx.TimeoutException], tuple[str, str]]] = MappingProxyType(
+_TIMEOUT_PHASES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
-        httpx.ConnectTimeout: ("Connection", "connect"),
-        httpx.ReadTimeout: ("Read", "read"),
-        httpx.WriteTimeout: ("Write", "write"),
-        httpx.PoolTimeout: ("Connection pool", "pool"),
+        "ConnectTimeout": ("Connection", "connect"),
+        "ReadTimeout": ("Read", "read"),
+        "WriteTimeout": ("Write", "write"),
+        "PoolTimeout": ("Connection pool", "pool"),
     }
 )
 _UNKNOWN_TIMEOUT_PHASE: Final = ("Request", "read")
 _TIMEOUT_EXTENSION: Final = TypeAdapter(dict[str, float | None])
 
 
-def _timeout_phase_seconds(error: httpx.TimeoutException, phase: str) -> float | None:
+def _timeout_phase_seconds(error: "httpx.TimeoutException | httpx2.TimeoutException", phase: str) -> float | None:
     """The limit httpx enforced for ``phase`` on the request that raised ``error``, from the request itself."""
     return _TIMEOUT_EXTENSION.validate_python(error.request.extensions["timeout"]).get(phase)
 
 
-def _raise_timeout(error: httpx.TimeoutException, started_at: float) -> NoReturn:
-    label, phase = _TIMEOUT_PHASES.get(type(error), _UNKNOWN_TIMEOUT_PHASE)
+def _raise_timeout(error: "httpx.TimeoutException | httpx2.TimeoutException", started_at: float) -> NoReturn:
+    label, phase = _TIMEOUT_PHASES.get(type(error).__name__, _UNKNOWN_TIMEOUT_PHASE)
     seconds: Final = _timeout_phase_seconds(error, phase)
     time_taken: Final = round(time.time() - started_at, 3)
     raise litellm.Timeout(
@@ -920,7 +952,10 @@ class HTTPResponseLimitError(ValueError):
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
     def __init__(
-        self, original_error: httpx.HTTPStatusError, message: str | None = None, text: str | None = None
+        self,
+        original_error: "httpx.HTTPStatusError | httpx2.HTTPStatusError",
+        message: str | None = None,
+        text: str | None = None,
     ) -> None:
         # Create a new error with the masked URL
         masked_url: Final = mask_sensitive_info(str(original_error.request.url))
@@ -944,7 +979,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
 
         try:
             request_content = original_error.request.content
-        except httpx.RequestNotRead:
+        except RuntimeError:
             request_content = b""
 
         masked_request: Final = httpx.Request(
@@ -1139,8 +1174,7 @@ class AsyncHTTPHandler:
         stream: bool = False,
         extensions: Mapping[str, object] | None = None,
     ):
-        # Set follow_redirects to UseClientDefault if None
-        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
+        _follow_redirects: Final = self.client.follow_redirects if follow_redirects is None else follow_redirects
         query: Final = _query_params_of(params).merge(HTTPHandler.extract_query_params(url))
         request_headers: Final = httpx.Headers(headers)  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
 
@@ -1165,7 +1199,7 @@ class AsyncHTTPHandler:
             params=query,
             headers=request_headers,
             follow_redirects=_follow_redirects,
-            timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            timeout=_request_timeout(self.client, USE_CLIENT_DEFAULT if timeout is None else timeout),
             extensions=extensions,
         )
         return response
@@ -1181,19 +1215,23 @@ class AsyncHTTPHandler:
     ) -> httpx.Response:
         start_time: Final = time.time()
         request: Final = self.client.build_request(
-            "GET", url, params=params, headers=headers, timeout=USE_CLIENT_DEFAULT if timeout is None else timeout
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            timeout=_request_timeout(self.client, USE_CLIENT_DEFAULT if timeout is None else timeout),
         )
         try:
             response: Final = await self.client.send(
                 request,
                 stream=True,
-                follow_redirects=USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects,
+                follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
             )
             anchor_handler_to(response, self)
             response.raise_for_status()
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             await _raise_masked_async_error(e, True)
         else:
             return response
@@ -1215,7 +1253,7 @@ class AsyncHTTPHandler:
             url,
             headers=MappingProxyType({**headers, "accept-encoding": "identity"}),
             params=params,
-            timeout=timeout,
+            timeout=_request_timeout(self.client, timeout),
             extensions=extensions,
         )
         response: Final = await self.client.send(request, stream=True, follow_redirects=False)
@@ -1270,7 +1308,7 @@ class AsyncHTTPHandler:
         follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
-        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
+        _follow_redirects: Final = self.client.follow_redirects if follow_redirects is None else follow_redirects
         try:
             if timeout is None:
                 timeout = self.timeout
@@ -1317,9 +1355,9 @@ class AsyncHTTPHandler:
                 await _close_retry_client(new_client)
                 raise
             return await _hand_retry_client_to(retried, new_client)
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
             raise e
@@ -1336,7 +1374,7 @@ class AsyncHTTPHandler:
         content: _RequestContent | None = None,
         follow_redirects: bool | None = None,
     ):
-        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
+        _follow_redirects: Final = self.client.follow_redirects if follow_redirects is None else follow_redirects
         start_time: Final = time.time()
         try:
             if timeout is None:
@@ -1378,15 +1416,15 @@ class AsyncHTTPHandler:
                 retried: Final = await new_client.send(retry, stream=stream, follow_redirects=_follow_redirects)
                 try:
                     retried.raise_for_status()
-                except httpx.HTTPStatusError as retried_error:
+                except _status_errors() as retried_error:
                     await _raise_masked_async_error(retried_error, stream)
             except BaseException:
                 await _close_retry_client(new_client)
                 raise
             return await _hand_retry_client_to(retried, new_client)
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
             raise e
@@ -1443,9 +1481,9 @@ class AsyncHTTPHandler:
                 await _close_retry_client(new_client)
                 raise
             return await _hand_retry_client_to(retried, new_client)
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
             raise e
@@ -1503,7 +1541,7 @@ class AsyncHTTPHandler:
                 await _close_retry_client(new_client)
                 raise
             return await _hand_retry_client_to(retried, new_client)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
             raise e
@@ -1526,7 +1564,7 @@ class AsyncHTTPHandler:
 
         Used for retrying connection client errors.
         """
-        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
+        _follow_redirects: Final = client.follow_redirects if follow_redirects is None else follow_redirects
         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
         request_data, request_content = _prepare_request_data_and_content(data, content)
 
@@ -1543,7 +1581,7 @@ class AsyncHTTPHandler:
         response: Final = await client.send(req, stream=stream, follow_redirects=_follow_redirects)
         try:
             response.raise_for_status()
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             if not stream:
                 raise
             await _raise_masked_async_error(e, stream)
@@ -1984,8 +2022,7 @@ class HTTPHandler:
         max_response_bytes: int | None = None,
         extensions: Mapping[str, object] | None = None,
     ):
-        # Set follow_redirects to UseClientDefault if None
-        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
+        _follow_redirects: Final = self.client.follow_redirects if follow_redirects is None else follow_redirects
         query: Final = _query_params_of(params).merge(self.extract_query_params(url))
 
         if stream:
@@ -2008,7 +2045,7 @@ class HTTPHandler:
             params=query,
             headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
             follow_redirects=_follow_redirects,
-            timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            timeout=_request_timeout(self.client, USE_CLIENT_DEFAULT if timeout is None else timeout),
             extensions=extensions,
         )
 
@@ -2098,13 +2135,13 @@ class HTTPHandler:
             response: Final = self.client.send(
                 request,
                 stream=True,
-                follow_redirects=USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects,
+                follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
             )
             anchor_handler_to(response, self)
             response.raise_for_status()
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             _raise_masked_sync_error(e, True)
         else:
             return response
@@ -2170,9 +2207,9 @@ class HTTPHandler:
                 anchor_handler_to(response, self)
             response.raise_for_status()
             return response
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             _raise_masked_sync_error(e, stream)
         except Exception as e:
             raise e
@@ -2221,9 +2258,9 @@ class HTTPHandler:
                 anchor_handler_to(response, self)
             response.raise_for_status()
             return response
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             _raise_masked_sync_error(e, stream)
         except Exception as e:
             raise e
@@ -2271,9 +2308,9 @@ class HTTPHandler:
             if stream:
                 anchor_handler_to(response, self)
             return response
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             _raise_masked_sync_error(e, stream)
         except Exception as e:
             raise e
@@ -2322,9 +2359,9 @@ class HTTPHandler:
                 anchor_handler_to(response, self)
             response.raise_for_status()
             return response
-        except httpx.TimeoutException as e:
+        except _timeout_errors() as e:
             _raise_timeout(e, start_time)
-        except httpx.HTTPStatusError as e:
+        except _status_errors() as e:
             _raise_masked_sync_error(e, stream)
         except Exception as e:
             raise e
@@ -2501,5 +2538,17 @@ def get_httpx_client(params: dict | None = None) -> HTTPHandler:
 _get_httpx_client = get_httpx_client
 
 
+def _is_async_client(
+    client: httpx.Client | httpx.AsyncClient,
+) -> TypeIs[httpx.AsyncClient]:  # guard-ok: AsyncHTTPHandler drives an httpx2.AsyncClient through the same API
+    if isinstance(client, httpx.AsyncClient):
+        return True
+    if "httpx2" not in sys.modules:
+        return False
+    import httpx2
+
+    return isinstance(client, httpx2.AsyncClient)
+
+
 def handler_for_httpx_client(client: httpx.Client | httpx.AsyncClient) -> HTTPHandler | AsyncHTTPHandler:
-    return AsyncHTTPHandler(client=client) if isinstance(client, httpx.AsyncClient) else HTTPHandler(client=client)
+    return AsyncHTTPHandler(client=client) if _is_async_client(client) else HTTPHandler(client=client)
