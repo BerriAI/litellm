@@ -579,23 +579,26 @@ async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_del
     artifact: Final = await _publish(gateway.prisma, visibility="team", format="markdown", content="Review")
     path: Final = f"/artifact/{artifact.artifact_id}"
     comments: Final = f"{path}/comments"
-    passage: Final = f"#passage-{gateway.get(path).json()['content_hash']}-0-6"
+    anchor: Final = {"content_hash": gateway.get(path).json()["content_hash"], "start": 0, "end": 6, "quote": "Review"}
     assert gateway.post(comments, json={"body": "  "}).status_code == 422
-    assert gateway.post(comments, json={"body": "Check", "passage": passage[:-3] + "6-0"}).status_code == 409
-    stale: Final = f"#passage-{'0' * 64}-0-6"
-    assert gateway.post(comments, json={"body": "Stale", "passage": stale}).status_code == 409
-    request: Final = {"body": "Check", "passage": passage, "quote": "Review"}
+    for invalid in ({"end": 0}, {"start": -1}, {"quote": " "}, {"quote": None}, {"end": 2**31}):
+        assert gateway.post(comments, json={"body": "Check", "anchor": {**anchor, **invalid}}).status_code == 422
+    stale: Final = {**anchor, "content_hash": "0" * 64}
+    assert gateway.post(comments, json={"body": "Stale", "anchor": stale}).status_code == 409
+    request: Final = {"body": "Check", "anchor": anchor}
     thread: Final = gateway.post(comments, json=request).json()["comment_id"]
     gateway.sign_in("mate")
     listed: Final = gateway.get(comments)
     assert listed.headers["cache-control"] == "private, no-store"
-    assert [(row["passage"], row["quote"], row["can_delete"]) for row in listed.json()] == [(passage, "Review", False)]
+    root, = listed.json()["threads"]
+    assert root["thread_id"] == thread and root["anchor"] == anchor
+    assert not root["messages"][0]["can_delete"]
+    assert gateway.post(comments, json={**request, "parent_id": thread}).status_code == 400
     resolve: Final = f"{comments}/{thread}"
     assert gateway.delete(resolve).status_code == 404
     assert gateway.patch(resolve, json={"resolved": True}).status_code == 200
     reply: Final = gateway.post(comments, json={"body": "Done", "parent_id": thread}).json()["comment_id"]
     assert gateway.post(comments, json={"body": "Nested", "parent_id": reply}).status_code == 404
-    assert gateway.delete(f"{comments}/{reply}").status_code == 200
     gateway.sign_in("owner")
     assert gateway.patch(resolve, json={"resolved": False}).status_code == 200
     assert gateway.patch(path, json={"visibility": "private"}).status_code == 200
@@ -606,4 +609,11 @@ async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_del
     assert gateway.delete(resolve).status_code == 404
     gateway.sign_in("owner")
     assert gateway.delete(resolve).status_code == 200
-    assert gateway.get(comments).json() == []
+    assert gateway.delete(resolve).status_code == 404
+    remaining, = gateway.get(comments).json()["threads"]
+    assert remaining["thread_id"] == thread and remaining["anchor"] == anchor
+    deleted, response = remaining["messages"]
+    assert deleted["body"] is None and deleted["author"] is None and not deleted["can_delete"]
+    assert response["body"] == "Done" and response["can_delete"]
+    assert gateway.delete(f"{comments}/{reply}").status_code == 200
+    assert gateway.get(comments).json() == {"threads": []}

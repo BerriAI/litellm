@@ -105,10 +105,10 @@ class FakeComments:
     async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
         return next(iter(await self.find_many(where)), None)
 
-    async def update_many(self, where: dict[str, object], data: dict[str, bool]) -> int:
+    async def update_many(self, where: dict[str, object], data: dict[str, object]) -> int:
         found: Final = await self.find_many(where)
         for row in found:
-            row.resolved = data["resolved"]
+            vars(row).update(data)
         return len(found)
 
     async def count(self, where: dict[str, object]) -> int:

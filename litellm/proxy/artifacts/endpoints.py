@@ -294,8 +294,7 @@ class ArtifactCommentInput(BaseModel):
 
     body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
     parent_id: UUID | None = None
-    passage: str | None = Field(default=None, pattern=r"^#passage-[a-f0-9]{64}-[0-9]{1,9}-[0-9]{1,9}$")
-    quote: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r"^[^\x00]+$")
+    anchor: service.CommentAnchor | None = None
 
 
 class ArtifactResolution(BaseModel):
@@ -314,8 +313,8 @@ async def _discussion(artifact_id: str, key: UserAPIKeyAuth) -> tuple[service.Di
 
 
 @router.get("/artifact/{artifact_id}/comments", tags=["artifacts"], dependencies=_UNCACHED)
-async def list_artifact_comments(artifact_id: str, user_api_key_dict: _Caller) -> tuple[service.ArtifactComment, ...]:
-    """List comments and replies in posting order for a signed-in reader."""
+async def list_artifact_comments(artifact_id: str, user_api_key_dict: _Caller) -> service.ArtifactThreads:
+    """List threads with their messages in posting order for a signed-in reader."""
     discussion, _ = await _discussion(artifact_id, user_api_key_dict)
     return await discussion.comments()
 
@@ -326,18 +325,13 @@ async def add_artifact_comment(
 ) -> Mapping[str, str]:
     """Comment on the document or a Markdown passage, or reply to an existing thread."""
     discussion, settings = await _discussion(artifact_id, user_api_key_dict)
-    if data.quote and not data.passage:
-        raise HTTPException(400, "A quote needs a passage")
-    if data.passage:
+    if data.anchor:
         if data.parent_id:
             raise HTTPException(400, "A reply inherits its thread's passage")
         page: Final = await _opened(discussion.client, settings, discussion.viewer, artifact_id)
-        _, fingerprint, start, end = data.passage.split("-")
-        if page.source.format != "markdown" or page.content_hash != fingerprint or int(start) >= int(end):
+        if page.source.format != "markdown" or page.content_hash != data.anchor.content_hash:
             raise HTTPException(409, "Select a passage in the current document")
-    saved: Final = await discussion.add(
-        data.body, str(data.parent_id) if data.parent_id else None, data.passage, data.quote
-    )
+    saved: Final = await discussion.add(data.body, str(data.parent_id) if data.parent_id else None, data.anchor)
     if isinstance(saved, Refused):
         _raise_public(saved)
     return {"comment_id": saved}
@@ -356,7 +350,7 @@ async def resolve_artifact_comment(
 
 @router.delete("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
 async def delete_artifact_comment(artifact_id: str, comment_id: UUID, user_api_key_dict: _Caller) -> Mapping[str, str]:
-    """Delete your comment and its replies. Artifact editors may also remove other readers' comments."""
+    """Delete your comment while keeping replies. Artifact editors may also remove other readers' comments."""
     discussion, _ = await _discussion(artifact_id, user_api_key_dict)
     if not await discussion.remove(str(comment_id)):
         raise HTTPException(404, "Comment not found")

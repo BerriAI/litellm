@@ -337,7 +337,7 @@ describe("Artifact viewer page", () => {
     const user = userEvent.setup();
     localStorage.removeItem("artifact-comments-tip-dismissed");
     answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
-    answers["/artifact/art-1/comments"] = { status: 200, body: [] };
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
     answers["POST /artifact/art-1/comments"] = { status: 201, body: { comment_id: "first" } };
     renderWithProviders(<ArtifactPage />);
     await user.click(await screen.findByRole("button", { name: "Add a comment" }));
@@ -362,7 +362,7 @@ describe("Artifact viewer page", () => {
         close={vi.fn()}
       />
     );
-    answers["/artifact/art-1/comments"] = { status: 200, body: [] };
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
     const { rerender } = renderWithProviders(panel("0-5"));
     await user.type(await screen.findByRole("textbox"), "First question");
     const pending = Promise.withResolvers<Response>();
@@ -386,24 +386,20 @@ describe("Artifact viewer page", () => {
     };
     const path = "/artifact/art-1/comments";
     const root = {
-      comment_id: "first",
-      parent_id: null,
+      message_id: "first",
       body: "How many?",
       author: "Sam",
-      passage: `#passage-${ARTIFACT.content_hash}-10-21`,
       created_at: ARTIFACT.updated_at,
       can_delete: true,
+    };
+    const reply = { ...root, message_id: "second", body: "One hundred.", author: "Maya" };
+    const thread = {
+      thread_id: "first",
+      anchor: { content_hash: "a".repeat(64), start: 0, end: 11, quote: "sample size" },
       resolved: false,
+      messages: [root, reply],
     };
-    const reply = {
-      ...root,
-      comment_id: "second",
-      parent_id: "first",
-      body: "One hundred.",
-      author: "Maya",
-      passage: null,
-    };
-    answers[path] = { status: 200, body: [root, reply] };
+    answers[path] = { status: 200, body: { threads: [thread] } };
     renderWithProviders(<ArtifactPage />);
     await user.click(await screen.findByRole("button", { name: "Comments" }));
     expect(await screen.findByRole("button", { name: "sample size" })).toBeVisible();
@@ -415,9 +411,19 @@ describe("Artifact viewer page", () => {
     expect(prompt).toContain("litellm_resolve_artifact_comments");
     expect(prompt).not.toContain("How many?");
     answers[path + "/first"] = { status: 200, body: { resolved: true } };
-    answers[path] = { status: 200, body: [{ ...root, resolved: true }, reply] };
+    answers[path] = {
+      status: 200,
+      body: {
+        threads: [
+          { ...thread, resolved: true, messages: [{ ...root, body: null, author: null, can_delete: false }, reply] },
+        ],
+      },
+    };
     await user.click(screen.getByRole("button", { name: "Resolve" }));
     expect(await screen.findByRole("button", { name: "Reopen" })).toBeVisible();
+    expect(screen.getByText("Comment deleted")).toBeVisible();
+    expect(screen.getByText("One hundred.")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Delete comment" })).toHaveLength(1);
     expect(patched).toEqual([{ path: path + "/first", body: { resolved: true } }]);
     expect(screen.getByRole("button", { name: "Resolved 1" })).toHaveAttribute("aria-pressed", "true");
   });

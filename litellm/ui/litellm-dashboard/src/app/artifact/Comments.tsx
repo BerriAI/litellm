@@ -11,16 +11,17 @@ import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
-import { passageRange } from "./passage";
+import { locateAnchor, selectionAnchor, type Anchor } from "./passage";
 
-type Comment = components["schemas"]["ArtifactComment"];
+type Comment = components["schemas"]["ArtifactMessage"];
+type Thread = components["schemas"]["ArtifactThread"];
 type Draft = components["schemas"]["ArtifactCommentInput"];
 type Change = Draft | { comment_id: string; resolved?: boolean };
 const route = "/artifact/{artifact_id}/comments";
 const highlight = "artifact-comments";
 const timestamp: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
 
-const empty: Comment[] = [];
+const empty: Thread[] = [];
 const tipKey = "artifact-comments-tip-dismissed";
 const itemRoute = "/artifact/{artifact_id}/comments/{comment_id}";
 
@@ -32,7 +33,7 @@ function useComments(scope: string, id: string, poll = false) {
         params: { path: { artifact_id: id } },
         signal,
       });
-      return data ?? [];
+      return data?.threads ?? empty;
     },
     refetchInterval: poll ? 4000 : 0,
     staleTime: 3500,
@@ -81,8 +82,10 @@ export function CommentsButton({
   const { t } = useTranslation();
   const query = useComments(scope, id, true);
   const rows = query.isSuccess ? query.data : empty;
-  const authors = [...new Set(rows.flatMap((row) => (row.author ? [row.author] : [])))].slice(0, 4);
-  const count = rows.filter((row) => !row.parent_id && !row.resolved).length;
+  const authors = [
+    ...new Set(rows.flatMap(({ messages }) => messages.flatMap(({ author }) => (author ? [author] : [])))),
+  ].slice(0, 4);
+  const count = rows.filter((row) => !row.resolved).length;
   const [dismissed, setDismissed] = useState(() => getLocalStorageItem(tipKey) === "1");
   if (open && !dismissed) setDismissed(true);
   useEffect(() => {
@@ -92,7 +95,7 @@ export function CommentsButton({
   useEffect(() => {
     const body = article.current;
     if (open || !body) return;
-    return markPassages(rows, (passage) => passageRange(body, passage, fingerprint));
+    return markPassages(rows, (anchor) => locateAnchor(body, anchor, fingerprint)?.range);
   }, [article, fingerprint, open, rows]);
   return (
     <div className="flex items-center gap-2">
@@ -175,16 +178,13 @@ function Author({ comment }: { comment: Comment }) {
   );
 }
 
-function markPassages(
-  rows: Pick<Comment, "passage" | "resolved">[],
-  lookup: (fragment: string) => Range | "stale" | undefined,
-) {
+function markPassages(rows: Pick<Thread, "anchor" | "resolved">[], lookup: (anchor: Anchor) => Range | undefined) {
   if (!window.CSS?.highlights || typeof Highlight === "undefined") return;
   const marks = new Highlight();
-  for (const { passage, resolved } of rows) {
-    if (resolved || !passage) continue;
-    const range = lookup(passage);
-    if (range && range !== "stale") marks.add(range);
+  for (const { anchor, resolved } of rows) {
+    if (resolved || !anchor) continue;
+    const range = lookup(anchor);
+    if (range) marks.add(range);
   }
   CSS.highlights.set(highlight, marks);
   return () => {
@@ -192,32 +192,20 @@ function markPassages(
   };
 }
 
-function usePassages(article: HTMLElement | null, fingerprint: string, rows: Comment[] = [], draft?: string | null) {
+function usePassages(article: HTMLElement | null, fingerprint: string, rows: Thread[], draft?: Anchor | null) {
   const ranges = useMemo(() => {
-    const result = new Map<string, Range>();
+    const result = new Map<Anchor, ReturnType<typeof locateAnchor>>();
     if (!article) return result;
-    for (const { passage } of [...rows, { passage: draft }]) {
-      if (!passage || result.has(passage)) continue;
-      const range = passageRange(article, passage, fingerprint);
-      if (range && range !== "stale") result.set(passage, range);
+    for (const { anchor } of [...rows, { anchor: draft }]) {
+      if (anchor) result.set(anchor, locateAnchor(article, anchor, fingerprint));
     }
     return result;
   }, [article, fingerprint, rows, draft]);
   useEffect(() => {
-    const passages = draft ? [...rows, { passage: draft, resolved: false }] : rows;
-    return markPassages(passages, (passage) => ranges.get(passage));
+    const passages = draft ? [...rows, { anchor: draft, resolved: false }] : rows;
+    return markPassages(passages, (anchor) => ranges.get(anchor)?.range);
   }, [ranges, rows, draft]);
   return ranges;
-}
-
-function groupReplies(rows: Comment[]) {
-  const replies = new Map<string, Comment[]>();
-  for (const row of rows) {
-    if (!row.parent_id) continue;
-    if (!replies.has(row.parent_id)) replies.set(row.parent_id, []);
-    replies.get(row.parent_id)?.push(row);
-  }
-  return replies;
 }
 
 export function Comments({
@@ -236,12 +224,14 @@ export function Comments({
   const { t } = useTranslation();
   const [resolved, setResolved] = useState(false);
   const [previous, setPrevious] = useState(discussion);
-  const [draft, setDraft] = useState<Draft>({ body: "", passage: discussion.selection || null });
+  const [draft, setDraft] = useState<Draft>(() => ({
+    body: "",
+    anchor: selectionAnchor(discussion.article, discussion.selection),
+  }));
   const query = useComments(scope, id);
   const [deleting, setDeleting] = useState<string>();
   const rows = query.isSuccess ? query.data : empty;
-  const quotes = usePassages(discussion.article, fingerprint, rows, draft.passage);
-  const selected = draft.passage ? quotes.get(draft.passage)?.toString() : undefined;
+  const quotes = usePassages(discussion.article, fingerprint, rows, draft.anchor);
   const { mutate, isPending } = useMutation({
     mutationFn: async (change: Change) => {
       if ("comment_id" in change) {
@@ -249,7 +239,7 @@ export function Comments({
         if (change.resolved === undefined) await fetchClient.DELETE(itemRoute, { params });
         else await fetchClient.PATCH(itemRoute, { params, body: { resolved: change.resolved } });
       } else {
-        await fetchClient.POST(route, { params: { path: { artifact_id: id } }, body: { ...change, quote: selected } });
+        await fetchClient.POST(route, { params: { path: { artifact_id: id } }, body: change });
       }
     },
     onSuccess: async (_, change) => {
@@ -265,16 +255,15 @@ export function Comments({
   if (previous !== discussion) {
     setPrevious(discussion);
     setResolved(false);
-    setDraft({ body: draft.body, passage: discussion.selection });
+    setDraft({ body: draft.body, anchor: selectionAnchor(discussion.article, discussion.selection) });
   }
-  const replies = groupReplies(rows);
-  const threads = rows.filter((row) => !row.parent_id && row.resolved === resolved).reverse();
-  function quote(fragment: string, original?: string | null) {
-    const text = quotes.get(fragment)?.toString();
-    if (!text)
+  const threads = rows.filter((row) => row.resolved === resolved).reverse();
+  function quote(anchor: Anchor) {
+    const fragment = quotes.get(anchor)?.fragment;
+    if (!fragment)
       return (
         <div className="border-s-2 ps-3 text-muted-foreground">
-          {original && <p className="line-clamp-3">{original}</p>}
+          <p className="line-clamp-3">{anchor.quote}</p>
           <p className="text-xs">{t("artifacts.comments.stale")}</p>
         </div>
       );
@@ -288,13 +277,13 @@ export function Comments({
           if (window.matchMedia("(max-width: 767px)").matches) close();
         }}
       >
-        {text}
+        {anchor.quote}
       </button>
     );
   }
-  const reply = threads.some((row) => row.comment_id === draft.parent_id);
+  const reply = threads.some((row) => row.thread_id === draft.parent_id);
   const showComposer = !reply && (!resolved || draft.parent_id);
-  const showEmpty = !threads.length && (resolved || !draft.passage);
+  const showEmpty = !threads.length && (resolved || !draft.anchor);
   const composer = (
     <Composer
       draft={draft}
@@ -302,7 +291,6 @@ export function Comments({
       reply={reply}
       isPending={isPending}
       quote={quote}
-      tooLong={!!selected && Array.from(selected).length > 2000}
       hasThreads={threads.length > 0}
       mutate={mutate}
     />
@@ -343,7 +331,7 @@ export function Comments({
                 className="cursor-pointer border-b-2 border-transparent py-3 text-sm text-muted-foreground aria-pressed:border-foreground aria-pressed:font-medium aria-pressed:text-foreground"
               >
                 {t(value ? "artifacts.comments.resolved" : "artifacts.comments.open")}{" "}
-                {rows.filter((row) => !row.parent_id && row.resolved === value).length}
+                {rows.filter((row) => row.resolved === value).length}
               </button>
             ))}
           </div>
@@ -355,46 +343,52 @@ export function Comments({
               </p>
             )}
             {threads.map((root) => (
-              <section key={root.comment_id} className="space-y-3 p-5 text-sm [overflow-wrap:anywhere]">
-                {root.passage && quote(root.passage, root.quote)}
-                {[root, ...(replies.get(root.comment_id) ?? [])].map((row) => (
-                  <div key={row.comment_id} className={row.parent_id ? "ms-3 border-s ps-4" : ""}>
-                    <div className="flex items-center justify-between gap-1">
-                      <Author comment={row} />
-                      {row.can_delete && (
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          disabled={isPending}
-                          aria-label={t("artifacts.comments.delete")}
-                          onClick={() => setDeleting(row.comment_id)}
-                        >
-                          <Trash2 />
-                        </Button>
-                      )}
-                    </div>
-                    {deleting === row.comment_id && (
-                      <div role="alert" className="mt-2 rounded-md border p-3">
-                        <p>{t(row.parent_id ? "artifacts.comments.removeReply" : "artifacts.comments.removeThread")}</p>
-                        <div className="mt-2 flex justify-end gap-1">
-                          <Button variant="ghost" size="xs" onClick={() => setDeleting(undefined)}>
-                            {t("artifacts.shareDialog.cancel")}
-                          </Button>
+              <section key={root.thread_id} className="space-y-3 p-5 text-sm [overflow-wrap:anywhere]">
+                {root.anchor && quote(root.anchor)}
+                {root.messages.map((row, index) =>
+                  row.body === null ? (
+                    <p key={row.message_id} className="italic text-muted-foreground">
+                      {t("artifacts.comments.removed")}
+                    </p>
+                  ) : (
+                    <div key={row.message_id} className={index > 0 ? "ms-3 border-s ps-4" : ""}>
+                      <div className="flex items-center justify-between gap-1">
+                        <Author comment={row} />
+                        {row.can_delete && (
                           <Button
-                            variant="destructive"
-                            size="xs"
+                            size="icon-xs"
+                            variant="ghost"
                             disabled={isPending}
-                            onClick={() => mutate({ comment_id: row.comment_id })}
+                            aria-label={t("artifacts.comments.delete")}
+                            onClick={() => setDeleting(row.message_id)}
                           >
-                            {t("artifacts.comments.confirm")}
+                            <Trash2 />
                           </Button>
-                        </div>
+                        )}
                       </div>
-                    )}
-                    <p className="mt-1.5 whitespace-pre-wrap">{row.body}</p>
-                  </div>
-                ))}
-                {draft.parent_id === root.comment_id ? (
+                      {deleting === row.message_id && (
+                        <div role="alert" className="mt-2 rounded-md border p-3">
+                          <p>{t(index > 0 ? "artifacts.comments.removeReply" : "artifacts.comments.removeThread")}</p>
+                          <div className="mt-2 flex justify-end gap-1">
+                            <Button variant="ghost" size="xs" onClick={() => setDeleting(undefined)}>
+                              {t("artifacts.shareDialog.cancel")}
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="xs"
+                              disabled={isPending}
+                              onClick={() => mutate({ comment_id: row.message_id })}
+                            >
+                              {t("artifacts.comments.confirm")}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      <p className="mt-1.5 whitespace-pre-wrap">{row.body}</p>
+                    </div>
+                  ),
+                )}
+                {draft.parent_id === root.thread_id ? (
                   composer
                 ) : (
                   <div className="-ms-2 flex gap-1">
@@ -402,7 +396,7 @@ export function Comments({
                       variant="ghost"
                       size="xs"
                       disabled={isPending || !!draft.body.trim()}
-                      onClick={() => setDraft({ parent_id: root.comment_id, body: "" })}
+                      onClick={() => setDraft({ parent_id: root.thread_id, body: "" })}
                     >
                       <MessageSquarePlus />
                       {t("artifacts.comments.reply")}
@@ -411,7 +405,7 @@ export function Comments({
                       variant="ghost"
                       size="xs"
                       disabled={isPending}
-                      onClick={() => mutate({ comment_id: root.comment_id, resolved: !resolved })}
+                      onClick={() => mutate({ comment_id: root.thread_id, resolved: !resolved })}
                     >
                       {resolved ? <RotateCcw /> : <Check />}
                       {t(resolved ? "artifacts.comments.reopen" : "artifacts.comments.resolve")}
@@ -421,11 +415,17 @@ export function Comments({
               </section>
             ))}
           </div>
-          {rows.some((row) => !row.parent_id && !row.resolved) && <AskAgent id={id} />}
+          {rows.some((row) => !row.resolved) && <AskAgent id={id} />}
         </>
       )}
     </aside>
   );
+}
+
+function draftError(draft: Draft, reply: boolean) {
+  if (draft.parent_id && !reply) return "artifacts.comments.unavailable";
+  if (draft.anchor && Array.from(draft.anchor.quote).length > 2000) return "artifacts.comments.tooLong";
+  if (Array.from(draft.body.trim()).length > 4000) return "artifacts.comments.longBody";
 }
 
 function Composer({
@@ -434,7 +434,6 @@ function Composer({
   reply,
   isPending,
   quote,
-  tooLong,
   hasThreads,
   mutate,
 }: {
@@ -442,19 +441,15 @@ function Composer({
   setDraft: (value: Draft) => void;
   reply: boolean;
   isPending: boolean;
-  quote: (fragment: string) => React.ReactNode;
-  tooLong: boolean;
+  quote: (anchor: Anchor) => React.ReactNode;
   hasThreads: boolean;
   mutate: (value: Draft) => void;
 }) {
   const { t } = useTranslation();
-  const canCancel = draft.parent_id || draft.passage || draft.body;
+  const canCancel = Boolean(draft.parent_id ?? draft.anchor ?? draft.body);
   const compact = !canCancel && hasThreads;
-  const lostThread = Boolean(draft.parent_id && !reply);
-  const longBody = Array.from(draft.body.trim()).length > 4000;
-  const invalid = lostThread || tooLong || longBody;
-  const validText = !!draft.body.trim();
-  const blocked = isPending || invalid || !validText;
+  const error = draftError(draft, reply);
+  const blocked = isPending || !!error || !draft.body.trim();
   const label = t(reply ? "artifacts.comments.reply" : "artifacts.comments.comment");
   return (
     <form
@@ -464,9 +459,9 @@ function Composer({
         if (!blocked) mutate(draft);
       }}
     >
-      {draft.passage && (
+      {draft.anchor && (
         <div className="flex items-start gap-1">
-          {quote(draft.passage)}
+          {quote(draft.anchor)}
           <Button
             type="button"
             size="icon-xs"
@@ -479,20 +474,14 @@ function Composer({
           </Button>
         </div>
       )}
-      {tooLong && (
+      {error && (
         <p role="alert" className="text-sm text-destructive">
-          {t("artifacts.comments.tooLong")}
+          {t(error)}
         </p>
       )}
-      {longBody && (
-        <p role="alert" className="text-sm text-destructive">
-          {t("artifacts.comments.longBody")}
-        </p>
-      )}
-      {lostThread && <p role="alert">{t("artifacts.comments.unavailable")}</p>}
       <Textarea
-        key={draft.passage ?? draft.parent_id}
-        autoFocus={reply || Boolean(draft.passage)}
+        key={draft.anchor ? `${draft.anchor.start}-${draft.anchor.end}` : draft.parent_id}
+        autoFocus={reply || Boolean(draft.anchor)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();

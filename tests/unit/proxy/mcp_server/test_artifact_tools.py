@@ -1722,9 +1722,10 @@ async def test_comment_tools_follow_access_and_keep_feedback_across_republishing
         prisma, service.ArtifactSettings(), service.Viewer("owner"), artifact_id
     )
     assert feedback is not None
-    thread: Final = await feedback.add("Reword this", None, "#passage-" + "a" * 64 + "-0-6", "Review")
+    anchor: Final = service.CommentAnchor(content_hash="a" * 64, start=0, end=6, quote="Review")
+    thread: Final = await feedback.add("Reword this", None, anchor)
     assert isinstance(thread, str)
-    reply: Final = await feedback.add("Please", thread, None, None)
+    reply: Final = await feedback.add("Please", thread, None)
     assert isinstance(reply, str)
     read: Final = "litellm_list_artifact_comments"
     resolve: Final = "litellm_resolve_artifact_comments"
@@ -1734,7 +1735,9 @@ async def test_comment_tools_follow_access_and_keep_feedback_across_republishing
     mixed: Final = {**target, "comment_ids": [thread, reply]}
     assert (await _call_gateway_tool(resolve, mixed, OWNER_KEY)).is_error
     listed: Final = json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"]
-    assert [(t["quote"], t["body"], t["replies"][0]["body"]) for t in listed] == [("Review", "Reword this", "Please")]
+    assert listed == (await feedback.comments()).model_dump(mode="json")["threads"]
+    assert listed[0]["thread_id"] == thread and listed[0]["anchor"]["quote"] == "Review"
+    assert [m["body"] for m in listed[0]["messages"]] == ["Reword this", "Please"]
     await _publish(artifact_id=artifact_id, format="markdown", content="Check this")
     assert not (await _call_gateway_tool(resolve, request, OWNER_KEY)).is_error
     assert json.loads(_text(await _call_gateway_tool(read, target, OWNER_KEY)))["threads"] == []

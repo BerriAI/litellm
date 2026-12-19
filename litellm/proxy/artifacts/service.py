@@ -1198,22 +1198,50 @@ ORDER BY comment_id FOR UPDATE
 """
 
 
-class ArtifactComment(BaseModel):
+class CommentAnchor(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    start: int = Field(ge=0, lt=2**31, strict=True)
+    end: int = Field(gt=0, lt=2**31, strict=True)
+    quote: str = Field(min_length=1, max_length=2000, pattern=r"^[^\x00]+$")
+
+    @model_validator(mode="after")
+    def _selection(self) -> "CommentAnchor":
+        if self.start >= self.end or not self.quote.strip():
+            raise ValueError("Select a non-empty passage")
+        return self
+
+
+class ArtifactMessage(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    comment_id: str
-    parent_id: str | None
+    message_id: str
     author: str | None
-    body: str
+    body: str | None
     created_at: datetime
-    passage: str | None
-    quote: str | None
-    resolved: bool
     can_delete: bool
+
+
+class ArtifactThread(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    thread_id: str
+    anchor: CommentAnchor | None
+    resolved: bool
+    messages: tuple[ArtifactMessage, ...]
+
+
+class ArtifactThreads(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    threads: tuple[ArtifactThread, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class Discussion:
+    """Signed-in readers may post and resolve. Only authors and artifact editors may delete."""
+
     client: "PrismaClient"
     viewer: Viewer
     artifact_id: str
@@ -1223,31 +1251,50 @@ class Discussion:
     def table(self) -> "TableActions[prisma_models.LiteLLM_ArtifactCommentTable]":
         return ArtifactCommentRepository(self.client, use_writer=True).table
 
-    def _comment(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> ArtifactComment:
-        # The fragment is a single line. Everything after its first newline is the original, possibly multiline quote.
-        fragment, _, quote = (row.passage or "").partition("\n")
-        return ArtifactComment(
-            comment_id=row.comment_id,
-            parent_id=row.parent_id,
+    def _can_delete(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> bool:
+        return row.body is not None and (self.editor or row.user_id == self.viewer.user_id)
+
+    def _message(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> ArtifactMessage:
+        return ArtifactMessage(
+            message_id=row.comment_id,
             author=(row.author.user_alias or row.user_id) if row.author else None,
             body=row.body,
             created_at=row.created_at,
-            passage=fragment or None,
-            quote=quote or None,
-            resolved=row.resolved,
-            can_delete=self.editor or row.user_id == self.viewer.user_id,
+            can_delete=self._can_delete(row),
         )
 
-    async def comments(self) -> tuple[ArtifactComment, ...]:
+    async def comments(self, *, include_resolved: bool = True) -> ArtifactThreads:
         rows: Final = await self.table.find_many(
             where={"artifact_id": self.artifact_id},
             include={"author": True},
             order=({"created_at": "asc"}, {"comment_id": "asc"}),
             take=_COMMENT_LIMIT,
         )
-        return tuple(self._comment(row) for row in rows)
+        replies: Final = dict[str, list[ArtifactMessage]]()
+        for row in rows:
+            if row.parent_id:
+                replies.setdefault(row.parent_id, []).append(self._message(row))
+        threads: Final = list[ArtifactThread]()
+        for root in rows:
+            if root.parent_id or (root.resolved and not include_resolved):
+                continue
+            anchor = None
+            if root.content_hash is not None:
+                assert root.quote_start is not None and root.quote_end is not None and root.quote is not None
+                anchor = CommentAnchor(
+                    content_hash=root.content_hash, start=root.quote_start, end=root.quote_end, quote=root.quote
+                )
+            threads.append(
+                ArtifactThread(
+                    thread_id=root.comment_id,
+                    anchor=anchor,
+                    resolved=root.resolved,
+                    messages=(self._message(root), *replies.get(root.comment_id, ())),
+                )
+            )
+        return ArtifactThreads(threads=tuple(threads))
 
-    async def add(self, body: str, parent_id: str | None, passage: str | None, quote: str | None) -> str | Refused:
+    async def add(self, body: str, parent_id: str | None, anchor: CommentAnchor | None) -> str | Refused:
         from prisma.errors import ForeignKeyViolationError
 
         try:
@@ -1267,7 +1314,10 @@ class Discussion:
                         "user_id": self.viewer.user_id,
                         "parent_id": parent_id,
                         "body": body,
-                        "passage": f"{passage}\n{quote}" if passage and quote else passage,
+                        "content_hash": anchor.content_hash if anchor else None,
+                        "quote_start": anchor.start if anchor else None,
+                        "quote_end": anchor.end if anchor else None,
+                        "quote": anchor.quote if anchor else None,
                     }
                 )
                 return row.comment_id
@@ -1289,14 +1339,26 @@ class Discussion:
             return changed == len(ids)
 
     async def remove(self, comment_id: str) -> bool:
-        deleted: Final = await self.table.delete_many(
-            where={
-                "artifact_id": self.artifact_id,
-                "comment_id": comment_id,
-                **({} if self.editor else {"user_id": self.viewer.user_id}),
-            }
-        )
-        return bool(deleted)
+        async with self.client.tx() as tx:
+            # Serialize with new replies so deleting the last message cannot orphan a thread.
+            if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+                return False
+            table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
+            key: Final = {"artifact_id": self.artifact_id, "comment_id": comment_id}
+            row: Final = await table.find_first(where=key)
+            if row is None or not self._can_delete(row):
+                return False
+            target: Final = {**key, "user_id": row.user_id}
+            children: Final = {"artifact_id": self.artifact_id, "parent_id": row.parent_id or comment_id}
+            if row.parent_id is None and await table.find_first(where=children):
+                return bool(await table.update_many(where=target, data={"user_id": None, "body": None}))
+            if not await table.delete_many(where=target):
+                return False
+            if row.parent_id and not await table.find_first(where=children):
+                await table.delete_many(
+                    where={"artifact_id": self.artifact_id, "comment_id": row.parent_id, "body": None}
+                )
+            return True
 
 
 async def discussion_for(

@@ -230,7 +230,7 @@ _ARTIFACT_TOOLS: Final = (
         name=RESOLVE_COMMENTS_TOOL_NAME,
         description=(
             "After publishing the revision with the same artifact_id, resolve only the threads you addressed. "
-            "Use the thread IDs from litellm_list_artifact_comments."
+            "Pass thread_id values from litellm_list_artifact_comments as comment_ids."
         ),
         input_schema={
             "type": "object",
@@ -658,16 +658,9 @@ async def _prepare_upload(
     )
 
 
-class _Thread(service.ArtifactComment):
-    replies: tuple[service.ArtifactComment, ...]
-
-
-class _Feedback(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
+class _Feedback(service.ArtifactThreads):
     artifact_id: str
     url: str
-    threads: tuple[_Thread, ...]
 
 
 async def _feedback(
@@ -689,17 +682,10 @@ async def _feedback(
     visible: Final = await service.discussion_for(client, settings, viewer, call.artifact_id)
     if visible is None:
         return GatewayNativeToolRun(_result(service.NOT_FOUND.reason, is_error=True))
-    comments: Final = await visible.comments()
-    replies: Final = dict[str, list[service.ArtifactComment]]()
-    for row in comments:
-        if row.parent_id:
-            replies.setdefault(row.parent_id, []).append(row)
-    threads: Final = tuple(
-        _Thread(**row.model_dump(), replies=tuple(replies.get(row.comment_id, ())))
-        for row in comments
-        if row.parent_id is None and (call.include_resolved or not row.resolved)
+    feedback: Final = await visible.comments(include_resolved=call.include_resolved)
+    result: Final = _Feedback(
+        artifact_id=call.artifact_id, url=artifact_url(call.artifact_id), threads=feedback.threads
     )
-    result: Final = _Feedback(artifact_id=call.artifact_id, url=artifact_url(call.artifact_id), threads=threads)
     return GatewayNativeToolRun(_result(result.model_dump_json()))
 
 

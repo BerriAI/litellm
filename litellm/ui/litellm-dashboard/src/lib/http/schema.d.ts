@@ -1412,7 +1412,7 @@ export interface paths {
         };
         /**
          * List Artifact Comments
-         * @description List comments and replies in posting order for a signed-in reader.
+         * @description List threads with their messages in posting order for a signed-in reader.
          */
         get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
         put?: never;
@@ -1439,7 +1439,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Artifact Comment
-         * @description Delete your comment and its replies. Artifact editors may also remove other readers' comments.
+         * @description Delete your comment while keeping replies. Artifact editors may also remove other readers' comments.
          */
         delete: operations["delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete"];
         options?: never;
@@ -29898,40 +29898,13 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
-        /** ArtifactComment */
-        ArtifactComment: {
-            /** Author */
-            author: string | null;
-            /** Body */
-            body: string;
-            /** Can Delete */
-            can_delete: boolean;
-            /** Comment Id */
-            comment_id: string;
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /** Parent Id */
-            parent_id: string | null;
-            /** Passage */
-            passage: string | null;
-            /** Quote */
-            quote: string | null;
-            /** Resolved */
-            resolved: boolean;
-        };
         /** ArtifactCommentInput */
         ArtifactCommentInput: {
+            anchor?: components["schemas"]["CommentAnchor"] | null;
             /** Body */
             body: string;
             /** Parent Id */
             parent_id?: string | null;
-            /** Passage */
-            passage?: string | null;
-            /** Quote */
-            quote?: string | null;
         };
         /** ArtifactDomains */
         ArtifactDomains: {
@@ -29975,6 +29948,22 @@ export interface components {
             recommend_object_storage: boolean;
             viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
+        /** ArtifactMessage */
+        ArtifactMessage: {
+            /** Author */
+            author: string | null;
+            /** Body */
+            body: string | null;
+            /** Can Delete */
+            can_delete: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Message Id */
+            message_id: string;
+        };
         /** ArtifactRecipient */
         ArtifactRecipient: {
             /** User Email */
@@ -30007,6 +29996,21 @@ export interface components {
              * @enum {string}
              */
             format: "html" | "markdown";
+        };
+        /** ArtifactThread */
+        ArtifactThread: {
+            anchor: components["schemas"]["CommentAnchor"] | null;
+            /** Messages */
+            messages: components["schemas"]["ArtifactMessage"][];
+            /** Resolved */
+            resolved: boolean;
+            /** Thread Id */
+            thread_id: string;
+        };
+        /** ArtifactThreads */
+        ArtifactThreads: {
+            /** Threads */
+            threads: components["schemas"]["ArtifactThread"][];
         };
         /**
          * ArtifactVisibility
@@ -33654,6 +33658,17 @@ export interface components {
             type: "auto";
         } & {
             [key: string]: unknown;
+        };
+        /** CommentAnchor */
+        CommentAnchor: {
+            /** Content Hash */
+            content_hash: string;
+            /** End */
+            end: number;
+            /** Quote */
+            quote: string;
+            /** Start */
+            start: number;
         };
         /**
          * ComparisonFilter
@@ -61159,7 +61174,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ArtifactComment"][];
+                    "application/json": components["schemas"]["ArtifactThreads"];
                 };
             };
             /** @description Validation Error */
