@@ -38,6 +38,7 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm.caching.caching import Cache
+from litellm.litellm_core_utils.audio_utils.utils import SENT_SPEECH_RESPONSE_FORMAT
 from litellm.constants import AUDIO_SPEECH_CHUNK_SIZE
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd, StreamFailed
@@ -305,6 +306,54 @@ def test_audio_speech_content_type_matches_audio_format(
         response = client.post("/v1/audio/speech", json=payload)
     assert response.status_code == 200
     assert response.headers.get("content-type", "").split(";")[0] == expected_content_type
+
+
+@pytest.mark.parametrize(
+    ("client_fields", "sent_format", "upstream_headers", "expected_content_type"),
+    [
+        ({}, "pcm", {"content-type": "application/octet-stream"}, "audio/pcm"),
+        ({"response_format": "wav"}, "pcm", {"content-type": "application/octet-stream"}, "audio/pcm"),
+        ({"response_format": "wav"}, "pcm", {}, "audio/pcm"),
+        ({"response_format": "wav"}, "pcm", {"content-type": "audio/L16"}, "audio/l16"),
+        ({"response_format": "pcm"}, None, {"content-type": "application/octet-stream"}, "audio/mpeg"),
+    ],
+    ids=[
+        "no-client-format",
+        "client-format-differs",
+        "unlabelled",
+        "upstream-audio-label-wins",
+        "client-format-dropped-before-sending",
+    ],
+)
+@pytest.mark.usefixtures("patched_speech")
+def test_audio_speech_labels_audio_with_the_format_sent_upstream(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    client_fields: dict[str, str],
+    sent_format: str | None,
+    upstream_headers: dict[str, str],
+    expected_content_type: str,
+) -> None:
+    async def _sent_speech() -> HttpxBinaryResponseContent:
+        clip: Final = HttpxBinaryResponseContent(
+            httpx.Response(status_code=200, headers=upstream_headers, content=b"\x00\x01\x02")
+        )
+        clip._hidden_params = {SENT_SPEECH_RESPONSE_FORMAT: sent_format}
+        return clip
+
+    async def _route_request(*args: object, **kwargs: object) -> Awaitable[HttpxBinaryResponseContent]:
+        return _sent_speech()
+
+    monkeypatch.setattr(proxy_server, "route_request", _route_request)
+
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/speech", json={"model": "tts-1", "input": "Hi", "voice": "alloy", **client_fields}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers.get("content-type", "").split(";")[0].lower() == expected_content_type
 
 
 @pytest.mark.parametrize("path", ["/v1/audio/speech", "/audio/speech"])

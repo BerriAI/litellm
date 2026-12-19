@@ -149,6 +149,7 @@ from litellm.litellm_core_utils.on_end_byte_stream import (
     StreamEnd,
     StreamFailed,
 )
+from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
@@ -156,6 +157,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.litellm_core_utils.total_deadline import TOTAL_TIMEOUT_FIELD
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -276,6 +278,7 @@ from litellm.types.llms.openai import (
     OpenAITextCompletionUserMessage,
     OpenAIWebSearchOptions,
 )
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
@@ -6123,6 +6126,19 @@ def _provider_supports_vertex_params(custom_llm_provider: object) -> bool:
     return bool(getattr(provider_config, "supports_vertex_params", False))
 
 
+def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
+    return (
+        name == "aws_bedrock_project_id"
+        or name.startswith("aws_")
+        and custom_llm_provider != "bedrock"
+        and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith("sagemaker")
+        or name == "hf_model_name"
+        and custom_llm_provider != "sagemaker"
+        or name.startswith("vertex_")
+        and not _provider_supports_vertex_params(custom_llm_provider)
+    )
+
+
 class PreProcessNonDefaultParams:
     @staticmethod
     def base_pre_process_non_default_params(
@@ -6134,23 +6150,7 @@ class PreProcessNonDefaultParams:
         additional_endpoint_specific_params: list[str],
     ) -> dict:
         for k, v in special_params.items():
-            if k == "aws_bedrock_project_id":
-                # sent as a request header (read from litellm_params by the
-                # bedrock-mantle configs), never as a request body field
-                continue
-            if (
-                k.startswith("aws_")
-                and (
-                    custom_llm_provider != "bedrock"
-                    and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith(
-                        "sagemaker"
-                    )
-                )
-                or k == "hf_model_name"
-                and custom_llm_provider != "sagemaker"
-                or k.startswith("vertex_")
-                and not _provider_supports_vertex_params(custom_llm_provider)
-            ):  # allow dynamically setting boto3 init logic
+            if is_kept_out_of_request_body(k, custom_llm_provider):
                 continue
             passed_params[k] = v
 
@@ -13107,6 +13107,64 @@ def get_non_default_transcription_params(kwargs: Mapping[str, object]) -> dict[s
     from litellm.constants import OPENAI_TRANSCRIPTION_PARAMS
 
     return filter_out_litellm_params(kwargs, excluding=OPENAI_TRANSCRIPTION_PARAMS)
+
+
+SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format", "stream")
+SPEECH_REQUEST_FIELDS: Final = ("input", "voice", "instructions")
+OPENAI_SPEECH_FIELDS: Final = frozenset(("response_format", "speed"))
+SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(
+    ("user", "extra_headers", "drop_params", "additional_drop_params", *SPEECH_FIELDS_KEPT_FROM_PROVIDER)
+)
+DEPLOYMENT_PARAMS: Final = frozenset(GenericLiteLLMParams.model_fields)
+LITELLM_REQUEST_OPTIONS: Final = frozenset((*ROUTER_ONLY_CALL_KWARGS, TOTAL_TIMEOUT_FIELD, "priority"))
+_SPEECH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
+
+def speech_extra_body_error(extra_body: object) -> str | None:
+    return None if not extra_body or isinstance(extra_body, Mapping) else "'extra_body' must be a JSON object"
+
+
+def _is_sent_in_speech_body(key: str, value: object, custom_llm_provider: str) -> bool:
+    return (
+        key not in DEPLOYMENT_PARAMS
+        and key not in LITELLM_REQUEST_OPTIONS
+        and not is_kept_out_of_request_body(key, custom_llm_provider)
+        and (key != "extra_body" or isinstance(value, Mapping))
+    )
+
+
+def speech_params_for_openai_sdk(
+    optional_params: Mapping[str, object], kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, object]:
+    additional_drop_params: Final = kwargs.get("additional_drop_params")
+    dropped_by_caller: Final = (
+        tuple(_OBJECT_SEQUENCE.validate_python(additional_drop_params))
+        if isinstance(additional_drop_params, list | tuple)
+        else ()
+    )
+    merged: Final = _SPEECH_PARAMS.validate_python(
+        add_provider_specific_params_to_optional_params(
+            optional_params=dict(optional_params),
+            passed_params={
+                key: value
+                for key, value in filter_out_litellm_params(kwargs, excluding=SPEECH_KWARGS_KEPT_FROM_PROVIDER).items()
+                if _is_sent_in_speech_body(key, value, custom_llm_provider)
+            },
+            custom_llm_provider=custom_llm_provider,
+            openai_params=[],
+            additional_drop_params=(*dropped_by_caller, *SPEECH_FIELDS_KEPT_FROM_PROVIDER, *SPEECH_REQUEST_FIELDS),
+        )
+    )
+    extra_body: Final = _SPEECH_PARAMS.validate_python(merged.get("extra_body") or {})
+    provider_fields: Final = {key: value for key, value in extra_body.items() if key not in OPENAI_SPEECH_FIELDS}
+    openai_fields: Final = {
+        **{key: value for key, value in merged.items() if key != "extra_body"},
+        **{key: value for key, value in extra_body.items() if key in OPENAI_SPEECH_FIELDS},
+    }
+    return {
+        **{key: value for key, value in openai_fields.items() if key not in dropped_by_caller},
+        **({"extra_body": provider_fields} if provider_fields else {}),
+    }
 
 
 def add_openai_metadata(
