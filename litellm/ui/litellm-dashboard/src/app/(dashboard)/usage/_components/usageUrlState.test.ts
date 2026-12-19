@@ -93,9 +93,9 @@ describe("usage view and tab", () => {
     "falls back from the %s tab only while that tab is disabled",
     (tab) => {
       const other = tab === "reconciliation" ? "prompt-caching" : "reconciliation";
-      expect(usageTabFromParams(load(`?tab=${tab}`), true, [tab])).toBe("cost");
-      expect(usageTabFromParams(load(`?tab=${tab}`), true, [other])).toBe(tab);
-      expect(usageTabFromParams(load(`?tab=${tab}`), true, [])).toBe(tab);
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [tab])).toBe("cost");
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [other])).toBe(tab);
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [])).toBe(tab);
     },
   );
 

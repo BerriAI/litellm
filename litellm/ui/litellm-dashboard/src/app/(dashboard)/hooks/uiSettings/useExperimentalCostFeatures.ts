@@ -1,8 +1,14 @@
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useUISettings } from "./useUISettings";
 
+/**
+ * The control plane dashboard does not load a dataplane's UI settings, so there the views stay
+ * visible and the dataplane's own gate answers with the flag to set.
+ */
 const useEnvGatedFeature = (settingKey: string): boolean => {
+  const controlPlane = useControlPlane();
   const { data } = useUISettings();
-  return data?.values?.[settingKey] === true;
+  return Boolean(controlPlane) || data?.values?.[settingKey] === true;
 };
 
 /**
