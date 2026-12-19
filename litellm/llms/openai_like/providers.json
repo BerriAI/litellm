@@ -416,5 +416,20 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "bullmodel": {
+    "base_url": "https://api.bullmodel.com/v1",
+    "api_key_env": "BULLMODEL_API_KEY",
+    "api_base_env": "BULLMODEL_API_BASE",
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    },
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/messages"
+    ]
   }
 }
