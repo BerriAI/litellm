@@ -186,6 +186,7 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "disable_vector_stores_for_internal_users",
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
+    "scope_user_search_to_org",
     "team_admin_editable_team_fields",
     "team_guardrails_apply_to_all_teams",
     "team_guardrails_resolve_os_environ",
