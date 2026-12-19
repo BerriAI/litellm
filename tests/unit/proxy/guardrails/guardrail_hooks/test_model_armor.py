@@ -31,6 +31,7 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues
+from litellm.utils import get_requester_metadata
 
 
 @pytest.mark.asyncio
@@ -1089,7 +1090,7 @@ async def test_model_armor_streaming_logging_redacts_scanned_content(sanitize: b
     ):
         pass
 
-    logged_response = request_data["metadata"][guardrail.logged_response_key]
+    logged_response = _logged_scan(request_data["metadata"], guardrail)["response"]
     if sanitize:
         assert logged_response == {
             "sanitizationResult": {
@@ -1143,7 +1144,7 @@ async def test_model_armor_match_found_sanitizes_caller_and_logging(sanitize: bo
         )
 
     detail = exc_info.value.detail
-    logged_response = request_data["metadata"][guardrail.logged_response_key]
+    logged_response = _logged_scan(request_data["metadata"], guardrail)["response"]
     if sanitize:
         assert detail == {"error": "Content blocked by Model Armor"}
         assert logged_response == {
@@ -2109,8 +2110,8 @@ async def test_async_moderation_hook_success_no_blocking():
         # Should return the original data unchanged
         assert result == request_data
         # Should have metadata added
-        assert guardrail.logged_response_key in request_data["metadata"]
-        assert request_data["metadata"][guardrail.logged_status_key] == "success"
+        assert "response" in _logged_scan(request_data["metadata"], guardrail)
+        assert _logged_scan(request_data["metadata"], guardrail)["status"] == "success"
 
 
 @pytest.mark.asyncio
@@ -2163,8 +2164,8 @@ async def test_async_moderation_hook_content_blocked():
         assert exc_info.value.status_code == 400
         assert "Content blocked by Model Armor" in str(exc_info.value.detail)
         # Should have metadata added even when blocked
-        assert guardrail.logged_response_key in request_data["metadata"]
-        assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
+        assert "response" in _logged_scan(request_data["metadata"], guardrail)
+        assert _logged_scan(request_data["metadata"], guardrail)["status"] == "blocked"
 
         # IMPORTANT: Verify that applied_guardrails is populated even when blocked
         # This is a regression test for the issue where applied_guardrails was null when blocked
@@ -2239,8 +2240,8 @@ async def test_async_moderation_hook_with_sanitization():
         assert sanitized_content == "Hello, my phone number is [REDACTED]"
         assert sanitized_content != original_content
         # Should have metadata added
-        assert guardrail.logged_response_key in request_data["metadata"]
-        assert request_data["metadata"][guardrail.logged_status_key] == "success"
+        assert "response" in _logged_scan(request_data["metadata"], guardrail)
+        assert _logged_scan(request_data["metadata"], guardrail)["status"] == "success"
 
 
 @pytest.mark.asyncio
@@ -2499,7 +2500,7 @@ async def test_pre_call_blocks_harmful_pdf_attachment():
     assert base64.b64decode(byte_items[0]["byteData"]) == PDF_BYTES
 
     assert "model-armor-test" in request_data["metadata"]["applied_guardrails"]
-    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -2712,7 +2713,7 @@ async def test_pre_call_blocks_remote_document_without_format_or_filename(uri: s
 
     assert exc_info.value.status_code == 400
     assert "could not scan" in str(exc_info.value.detail)
-    assert data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(data["metadata"], guardrail)["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -3122,7 +3123,7 @@ async def test_pre_call_blocks_pii_document_even_when_masking_enabled():
             )
 
     assert exc_info.value.status_code == 400
-    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -3514,7 +3515,7 @@ async def test_file_and_text_responses_are_both_recorded():
             call_type="completion",
         )
 
-    recorded = request_data["metadata"][guardrail.logged_response_key]
+    recorded = _logged_scan(request_data["metadata"], guardrail)["response"]
     # A list (not a tuple) so the guardrail logging redaction/serialization can walk it
     assert isinstance(recorded, list)
     assert len(recorded) == 2
@@ -3543,7 +3544,7 @@ async def test_single_scan_response_stays_a_dict():
             call_type="completion",
         )
 
-    assert isinstance(request_data["metadata"][guardrail.logged_response_key], dict)
+    assert isinstance(_logged_scan(request_data["metadata"], guardrail)["response"], dict)
 
 
 @pytest.mark.asyncio
@@ -3573,8 +3574,8 @@ async def test_scan_result_reaches_the_logger_on_a_seeded_route():
             call_type="completion",
         )
 
-    assert guardrail.logged_response_key not in request_data["metadata"]
-    assert guardrail.logged_response_key in request_data["litellm_metadata"]
+    assert "_model_armor" not in request_data["metadata"]
+    assert "response" in _logged_scan(request_data["litellm_metadata"], guardrail)
 
     before = len(request_data["litellm_metadata"].get("standard_logging_guardrail_information", []))
     guardrail._process_response(response=None, request_data=request_data)
@@ -4791,7 +4792,7 @@ async def test_streaming_deidentify_match_logs_masked_run_as_success_not_blocked
     with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
         await _drain_surface_hook(guardrail, _chat_completion_chunks(), request_data=request_data)
 
-    assert request_data["metadata"][guardrail.logged_status_key] == "success"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "success"
 
 
 # A de-identify template that matched but handed back no rewrite, e.g. because the transformation
@@ -4845,7 +4846,7 @@ async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_
     body = _delivered_bytes(delivered)
     assert b"4111-1111-1111-1111" not in body
     assert b"Streaming response blocked by Model Armor" in body
-    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "blocked"
 
 
 def _responses_api_events_truncated(terminal: str):
@@ -5241,6 +5242,11 @@ def _flagged_armor_response() -> dict[str, object]:
             "filterResults": {"rai": {"raiFilterResult": {"matchState": "MATCH_FOUND"}}},
         }
     }
+
+
+def _logged_scan(metadata: object, guardrail: ModelArmorGuardrail) -> dict[str, object]:
+    scans: Final = cast(dict[str, object], metadata)["_model_armor"]
+    return cast(dict[str, dict[str, object]], scans)[guardrail.guardrail_name]
 
 
 class _FakeArmorHandler(AsyncHTTPHandler):
@@ -6704,7 +6710,7 @@ async def test_streaming_masks_every_event_that_spells_out_a_responses_part(part
             )
         ]
 
-    assert request_data["metadata"][guardrail.logged_status_key] == "success"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "success"
     assert "4111" not in str(released)
     assert "".join(event.delta for event in released[:2]) == "I cannot help card [REDACTED]"
     assert getattr(released[2], field) == "I cannot help card [REDACTED]"
@@ -6747,7 +6753,7 @@ async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cann
         delivered: Final = await _drain_surface_hook(guardrail, (first_delta, stray, terminal), request_data)
 
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
-    assert request_data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(request_data["metadata"], guardrail)["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -6832,7 +6838,7 @@ async def test_request_hooks_block_a_flagged_current_turn_tool_output(event_hook
 
     assert exc_info.value.status_code == 400
     assert _scanned_prompt_texts(guardrail) == ["flagged tool output"]
-    assert data["metadata"][guardrail.logged_status_key] == "blocked"
+    assert _logged_scan(data["metadata"], guardrail)["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -6857,9 +6863,9 @@ async def test_pre_call_scans_the_user_prompt_and_each_current_turn_tool_output_
     assert _scanned_prompt_texts(guardrail) == ["and then?", "first tool output", "second tool output"]
     metadata = cast(dict[str, object], data["metadata"])
     assert metadata["applied_guardrails"] == ["model-armor-test"]
-    assert metadata[guardrail.logged_status_key] == "success"
-    assert isinstance(metadata[guardrail.logged_response_key], list)
-    assert len(metadata[guardrail.logged_response_key]) == 3
+    assert _logged_scan(metadata, guardrail)["status"] == "success"
+    assert isinstance(_logged_scan(metadata, guardrail)["response"], list)
+    assert len(_logged_scan(metadata, guardrail)["response"]) == 3
 
 
 @pytest.mark.asyncio
@@ -6914,6 +6920,71 @@ async def test_a_second_model_armor_guardrail_logs_only_its_own_scan_and_status(
         for entry in entries
         if entry["guardrail_name"] == "model-armor-test"
     ] == [("success", _clean_armor_response())]
+
+
+class _YieldingArmorHandler(_FakeArmorHandler):
+    async def post(
+        self,
+        url: str,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        await asyncio.sleep(0)
+        return await super().post(url, json=json, headers=headers, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_model_armor_guardrails_each_log_every_one_of_their_own_scans():
+    names: Final = ("model-armor-first", "model-armor-second")
+    guardrails: Final = [
+        ModelArmorGuardrail(
+            template_id="test-template",
+            project_id="test-project",
+            location="us-central1",
+            guardrail_name=name,
+            event_hook=GuardrailEventHooks.during_call,
+            async_handler=_YieldingArmorHandler([_clean_armor_response(), _clean_armor_response()]),
+            access_token_provider=_async_token_provider,
+        )
+        for name in names
+    ]
+    data: Final[dict[str, object]] = {
+        "messages": [
+            {"role": "user", "content": "look it up"},
+            _ARMOR_TOOL_CALL,
+            {"role": "tool", "tool_call_id": "call_1", "content": "first tool output"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "second tool output"},
+        ],
+        "metadata": {"guardrails": list(names)},
+    }
+
+    await asyncio.gather(*(_run_request_hook(guardrail, data) for guardrail in guardrails))
+
+    metadata: Final = cast(dict[str, object], data["metadata"])
+    entries: Final = cast(list[dict[str, object]], metadata["standard_logging_guardrail_information"])
+    assert sorted(
+        (entry["guardrail_name"], entry["guardrail_status"], len(cast(list[object], entry["guardrail_response"])))
+        for entry in entries
+    ) == [("model-armor-first", "success", 2), ("model-armor-second", "success", 2)]
+
+
+@pytest.mark.asyncio
+async def test_model_armor_logging_leaves_the_metadata_sent_to_openai_unchanged():
+    names: Final = ("model-armor-" + "long-name-" * 6, "model-armor-token-check")
+    data: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"guardrails": list(names), "user_api_key_alias": "team-key"},
+    }
+    sent_before: Final = get_requester_metadata(cast(dict[str, object], data["metadata"]))
+
+    for name in names:
+        await _run_request_hook(
+            _tool_turn_guardrail([_clean_armor_response()], GuardrailEventHooks.pre_call, guardrail_name=name), data
+        )
+
+    assert "_model_armor" in cast(dict[str, object], data["metadata"])
+    assert get_requester_metadata(cast(dict[str, object], data["metadata"])) == sent_before
 
 
 @pytest.mark.parametrize(

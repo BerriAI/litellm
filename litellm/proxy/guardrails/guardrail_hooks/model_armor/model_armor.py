@@ -21,7 +21,7 @@ import json
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -71,7 +71,6 @@ from litellm.types.utils import (
     CallTypesLiteral,
     Choices,
     GenericGuardrailAPIInputs,
-    GuardrailStatus,
     LLMResponseTypes,
     ModelResponse,
     ModelResponseStream,
@@ -82,7 +81,7 @@ from litellm.types.utils import (
 GUARDRAIL_NAME: Final = "model_armor"
 MODEL_ARMOR_TEXT_CHUNK_CHARACTERS: Final = 40_000
 _RESPONSE_JSON: Final = TypeAdapter(object)
-_FILTER_RESULT_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_STR_KEYED_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 def _first_difference(original: Iterable[str], redacted: Iterable[str], default: int) -> int:
@@ -562,7 +561,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _execution_skipped(result: object) -> bool:
         if not isinstance(result, Mapping):
             return False
-        fields: Final = _FILTER_RESULT_FIELDS.validate_python(result)
+        fields: Final = _STR_KEYED_FIELDS.validate_python(result)
         return fields.get("executionState") == "EXECUTION_SKIPPED" or any(
             map(ModelArmorGuardrail._execution_skipped, fields.values())
         )
@@ -635,12 +634,39 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
     @property
-    def logged_response_key(self) -> str:
-        return f"_model_armor_response:{self.guardrail_name}"
+    def _logged_scan_name(self) -> str:
+        return self.guardrail_name or GUARDRAIL_NAME
 
-    @property
-    def logged_status_key(self) -> str:
-        return f"_model_armor_status:{self.guardrail_name}"
+    def _logged_scan(self, metadata: Mapping[str, object]) -> Mapping[str, object]:
+        scans: Final = metadata.get(MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY)
+        if not isinstance(scans, Mapping):
+            return {}
+        scan: Final = _STR_KEYED_FIELDS.validate_python(scans).get(self._logged_scan_name)
+        return _STR_KEYED_FIELDS.validate_python(scan) if isinstance(scan, Mapping) else {}
+
+    def _logged_scans_with(
+        self, metadata: Mapping[str, object], *, response: object, status: Literal["success", "blocked"]
+    ) -> Mapping[str, object]:
+        scans: Final = metadata.get(MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY)
+        return {
+            **(_STR_KEYED_FIELDS.validate_python(scans) if isinstance(scans, Mapping) else {}),
+            self._logged_scan_name: {"response": response, "status": status},
+        }
+
+    def _logged_scans_with_block(self, metadata: Mapping[str, object]) -> Mapping[str, object]:
+        return self._logged_scans_with(
+            metadata, response=self._logged_scan(metadata).get("response", {}), status="blocked"
+        )
+
+    def _logged_scans_with_added_scan(
+        self, metadata: Mapping[str, object], armor_response: Mapping[str, object], *, blocked: bool
+    ) -> Mapping[str, object]:
+        logged: Final = self._logged_scan(metadata)
+        return self._logged_scans_with(
+            metadata,
+            response=self._append_armor_response(logged.get("response"), self._build_logging_response(armor_response)),
+            status="blocked" if blocked or logged.get("status") == "blocked" else "success",
+        )
 
     @staticmethod
     def _append_armor_response(existing: object, armor_response: object) -> object:
@@ -676,15 +702,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             if isinstance(request_data, dict)
             else {}
         )
-        guardrail_response: Final = metadata.get(self.logged_response_key, {})
-
-        # Determine status – default to "success" but prefer the explicit value if present.
-        guardrail_status: Final[GuardrailStatus] = metadata.get(self.logged_status_key, "success")
-
+        logged_scan: Final = self._logged_scan(metadata)
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response=guardrail_response,
+            guardrail_json_response=logged_scan.get("response", {}),
             request_data=request_data,
-            guardrail_status=guardrail_status,
+            guardrail_status="guardrail_intervened" if logged_scan.get("status") == "blocked" else "success",
             guardrail_provider="model_armor",
             duration=duration,
             start_time=start_time,
@@ -744,7 +766,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             )
             verbose_proxy_logger.warning("Model Armor: %s", reason)
             if fail_on_error:
-                metadata[self.logged_status_key] = "blocked"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_block(metadata)
                 raise self._unscannable_block_error(reason)
 
         for attachment in attachments:
@@ -756,7 +778,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 verbose_proxy_logger.warning("Model Armor: %s", reason)
                 if not fail_on_error:
                     continue
-                metadata[self.logged_status_key] = "blocked"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_block(metadata)
                 raise self._unscannable_block_error(reason)
 
             try:
@@ -783,14 +805,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             # masking fallback. Any finding must block, even when mask_request_content is enabled,
             # otherwise a PII-only (SDP deidentify) document would pass through unscrubbed.
             blocked = self._should_block_content(armor_response, allow_sanitization=False)
-            metadata[self.logged_response_key] = self._append_armor_response(
-                metadata.get(self.logged_response_key),
-                self._build_logging_response(armor_response),
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_added_scan(
+                metadata, armor_response, blocked=blocked
             )
-            if blocked or metadata.get(self.logged_status_key) == "blocked":
-                metadata[self.logged_status_key] = "blocked"
-            else:
-                metadata[self.logged_status_key] = "success"
 
             if blocked:
                 raise HTTPException(
@@ -811,12 +828,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             )
             blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
             _, metadata = get_or_create_metadata_bucket(data)
-            metadata[self.logged_response_key] = self._append_armor_response(
-                metadata.get(self.logged_response_key),
-                self._build_logging_response(armor_response),
-            )
-            metadata[self.logged_status_key] = (
-                "blocked" if blocked or metadata.get(self.logged_status_key) == "blocked" else "success"
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_added_scan(
+                metadata, armor_response, blocked=blocked
             )
             add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
             if blocked:
@@ -1351,8 +1364,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             # Attach Model Armor response & status to this request's metadata to avoid race conditions
             if isinstance(request_data, dict):
                 _, metadata = get_or_create_metadata_bucket(request_data)
-                metadata[self.logged_response_key] = self._build_logging_response(armor_response)
-                metadata[self.logged_status_key] = "blocked" if blocked else "success"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with(
+                    metadata,
+                    response=self._build_logging_response(armor_response),
+                    status="blocked" if blocked else "success",
+                )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
