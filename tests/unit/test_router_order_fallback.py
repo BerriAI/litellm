@@ -481,22 +481,28 @@ def _capacity_refusal() -> Exception:
 
 
 @pytest.mark.parametrize(
-    ("refusal", "later_tiers", "raised"),
+    ("refusal", "calls_let_through", "first_response", "later_tiers", "raised"),
     [
         pytest.param(
             _capacity_refusal,
+            0,
+            "never reached",
             [("second", "provider:second", "never reached")],
             (HTTPException, 429, "capacity_limit", {"Retry-After": "7"}),
             id="a refusal with a status stays when the next order has no matching deployment",
         ),
         pytest.param(
             lambda: ValueError("filter bug"),
+            0,
+            "never reached",
             [("second", "provider:second", "never reached")],
             (RouterRateLimitError, 429, None, None),
             id="a plain error from the filter gives way to the empty order",
         ),
         pytest.param(
             _capacity_refusal,
+            0,
+            "never reached",
             [
                 ("second", "provider:first", "litellm.InternalServerError"),
                 ("third", "provider:third", "never reached"),
@@ -504,15 +510,27 @@ def _capacity_refusal() -> Exception:
             (RouterRateLimitError, 429, None, None),
             id="a refusal gives way once a later order called a deployment that failed",
         ),
+        pytest.param(
+            _capacity_refusal,
+            1,
+            "litellm.InternalServerError",
+            [("second", "provider:second", "never reached")],
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal of the retry gives way once the first try called a deployment that failed",
+        ),
     ],
 )
 @pytest.mark.asyncio
 async def test_router_order_fallback_ending_on_an_order_with_no_matching_deployment_after_a_filter_refusal(
     refusal: Callable[[], Exception],
+    calls_let_through: int,
+    first_response: str,
     later_tiers: list[tuple[str, str, str]],
     raised: tuple[type[Exception], int, Optional[str], Optional[dict[str, str]]],
 ):
     class _RefuseOrder1(CustomLogger):
+        calls: int = 0
+
         async def async_filter_deployments(
             self,
             model: str,
@@ -521,7 +539,8 @@ async def test_router_order_fallback_ending_on_an_order_with_no_matching_deploym
             request_kwargs: Optional[dict[str, object]] = None,
             parent_otel_span: Optional[Span] = None,
         ) -> list[dict[str, object]]:
-            if (request_kwargs or {}).get("_target_order") in (None, 1):
+            self.calls += 1
+            if (request_kwargs or {}).get("_target_order") in (None, 1) and self.calls > calls_let_through:
                 raise refusal()
             return healthy_deployments
 
@@ -540,11 +559,11 @@ async def test_router_order_fallback_ending_on_an_order_with_no_matching_deploym
                 "model_info": {"id": name},
             }
             for order, (name, tag, mock_response) in enumerate(
-                [("first", "provider:first", "never reached"), *later_tiers], 1
+                [("first", "provider:first", first_response), *later_tiers], 1
             )
         ],
         enable_tag_filtering=True,
-        num_retries=0,
+        num_retries=calls_let_through,
         disable_cooldowns=True,
     )
     litellm.callbacks.append(refuse_order_1)

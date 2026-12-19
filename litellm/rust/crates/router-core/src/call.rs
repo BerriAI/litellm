@@ -69,6 +69,12 @@ struct Failed {
     raised_while_picking: bool,
 }
 
+impl Failed {
+    fn reached_a_deployment(&self) -> bool {
+        !self.raised_while_picking && matches!(*self.error, Error::Attempt { .. })
+    }
+}
+
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
         Self {
@@ -502,6 +508,7 @@ impl<H: RouterHost> Call<'_, H> {
         mut level: Level<'_>,
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
+        level.chain.reached_a_deployment |= failed.reached_a_deployment();
         let Failed {
             error,
             deployment_id: failed_id,
@@ -510,8 +517,6 @@ impl<H: RouterHost> Call<'_, H> {
             raised_while_picking,
         } = failed;
         let error = *error;
-        level.chain.reached_a_deployment |=
-            !raised_while_picking && matches!(error, Error::Attempt { .. });
         let last_resort = matches!(
             error,
             Error::ContextWindowExceeded {
@@ -1115,6 +1120,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
+        level.chain.reached_a_deployment |= failed.reached_a_deployment();
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
         // A guardrail's block, a failure no retry can clear and a create the provider may already
@@ -1262,7 +1268,11 @@ impl<H: RouterHost> Call<'_, H> {
                 retry: retry + 1,
                 delay,
             });
-            match self.attempt(level, &inputs, (retry + 1, num_retries)).await {
+            let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
+            if let Err(next) = &attempted {
+                level.chain.reached_a_deployment |= next.reached_a_deployment();
+            }
+            match attempted {
                 Ok(mut response) => {
                     response.max_retries = Some(num_retries);
                     return Ok(response);
