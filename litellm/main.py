@@ -187,7 +187,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
-    is_bedrock_service_tier_rejection,
+    params_bedrock_rejected,
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
@@ -3692,54 +3692,58 @@ def _native_output_attempt_timeout(
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     params: Final = ctx.optional_params
-    tier: Final = params.get("service_tier")
-    converse_params: Final = as_str_mapping(params.get("serviceTier"))
-    requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
-    if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
+    if not drops_unsupported_params(ctx.litellm_params.get("drop_params")) or params.keys().isdisjoint(
+        ("service_tier", "serviceTier", "top_p", "topP")
+    ):
         return _complete_bedrock_attempt(ctx)
 
-    def retry() -> _CompletionDispatchResult:
-        verbose_logger.warning(
-            "Bedrock rejected service_tier=%r for %s. Retrying without it.", requested_tier, ctx.model
-        )
-        ctx.logging.record_dropped_service_tier()
-        without_tier: Final = without(params, "service_tier", "serviceTier")
-
-        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
-
-        return _complete_bedrock_attempt(
-            replace(
-                ctx,
-                optional_params=without_tier,
-                unnarrowed_optional_params=without_tier,
-                optional_params_for_model_info=remap_without_tier,
-            )
-        )
-
-    try:
-        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
-    except BedrockError as error:
-        if not is_bedrock_service_tier_rejection(error, requested_tier):
-            raise
-        return retry()
-    if isinstance(initial, Coroutine):
-        return _await_bedrock_service_tier_attempt(initial, requested_tier, retry)
-    return initial
+    current = replace(ctx, unnarrowed_optional_params=dict(params))  # rebind-ok: narrowed after each rejection
+    while True:
+        try:
+            answer = _complete_bedrock_attempt(current)
+        except BedrockError as error:
+            current = _without_the_params_bedrock_rejected(current, error)
+            continue
+        return _await_bedrock_attempt(answer, current) if isinstance(answer, Coroutine) else answer
 
 
-async def _await_bedrock_service_tier_attempt(
+def _without_the_params_bedrock_rejected(
+    ctx: CompletionDispatchContext, error: BedrockError
+) -> CompletionDispatchContext:
+    params: Final = ctx.optional_params
+    rejected: Final = params_bedrock_rejected(error, params)
+    if not rejected:
+        raise error
+    verbose_logger.warning(
+        "Bedrock rejected %s=%r for %s. Retrying without it.", rejected[0], params.get(rejected[0]), ctx.model
+    )
+    ctx.logging.record_dropped_params(rejected)
+    kept: Final = without(params, *rejected)
+
+    def remap_without_rejected(model_info: Mapping[str, object] | None) -> dict[str, object]:
+        return without(ctx.optional_params_for_model_info(model_info), *rejected)
+
+    return replace(
+        ctx,
+        optional_params=kept,
+        unnarrowed_optional_params=kept,
+        optional_params_for_model_info=remap_without_rejected,
+    )
+
+
+async def _await_bedrock_attempt(
     initial: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
-    tier: str,
-    retry: Callable[[], _CompletionDispatchResult],
+    ctx: CompletionDispatchContext,
 ) -> ModelResponse | CustomStreamWrapper:
-    try:
-        return await initial
-    except BedrockError as error:
-        if not is_bedrock_service_tier_rejection(error, tier):
-            raise
-    result: Final = retry()
-    return await result if isinstance(result, Coroutine) else result
+    current = ctx  # rebind-ok: narrowed after each rejection
+    pending: _CompletionDispatchResult | None = initial  # rebind-ok: cleared once awaited
+    while True:
+        try:
+            answer = pending if pending is not None else _complete_bedrock_attempt(current)
+            return await answer if isinstance(answer, Coroutine) else answer
+        except BedrockError as error:
+            current = _without_the_params_bedrock_rejected(current, error)
+            pending = None
 
 
 def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4384,12 +4388,44 @@ def _bridge_params_without_dropped_reasoning_fields(
     return {**optional_params, "extra_body": dict(kept)}
 
 
+_CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "max_tokens": "maxTokens",
+        "max_completion_tokens": "maxTokens",
+        "top_p": "topP",
+        "service_tier": "serviceTier",
+        "parallel_tool_calls": "_parallel_tool_use_config",
+    }
+)
+
+
+def _bridge_params_with_chat_names_for_converse_fields(
+    mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    chat_params: Mapping[str, object],
+    dropped_params: Collection[str],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
+        if converse_field in mapped_params
+        and chat_param not in dropped_params
+        and chat_params.get(chat_param) is not None
+    }
+    resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
+    return {
+        **mapped_params,
+        **restored,
+        **({"service_tier": resolved_tier["type"]} if "service_tier" in restored and resolved_tier else {}),
+    }
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
     tool_choice: str | Mapping[str, object] | None,
+    chat_params: Mapping[str, object],
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -4400,6 +4436,13 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+        _bridge_params_with_chat_names_for_converse_fields(
+            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+        )
+        if custom_llm_provider == "bedrock"
+        else mapped_params
+    )
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
@@ -5614,6 +5657,7 @@ def completion(
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
+                chat_params=optional_param_args,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
