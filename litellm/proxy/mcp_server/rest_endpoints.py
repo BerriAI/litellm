@@ -798,25 +798,20 @@ if MCP_AVAILABLE:
             if server_auth_header is not None or not checks_forwarded_token(server)
             else await _get_byok_credential(server, user_api_key_auth)
         )
-        try:
-            return list(
-                await global_mcp_server_manager.get_tools_from_server(
-                    server=server,
-                    mcp_auth_header=mcp_auth_header,
-                    extra_headers=extra_headers,
-                    add_prefix=False,
-                    raw_headers=raw_headers,
-                    client_ip=client_ip,
-                    user_api_key_auth=user_api_key_auth,
-                    proxy_logging_obj=proxy_logging_obj,
-                    record_listing=record_listing,
-                    use_tool_list_cache=use_tool_list_cache,
-                )
+        return list(
+            await global_mcp_server_manager.get_tools_from_server(
+                server=server,
+                mcp_auth_header=mcp_auth_header,
+                extra_headers=extra_headers,
+                add_prefix=False,
+                raw_headers=raw_headers,
+                client_ip=client_ip,
+                user_api_key_auth=user_api_key_auth,
+                proxy_logging_obj=proxy_logging_obj,
+                record_listing=record_listing,
+                use_tool_list_cache=use_tool_list_cache,
             )
-        except MCPUpstreamAuthError as e:
-            if not server.is_dcr_bridge or e.www_authenticate is None:
-                raise
-            raise MCPUpstreamAuthError(e.status_code, www_authenticate=None, server_name=e.server_name) from e
+        )
 
     async def _get_tools_for_single_server(
         server: MCPServer,

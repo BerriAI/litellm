@@ -68,20 +68,17 @@ class OAuthScopeResponse:
             return error.required_scope is not None
         return False
 
-    def deny_reauth(self, error: MCPUpstreamAuthError | None = None) -> None:
-        if self._reauthorize_as is None:
-            return
-        if error is not None and error.status_code == 401 and error.local_challenge:
-            self._refuse(error)
-            return
-        self._refuse(
-            MCPUpstreamAuthError(
-                status_code=401,
-                www_authenticate=None,
-                server_name=self._reauthorize_as,
-                managed_reauth=True,
+    def deny_reauth(self, *, invalid_token: bool = False) -> None:
+        if self._reauthorize_as is not None:
+            self._refuse(
+                MCPUpstreamAuthError(
+                    status_code=401,
+                    www_authenticate='Bearer error="invalid_token"' if invalid_token else None,
+                    server_name=self._reauthorize_as,
+                    managed_reauth=True,
+                    local_challenge=invalid_token,
+                )
             )
-        )
 
     def _refuse(self, error: MCPUpstreamAuthError) -> None:
         if self.pending:
@@ -96,7 +93,7 @@ class OAuthScopeResponse:
                     managed_reauth=error.managed_reauth,
                     local_challenge=error.local_challenge,
                 )
-                if self._reauthorize_as is not None and (error.managed_reauth or error.local_challenge)
+                if self._reauthorize_as is not None and error.managed_reauth
                 else error
             )
             self._ready.set()
