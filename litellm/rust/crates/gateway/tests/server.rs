@@ -1761,7 +1761,7 @@ async fn a_key_the_auth_cache_does_not_answer_is_read_from_the_database(
 
 #[rstest]
 #[case::a_model_on_its_list("claude", 200, 1)]
-#[case::a_model_off_its_list("claude-down", 403, 0)]
+#[case::a_model_off_its_list("claude-down", 404, 0)]
 #[tokio::test]
 async fn a_virtual_key_with_a_model_list_reaches_only_the_models_it_lists(
     #[case] requested_model: &str,

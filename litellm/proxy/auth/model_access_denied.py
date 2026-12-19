@@ -2,6 +2,8 @@ from typing import Final
 
 from fastapi import HTTPException
 
+from litellm.proxy._types import ProxyErrorTypes
+
 MODEL_ACCESS_DENIED_CLIENT_MESSAGE: Final = (
     "The requested model '{model}' is not available for this API key, or the model name is invalid. "
     "Check the models available to you and try again."
@@ -22,6 +24,13 @@ def customer_model_access_denied_client_message(model: str | list[str]) -> str:
 
 
 class ModelAccessDeniedHTTPException(HTTPException):
-    def __init__(self, internal_message: str, status_code: int, detail: str | dict[str, str]) -> None:
+    def __init__(
+        self,
+        internal_message: str,
+        status_code: int,
+        detail: str | dict[str, str],
+        error_type: ProxyErrorTypes,
+    ) -> None:
         super().__init__(status_code=status_code, detail=detail)
         self.internal_message: Final = internal_message
+        self.error_type: Final = error_type

@@ -261,10 +261,11 @@ async def make_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
+        await e.response.aread()
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=await e.response.aread(),
+                message=e.response.text,
                 headers=error_headers,
             ),
             e.response,
@@ -327,10 +328,11 @@ def make_sync_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
+        e.response.read()
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=e.response.read(),
+                message=e.response.text,
                 headers=error_headers,
             ),
             e.response,
@@ -343,10 +345,11 @@ def make_sync_call(
 
     if response.status_code != 200:
         response_headers: Final = getattr(response, "headers", None)
+        response.read()
         raise with_provider_reply(
             AnthropicError(
                 status_code=response.status_code,
-                message=response.read(),
+                message=response.text,
                 headers=response_headers,
             ),
             response,

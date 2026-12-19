@@ -14,6 +14,7 @@ IGNORE_FUNCTIONS = [
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_carries_model_access_denial",  # DEFAULT_MAX_RECURSE_DEPTH relay hops, each a strictly shorter string.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
     "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.

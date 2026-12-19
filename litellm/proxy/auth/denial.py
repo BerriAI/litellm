@@ -41,8 +41,15 @@ def denial_error(denial: RustDenial) -> Exception:
             return HTTPException(status_code=status, detail=detail)
         case RustDenial.InvalidVirtualKey(status=status, detail=detail):
             return _invalid_virtual_key(status, detail)
-        case RustDenial.ModelAccess(status=status, detail=detail, internal_message=internal_message):
-            return ModelAccessDeniedHTTPException(internal_message=internal_message, status_code=status, detail=detail)
+        case RustDenial.ModelAccess(
+            status=status, detail=detail, internal_message=internal_message, error_type=error_type
+        ):
+            return ModelAccessDeniedHTTPException(
+                internal_message=internal_message,
+                status_code=status,
+                detail=detail,
+                error_type=ProxyErrorTypes(error_type),
+            )
         case RustDenial.Plain(message=message):
             return Exception(message)
         case RustDenial.BudgetExceeded(
