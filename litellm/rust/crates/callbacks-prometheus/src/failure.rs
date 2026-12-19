@@ -1,5 +1,6 @@
 //! `async_log_failure_event` of Python's `PrometheusLogger`: a failed attempt counted as a failed
-//! request, then as a zero-cost request when its cost was zero.
+//! request, as a failed MCP tool call when it was one, then as a zero-cost request when its cost
+//! was zero.
 
 use std::cell::RefCell;
 
@@ -71,6 +72,7 @@ impl Failure<'_> {
             input_sequence_length: Value::Null,
             logs: self.logs,
         };
+        success.mcp_failure(&values)?;
         success.zero_cost(&values)
     }
 }
