@@ -4,7 +4,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
-from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, destinations
+from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key, destinations
 from litellm.proxy.agent_endpoints.agent_fields import (
     ADMIN_PARAMS,
     PARAMS,
@@ -213,4 +213,6 @@ def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refu
     ).normalized()
     if any(_hidden(before) or _hidden(after) for _, before, after in _changes(live, candidate)):
         return Refused("review_required", "Restoring this version would change protected values.")
-    return check_destinations(live, candidate) or candidate
+    # The earlier version's own key does not come back, so the proxy's key must not take its place there.
+    uses_proxy_key: Final = check_own_key(live, candidate) and check_own_key(source, candidate)
+    return check_destinations(live, candidate) or uses_proxy_key or candidate

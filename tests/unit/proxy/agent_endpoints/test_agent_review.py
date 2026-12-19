@@ -286,6 +286,17 @@ def test_a_restore_that_would_misplace_a_credential_is_refused(
     assert isinstance(restored(agent(litellm_params=live), agent(litellm_params=source)), Refused)
 
 
+@pytest.mark.parametrize(("earlier_key", "refused"), [({"api_key": "k"}, True), ({}, False)])
+def test_a_restore_sends_the_proxys_key_only_where_one_of_the_versions_sent_it(
+    earlier_key: dict[str, object], refused: bool
+) -> None:
+    def served_by(url: str, **params: object) -> AgentSnapshot:
+        return agent(litellm_params={"custom_llm_provider": "langgraph", "api_base": url, **params})
+
+    result: Final = restored(served_by("https://a.example.com"), served_by("https://b.example.com", **earlier_key))
+    assert isinstance(result, Refused) is refused
+
+
 def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from_members() -> None:
     live: Final = agent(
         agent_card_params=card(
