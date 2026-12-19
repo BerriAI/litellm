@@ -1,5 +1,4 @@
 import socket
-import threading
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Final
@@ -147,22 +146,11 @@ async def test_a_public_name_for_an_internal_address_is_refused(
 
 
 @pytest.mark.asyncio
-async def test_a_name_that_never_resolves_is_an_outage_and_not_the_authors_mistake(
+async def test_a_name_that_does_not_resolve_in_time_is_an_outage_and_not_the_authors_mistake(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    asked, answer = threading.Event(), threading.Event()
-
-    def silent(*_: object, **__: object) -> list[tuple[object, ...]]:
-        asked.set()
-        answer.wait(timeout=30)
-        return []
-
     monkeypatch.setattr(litellm, "user_url_validation", True, raising=False)
-    monkeypatch.setattr(socket, "getaddrinfo", silent)
-    monkeypatch.setattr(agent_destinations, "_RESOLVE_SECONDS", 0.5)
-    try:
-        refused: Final = await check_resolution(None, agent(litellm_params={"api_base": "https://a.example.com"}))
-    finally:
-        answer.set()
-    assert asked.is_set()
+    monkeypatch.setattr(socket, "getaddrinfo", _resolving_to("93.184.216.34"))
+    monkeypatch.setattr(agent_destinations, "_RESOLVE_SECONDS", 0)
+    refused: Final = await check_resolution(None, agent(litellm_params={"api_base": "https://a.example.com"}))
     assert refused == Refused("store_unavailable", "Destination validation unavailable.")

@@ -35,6 +35,13 @@ export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
 }
 
 type Draft = ReturnType<typeof proposalDraft>;
+
+// The author's own edits, on top of what a newer version of the agent holds.
+export function rebasedDraft(draft: Draft, before?: ManagedAgent, now?: ManagedAgent, earlier?: ChangeDetail): Draft {
+  const shown: Record<string, string> = proposalDraft(before, earlier);
+  const edits = Object.entries(draft).filter(([key, value]) => value !== shown[key]);
+  return { ...proposalDraft(now, earlier), ...Object.fromEntries(edits) };
+}
 type Invalid = { invalid: keyof Draft | "empty" };
 type Section = { fields: Record<string, unknown> } | Invalid;
 

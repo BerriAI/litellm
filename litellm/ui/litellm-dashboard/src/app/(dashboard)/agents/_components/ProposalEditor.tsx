@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { type ChangeDetail, type ManagedAgent, useChangeAction } from "./changeRequests";
 import { ChangeError, ChangeValue } from "./ChangeFeedback";
-import { buildProposal, proposalDraft } from "./proposalDraft";
+import { buildProposal, proposalDraft, rebasedDraft } from "./proposalDraft";
 
 export type ProposalProps = {
   earlier?: ChangeDetail;
@@ -55,7 +55,7 @@ function nextStep(action: ReturnType<typeof useChangeAction>, onReload: () => vo
 export function ProposalEditor(props: EditorProps) {
   const { agent, earlier, team, listFailed, onBusy, onSuccess, onReload } = props;
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [base] = useState(agent);
+  const [base, setBase] = useState(agent);
   const [draft, setDraft] = useState(() => proposalDraft(base, earlier));
   const [accepted, setAccepted] = useState<number>();
   const action = useChangeAction(onSuccess);
@@ -65,12 +65,18 @@ export function ProposalEditor(props: EditorProps) {
   const result = buildProposal(draft, team, base, earlier);
   const reviewed = !moved || accepted === agent?.version;
   const canSend = team && reviewed && !behind;
+  function accept(checked: boolean) {
+    setAccepted(checked ? agent?.version : undefined);
+    if (!checked) return;
+    setDraft(rebasedDraft(draft, base, agent, earlier));
+    setBase(agent);
+  }
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!canSend || action.blocked || !("body" in result)) return;
     onBusy(true);
     try {
-      await action.send({ type: "propose", body: { ...result.body, ...(agent && { made_from: agent.version }) } });
+      await action.send({ type: "propose", body: result.body });
     } finally {
       onBusy(false);
     }
@@ -116,7 +122,7 @@ export function ProposalEditor(props: EditorProps) {
           <Reconcile
             agent={agent}
             accepted={accepted === agent.version}
-            onAccept={(checked) => setAccepted(checked ? agent.version : undefined)}
+            onAccept={accept}
           />
         )
       )}

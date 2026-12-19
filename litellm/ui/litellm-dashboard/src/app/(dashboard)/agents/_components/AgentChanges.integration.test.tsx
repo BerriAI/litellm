@@ -324,16 +324,19 @@ describe("agent change requests", () => {
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
 
-    server.agents = [{ ...agent, version: 4, litellm_params: { timeout: 30 } }];
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "model-v3" } });
+    server.agents = [{ ...agent, version: 4, litellm_params: { timeout: 30, model: "model-v4", cost_per_query: 7 } }];
     await user.click(screen.getByRole("button", { name: "Try again" }));
     const review = await screen.findByRole("checkbox", { name: /I reviewed v4/ });
     expect(screen.getByText(/"timeout": 30/)).toBeInTheDocument();
     expect(screen.getByLabelText("Description")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
     await user.click(review);
+    expect(screen.getByLabelText("Cost per query")).toHaveValue(7);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "" } });
     requested.mockClear();
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
-    const change = { agent_card_params: { description: "my draft" } };
+    const change = { agent_card_params: { description: "my draft" }, litellm_params: { model: null } };
     const sent = { resource_type: "agent", team_id: "t", resource_id: "a", made_from: 4, change };
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
