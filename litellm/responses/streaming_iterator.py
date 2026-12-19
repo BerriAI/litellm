@@ -4102,7 +4102,15 @@ class ManagedResponsesWebSocketHandler:
         except json.JSONDecodeError:
             await self._send_error(400, "Invalid JSON in response.create event", "invalid_request_error")
             return None
-        if msg_obj.get("type") != "response.create":
+        msg_type: Final = msg_obj.get("type")
+        if isinstance(msg_type, str) and msg_type.startswith("content_part_buffer."):
+            await self._send_error(
+                400,
+                f"{msg_type} is not supported for this model. It has no native Responses WebSocket.",
+                "invalid_request_error",
+            )
+            return None
+        if msg_type != "response.create":
             # Silently ignore non-response.create messages (e.g. warmup pings)
             return None
         return msg_obj
