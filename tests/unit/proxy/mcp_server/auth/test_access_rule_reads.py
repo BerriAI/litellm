@@ -11,7 +11,12 @@ import pytest
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, SpecialMCPServerNames, UserAPIKeyAuth
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, MCPServerAccess
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+    KeyGroupTools,
+    MCPRequestHandler,
+    MCPServerAccess,
+    UnloadableEntitlementError,
+)
 from litellm.types.agents import AgentCaller
 
 KEY: Final = "_get_allowed_mcp_servers_for_key"
@@ -186,3 +191,51 @@ async def test_nothing_more_is_read_once_the_answer_is_settled(
 
 def _answering(answer: object) -> AsyncMock:
     return AsyncMock(side_effect=answer) if isinstance(answer, Exception) else AsyncMock(return_value=answer)
+
+
+def _answer_tool_reads(monkeypatch: pytest.MonkeyPatch, **reads: object) -> None:
+    answers: Final = {
+        "_team_tool_policy": (None, None),
+        "_key_access_group_tools_for_server": KeyGroupTools(owned=None, owns_server=False, attached=None),
+        "_key_direct_servers": frozenset(),
+        "_end_user_tool_limit": None,
+        "_user_tool_limit": None,
+        "_agent_caller_tool_limits": (None, None),
+        "_agent_tool_limit": None,
+        "_get_org_object_permission": None,
+    } | reads
+    for name, answer in answers.items():
+        monkeypatch.setattr(MCPRequestHandler, name, _answering(answer))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reads", "expected"),
+    [
+        pytest.param({"owns_server": False}, ["read"], id="a-group-it-does-not-own-binds-a-key-without-a-grant"),
+        pytest.param({"owns_server": True}, None, id="a-group-it-owns-is-a-grant"),
+    ],
+)
+async def test_owning_a_group_that_grants_the_server_lifts_the_limit_of_the_others(
+    monkeypatch: pytest.MonkeyPatch, reads: Mapping[str, bool], expected: list[str] | None
+) -> None:
+    group_tools: Final = KeyGroupTools(owned=None, attached=("read",), **reads)
+    _answer_tool_reads(monkeypatch, _key_access_group_tools_for_server=group_tools)
+    assert await MCPRequestHandler.get_allowed_tools_for_server("server", _caller()) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "keyless", "expected"),
+    [
+        pytest.param(RuntimeError("down"), False, None, id="a-key-keeps-its-tools"),
+        pytest.param(RuntimeError("down"), True, [], id="a-source-without-a-key-gets-none"),
+        pytest.param(UnloadableEntitlementError("org", "p"), False, [], id="a-named-list-that-cannot-be-read"),
+    ],
+)
+async def test_an_org_that_cannot_be_read_decides_tools_per_caller(
+    monkeypatch: pytest.MonkeyPatch, fault: Exception, keyless: bool, expected: list[str] | None
+) -> None:
+    _answer_tool_reads(monkeypatch, _get_org_object_permission=fault)
+    tools: Final = await MCPRequestHandler.get_allowed_tools_for_server("server", _caller(), keyless_source=keyless)
+    assert tools == expected

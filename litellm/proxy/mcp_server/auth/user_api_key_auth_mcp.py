@@ -71,11 +71,13 @@ from litellm.proxy.mcp_server.auth.access_rule import (
     NO_SERVERS,
     KeyToolSources,
     ServerGrants,
+    ToolGrants,
     Tools,
     ToolSources,
     key_tools,
     level_tools,
     reachable_servers,
+    reachable_tools,
     settled,
 )
 from litellm.proxy.mcp_server.catalog import global_manager
@@ -765,7 +767,7 @@ class MCPRequestHandler:
       configured, for the duration of a cold-cache or DB fault. On the per-server tools axis
       (``get_allowed_tools_for_server``), any unexpected error escaping resolution still fails closed
       (``[]``) so restricted keys never collapse to allow-all (``None``); soft-degraded org ceilings
-      catch locally in ``_apply_agent_and_org_tool_ceilings`` while preserving key/team restrictions.
+      catch locally in ``_org_tool_limit`` while preserving key/team restrictions.
     """
 
     LITELLM_API_KEY_HEADER_NAME_PRIMARY = SpecialHeaders.custom_litellm_api_key.value
@@ -3548,81 +3550,71 @@ class MCPRequestHandler:
             requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
             group_tools=team_group_tools,
         )
-
-        # Apply same inheritance logic as get_allowed_mcp_servers. ``is not None`` so an explicit
-        # empty allowlist stays a deny instead of reading as "no restriction".
-        initial_allowed_tools: Final = (
-            list(team_limit & key_limit)
-            if team_limit is not None and key_limit is not None
-            else _as_list(team_limit if team_limit is not None else key_limit)
+        end_user_limit: Final = await MCPRequestHandler._end_user_tool_limit(server_id, user_api_key_auth)
+        user_limit: Final = (
+            None if keyless_source else await MCPRequestHandler._user_tool_limit(server_id, user_api_key_auth)
         )
-        end_user_allowed_tools: Final = _as_list(
-            await MCPRequestHandler._apply_end_user_tool_ceiling(initial_allowed_tools, server_id, user_api_key_auth)
+        caller_team_limit, caller_user_limit = await MCPRequestHandler._agent_caller_tool_limits(
+            server_id, user_api_key_auth
         )
-        user_allowed_tools: Final = _as_list(
-            await MCPRequestHandler._apply_user_tool_ceiling(
-                end_user_allowed_tools, server_id, user_api_key_auth, keyless_source=keyless_source
+        agent_limit: Final = await MCPRequestHandler._agent_tool_limit(server_id, user_api_key_auth)
+        org_limit: Final = await MCPRequestHandler._org_tool_limit(
+            server_id, user_api_key_auth, keyless_source=keyless_source
+        )
+        return _as_list(
+            reachable_tools(
+                ToolGrants(
+                    key=key_limit,
+                    team=team_limit,
+                    end_user=end_user_limit,
+                    user=user_limit,
+                    caller_team=caller_team_limit,
+                    caller_user=caller_user_limit,
+                    agent=agent_limit,
+                    org=org_limit,
+                )
             )
-        )
-        caller_allowed_tools: Final = _as_list(
-            await MCPRequestHandler.apply_agent_caller_tool_ceiling(user_allowed_tools, server_id, user_api_key_auth)
-        )
-        return await MCPRequestHandler._apply_agent_and_org_tool_ceilings(
-            caller_allowed_tools, server_id, user_api_key_auth, keyless_source=keyless_source
         )
 
     @staticmethod
-    async def _apply_agent_and_org_tool_ceilings(
-        allowed_tools: list[str] | None,
-        server_id: str,
-        user_api_key_auth: UserAPIKeyAuth,
-        keyless_source: bool = False,
-    ) -> list[str] | None:
-        """Narrow a key/team tool allowlist by the agent's tool permissions and the caller's org tool
-        ceiling. Each level only intersects; None at a level means no restriction from it.
-
-        An UNRESOLVABLE org ceiling is decided per caller shape, mirroring the servers axis: a key stays
-        fail-open (skip the org step, keep the key/team/agent restrictions; letting the raise escape
-        would collapse them to allow-all, WIDER than before the fault), while a keyless source re-raises
-        so the outer handler denies that one source (its only org bound is this ceiling)."""
-        if user_api_key_auth.agent_id:
-            # Pre-fetch agent object_permission once to avoid a duplicate DB query.
-            agent_obj_perm: Final = await MCPRequestHandler._get_agent_object_permission(user_api_key_auth)
-            agent_tools: Final = await MCPRequestHandler.get_agent_tool_permissions_for_server(
+    async def _agent_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth) -> Tools:
+        if not user_api_key_auth.agent_id:
+            return None
+        # Pre-fetch agent object_permission once to avoid a duplicate DB query.
+        agent_obj_perm: Final = await MCPRequestHandler._get_agent_object_permission(user_api_key_auth)
+        return _as_tools(
+            await MCPRequestHandler.get_agent_tool_permissions_for_server(
                 server_id=server_id,
                 user_api_key_auth=user_api_key_auth,
                 agent_object_permission=agent_obj_perm,
             )
-            if agent_tools is not None:
-                allowed_tools = (
-                    list(set(allowed_tools) & set(agent_tools)) if allowed_tools is not None else agent_tools
-                )
+        )
 
-        if user_api_key_auth.org_id:
-            # _get_org_object_permission uses user_api_key_cache, so this is not a fresh DB round-trip
-            # when get_allowed_mcp_servers was already called.
-            try:
-                org_obj_perm: Final = await MCPRequestHandler._get_org_object_permission(user_api_key_auth)
-            except Exception as e:  # noqa: BLE001  # unresolvable org ceiling, decided per caller shape
-                # A ceiling the org NAMES but that cannot be read denies at every caller shape; only an
-                # INDETERMINATE fault (we cannot tell whether a ceiling exists) keeps key auth open.
-                if keyless_source or isinstance(e, UnloadableEntitlementError):
-                    raise
-                verbose_logger.warning(
-                    "MCP org tool ceiling unresolvable for org_id=%r; skipping org intersect, key/team/agent restrictions stand: %s",
-                    user_api_key_auth.org_id,
-                    e,
-                )
-                return allowed_tools
-            org_tools: Final = await MCPRequestHandler._permission_row_tools(
-                org_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
+    @staticmethod
+    async def _org_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth, *, keyless_source: bool) -> Tools:
+        """An UNRESOLVABLE org ceiling is decided per caller shape, mirroring the servers axis: a key stays
+        fail-open (no org limit, the key/team/agent restrictions stand), while a keyless source re-raises so
+        the outer handler denies that one source (its only org bound is this ceiling)."""
+        if not user_api_key_auth.org_id:
+            return None
+        # _get_org_object_permission uses user_api_key_cache, so this is not a fresh DB round-trip
+        # when get_allowed_mcp_servers was already called.
+        try:
+            org_obj_perm: Final = await MCPRequestHandler._get_org_object_permission(user_api_key_auth)
+        except Exception as e:  # noqa: BLE001  # unresolvable org ceiling, decided per caller shape
+            # A ceiling the org NAMES but that cannot be read denies at every caller shape; only an
+            # INDETERMINATE fault (we cannot tell whether a ceiling exists) keeps key auth open.
+            if keyless_source or isinstance(e, UnloadableEntitlementError):
+                raise
+            verbose_logger.warning(
+                "MCP org tool ceiling unresolvable for org_id=%r; skipping org intersect, key/team/agent restrictions stand: %s",
+                user_api_key_auth.org_id,
+                e,
             )
-            if org_tools is not None:
-                allowed_tools = (
-                    list(set(allowed_tools) & set(org_tools)) if allowed_tools is not None else list(org_tools)
-                )
-
-        return allowed_tools
+            return None
+        return await MCPRequestHandler._permission_row_tools(
+            org_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
+        )
 
     @staticmethod
     def tool_is_granted(bare_tool_name: str, allowed_tool_names: list[str] | None) -> bool:
@@ -4485,31 +4477,6 @@ class MCPRequestHandler:
         return not await MCPRequestHandler._user_places_mcp_ceiling(user_api_key_auth)
 
     @staticmethod
-    async def _apply_user_tool_ceiling(
-        allowed_tools: Sequence[str] | None,
-        server_id: str,
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-        *,
-        keyless_source: bool = False,
-    ) -> Sequence[str] | None:
-        """Narrow a key/team tool allowlist by the internal user's own tool entitlement.
-
-        The human's entitlement can only ever narrow: a user naming tools on ``server_id`` intersects
-        (and becomes the allowlist when no lower level restricts), while a user naming none places no
-        restriction. Returns ``[]`` (deny every tool on this server) when the entitlement cannot be
-        resolved, because the caller's own except-handler treats a raise as allow-all for key auth.
-        """
-        if keyless_source:
-            return allowed_tools
-
-        user_tools: Final = await MCPRequestHandler._user_tool_limit(server_id, user_api_key_auth)
-        if user_tools is None:
-            return allowed_tools
-        if allowed_tools is None:
-            return list(user_tools)
-        return list(set(allowed_tools) & set(user_tools))
-
-    @staticmethod
     async def _user_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth | None) -> Tools:
         """Tools the internal user is entitled to on ``server_id``, an empty set when the entitlement cannot
         be resolved."""
@@ -4531,18 +4498,26 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> Sequence[str] | None:
         """Narrow an agent key's tools on ``server_id`` to those the invoking user and team (echoed back
-        by the agent as ``x-litellm-user-id`` / ``x-litellm-team-id``) may call: the echoed team's tool
-        grants when it names any on this server, then the echoed user's own tool entitlement. The tools
-        axis twin of ``apply_agent_caller_ceiling``, so the headers only ever narrow. Denies every tool
-        on the server when the caller's team cannot be loaded, since a caller we cannot resolve must not
-        read as unrestricted."""
+        by the agent as ``x-litellm-user-id`` / ``x-litellm-team-id``) may call. The tools axis twin of
+        ``apply_agent_caller_ceiling``, so the headers only ever narrow."""
+        team_limit, user_limit = await MCPRequestHandler._agent_caller_tool_limits(server_id, user_api_key_auth)
+        return _as_list(
+            reachable_tools(ToolGrants(key=_as_tools(allowed_tools), caller_team=team_limit, caller_user=user_limit))
+        )
+
+    @staticmethod
+    async def _agent_caller_tool_limits(
+        server_id: str, user_api_key_auth: UserAPIKeyAuth | None
+    ) -> tuple[Tools, Tools]:
+        """The echoed team's and the echoed user's tool limits. A team that cannot be loaded allows no tool,
+        since a caller we cannot resolve must not read as unrestricted."""
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
 
         caller_auth: Final = agent_caller_auth(user_api_key_auth) if user_api_key_auth else None
         if caller_auth is None:
-            return allowed_tools
+            return None, None
         try:
             team_obj_perm: Final = await MCPRequestHandler._get_team_object_permission(caller_auth)
             team_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
@@ -4555,39 +4530,16 @@ class MCPRequestHandler:
             verbose_logger.warning(
                 "MCP agent caller team tool ceiling unresolvable, denying tools on %r: %s", server_id, e
             )
-            return ()
+            return frozenset(), None
         team_direct_tools: Final = (
             global_mcp_server_manager.expand_tool_permissions(team_obj_perm.mcp_tool_permissions).get(server_id)
             if team_obj_perm
             else None
         )
-        team_tools: Final = MCPRequestHandler._union_tool_grants(
-            team_direct_tools, team_toolset_tools, team_group_tools
+        return (
+            MCPRequestHandler._union_tool_grants(team_direct_tools, team_toolset_tools, team_group_tools),
+            await MCPRequestHandler._user_tool_limit(server_id, caller_auth),
         )
-        team_capped: Final = (
-            allowed_tools
-            if team_tools is None
-            else tuple(team_tools)
-            if allowed_tools is None
-            else tuple(frozenset(allowed_tools) & frozenset(team_tools))
-        )
-        return await MCPRequestHandler._apply_user_tool_ceiling(team_capped, server_id, caller_auth)
-
-    @staticmethod
-    async def _apply_end_user_tool_ceiling(
-        allowed_tools: Sequence[str] | None,
-        server_id: str,
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-    ) -> Sequence[str] | None:
-        """Narrow a key/team tool allowlist by the end user's (customer's) tool entitlement."""
-        if user_api_key_auth is None:
-            return allowed_tools
-        end_user_tools: Final = await MCPRequestHandler._end_user_tool_limit(server_id, user_api_key_auth)
-        if end_user_tools is None:
-            return allowed_tools
-        if allowed_tools is None:
-            return list(end_user_tools)
-        return list(set(allowed_tools) & set(end_user_tools))
 
     @staticmethod
     async def _end_user_tool_limit(server_id: str, user_api_key_auth: UserAPIKeyAuth) -> Tools:
