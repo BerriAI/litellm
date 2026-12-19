@@ -708,7 +708,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       requestCountsPending={requestCountsPending}
                       ownBudget={
                         effectiveUserId !== null && effectiveUserId === userID
-                          ? (currentUser?.max_budget ?? null)
+                          ? currentUser?.max_budget ?? null
                           : undefined
                       }
                       onOpenModels={openModels}
