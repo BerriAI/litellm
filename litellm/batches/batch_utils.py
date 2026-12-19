@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -167,23 +168,8 @@ async def handle_completed_batch(
         batch, custom_llm_provider=custom_llm_provider, litellm_params=litellm_params
     )
 
-    output_file_result: Final = (
-        calculate_vertex_ai_batch_cost_and_usage(
-            _iter_batch_output_entries(file_content),
-            model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
-        if _uses_native_vertex_output(
-            custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
-        )
-        else _aggregate_batch_cost_usage_models(
-            entries=_iter_batch_output_entries(file_content),
-            custom_llm_provider=custom_llm_provider,
-            model_name=model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
+    output_file_result: Final = await asyncio.to_thread(
+        _price_batch_output, file_content, custom_llm_provider, model_name, model_info, vertex_location
     )
 
     if not error_file_failed_requests:
@@ -194,6 +180,31 @@ async def handle_completed_batch(
 
 
 _handle_completed_batch = handle_completed_batch
+
+
+def _price_batch_output(
+    file_content: bytes,
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"],
+    model_name: str | None,
+    model_info: ModelInfo | None,
+    vertex_location: str | None,
+) -> BatchCostUsageResult:
+    if _uses_native_vertex_output(
+        custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
+    ):
+        return calculate_vertex_ai_batch_cost_and_usage(
+            _iter_batch_output_entries(file_content),
+            model_name,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        )
+    return _aggregate_batch_cost_usage_models(
+        entries=_iter_batch_output_entries(file_content),
+        custom_llm_provider=custom_llm_provider,
+        model_name=model_name,
+        model_info=model_info,
+        vertex_location=vertex_location,
+    )
 
 
 class _LineOutcome(Enum):
@@ -366,7 +377,9 @@ def _aggregate_batch_cost_usage_models(
         reasoning_tokens=sum(stats.reasoning_tokens for stats in line_stats),
         **cache_token_params,
     )
-    batch_models: Final = [model_name] if model_name else [stats.model for stats in line_stats if stats.model]
+    batch_models: Final = (
+        [model_name] if model_name else list(dict.fromkeys(stats.model for stats in line_stats if stats.model))
+    )
     total_prompt_cost: Final = sum((stats.prompt_cost for stats in line_stats), 0.0)
     total_completion_cost: Final = sum((stats.completion_cost for stats in line_stats), 0.0)
     total_cost: Final = total_prompt_cost + total_completion_cost
