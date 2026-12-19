@@ -256,6 +256,7 @@ def _handle_ollama_system_message(messages: Sequence[AllMessageValues], prompt: 
 _OLLAMA_USER_ROLES: Final = frozenset({"user", "tool", "function"})
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOOL_SCHEMA: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _ollama_bad_message(model: str, message: AllMessageValues, msg_i: int, detail: str) -> "litellm.BadRequestError":
@@ -1269,8 +1270,6 @@ def infer_protocol_value(
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
     text: Final = arguments.decode() if isinstance(arguments, (bytes, bytearray)) else arguments
-    if text == "":  # pass empty dict, if arguments is empty string - prevents call from failing
-        return VertexFunctionCall(name=name, args={"type": "object"})
     if text is not None and not isinstance(text, str):
         raise ValueError(f"Tool call arguments for tool '{name}' must be a JSON string, got {type(text).__name__}")
     args: Final = _DECODED_JSON.validate_python(
@@ -2461,6 +2460,40 @@ def _paused_turn_replay(
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
+def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
+    try:
+        validated: Final = _OBJECT_LIST.validate_python(items)
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(as_str_mapping, validated)))
+
+
+def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+
+
+def _results_of_earlier_server_tool_uses(
+    unanswered_ids: Container[object], server_tool_results: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    """
+    Anthropic returns a hosted tool's result one response after its ``server_tool_use``
+    when that call shared a response with a client tool, and rejects the history
+    unless the later assistant turn sends the result back.
+    """
+    return tuple(
+        result
+        for result in server_tool_results
+        if _is_server_tool_result(result)
+        and isinstance(tool_use_id := result.get("tool_use_id"), str)
+        and tool_use_id in unanswered_ids
+    )
+
+
+def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
+    return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
+
+
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
 _NO_SPLIT_TOOL_USE_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({})
 
@@ -3630,6 +3663,7 @@ def anthropic_messages_pt(
     user_message_types: Final = {"user", "tool", "function"}
     # reformat messages to ensure user/assistant are alternating, if there's either 2 consecutive 'user' messages or 2 consecutive 'assistant' message, merge them.
     new_messages: Final[_AnthropicMessageList] = []
+    unanswered_server_tool_use_ids: Final[set[object]] = set()  # mutable-ok: tracked across the turns built below
 
     if len(messages) == 0:
         if not litellm.modify_params:
@@ -3782,6 +3816,7 @@ def anthropic_messages_pt(
         unique_tool_ids: set[object] = set()
 
         assistant_content: list[AnthropicMessagesAssistantMessageValues] = []
+        assistant_turn_start = msg_i
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "assistant":
             assistant_content_block: ChatCompletionAssistantMessage = messages[msg_i]
@@ -4025,13 +4060,30 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
-        if assistant_content:
+        assistant_turn_blocks = tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_content)))
+        answered_in_turn = frozenset(
+            block.get("tool_use_id") for block in assistant_turn_blocks if _is_server_tool_result(block)
+        )
+        late_server_tool_results = _results_of_earlier_server_tool_uses(
+            unanswered_server_tool_use_ids - answered_in_turn,
+            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+        )
+        if assistant_content or late_server_tool_results:
             new_messages.append(
                 {
                     "role": "assistant",
-                    "content": list(_without_repeated_thinking(assistant_content, _thinking_identity)),
+                    "content": [
+                        *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+                            "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
+                        ),
+                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                    ],
                 }
             )
+            unanswered_server_tool_use_ids.difference_update(
+                answered_in_turn, (result.get("tool_use_id") for result in late_server_tool_results)
+            )
+            unanswered_server_tool_use_ids.update(_unrun_server_tool_use_ids(assistant_turn_blocks))
 
         ## MID-CONVERSATION SYSTEM MESSAGES (placement is the caller's job) ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "system":

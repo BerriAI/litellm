@@ -32,6 +32,14 @@ describe("provider_info_helpers", () => {
     expect(providerLogoMap[Providers.LITELLM_PROXY]).toContain("litellm_monogram");
   });
 
+  it("keeps the Claude subscription choice distinct from Anthropic API billing", () => {
+    const entry = PROVIDER_CREATE_FIELDS.find((item) => item.litellm_provider === "claude_subscription")!;
+    expect(entry.provider.toLowerCase()).toBe("claude_subscription");
+    expect(resolveLitellmProviderSlug(entry.provider)).toBe("claude_subscription");
+    expect(getProviderLogoAndName(entry.litellm_provider).displayName).toBe("Claude Subscription");
+    expect(getPlaceholder(entry.provider)).toBe("claude-sonnet-5-5");
+  });
+
   it("resolves Meta Model API separately from Meta Llama and isolates their bundled models", () => {
     expect(resolveLitellmProviderSlug("META")).toBe("meta");
     expect(getPlaceholder(Providers.META)).toBe("meta/muse-spark-1.1");

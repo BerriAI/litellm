@@ -795,9 +795,9 @@ def claude_subscription_usage(
 ) -> "ClaudeSubscriptionUsage | None":
     params: Final = as_str_mapping(call_details.get("litellm_params"))
     metadata: Final = params.get("metadata") if params is not None else None
-    if (
-        call_details.get("custom_llm_provider") != "anthropic"
-        or proxy_stamped_used_client_oauth_token(metadata, params) is not True
+    provider: Final = call_details.get("custom_llm_provider")
+    if provider != "claude_subscription" and (
+        provider != "anthropic" or proxy_stamped_used_client_oauth_token(metadata, params) is not True
     ):
         return None
     hidden: Final = as_str_mapping(attribute_or_none(response, "_hidden_params"))
