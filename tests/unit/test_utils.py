@@ -115,6 +115,7 @@ from litellm.utils import (
     async_post_call_success_deployment_hook,
     async_pre_call_deployment_hook,
     calculate_max_parallel_requests,
+    calculate_retry_after,
     check_valid_key,
     client,
     filter_out_litellm_params,
@@ -4958,6 +4959,22 @@ class TestMetadataNoneHandling:
         litellm_params = {"metadata": None}
         metadata = litellm_params.get("metadata") or {}
         assert metadata == {}
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected"),
+    (
+        ("Mon, 01 Jan 2024 00:00:11 GMT", 10.875),
+        ("Mon, 01 Jan 2024 00:00:01 GMT", 0.875),
+        ("Monday, 01-Jan-24 00:00:11 GMT", 10.875),
+        ("Mon Jan  1 00:00:11 2024", 10.875),
+    ),
+)
+def test_retry_after_http_date_preserves_fractional_seconds(retry_after: str, expected: float) -> None:
+    now: Final = datetime(2024, 1, 1, microsecond=125_000, tzinfo=timezone.utc).timestamp()
+    headers: Final = httpx.Headers({"Retry-After": retry_after})
+    with patch("time.time", return_value=now), patch("random.random", return_value=0.0):
+        assert calculate_retry_after(remaining_retries=1, max_retries=1, response_headers=headers) == expected
 
 
 _RETRY_CAP_CASES: Final = (
