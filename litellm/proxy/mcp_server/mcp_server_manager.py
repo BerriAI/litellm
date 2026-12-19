@@ -2461,6 +2461,7 @@ class MCPServerManager:
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
         self.config_mcp_toolsets: Mapping[str, MCPToolset] = MappingProxyType({})
+        self._config_toolsets_check_pending: bool = False
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3503,7 +3504,17 @@ class MCPServerManager:
     async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 
-        database_toolsets: Final = await list_mcp_toolsets(prisma_client)
+        try:
+            database_toolsets: Final = await list_mcp_toolsets(prisma_client, raise_on_fault=True)
+        except Exception as e:  # noqa: BLE001  # a failed read is retried by the next MCP server reload
+            self._config_toolsets_check_pending = True
+            verbose_logger.warning(
+                "Could not check the config.yaml MCP toolset_id(s) against the database toolsets (%r). "
+                "They are checked again on the next MCP server reload.",
+                e,
+            )
+            return
+        self._config_toolsets_check_pending = False
         held_ids: Final = frozenset(self.config_mcp_toolsets).intersection(
             toolset.toolset_id for toolset in database_toolsets
         )
@@ -8459,6 +8470,11 @@ class MCPServerManager:
     _get_mcp_server_from_tool_name = get_mcp_server_from_tool_name
 
     async def reload_servers_from_database(self, *, skip_unchanged: bool = False) -> None:
+        if self._config_toolsets_check_pending:
+            from litellm.proxy.proxy_server import prisma_client
+
+            if prisma_client is not None:
+                await self.reconcile_config_toolsets_with_database(prisma_client)
         await self.catalog.reload(skip_unchanged=skip_unchanged)
 
     def get_mcp_servers_from_ids(self, server_ids: list[str]) -> list[MCPServer]:
