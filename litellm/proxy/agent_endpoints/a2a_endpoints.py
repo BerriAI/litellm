@@ -13,7 +13,7 @@ The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM
 import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
@@ -326,6 +326,18 @@ def _jsonrpc_error(
     )
 
 
+async def _decode_jsonrpc_body(
+    request: Request,
+) -> dict[str, object] | JSONResponse:  # mutable-ok: invoke_agent_a2a moves litellm params out of the body in place
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(await request.json())
+    except ValueError:
+        return _jsonrpc_error(None, -32700, "Parse error")
+    if not is_str_keyed_dict(decoded):
+        return _jsonrpc_error(None, -32600, "Invalid Request: the body must be a JSON object")
+    return decoded
+
+
 class _JsonRpcRequestId(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -348,6 +360,11 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     raised_status: Final = http_response_status(error.code)
     status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=refusal)
+    if error.param == "request_body":
+        with suppress(RuntimeError):  # auth already drained a form-labelled body: answer its own refusal
+            decoded_body: Final = await _decode_jsonrpc_body(request)
+            if isinstance(decoded_body, JSONResponse):
+                return decoded_body
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
@@ -831,14 +848,14 @@ async def get_agent_card(
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
 )
-@router.post(
+@jsonrpc_router.post(
     "/a2a/{agent_id}/message/stream",
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
     openapi_extra={"requestBody": _A2A_MESSAGE_STREAM_REQUEST_BODY},
     responses={200: {"model": _A2AJsonRpcResponse}},
 )
-@router.post(
+@jsonrpc_router.post(
     "/v1/a2a/{agent_id}/message/stream",
     tags=["[beta] A2A Agents"],
     dependencies=[Depends(user_api_key_auth)],
@@ -873,12 +890,24 @@ async def invoke_agent_a2a(
     request_data: dict[str, object] = body
     try:
         try:
-            body = await request.json()
+            decoded_body: Final = await _decode_jsonrpc_body(request)
         except RuntimeError as error:
             refusal: Final = form_labelled_body_error(request, error)
             if not isinstance(refusal, ProxyException):
                 raise
             return await _jsonrpc_refusal(request, refusal)
+        if isinstance(decoded_body, JSONResponse):
+            await _log_agent_rejection(
+                proxy_logging_obj=proxy_logging_obj,
+                user_api_key_dict=user_api_key_dict,
+                request_id=None,
+                method=None,
+                rejection=HTTPException(status_code=400, detail="The request body is not a JSON-RPC object"),
+                target_agent_id=agent_id,
+                model=f"a2a_agent/{agent_id}",
+            )
+            return decoded_body
+        body = decoded_body
         request_data = body
 
         verbose_proxy_logger.debug("A2A request for agent '%s': %s", agent_id, body)
