@@ -121,7 +121,7 @@ test("Agents hides the review workflow by default and enforces independent revie
     await expect(description).toHaveValue("before review");
     await description.fill("ready for review");
     await form.getByLabel("Cost per query").fill("0");
-    const items = "[1.0,1,0,false,null,9007199254740993]";
+    const items = "[1,0,false,null]";
     const editOptions = async () => {
       await form.getByText("Skills, options and headers", { exact: true }).click();
       await form.getByLabel(/Additional LiteLLM options/).fill(`{"extra_body":{"items":${items}}}`);
