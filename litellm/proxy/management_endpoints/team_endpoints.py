@@ -3374,13 +3374,8 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
-        if "metadata" in patch_fields and patch_fields["metadata"] is None:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "metadata must be an object. To delete a key, set that key to null"},
-            )
         cleared_block: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-            {"blocked_ai_tools": ()} if _merge_patch_clears_blocked_ai_tools(patch_fields.get("metadata")) else {}
+            {"blocked_ai_tools": ()} if _merge_patch_clears_blocked_ai_tools(patch_fields) else {}
         )
 
         if "metadata" in patch_fields:
@@ -3406,11 +3401,15 @@ async def patch_team(
         raise handle_exception_on_proxy(e)
 
 
-def _merge_patch_clears_blocked_ai_tools(patch_metadata: object) -> bool:
-    fields: Final = as_str_mapping(patch_metadata)
-    if fields is None or BLOCKED_AI_TOOLS_METADATA_KEY not in fields:
+def _merge_patch_clears_blocked_ai_tools(patch_fields: Mapping[str, object]) -> bool:
+    if "metadata" not in patch_fields:
         return False
-    return fields[BLOCKED_AI_TOOLS_METADATA_KEY] is None
+    if patch_fields["metadata"] is None:
+        return True
+    fields: Final = as_str_mapping(patch_fields["metadata"])
+    return (
+        fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in fields and fields[BLOCKED_AI_TOOLS_METADATA_KEY] is None
+    )
 
 
 def _set_budget_reset_at(
