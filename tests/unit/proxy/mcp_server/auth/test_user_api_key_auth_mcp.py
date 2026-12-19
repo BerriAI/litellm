@@ -4025,9 +4025,7 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
-        monkeypatch.setattr(
-            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
-        )
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
 
     @pytest.mark.parametrize(
         "general_settings, expected",
@@ -10302,7 +10300,7 @@ class TestUserSubjectTeamUnion:
         boom = AsyncMock(side_effect=RuntimeError("org tool ceiling exploded"))
         with self._patch(teams_by_id=teams, user_teams=["t1"]):
             assert await MCPRequestHandler.get_allowed_mcp_servers(auth) == ["srv1"]  # control: granted
-            with patch.object(MCPRequestHandler, "_apply_agent_and_org_tool_ceilings", boom):
+            with patch.object(MCPRequestHandler, "_org_tool_limit", boom):
                 tools = await MCPRequestHandler.get_allowed_tools_for_server("srv1", auth)
         assert tools == [], "a source-level fault must deny tools, never collapse to allow-all"
 

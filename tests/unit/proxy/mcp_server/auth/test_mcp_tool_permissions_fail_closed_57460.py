@@ -91,9 +91,9 @@ async def test_unrestricted_plain_key_still_returns_none_when_resolution_succeed
     with (
         patch.object(MCPRequestHandler, "_get_team_object_permission", AsyncMock(return_value=None)),
         patch.object(MCPRequestHandler, "_team_access_group_tools_for_server", AsyncMock(return_value=None)),
-        patch.object(MCPRequestHandler, "_apply_end_user_tool_ceiling", AsyncMock(return_value=None)),
-        patch.object(MCPRequestHandler, "_apply_user_tool_ceiling", AsyncMock(return_value=None)),
-        patch.object(MCPRequestHandler, "apply_agent_caller_tool_ceiling", AsyncMock(return_value=None)),
+        patch.object(MCPRequestHandler, "_end_user_tool_limit", AsyncMock(return_value=None)),
+        patch.object(MCPRequestHandler, "_user_tool_limit", AsyncMock(return_value=None)),
+        patch.object(MCPRequestHandler, "_agent_caller_tool_limits", AsyncMock(return_value=(None, None))),
     ):
         allowed = await MCPRequestHandler.get_allowed_tools_for_server("srv-1", auth)
         assert allowed is None
