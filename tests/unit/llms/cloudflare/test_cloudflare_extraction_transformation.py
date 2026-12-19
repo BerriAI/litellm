@@ -66,7 +66,7 @@ def _response(payload: object) -> httpx.Response:
     return httpx.Response(status_code=200, content=json.dumps(payload).encode())
 
 
-def test_only_cloudflare_serves_extraction() -> None:
+def test_cloudflare_and_vercel_serve_extraction() -> None:
     assert ProviderConfigManager.get_provider_extraction_config("gpt-5", LlmProviders.OPENAI) is None
     assert isinstance(_cloudflare_config(), litellm.CloudflareExtractionConfig)
 
