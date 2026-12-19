@@ -5774,31 +5774,70 @@ def _bedrock_converse_messages_pt(
     return [*converse_messages[:-1], _assistant_turn_with_its_final_guard_content_rstripped(converse_messages[-1])]
 
 
+BEDROCK_COMPUTER_USE_TOOLS: Final = ("computer_use_preview", "computer_", "bash_", "text_editor_")
+
+
 def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
     """Normalize tool names to Bedrock pattern [a-zA-Z][a-zA-Z0-9_-]*."""
-
-    def replace_invalid(char):
-        if char.isalnum() or char in ("_", "-"):
-            return char
-        return "_"
-
-    # If the string is empty, return a default valid identifier
-    if input_tool_name is None or len(input_tool_name) == 0:
+    if not input_tool_name:
         return input_tool_name
-    bedrock_tool_name = copy.copy(input_tool_name)
-    # If it doesn't start with a letter, prepend 'a'
-    if not bedrock_tool_name[0].isalpha():
-        bedrock_tool_name = "a" + bedrock_tool_name
+    lettered: Final = input_tool_name if input_tool_name[0].isalpha() else "a" + input_tool_name
+    return "".join(char if char.isalnum() or char in ("_", "-") else "_" for char in lettered)
 
-    # Replace any invalid characters with underscores
-    valid_string: Final = "".join(replace_invalid(char) for char in bedrock_tool_name)
 
-    if input_tool_name != valid_string:
-        # passed tool name was formatted to become valid
-        # store it internally so we can use for the response
-        litellm.bedrock_tool_name_mappings.set_cache(key=valid_string, value=input_tool_name)
+def _computer_use_tool_sent_name(tool: object) -> str | None:
+    match tool:
+        case {"type": str(tool_type), "function": {"name": str(name)}} if tool_type.startswith("computer_"):
+            return name
+        case {"type": str(tool_type), "function": {}} if tool_type.startswith("computer_"):
+            return "computer"
+        case {"type": str(tool_type), "name": str(name)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
+            return name
+        case {"type": str(tool_type)} if tool_type.startswith("bash_"):
+            return "bash"
+        case {"type": str(tool_type)} if tool_type.startswith("text_editor_"):
+            return "str_replace_editor"
+        case _:
+            return None
 
-    return valid_string
+
+def _sent_and_declared_tool_name(tool: object) -> tuple[str, str] | None:
+    match tool:
+        case {"toolSpec": {"name": str(name)}} | {"systemTool": {"name": str(name)}}:
+            return name, name
+        case {"type": str(tool_type)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
+            sent: Final = _computer_use_tool_sent_name(tool)
+            return None if sent is None else (sent, sent)
+        case {"function": {"name": str(name)}} | {"input_schema": object(), "name": str(name)}:
+            return make_valid_bedrock_tool_name(name), name
+        case _:
+            return None
+
+
+def _called_tool_names(message: object) -> tuple[str, ...]:
+    if message_field(message, "role") != "assistant":
+        return ()
+    return tuple(
+        name
+        for tool_call in parts_of(message_field(message, "tool_calls"))
+        if isinstance(name := message_field(message_field(tool_call, "function"), "name"), str) and name
+    )
+
+
+def original_bedrock_tool_names(tools: Iterable[object], messages: Iterable[object]) -> Mapping[str, str]:
+    """Bedrock tool name -> caller's tool name, for the names this request's tools and history had to rename.
+
+    A name some declared tool is sent under unchanged is never renamed, a declared tool wins over history, and a later
+    history call wins over an earlier one.
+    """
+    declared: Final = tuple(filter(None, map(_sent_and_declared_tool_name, tools)))
+    sent_unchanged: Final = frozenset(sent for sent, name in declared if sent == name)
+    called: Final = itertools.chain.from_iterable(map(_called_tool_names, messages))
+    renames: Final = (*((make_valid_bedrock_tool_name(name), name) for name in called), *declared)
+    latest: Final = dict(renames)
+    return MappingProxyType(
+        {sent: name for sent, name in latest.items() if sent != name and sent not in sent_unchanged}
+    )
 
 
 def add_cache_point_tool_block(
