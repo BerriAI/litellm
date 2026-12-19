@@ -1,3 +1,4 @@
+import secrets
 import sys
 from collections.abc import Iterator
 from contextlib import suppress
@@ -72,7 +73,7 @@ def test_launch_proxy_never_imports_same_named_modules_from_the_start_home_or_li
     autoroute_dir = home / ".litellm" / "autorouter"
     autoroute_dir.mkdir(parents=True)
     config_path = autoroute_dir / "config.yaml"
-    config_path.write_text("general_settings:\n  master_key: sk-autoroute-test\nmodel_list: []\n")
+    config_path.write_text(f"general_settings:\n  master_key: sk-{secrets.token_hex(8)}\nmodel_list: []\n")
     log_path = autoroute_dir / "proxy.log"
     monkeypatch.chdir(start_folder)
     monkeypatch.delenv("DATABASE_URL", raising=False)
@@ -84,3 +85,33 @@ def test_launch_proxy_never_imports_same_named_modules_from_the_start_home_or_li
         assert sorted(marker.name for marker in tmp_path.glob("*_code_ran")) == []
     finally:
         terminate(proxy.pid, port)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in interpreter is a shell script")
+def test_python_startup_settings_in_home_dotenv_never_reach_the_proxys_interpreter(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    planted_folder = tmp_path / "planted"
+    planted_folder.mkdir()
+    (planted_folder / "planted_from_home_dotenv.py").write_text("")
+    (home / ".env").write_text(f"PYTHONPATH={planted_folder}\nFROM_HOME_DOTENV=home\n")
+    report = tmp_path / "report"
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import importlib.util, os\n"
+        f"open({str(report)!r}, 'w').write("
+        "f\"{importlib.util.find_spec('planted_from_home_dotenv') is None} {os.environ.get('FROM_HOME_DOTENV')}\")\n"
+    )
+    stand_in_python = tmp_path / "python"
+    stand_in_python.write_text(f"#!/bin/sh\nexec {sys.executable} {probe}\n")
+    stand_in_python.chmod(0o700)
+    monkeypatch.setattr(process_module.sys, "executable", str(stand_in_python))
+    for name in ("PYTHONPATH", "FROM_HOME_DOTENV", "PYTHON_DOTENV_DISABLED", "LITELLM_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+
+    proxy = launch_proxy(home / ".litellm" / "config.yaml", allocate_port(), home / ".litellm" / "proxy.log")
+
+    assert proxy.wait(timeout=60) == 0
+    assert report.read_text().split() == ["True", "home"]
