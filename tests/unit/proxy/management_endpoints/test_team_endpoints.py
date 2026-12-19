@@ -19544,8 +19544,12 @@ async def test_org_admin_update_team_keeps_the_team_blocked_ai_tools(
     [
         ({"metadata": {"blocked_ai_tools": None}}, {"region": "us"}),
         ({"metadata": {"region": "eu"}}, {"region": "eu", "blocked_ai_tools": ["copilot"]}),
+        (
+            {"blocked_ai_tools": ["claude-code"], "metadata": {"blocked_ai_tools": None}},
+            {"region": "us", "blocked_ai_tools": ["claude-code"]},
+        ),
     ],
-    ids=["null-clears", "omitted-keeps"],
+    ids=["null-clears", "omitted-keeps", "top-level-block-beats-null"],
 )
 async def test_patch_team_null_clears_the_team_blocked_ai_tools(
     body: dict[str, object], written: dict[str, object]
