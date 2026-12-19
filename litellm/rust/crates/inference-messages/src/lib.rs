@@ -12,6 +12,7 @@ mod relay;
 mod request;
 pub mod route;
 mod safeguards;
+pub mod stream_usage;
 mod transport;
 mod types;
 mod usage;

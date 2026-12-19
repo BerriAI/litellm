@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The provider request as it is about to leave, offered to the host for rewriting.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +129,9 @@ pub struct PricedCost {
     /// The output tokens a stream was priced at: its final usage's, or the route's own count for one that ended before
     /// its final usage in place of the placeholder the stream reported. `None` for a complete answer
     pub output_tokens: Option<u64>,
+    /// The wire usage a stream was priced at, folded from its events, so a host logs the usage it billed. `None` for a
+    /// complete answer, whose body carries its own
+    pub usage: Option<Map<String, Value>>,
 }
 
 /// Where a stream's route leaves its price once the usage is final. It stays empty for a stream that ended before
@@ -353,6 +356,7 @@ mod tests {
             service_tier: None,
             data_residency: None,
             output_tokens: None,
+            usage: None,
         }
     }
 

@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
 from litellm.llms.anthropic import get_anthropic_config
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import process_anthropic_headers
 from litellm.llms.anthropic.messages.stream_assembly import (
     anthropic_sse_events_before_upstream_error,
@@ -118,6 +119,32 @@ def _stamp_provider_response_headers(response: ModelResponse, logging_obj: LiteL
     }
     set_provider_response_headers_in_hidden_params(
         response, rate_limit_headers, process_headers=process_anthropic_headers
+    )
+
+
+def _counts(usage: Usage) -> Mapping[str, object]:
+    return _JSON_OBJECT.validate_python(usage.model_dump(exclude_none=True, exclude={"cost"}))
+
+
+def _with_route_usage(response: ModelResponse, logging_obj: LiteLLMLoggingObj, speed: str | None) -> ModelResponse:
+    route_usage: Final = logging_obj.route_usage
+    if not isinstance(route_usage, Mapping):
+        return response
+    message: Final = getattr(next(iter(response.choices), None), "message", None)
+    reasoning: Final = getattr(message, "reasoning_content", None)
+    billed: Final = AnthropicConfig().calculate_usage(
+        usage_object=route_usage,
+        reasoning_content=reasoning if isinstance(reasoning, str) else None,
+        speed=speed,
+    )
+    assembled: Final = getattr(response, "usage", None)
+    if not isinstance(assembled, Usage):
+        return response.model_copy(update={"usage": billed})
+    if _counts(assembled) == _counts(billed):
+        return response
+    injected_cost: Final = getattr(assembled, "cost", None)
+    return response.model_copy(
+        update={"usage": billed if injected_cost is None else billed.model_copy(update={"cost": injected_cost})}
     )
 
 
@@ -332,14 +359,16 @@ class AnthropicPassthroughLoggingHandler:
         all_chunks: Sequence[str | bytes],
         model: str,
     ) -> ModelResponse | TextCompletionResponse | None:
-        response: Final = AnthropicPassthroughLoggingHandler._assemble_streaming_response(
+        speed: Final = AnthropicPassthroughLoggingHandler._cost_relevant_speed(request_body)
+        assembled: Final = AnthropicPassthroughLoggingHandler._assemble_streaming_response(
             all_chunks=all_chunks,
             litellm_logging_obj=litellm_logging_obj,
             model=model,
-            speed=AnthropicPassthroughLoggingHandler._cost_relevant_speed(request_body),
+            speed=speed,
         )
-        if not isinstance(response, ModelResponse):
-            return response
+        if not isinstance(assembled, ModelResponse):
+            return assembled
+        response: Final = _with_route_usage(assembled, litellm_logging_obj, speed)
         _stamp_provider_response_headers(response, litellm_logging_obj)
         _stamp_reported_stream_cost(response, all_chunks, litellm_logging_obj)
         recovered_usage: Final = AnthropicPassthroughLoggingHandler._recover_interrupted_stream_output_tokens(

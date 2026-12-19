@@ -40,9 +40,9 @@ async fn provider() -> Response<Body> {
 const STREAM_COST: &str = "litellm_settings:\n  include_cost_in_streaming_usage: true\n";
 
 #[rstest]
-#[case::the_setting(STREAM_COST, None, Some(0.5))]
-#[case::the_setting_beside_a_header_off(STREAM_COST, Some("false"), Some(0.5))]
-#[case::the_header("", Some("yes"), Some(0.5))]
+#[case::the_setting(STREAM_COST, None, Some(2.5))]
+#[case::the_setting_beside_a_header_off(STREAM_COST, Some("false"), Some(2.5))]
+#[case::the_header("", Some("yes"), Some(2.5))]
 #[case::the_header_off("", Some("false"), None)]
 #[case::neither("", None, None)]
 #[tokio::test]
