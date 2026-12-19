@@ -10,7 +10,8 @@ thrashing it at once. Slots are fcntl.flock files (macOS ships no flock(1)
 binary, hence python3 + stdlib only, runnable before any venv exists) under a
 per-user cache directory shared by every worktree and session:
 ~/.cache/litellm/gate-slots by default, $LITELLM_GATE_SLOT_DIR to override.
-A holder's lock dies with its process, so a crash leaves nothing to clean up.
+The CLI shares its lock with the wrapped command, so an interrupted wrapper
+doesn't free the slot while the command is still running.
 
 $LITELLM_GATE_SLOTS sets the slot count (default 2); 0 disables locking.
 Waiting is a blocking flock on a turnstile file plus a slow poll of the slots,
@@ -159,13 +160,15 @@ def main() -> int:
         held: Final = acquire_slot()
     except KeyboardInterrupt:
         return 130
+    lock_fds: Final = (held.fileno(),) if held is not None else ()
     try:
-        code: Final = _wait_ignoring_interrupts(subprocess.Popen(sys.argv[1:]))
+        code: Final = _wait_ignoring_interrupts(subprocess.Popen(sys.argv[1:], pass_fds=lock_fds))
     except FileNotFoundError as error:
         print(f"gate_slot_lock: {error}", file=sys.stderr)
         return 127
-    if held is not None:
-        held.close()
+    finally:
+        if held is not None:
+            held.close()
     return code if code >= 0 else 128 - code
 
 
