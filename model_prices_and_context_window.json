@@ -140257,5 +140257,19 @@
         "metadata": {"comment":"4 credits per 1,000 characters @ $0.01 per credit = $0.00004 per character; rounding up to a whole credit per request and the 1 credit minimum not modeled"},
         "mode": "audio_speech",
         "source": "https://docs.dev.runwayml.com/guides/pricing/"
+    },
+    "runwayml/muse_image_2": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"1 credit per image @ $0.01 per credit = $0.01 per image. Price taken from the outputCount description in Runway's OpenAPI spec (\"Each image costs 1 credit\"), the pricing page does not list muse_image_2 yet"},
+        "mode": "image_generation",
+        "output_cost_per_image": 0.01,
+        "source": "https://docs.dev.runwayml.com/openapi.json",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "image"
+        ]
     }
 }
