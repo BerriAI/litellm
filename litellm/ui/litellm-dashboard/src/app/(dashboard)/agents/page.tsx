@@ -13,7 +13,7 @@ export default function Agents() {
       accessToken={accessToken}
       userRole={userRole}
       teams={teams ?? null}
-      actions={(reload) => <AgentChanges onRefresh={reload} />}
+      actions={(onDeployed) => <AgentChanges onDeployed={onDeployed} />}
     />
   );
 }

@@ -22,13 +22,13 @@ const params = {
   changeStatus: parseAsStringLiteral(states),
 };
 
-type Props = { userId: string; admin: boolean; onRefresh: () => void };
+type Props = { userId: string; admin: boolean; onDeployed: (agentId: string) => void };
 
-export default function AgentChanges({ onRefresh }: Pick<Props, "onRefresh">) {
+export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) {
   const { userId, userRole, isViewOnly } = useAuthorized();
   const settings = useUISettings({ selectedDataplane: true, staleTime: 0 });
   if (!settings.data?.enable_change_requests || isViewOnly || !userId) return null;
-  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onRefresh={onRefresh} />;
+  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onDeployed={onDeployed} />;
 }
 
 function Changes(props: Props) {
@@ -49,7 +49,6 @@ function Changes(props: Props) {
   };
   const [heading, hint] = headings[changes ?? "queue"];
   const refresh = () => {
-    props.onRefresh();
     void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChangeTargets"] });
@@ -71,6 +70,7 @@ function Changes(props: Props) {
   }
   function complete(row: ChangeDetail) {
     toast.success(t(`state.${row.status}`));
+    if (row.status === "deployed") props.onDeployed(row.resource_id);
     refresh();
     setEarlier(undefined);
     void update({

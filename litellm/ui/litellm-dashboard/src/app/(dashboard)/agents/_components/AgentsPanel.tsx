@@ -28,7 +28,7 @@ interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
   teams?: Team[] | null;
-  actions?: (reload: () => void) => React.ReactNode;
+  actions?: (onDeployed: (agentId: string) => void) => React.ReactNode;
 }
 
 interface AgentsResponse {
@@ -117,8 +117,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
     refetchAgents(healthCheckEnabled);
   };
 
-  const handleReload = () => {
-    setSelectedAgentId(null);
+  const handleDeployed = (agentId: string) => {
+    // Its open page still holds the settings from before, and could save them again.
+    setSelectedAgentId((open) => (open === agentId ? null : open));
     refetchAgents(healthCheckEnabled);
   };
 
@@ -171,7 +172,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
               {t("agents.panel.addAgent")}
             </Button>
           )}
-          {actions?.(handleReload)}
+          {actions?.(handleDeployed)}
         </div>
       )}
 

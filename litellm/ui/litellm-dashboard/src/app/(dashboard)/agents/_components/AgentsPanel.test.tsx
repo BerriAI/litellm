@@ -291,4 +291,27 @@ describe("AgentsPanel", () => {
       resolveRefetch({ agents });
     });
   });
+
+  it("closes an open agent only when that agent was deployed", async () => {
+    const user = userEvent.setup();
+    const agents = [
+      { agent_id: "agent-open", agent_name: "Open Agent", litellm_params: { model: "m" }, spend: 0, keys: [] },
+    ];
+    vi.mocked(networking.getAgentsList).mockResolvedValue({ agents });
+    const deployed = (agent: string) => `deployed ${agent}`;
+    const actions = (onDeployed: (agentId: string) => void) =>
+      ["agent-other", "agent-open"].map((agent) => (
+        <button key={agent} onClick={() => onDeployed(agent)}>
+          {deployed(agent)}
+        </button>
+      ));
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" actions={actions} />);
+    await user.click(await screen.findByText("agent-open"));
+    await user.click(screen.getByRole("button", { name: deployed("agent-other") }));
+    expect(screen.getByTestId("agent-info")).toBeInTheDocument();
+    expect(networking.getAgentsList).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole("button", { name: deployed("agent-open") }));
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
+    expect(await screen.findByText("Open Agent")).toBeInTheDocument();
+  });
 });

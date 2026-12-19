@@ -76,10 +76,10 @@ const row: ChangeDetail = {
 
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
-const onRefresh = vi.fn();
+const onDeployed = vi.fn();
 const server = { enabled: true, agents: [agent] as ManagedAgent[] | null, teams: [team] as Team[] | null };
 const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
-const ui = <AgentChanges onRefresh={onRefresh} />;
+const ui = <AgentChanges onDeployed={onDeployed} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
 
 function respond(value: Partial<ChangeDetail> = {}) {
@@ -119,7 +119,7 @@ afterEach(() => {
   registerBaseUrlGetter(() => "");
   vi.unstubAllGlobals();
   requested.mockReset();
-  onRefresh.mockReset();
+  onDeployed.mockReset();
   testQueryClient.clear();
 });
 
@@ -201,7 +201,7 @@ describe("agent change requests", () => {
     await user.click(screen.getByRole("button", { name: "Deploy" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
-    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onDeployed).not.toHaveBeenCalled();
     respond({ current_version: 4, actions: ["reject"] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
@@ -229,9 +229,14 @@ describe("agent change requests", () => {
     const withdraw = await screen.findByRole("button", { name: "Withdraw proposal" });
     expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
-    requested.mockImplementationOnce(() => Response.json({ ...row, status: "withdrawn", actions: [] }));
+    requested.mockImplementationOnce(() => {
+      respond({ status: "withdrawn", actions: [] });
+      return Response.json({ ...row, status: "withdrawn", actions: [] });
+    });
     await user.click(withdraw);
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
+    expect(await screen.findByRole("heading", { name: /Withdrawn/ })).toBeInTheDocument();
+    expect(onDeployed).not.toHaveBeenCalled();
   });
 
   it("proposes a new agent for the chosen team", async () => {
@@ -476,7 +481,7 @@ describe("agent change requests", () => {
     await user.click(await screen.findByRole("button", { name: "Restore version" }));
     expect(requested.mock.calls.filter(([method]) => method === "POST")).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Confirm restore" }));
-    await waitFor(() => expect(onRefresh).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a"));
     expect(requested).toHaveBeenCalledWith("POST", "/v1/agents/a/rollback", { version: 2, expected_version: 3 });
 
     await user.click(await screen.findByRole("button", { name: "Back to list" }));
