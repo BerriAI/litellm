@@ -68,13 +68,13 @@ class _Collect(logging.Handler):
         self.messages.append(f"{record.name}:{record.levelname}:{record.getMessage()}")
 
 
-def _isolated_loggers() -> tuple[logging.Manager, _Collect]:
+def _isolated_loggers(handler_level: int = logging.WARNING) -> tuple[logging.Manager, _Collect]:
     root = logging.RootLogger(logging.WARNING)
     manager = logging.Manager(root)
-    handler = _Collect(logging.WARNING)
-    proxy = manager.getLogger("LiteLLM Proxy")
-    proxy.addHandler(handler)
-    proxy.propagate = False
+    handler = _Collect(handler_level)
+    for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy"):
+        manager.getLogger(name).addHandler(handler)
+        manager.getLogger(name).propagate = False
     return manager, handler
 
 
@@ -158,3 +158,27 @@ def test_configuring_facilities_applies_the_config_block():
     manager.getLogger("LiteLLM Proxy.access").info("access line")
 
     assert handler.messages == ["LiteLLM Proxy.access:INFO:access line"]
+
+
+def test_turning_on_the_access_log_keeps_every_other_logger_at_the_shared_handlers_own_level():
+    manager, handler = _isolated_loggers(handler_level=logging.ERROR)
+
+    configure_logging_facilities({"facilities": {"access": "INFO"}}, get_logger=manager.getLogger)
+    for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "LiteLLM Proxy.database", "LiteLLM Proxy.stdout"):
+        manager.getLogger(name).warning("warning")
+    manager.getLogger("LiteLLM Proxy").error("proxy error")
+    manager.getLogger("LiteLLM Proxy.access").info("access line")
+
+    assert handler.messages == ["LiteLLM Proxy:ERROR:proxy error", "LiteLLM Proxy.access:INFO:access line"]
+
+
+def test_a_reload_without_a_lowered_facility_gives_the_shared_handler_its_own_level_back():
+    manager, handler = _isolated_loggers(handler_level=logging.ERROR)
+
+    configure_logging_facilities({"facilities": {"proxy": "INFO"}}, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy").info("while configured")
+    configure_logging_facilities({"facilities": {"router": "INFO"}}, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy").info("after the reload")
+    manager.getLogger("LiteLLM Router").info("router info")
+
+    assert handler.messages == ["LiteLLM Proxy:INFO:while configured", "LiteLLM Router:INFO:router info"]

@@ -6,6 +6,7 @@ from typing import Final
 
 from fastapi import Request
 from pydantic import Field
+from starlette.requests import HTTPConnection
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import iter_items
@@ -77,7 +78,7 @@ def _is_valid_ip(value: str) -> bool:
         return False
 
 
-def resolve_client_ip(request: Request, config: TrustedProxyConfig) -> tuple[str | None, bool]:
+def resolve_client_ip(request: HTTPConnection, config: TrustedProxyConfig) -> tuple[str | None, bool]:
     """Resolve the real client IP, trusting X-Forwarded-For only when the direct
     peer is itself a configured trusted proxy. Walks the header right-to-left and
     returns the first hop that is not a trusted proxy, so a forged left-most entry

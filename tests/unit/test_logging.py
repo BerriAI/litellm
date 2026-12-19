@@ -2571,7 +2571,6 @@ def _json_line(logger_name: str, msg: str = "message", **extra: object) -> dict[
         ("LiteLLM Proxy", "proxy"),
         ("LiteLLM Proxy.stdout", "proxy"),
         ("LiteLLM Proxy.database", "database"),
-        ("prisma.client", "database"),
         ("LiteLLM Proxy.access", "access"),
         ("uvicorn.access", "access"),
         ("uvicorn.error", "server"),
@@ -2584,7 +2583,9 @@ def test_json_line_names_the_facility_of_its_logger(logger_name: str, facility: 
     assert line["component"] == logger_name, "the facility field must not change the existing component field"
 
 
-@pytest.mark.parametrize("logger_name", ["httpx", "langfuse", "LiteLLM Proxyish", "LiteLLMRouter", "root"])
+@pytest.mark.parametrize(
+    "logger_name", ["httpx", "langfuse", "prisma.client", "LiteLLM Proxyish", "LiteLLMRouter", "root"]
+)
 def test_json_line_of_a_logger_outside_every_facility_has_no_facility_field(logger_name: str):
     assert "facility" not in _json_line(logger_name)
 

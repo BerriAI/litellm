@@ -1,48 +1,37 @@
-"""One structured access log record per HTTP request, written on the access logging facility."""
+"""One structured access log record per HTTP request or WebSocket connection, written on the access logging facility."""
 
 import logging
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, overload
 from urllib.parse import quote
 
 from opentelemetry import trace
-from starlette.requests import Request
+from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import disabled_access_log_paths, verbose_access_logger, verbose_proxy_logger
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_client_ip
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-
-EXCLUDED_PATH_PREFIXES: Final = (
-    "/health",
-    "/metrics",
-    "/litellm-asset-prefix",
-    "/_next",
-    "/ui",
-    "/swagger",
-    "/scalar",
-    "/docs",
-    "/redoc",
-    "/openapi.json",
-    "/favicon.ico",
-    "/get_favicon",
-    "/.well-known",
-)
 
 _CALL_ID_HEADER: Final = b"x-litellm-call-id"
 _USER_AGENT_HEADER: Final = b"user-agent"
 _STORED_KEY_HASH: Final = re.compile(r"[0-9a-f]{64}")
+_LOGGED_SCOPE_TYPES: Final = frozenset({"http", "websocket"})
+_WEBSOCKET_HANDSHAKE_METHOD: Final = "GET"
+_RESPONSE_START_TYPES: Final = frozenset({"http.response.start", "websocket.http.response.start"})
+_WEBSOCKET_HANDSHAKE_STATUS: Final = MappingProxyType({"websocket.accept": 101, "websocket.close": 403})
 
 Headers: TypeAlias = Sequence[tuple[bytes, bytes]]
 
 
 class _ScopeFields(Protocol):
     @overload
-    def get(self, key: Literal["type", "method", "path", "root_path"], default: str, /) -> str: ...
+    def get(self, key: Literal["type", "method", "path"], default: str, /) -> str: ...
 
     @overload
     def get(self, key: Literal["headers"], default: Headers, /) -> Headers: ...
@@ -74,20 +63,6 @@ def _header(headers: Headers, name: bytes) -> str | None:
     return next((value.decode("latin-1") for key, value in headers if key.lower() == name), None)
 
 
-def _relative_path(path: str, root_path: str) -> str:
-    return path[len(root_path) :] if root_path and path.startswith(root_path) else path
-
-
-def is_excluded_path(path: str, root_path: str = "") -> bool:
-    """Health probes, metrics scrapes, the admin UI's static assets, and docs pages are never access-logged,
-    nor are the paths listed in LITELLM_DISABLE_ACCESS_LOG_PATHS."""
-    relative: Final = _relative_path(path, root_path)
-    is_default_excluded: Final = any(
-        relative == prefix or relative.startswith(f"{prefix}/") for prefix in EXCLUDED_PATH_PREFIXES
-    )
-    return is_default_excluded or path in disabled_access_log_paths()
-
-
 def stored_key_hash(auth: UserAPIKeyAuth) -> str | None:
     """Only a virtual key the proxy verified carries its stored hash as ``token``. Any other token, a custom auth
     credential say, can be the raw secret whatever its shape, so it is never logged."""
@@ -108,6 +83,7 @@ def _caller_fields(auth: UserAPIKeyAuth | None) -> Iterator[tuple[str, str]]:
         ("team_id", auth.team_id),
         ("team_alias", auth.team_alias),
         ("org_id", auth.org_id),
+        ("impersonated_by", auth.impersonated_by),
     )
     yield from ((name, value) for name, value in candidates if value)
 
@@ -143,10 +119,13 @@ class _ObservedResponse:
 
     def observe(self, message: Message) -> None:
         fields: Final = _message_fields(message)
-        if fields.get("type", "") != "http.response.start":
+        message_type: Final = fields.get("type", "")
+        if message_type in _RESPONSE_START_TYPES:
+            self.status = fields.get("status", 0)
+            self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
             return
-        self.status = fields.get("status", 0)
-        self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
+        if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
+            self.status = _WEBSOCKET_HANDSHAKE_STATUS[message_type]
 
 
 async def _run_app(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> BaseException | None:
@@ -158,11 +137,13 @@ async def _run_app(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> 
 
 
 class AccessLogMiddleware:
-    """Pure ASGI middleware that writes one INFO record per HTTP request on the access facility.
+    """Pure ASGI middleware that writes one INFO record per HTTP request or WebSocket connection on the access facility.
 
     The query string is never logged, since it can carry credentials. ``error_type`` follows the OpenTelemetry
     HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx.
-    The request path goes into the message percent-encoded, so it can never parse as JSON fields.
+    The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry who
+    called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
+    closes, as the GET handshake that opened it, with 101 once accepted and 403 when closed before that.
     """
 
     def __init__(
@@ -176,9 +157,13 @@ class AccessLogMiddleware:
         self.trusted_proxy_cidrs: Final = trusted_proxy_cidrs
 
     def _is_logged(self, scope: _ScopeFields) -> bool:
-        if scope.get("type", "") != "http" or self.logger.disabled or not self.logger.isEnabledFor(logging.INFO):
+        if (
+            scope.get("type", "") not in _LOGGED_SCOPE_TYPES
+            or self.logger.disabled
+            or not self.logger.isEnabledFor(logging.INFO)
+        ):
             return False
-        return not is_excluded_path(scope.get("path", ""), scope.get("root_path", ""))
+        return scope.get("path", "") not in disabled_access_log_paths()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._is_logged(_scope_fields(scope)):
@@ -192,14 +177,13 @@ class AccessLogMiddleware:
             await send(message)
 
         started_ns: Final = time.perf_counter_ns()
-        auth_token: Final = REQUEST_AUTH.set(None)
-        failure: Final = await _run_app(self.app, scope, receive, observing_send)
-        auth: Final = REQUEST_AUTH.get()
-        REQUEST_AUTH.reset(auth_token)
+        auth_slot: Final = RequestAuthSlot()
+        with capture_request_auth(auth_slot):
+            failure: Final = await _run_app(self.app, scope, receive, observing_send)
         duration_ms: Final = round((time.perf_counter_ns() - started_ns) / 1_000_000, 3)
 
         try:
-            self._write(scope, response, failure, auth, duration_ms)
+            self._write(scope, response, failure, auth_slot.auth, duration_ms)
         except Exception:  # noqa: BLE001  # the access log must never fail a request that was already served
             verbose_proxy_logger.warning("access log record failed", exc_info=True)
         if failure is not None:
@@ -208,7 +192,7 @@ class AccessLogMiddleware:
     def _client_ip(self, scope: Scope) -> str | None:
         cidrs: Final = self.trusted_proxy_cidrs()
         return resolve_client_ip(
-            Request(scope), TrustedProxyConfig(use_forwarded_for=bool(cidrs), trusted_proxy_cidrs=cidrs)
+            HTTPConnection(scope), TrustedProxyConfig(use_forwarded_for=bool(cidrs), trusted_proxy_cidrs=cidrs)
         )[0]
 
     def _write(
@@ -220,10 +204,11 @@ class AccessLogMiddleware:
         duration_ms: float,
     ) -> None:
         fields: Final = _scope_fields(scope)
-        method: Final = fields.get("method", "")
+        method: Final = fields.get("method", _WEBSOCKET_HANDSHAKE_METHOD)
         path: Final = fields.get("path", "")
         status: Final = _status_of(response, failure)
         client_ip: Final = self._client_ip(scope)
+        caller: Final = tuple(_caller_fields(auth))
         record_fields: Final[Mapping[str, object]] = {
             "duration_ms": duration_ms,
             "client_ip": client_ip,
@@ -232,17 +217,18 @@ class AccessLogMiddleware:
             "route": _route_template(fields.get("route", None)),
             "status": status,
             "user_agent": _header(fields.get("headers", ()), _USER_AGENT_HEADER),
-            **dict(_caller_fields(auth)),
+            **dict(caller),
             "error_type": _error_type(status, failure),
             "otel_trace_id": _otel_trace_id(),
             "call_id": response.call_id,
         }
         self.logger.info(
-            '%s "%s %s" %s %sms',
+            '%s "%s %s" %s %sms%s',
             client_ip or "-",
             quote(method, safe=""),
             quote(path, safe="/"),
             status,
             duration_ms,
+            "".join(f" {name}={quote(value, safe='')}" for name, value in caller),
             extra={name: value for name, value in record_fields.items() if value is not None},
         )

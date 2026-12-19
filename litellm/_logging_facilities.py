@@ -29,7 +29,7 @@ DATABASE_LOGGER_NAME: Final = f"{PROXY_LOGGER_NAME}.database"
 FACILITY_LOGGERS: Final[Mapping[LogFacility, tuple[str, ...]]] = MappingProxyType(
     {
         LogFacility.ACCESS: (ACCESS_LOGGER_NAME, SERVER_ACCESS_LOGGER_NAME),
-        LogFacility.DATABASE: (DATABASE_LOGGER_NAME, "prisma"),
+        LogFacility.DATABASE: (DATABASE_LOGGER_NAME,),
         LogFacility.PROXY: (PROXY_LOGGER_NAME,),
         LogFacility.ROUTER: (ROUTER_LOGGER_NAME,),
         LogFacility.SDK: (SDK_LOGGER_NAME,),
@@ -112,25 +112,66 @@ def _handlers_reached(logger: logging.Logger) -> Iterator[logging.Handler]:
         yield from _handlers_reached(logger.parent)
 
 
-def _loggers_with_level(
-    levels: Mapping[LogFacility, int], get_logger: Callable[[str], logging.Logger]
-) -> Iterator[tuple[logging.Logger, int]]:
-    for facility, level in levels.items():
-        for name in FACILITY_LOGGERS[facility]:
-            yield get_logger(name), level
+def _configured_levels_at_or_above(logger_name: str, levels: Mapping[LogFacility, int]) -> Iterator[int]:
+    facilities: Final = (_FACILITY_BY_LOGGER.get(name) for name in _dotted_ancestors(logger_name))
+    return (levels[facility] for facility in facilities if facility is not None and facility in levels)
+
+
+class _FacilityLevelFilter(logging.Filter):
+    """Holds a lowered handler at its own level for records from loggers outside the configured facilities."""
+
+    def __init__(self, handler_level: int, levels: Mapping[LogFacility, int]) -> None:
+        super().__init__()
+        self.handler_level: Final = handler_level
+        self.levels: Final = levels
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= next(_configured_levels_at_or_above(record.name, self.levels), self.handler_level)
+
+
+def _facility_filter_of(handler: logging.Handler) -> _FacilityLevelFilter | None:
+    return next((f for f in handler.filters if isinstance(f, _FacilityLevelFilter)), None)
+
+
+def _set_handler_floor(handler: logging.Handler, lowest: int | None, levels: Mapping[LogFacility, int]) -> None:
+    installed: Final = _facility_filter_of(handler)
+    own_level: Final = handler.level if installed is None else installed.handler_level
+    if installed is not None:
+        handler.removeFilter(installed)
+    if lowest is None or lowest >= own_level:
+        handler.setLevel(own_level)
+        return
+    handler.setLevel(lowest)
+    handler.addFilter(_FacilityLevelFilter(own_level, levels))
+
+
+def _handlers_with_level(
+    loggers: tuple[tuple[logging.Logger, int | None], ...],
+) -> Iterator[tuple[logging.Handler, int | None]]:
+    for logger, level in loggers:
+        for handler in _handlers_reached(logger):
+            yield handler, level
+
+
+def _lowest_configured_level(
+    handler: logging.Handler, reached: tuple[tuple[logging.Handler, int | None], ...]
+) -> int | None:
+    return min((level for other, level in reached if other is handler and level is not None), default=None)
 
 
 def apply_facility_levels(
     levels: Mapping[LogFacility, int], get_logger: Callable[[str], logging.Logger] = logging.getLogger
 ) -> None:
-    """Set each facility's loggers to its level, and lower any handler they reach that would drop those records."""
-    loggers: Final = tuple(_loggers_with_level(levels, get_logger))
+    """Set each configured facility's loggers to its level. A handler they reach that would drop those records is
+    lowered, but keeps its own level for every logger outside the configured facilities, and gets it back once no
+    configured facility needs it lower."""
+    loggers: Final = tuple((get_logger(name), levels.get(facility)) for name, facility in _facility_loggers())
     for logger, level in loggers:
-        logger.setLevel(level)
-    for logger, level in loggers:
-        for handler in _handlers_reached(logger):
-            if handler.level > level:
-                handler.setLevel(level)
+        if level is not None:
+            logger.setLevel(level)
+    reached: Final = tuple(_handlers_with_level(loggers))
+    for handler in frozenset(handler for handler, _ in reached):
+        _set_handler_floor(handler, _lowest_configured_level(handler, reached), levels)
 
 
 ACCESS_LOG_OFF: Final = logging.CRITICAL + 1

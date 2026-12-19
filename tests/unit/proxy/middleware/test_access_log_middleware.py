@@ -1,20 +1,25 @@
+import asyncio
 import functools
+import gzip
 import hashlib
 import json
 import logging
 from collections.abc import Callable, Sequence
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import JsonFormatter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
+from litellm.proxy.request_auth_context import REQUEST_AUTH, set_request_auth
 
 _RAW_KEY = "-".join(("sk", "access", "log", "test", "key"))
 
@@ -55,17 +60,36 @@ def _app(
     logger: logging.Logger,
     trusted_proxy_cidrs: Callable[[], Sequence[str]] = lambda: (),
     authenticate: Callable[[], UserAPIKeyAuth] = _virtual_key_auth,
+    decompress_requests: bool = False,
 ) -> FastAPI:
     app = FastAPI()
 
     async def authenticated() -> UserAPIKeyAuth:
         auth = authenticate()
-        REQUEST_AUTH.set(auth)
+        set_request_auth(auth)
         return auth
 
     @app.post("/v1/chat/completions")
     async def chat(_: UserAPIKeyAuth = Depends(authenticated)) -> JSONResponse:
         return JSONResponse({"ok": True}, headers={"x-litellm-call-id": "call-123"})
+
+    @app.post("/mcp")
+    async def mcp() -> JSONResponse:
+        async def handle_in_its_own_task() -> None:
+            await authenticated()
+
+        await asyncio.create_task(handle_in_its_own_task())
+        return JSONResponse({})
+
+    @app.websocket("/v1/realtime")
+    async def realtime(websocket: WebSocket, _: UserAPIKeyAuth = Depends(authenticated)) -> None:
+        await websocket.accept()
+        await websocket.send_text("ready")
+        await websocket.close()
+
+    @app.websocket("/v1/realtime/refused")
+    async def realtime_refused(websocket: WebSocket) -> None:
+        await websocket.close(code=1008)
 
     @app.get("/key/{key_id}")
     async def key_info(key_id: str) -> JSONResponse:
@@ -84,6 +108,8 @@ def _app(
         raise RuntimeError("handler failed")
 
     app.router.routes.sort(key=lambda route: getattr(route, "path", "") == "/{rest:path}")
+    if decompress_requests:
+        app.add_middleware(RequestBodyDecompressionMiddleware)
     app.add_middleware(AccessLogMiddleware, logger=logger, trusted_proxy_cidrs=trusted_proxy_cidrs)
     return app
 
@@ -113,8 +139,10 @@ async def test_an_authenticated_llm_call_is_logged_once_with_every_caller_field(
     assert response.status_code == 200, response.text
     assert len(lines.lines) == 1, lines.lines
     line = lines.lines[0]
+    key_hash = hashlib.sha256(_RAW_KEY.encode()).hexdigest()
     assert _fields(line) == {
-        "message": '198.51.100.4 "POST /v1/chat/completions" 200 ' + f"{line['duration_ms']}ms",
+        "message": f'198.51.100.4 "POST /v1/chat/completions" 200 {line["duration_ms"]}ms key_alias=ci-key '
+        f"key_hash={key_hash} user_id=user-1 end_user_id=customer-9 team_id=team-1 team_alias=platform org_id=org-1",
         "level": "INFO",
         "severity": "INFO",
         "client_ip": "198.51.100.4",
@@ -124,7 +152,7 @@ async def test_an_authenticated_llm_call_is_logged_once_with_every_caller_field(
         "status": 200,
         "user_agent": "ci-agent/1.0",
         "key_alias": "ci-key",
-        "key_hash": hashlib.sha256(_RAW_KEY.encode()).hexdigest(),
+        "key_hash": key_hash,
         "user_id": "user-1",
         "end_user_id": "customer-9",
         "team_id": "team-1",
@@ -164,20 +192,9 @@ async def test_identity_from_one_request_does_not_leak_into_the_next():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path",
-    ["/health", "/health/liveliness", "/metrics", "/metrics/", "/ui", "/ui/assets/app.js", "/openapi.json"],
+    ["/health", "/health/test_connection", "/metrics", "/ui/assets/app.js", "/openapi.json", "/.well-known/x"],
 )
-async def test_probe_metrics_ui_and_docs_paths_are_not_logged(path: str):
-    logger, lines = _access_logger()
-    async with _client(_app(logger)) as client:
-        response = await client.get(path)
-
-    assert response.status_code == 200
-    assert lines.lines == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/model/metrics", "/healthz", "/v1/ui-config", "/key/health"])
-async def test_admin_paths_that_only_resemble_an_excluded_path_are_still_logged(path: str):
+async def test_probe_metrics_ui_and_docs_paths_are_logged_like_any_other_request(path: str):
     logger, lines = _access_logger()
     async with _client(_app(logger)) as client:
         await client.get(path)
@@ -299,3 +316,74 @@ async def test_an_identity_already_in_the_callers_context_is_not_logged_for_an_u
         REQUEST_AUTH.reset(stale)
 
     assert "key_alias" not in lines.lines[0], lines.lines[0]
+
+
+@pytest.mark.asyncio
+async def test_an_identity_resolved_in_a_task_the_request_spawned_is_logged():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        await client.post("/mcp", json={})
+
+    assert (lines.lines[0]["path"], lines.lines[0].get("key_alias")) == ("/mcp", "ci-key")
+
+
+@pytest.mark.asyncio
+async def test_an_impersonated_request_names_the_admin_behind_it():
+    logger, lines = _access_logger()
+    def impersonated() -> UserAPIKeyAuth:
+        return _virtual_key_auth().model_copy(update={"user_id": "user-7", "impersonated_by": "admin-1"})
+
+    async with _client(_app(logger, authenticate=impersonated)) as client:
+        await client.post("/v1/chat/completions", json={})
+
+    line = lines.lines[0]
+    assert (line["user_id"], line["impersonated_by"]) == ("user-7", "admin-1")
+    assert str(line["message"]).endswith(" impersonated_by=admin-1")
+
+
+@pytest.mark.asyncio
+async def test_an_identity_value_cannot_forge_another_pair_in_the_text_line():
+    logger, lines = _access_logger()
+    def forged_alias() -> UserAPIKeyAuth:
+        return _virtual_key_auth().model_copy(update={"key_alias": "ci key_hash=forged", "user_id": None})
+
+    async with _client(_app(logger, authenticate=forged_alias)) as client:
+        await client.post("/v1/chat/completions", json={})
+
+    assert " key_alias=ci%20key_hash%3Dforged " in str(lines.lines[0]["message"])
+
+
+@pytest.mark.asyncio
+async def test_the_route_template_is_logged_for_a_compressed_request_body():
+    logger, lines = _access_logger()
+    async with _client(_app(logger, decompress_requests=True)) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            content=gzip.compress(b"{}"),
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert [line["route"] for line in lines.lines] == ["/v1/chat/completions"]
+
+
+def test_a_websocket_connection_is_logged_with_its_caller_once_it_closes():
+    logger, lines = _access_logger()
+    with TestClient(_app(logger), client=("198.51.100.4", 50000)) as client:
+        with client.websocket_connect("/v1/realtime") as websocket:
+            assert websocket.receive_text() == "ready"
+
+    assert len(lines.lines) == 1, lines.lines
+    line = lines.lines[0]
+    assert str(line["message"]).startswith('198.51.100.4 "GET /v1/realtime" 101 '), line["message"]
+    assert (line["method"], line["path"], line["route"], line["status"]) == ("GET", "/v1/realtime", "/v1/realtime", 101)
+    assert (line["key_alias"], line["team_id"]) == ("ci-key", "team-1")
+
+
+def test_a_websocket_refused_before_accept_is_logged_as_403():
+    logger, lines = _access_logger()
+    with TestClient(_app(logger)) as client, pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/v1/realtime/refused"):
+            pass
+
+    assert [(line["path"], line["status"]) for line in lines.lines] == [("/v1/realtime/refused", 403)]
