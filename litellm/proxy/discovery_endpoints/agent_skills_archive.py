@@ -133,17 +133,11 @@ def build_agent_skill_archive(
     if selected is None:
         return None
     manifest_content: Final = next(data for path, data, _ in selected if path == SKILL_MANIFEST_FILENAME)
+    if _agent_skill_manifest_error(manifest_content) is not None:
+        return None
     manifest: Final = agent_skill_frontmatter(manifest_content)
     name: Final = _frontmatter_text(manifest, "name")
     description: Final = _frontmatter_text(manifest, "description")
-    if (
-        name is None
-        or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
-        or len(name) > 64
-        or description is None
-        or len(description) > 1024
-    ):
-        return None
     archive: Final = pack_skill_archive(selected)
     return SkillArchive(
         content=archive,
@@ -152,6 +146,31 @@ def build_agent_skill_archive(
         declared_description=description,
         manifest_content=manifest_content,
     )
+
+
+def agent_skill_archive_error(content: bytes) -> str | None:
+    members: Final = read_skill_archive_members(content, for_upload=True)
+    if members is None:
+        return None
+    manifest_content: Final = next(data for path, data, _ in members if path == SKILL_MANIFEST_FILENAME)
+    return _agent_skill_manifest_error(manifest_content)
+
+
+def _agent_skill_manifest_error(manifest_content: bytes) -> str | None:
+    if len(manifest_content) > MAX_SKILL_MANIFEST_BYTES:
+        return "SKILL.md must be 1 MiB or smaller"
+    manifest: Final = agent_skill_frontmatter(manifest_content)
+    name: Final = _frontmatter_text(manifest, "name")
+    description: Final = _frontmatter_text(manifest, "description")
+    if name is None or description is None:
+        return "SKILL.md must contain valid YAML frontmatter declaring name and description"
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or len(name) > 64:
+        return (
+            "SKILL.md name must contain lowercase letters, numbers, and single hyphens, and be 64 characters or fewer"
+        )
+    if len(description) > 1024:
+        return "SKILL.md description is too long (1024 characters maximum)"
+    return None
 
 
 def _flattened_members(
