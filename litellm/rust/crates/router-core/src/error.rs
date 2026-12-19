@@ -156,13 +156,37 @@ impl Error {
     /// A callback filter turned the group's candidates away: the group is served, so the failure
     /// is the caller's answer and never a missing deployment.
     pub fn is_callback_filter_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::Attempt {
-                raised_by: RaisedBy::CallbackFilter,
-                ..
-            }
-        )
+        match self {
+            Self::Attempt { raised_by, .. } => match raised_by {
+                RaisedBy::CallbackFilter => true,
+                RaisedBy::Host(_) | RaisedBy::PreCallCheck(_) | RaisedBy::Core => false,
+            },
+            Self::Config(_)
+            | Self::Refused(_)
+            | Self::UnknownModel { .. }
+            | Self::NoHealthyDeployments { .. }
+            | Self::Cache(_)
+            | Self::Retired
+            | Self::Paused { .. }
+            | Self::NotPassThrough { .. }
+            | Self::NoPassThroughDeployments { .. }
+            | Self::OnlyMarkers { .. }
+            | Self::EndpointNotSupported { .. }
+            | Self::PtuReserved { .. }
+            | Self::MultipleTeams { .. }
+            | Self::MultipleModelGroups { .. }
+            | Self::Reserved { .. }
+            | Self::ContextWindowExceeded { .. }
+            | Self::UnsupportedParams { .. }
+            | Self::RoutingPluginsLeftNothing { .. }
+            | Self::InvalidRouterWeights
+            | Self::NonNumericWeight { .. }
+            | Self::RoutingPluginsNeedAsync
+            | Self::MissingRoutingGroup { .. }
+            | Self::DefaultDeploymentRaises { .. }
+            | Self::IndexOutOfRange { .. }
+            | Self::ModelInfo { .. } => false,
+        }
     }
 
     /// The failed attempt behind this error, when a deployment was called.
