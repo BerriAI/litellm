@@ -1,0 +1,84 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { microsoftAppScript, microsoftEndpoints } from "./microsoft";
+import { slackAppUrl } from "./slack";
+
+const CALLBACK = "https://gateway.example.com/team/callback";
+
+describe("Slack link", () => {
+  it("carries the callback, the scopes and MCP access", () => {
+    const url = new URL(slackAppUrl(CALLBACK, ["chat:write", "users:read"]));
+    expect(`${url.origin}${url.pathname}`).toBe("https://api.slack.com/apps");
+    expect(url.searchParams.get("new_app")).toBe("1");
+    expect(JSON.parse(String(url.searchParams.get("manifest_json")))).toEqual({
+      display_information: { name: "LiteLLM MCP" },
+      oauth_config: { redirect_urls: [CALLBACK], scopes: { user: ["chat:write", "users:read"] } },
+      settings: { is_mcp_enabled: true, token_rotation_enabled: false },
+    });
+  });
+});
+
+const FAKE_AZ = `#!/bin/bash
+echo "$*" >> "$AZ_LOG"
+case "$*" in
+  "ad app create"*) echo app-1 ;;
+  *oauth2PermissionScopes*) [[ "$*" =~ value==\\'([^\\']+)\\' && "\${BASH_REMATCH[1]}" != "$AZ_MISSING" ]] && echo "id-\${BASH_REMATCH[1]}" ;;
+  *"credential reset"*) echo "<SECRET>" ;;
+  "account show"*) echo tenant-1 ;;
+esac
+exit 0
+`;
+
+const runScript = (script: string, missingPermission = "") => {
+  const bin = mkdtempSync(join(tmpdir(), "fake-az-"));
+  const log = join(bin, "calls.log");
+  writeFileSync(join(bin, "az"), FAKE_AZ, { mode: 0o755 });
+  writeFileSync(join(bin, "sleep"), "#!/bin/sh\n", { mode: 0o755 });
+  const { stdout } = spawnSync("bash", ["-c", `${script}\necho "shell still open"`], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, AZ_LOG: log, AZ_MISSING: missingPermission },
+  });
+  return { printed: stdout.trim().split("\n"), calls: readFileSync(log, "utf8").trim().split("\n") };
+};
+
+describe("Microsoft script", () => {
+  it("makes a new app, grants only what the chosen servers use, and prints what to paste", () => {
+    const { printed, calls } = runScript(microsoftAppScript(CALLBACK, ["microsoft_work_iq", "microsoft_admin"]));
+    expect(calls.filter((call) => call.startsWith("ad app create"))).toHaveLength(1);
+    const granted = calls.flatMap(
+      (call) =>
+        call
+          .match(/--api (\S+) --api-permissions id-(\S+)=Scope/)
+          ?.slice(1)
+          .join(" ") ?? [],
+    );
+    expect(granted).toEqual([
+      "fdcc1f02-fc51-4226-8753-f668596af7f7 WorkIQAgent.Ask",
+      ...["MCP.Server.Access", "User.Read", "User.Read.All", "Group.Read.All", "Device.Read.All"].map(
+        (permission) => `00000003-0000-0000-c000-000000000000 ${permission}`,
+      ),
+    ]);
+    expect(printed).toEqual(["Tenant ID: tenant-1", "Client ID: app-1", "Client secret: <SECRET>", "shell still open"]);
+  });
+
+  it("stops before making a secret when a permission is missing, and leaves the admin's shell open", () => {
+    const { printed, calls } = runScript(microsoftAppScript(CALLBACK, ["microsoft_admin"]), "MCP.Server.Access");
+    expect(printed).toEqual(["shell still open"]);
+    expect(calls.join()).not.toContain("credential reset");
+  });
+
+  it("passes the callback as one value whatever it contains", () => {
+    const callback = "https://x.example/cb?a='$(id)'";
+    expect(runScript(microsoftAppScript(callback, [])).calls[0]).toContain(`--web-redirect-uris ${callback} --query`);
+  });
+
+  it("signs users in through the tenant that owns the app", () => {
+    expect(microsoftEndpoints(" contoso.onmicrosoft.com ")).toEqual({
+      authorization_url: "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/authorize",
+      token_url: "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token",
+    });
+  });
+});
