@@ -1,4 +1,6 @@
+import datetime as dt
 import os
+import shutil
 import subprocess
 import sys
 from contextlib import ExitStack, suppress
@@ -7,8 +9,12 @@ from typing import Final
 
 import httpx
 import psutil
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
-from litellm.proxy.granian_respawn import RESPAWN_ON_NOTICE, STOP_WARNING
+from litellm.proxy.granian_respawn import CRASH_LOOP_WARNING, RESPAWN_ON_NOTICE, STOP_WARNING
 from tests._master_key import MASTER_KEY
 from tests._wait_helpers import wait_until
 from tests.integration._support.database import scratch_database
@@ -29,6 +35,14 @@ if (Path(__file__).parent / "broken").exists():
     time.sleep(7)
     raise RuntimeError("the config broke after the workers started")
 
+proxy_handler_instance = CustomLogger()
+"""
+SLOW_START_CALLBACK: Final = """\
+import time
+
+from litellm.integrations.custom_logger import CustomLogger
+
+time.sleep(7)
 proxy_handler_instance = CustomLogger()
 """
 ONE_WORKER_STARTS_LATE_CALLBACK: Final = """\
@@ -60,7 +74,12 @@ proxy_handler_instance = CustomLogger()
 
 
 def _start_proxy(
-    directory: Path, port: int, log: Path, database_url: str | None, config: str = MASTER_KEY_CONFIG
+    directory: Path,
+    port: int,
+    log: Path,
+    database_url: str | None,
+    config: str = MASTER_KEY_CONFIG,
+    extra_args: tuple[str, ...] = (),
 ) -> subprocess.Popen[bytes]:
     config_path: Final = directory / "config.yaml"
     config_path.write_text(config)
@@ -81,6 +100,7 @@ def _start_proxy(
                 "--port",
                 str(port),
                 *(() if database_url is None else ("--use_prisma_db_push",)),
+                *extra_args,
             ],
             env={**inherited, **database, "LITELLM_MASTER_KEY": MASTER_KEY},
             stdout=sink,
@@ -118,24 +138,24 @@ def _started_workers(log: Path) -> int:
     return _console(log).count("Started worker-")
 
 
-def _serves(port: int) -> bool:
+def _serves(port: int, scheme: str = "http") -> bool:
     try:
-        return httpx.get(f"http://127.0.0.1:{port}/health/liveliness", timeout=2).status_code == 200
+        return httpx.get(f"{scheme}://127.0.0.1:{port}/health/liveliness", timeout=2, verify=False).status_code == 200
     except httpx.HTTPError:
         return False
 
 
-def _wait_until_serving(log: Path, port: int, started: int) -> None:
+def _wait_until_serving(log: Path, port: int, started: int, scheme: str = "http") -> None:
     wait_until(
-        lambda: _started_workers(log) == started and _serves(port),
+        lambda: _started_workers(log) == started and _serves(port, scheme),
         message=f"{started} Granian worker starts and the proxy serving",
         timeout_s=300,
         interval_s=0.5,
     )
 
 
-def _wait_until_replacing_workers(log: Path, port: int) -> None:
-    _wait_until_serving(log, port, started=WORKERS)
+def _wait_until_replacing_workers(log: Path, port: int, scheme: str = "http") -> None:
+    _wait_until_serving(log, port, started=WORKERS, scheme=scheme)
     wait_until(
         lambda: RESPAWN_ON_NOTICE in _console(log),
         message="the proxy saying a worker that exits is now replaced",
@@ -236,6 +256,66 @@ def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path) -> N
     assert proxy.returncode == 1
     assert _console(log).count("Respawning worker-") == 1
     assert STOP_WARNING in _console(log)
+
+
+def _write_tls_identity(directory: Path) -> None:
+    directory.mkdir()
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    cert: Final = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc))
+        .not_valid_after(dt.datetime(2036, 1, 1, tzinfo=dt.timezone.utc))
+        .sign(key, hashes.SHA256())
+    )
+    _ = (directory / "tls.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    _ = (directory / "tls.key").write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+
+
+def _mount_tls_secret(certs: Path) -> None:
+    certs.mkdir()
+    _write_tls_identity(certs / "..v1")
+    (certs / "..data").symlink_to("..v1")
+    (certs / "tls.crt").symlink_to("..data/tls.crt")
+    (certs / "tls.key").symlink_to("..data/tls.key")
+
+
+def _rotate_tls_secret(certs: Path) -> None:
+    _write_tls_identity(certs / "..v2")
+    (certs / "..data_tmp").symlink_to("..v2")
+    _ = (certs / "..data_tmp").replace(certs / "..data")
+    shutil.rmtree(certs / "..v1")
+
+
+def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path: Path) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(SLOW_START_CALLBACK)
+    certs: Final = tmp_path / "certs"
+    _mount_tls_secret(certs)
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    tls: Final = ("--ssl_certfile_path", str(certs / "tls.crt"), "--ssl_keyfile_path", str(certs / "tls.key"))
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG, extra_args=tls)
+    try:
+        _wait_until_replacing_workers(log, port, scheme="https")
+        _rotate_tls_secret(certs)
+        kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting once replacements kept exiting right after their startup",
+            timeout_s=180,
+            interval_s=0.5,
+        )
+    finally:
+        stop_child(proxy)
+    assert proxy.returncode == 1
+    assert CRASH_LOOP_WARNING in _console(log)
+    assert _console(log).count("Respawning worker-") <= 2
 
 
 def test_granian_replaces_a_worker_that_dies_while_another_is_still_starting(tmp_path: Path) -> None:
