@@ -14,6 +14,15 @@ if TYPE_CHECKING:
     from litellm.types.router import RouterModelGroupAliasItem
 
 _PATTERN_DEPLOYMENTS: Final = TypeAdapter(Mapping[str, tuple[Mapping[str, object], ...]])
+APPLY_DISCOVERABLE_TO_ADMINS_SETTING: Final = "apply_discoverable_to_admins"
+
+
+def applies_discoverable_to_admins(general_settings: Mapping[str, object]) -> bool:
+    """Whether `/v1/models` also hides `model_info.discoverable: false` models from admins.
+
+    Only a real `true` counts so quoted strings never silently hide models.
+    """
+    return general_settings.get(APPLY_DISCOVERABLE_TO_ADMINS_SETTING, False) is True
 
 
 def is_undiscoverable_deployment(deployment: Mapping[str, object]) -> bool:
@@ -90,8 +99,10 @@ def undiscoverable_model_names(
     llm_router: Router | None,
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
+    *,
+    include_admins: bool = False,
 ) -> frozenset[str]:
-    if llm_router is None or user_api_key_has_admin_view(user_api_key_dict):
+    if llm_router is None or (not include_admins and user_api_key_has_admin_view(user_api_key_dict)):
         return frozenset()
     registry: Final = llm_router.registry()
     undiscoverable_rows: Final = tuple(row for row in registry.deployments() or () if is_undiscoverable_deployment(row))
@@ -111,8 +122,10 @@ def undiscoverable_model_groups(
     llm_router: Router | None,
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
+    *,
+    include_admins: bool = False,
 ) -> frozenset[str]:
-    if llm_router is None or user_api_key_has_admin_view(user_api_key_dict):
+    if llm_router is None or (not include_admins and user_api_key_has_admin_view(user_api_key_dict)):
         return frozenset()
     return frozenset(
         row["model_name"]
