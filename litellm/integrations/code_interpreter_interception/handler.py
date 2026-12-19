@@ -23,7 +23,8 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_auto_mode,
     allowed_tools_tool_choice_with_builtin_as_function,
 )
-from litellm.litellm_core_utils.core_helpers import require_get
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs, require_get
+from litellm.litellm_core_utils.deployment_pricing import str_keyed
 from litellm.llms.base_llm.sandbox.transformation import (
     CodeExecutionResult,
     ContainerHandle,
@@ -218,7 +219,7 @@ def _narrow_tool_call(tool_call: Mapping[str, object]) -> CodeExecutionToolCall:
     }
 
 
-def _extract_session_id(kwargs: dict[str, object]) -> str | None:
+def _extract_session_id(kwargs: Mapping[str, object]) -> str | None:
     for meta_key in ("metadata", "litellm_metadata"):
         meta = kwargs.get(meta_key)
         if isinstance(meta, dict):
@@ -230,8 +231,21 @@ def _extract_session_id(kwargs: dict[str, object]) -> str | None:
 
 
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
-    identity: Final = kwargs.get("user_api_key_hash")
-    return identity if isinstance(identity, str) else ""
+    stamped: Final = str_keyed(kwargs.get(get_metadata_variable_name_from_kwargs(kwargs)))
+    key_hash: Final = stamped.get("user_api_key_hash")
+    return key_hash if isinstance(key_hash, str) else ""
+
+
+def _session_sandbox_key(kwargs: Mapping[str, object]) -> str | None:
+    session_id: Final = _extract_session_id(kwargs)
+    if not session_id:
+        return None
+    identity: Final = _extract_identity(kwargs)
+    if identity:
+        return f"{identity}:{session_id}"
+    if "proxy_server_request" in kwargs:
+        return None
+    return session_id
 
 
 def _bridged_from_responses(kwargs: Mapping[str, object], call_type: CallTypes | None) -> bool:
@@ -337,10 +351,9 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
             return None
 
         kwargs[_INTERCEPTION_ACTIVE_KEY] = True
-        session_id: Final = _extract_session_id(kwargs)
-        if session_id:
-            identity: Final = _extract_identity(kwargs)
-            kwargs[_SANDBOX_KEY] = f"{identity}:{session_id}" if identity else session_id
+        session_sandbox_key: Final = _session_sandbox_key(kwargs)
+        if session_sandbox_key is not None:
+            kwargs[_SANDBOX_KEY] = session_sandbox_key
             kwargs[_SESSION_SCOPED_KEY] = True
         else:
             kwargs[_SANDBOX_KEY] = uuid.uuid4().hex
