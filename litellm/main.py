@@ -2113,10 +2113,12 @@ _PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
         "databricks",
         "bytez",
         "watsonx",
+        "maritalk",
+        "amazon_nova",
     }
 )
 _PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
-    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai"}
+    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai", "maritalk", "amazon_nova"}
 )
 # FIXME: these providers' dispatch functions never passed `acompletion` on, so `acompletion()` sends their calls
 # with the sync client and their async streams fail on the first chunk
