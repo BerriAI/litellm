@@ -162,6 +162,7 @@ from litellm.utils import (
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
+    model_cost_registration_batch,
     model_cost_registration_key,
     pricing_with_overrides,
 )
@@ -1358,13 +1359,14 @@ class HostRegistry(HostModelInfo):
         the deployments served before the call are put back and the error is raised."""
         previous: Final = [copy.deepcopy(dict(entry)) for entry in self._core_model_list]
         attempt: Final = _creating(model_list)
-        try:
-            self._replace_model_list(attempt)
-        except Exception:
-            self._replace_model_list(_creating(previous))
-            self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
-            raise
-        self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
+        with model_cost_registration_batch():
+            try:
+                self._replace_model_list(attempt)
+            except Exception:
+                self._replace_model_list(_creating(previous))
+                self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
+                raise
+            self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
 
     def _withdraw_shared_capabilities(
         self, entries: Iterable[Mapping[str, object]], served: Sequence[Mapping[str, object]]
@@ -2078,17 +2080,18 @@ class HostRegistry(HostModelInfo):
         """Re-register every served deployment's cost-map entries (``replay_model_cost_registrations``)."""
         provider_unresolved: Final = self._provider_unresolved_deployments
         self._provider_unresolved_deployments = ()
-        for create_deployment in provider_unresolved:
-            create_deployment()
-        for entry in tuple(self._core_model_list):
-            try:
-                deployment = Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry
-            except Exception:  # noqa: BLE001  # a malformed entry must not abort the rest of the rebuild
-                verbose_router_logger.exception(
-                    "Router: could not rebuild cost-map entry for a deployment during a price data reload"
-                )
-                continue
-            register_deployment_pricing(self._host, deployment)
+        with model_cost_registration_batch():
+            for create_deployment in provider_unresolved:
+                create_deployment()
+            for entry in tuple(self._core_model_list):
+                try:
+                    deployment = Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry
+                except Exception:  # noqa: BLE001  # a malformed entry must not abort the rest of the rebuild
+                    verbose_router_logger.exception(
+                        "Router: could not rebuild cost-map entry for a deployment during a price data reload"
+                    )
+                    continue
+                register_deployment_pricing(self._host, deployment)
         self._invalidate_model_group_info_cache()
         if provider_unresolved:
             self._on_change()
