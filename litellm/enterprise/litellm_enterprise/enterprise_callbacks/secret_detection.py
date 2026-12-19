@@ -11,23 +11,29 @@ import sys
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
+import asyncio
 import configparser
 import contextlib
+import contextvars
 import hashlib
 import itertools
 import json
 import re
 import tempfile
+import threading
+import time
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional, TypeVar
 
 from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -55,6 +61,16 @@ GUARDRAIL_PROVIDER = "hide-secrets"
 _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
+
+# detect-secrets keeps its plugin and filter settings in a process-wide
+# singleton that transient_settings rewrites per scan, so scans cannot run
+# concurrently. One worker thread keeps that serialization while moving the
+# CPU-bound scan off the event loop, where it used to stall health checks.
+_scan_lock: Final = threading.Lock()
+_scan_executor: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan")
+_DEFAULT_SCAN_TIMEOUT_SECONDS: Final = 30.0
+
+_T = TypeVar("_T")
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -617,36 +633,75 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     # path skips should_run_check and never sees data["prompt"]).
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
-    def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
+    def __init__(
+        self,
+        detect_secrets_config: Optional[Mapping[str, object]] = None,
+        scan_timeout_seconds: float = _DEFAULT_SCAN_TIMEOUT_SECONDS,
+        **kwargs,
+    ):
+        if scan_timeout_seconds <= 0:
+            raise ValueError("scan_timeout_seconds must be positive")
         self.user_defined_detect_secrets_config = detect_secrets_config
+        self._scan_timeout_seconds = scan_timeout_seconds
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
         super().__init__(**kwargs)
+
+    async def _run_scan_off_loop(self, work: Callable[[], _T]) -> _T:
+        """Run one request's redaction in the scan thread, failing closed on timeout.
+
+        A scan that runs past the deadline cannot be interrupted, so the
+        request is refused instead of forwarded unscanned, and work that is
+        still queued when its deadline passes is skipped rather than run.
+        """
+        deadline: Final = time.monotonic() + self._scan_timeout_seconds
+
+        def run() -> _T:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("hide secrets scan deadline passed while queued")
+            return work()
+
+        context: Final = contextvars.copy_context()
+        try:
+            return await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, run),
+                timeout=self._scan_timeout_seconds,
+            )
+        except TimeoutError:
+            raise GuardrailRaisedException(
+                guardrail_name=self.guardrail_name or GUARDRAIL_NAME,
+                message=(
+                    f"Hide secrets scan did not finish within {self._scan_timeout_seconds:g} seconds, "
+                    "so the request was refused rather than forwarded unscanned."
+                ),
+                status_code=503,
+            ) from None
 
     def scan_message_for_secrets(self, message_content: str) -> list[dict[str, str]]:
         from detect_secrets.settings import transient_settings
 
-        digest: Final = hashlib.sha256(message_content.encode()).digest()
-        if digest in self._clean_scans:
-            self._clean_scans.move_to_end(digest)
-            return []
-        detect_secrets_config = (
-            self.user_defined_detect_secrets_config or _default_detect_secrets_config
-        )
-        with transient_settings(detect_secrets_config):
-            found: Final = _scan_lines(
-                (*message_content.splitlines(), *_quoted_assignments(message_content))
+        with _scan_lock:
+            digest: Final = hashlib.sha256(message_content.encode()).digest()
+            if digest in self._clean_scans:
+                self._clean_scans.move_to_end(digest)
+                return []
+            detect_secrets_config = (
+                self.user_defined_detect_secrets_config or _default_detect_secrets_config
             )
+            with transient_settings(detect_secrets_config):
+                found: Final = _scan_lines(
+                    (*message_content.splitlines(), *_quoted_assignments(message_content))
+                )
 
-        if not found:
-            self._clean_scans[digest] = None
-            if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
-                self._clean_scans.popitem(last=False)
-        return [
-            {"type": secret_type, "value": value}
-            for value, secret_type in sorted(
-                found, key=lambda pair: (-len(pair[0]), pair[1], pair[0])
-            )
-        ]
+            if not found:
+                self._clean_scans[digest] = None
+                if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
+                    self._clean_scans.popitem(last=False)
+            return [
+                {"type": secret_type, "value": value}
+                for value, secret_type in sorted(
+                    found, key=lambda pair: (-len(pair[0]), pair[1], pair[0])
+                )
+            ]
 
     def redact_text(self, text: str, source: str = "message") -> str:
         """Replace every detected secret in ``text`` with ``[REDACTED]`` and
@@ -729,7 +784,17 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if not texts or not any(texts):
             return inputs
         _masked_entity_count.set({})
-        return {**inputs, "texts": [self.redact_text(text) for text in texts]}
+        redacted: Final = await self._run_scan_off_loop(lambda: [self.redact_text(text) for text in texts])
+        return {**inputs, "texts": redacted}
+
+    def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
+        return walk_user_text(
+            data,
+            self.redact_text,
+            self.redact_tool_payload,
+            skip_tool_message=skip_tool_message,
+            visit_json=self.redact_json_input,
+        ) + self._redact_prompt(data)
 
     def _redact_prompt(self, data: dict[str, object]) -> int:
         """Redact ``data["prompt"]`` (the text-completion shape, which
@@ -767,13 +832,13 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
 
         # Covers multimodal list content + Responses-API input.
-        inspected = walk_user_text(
-            data,
-            self.redact_text,
-            self.redact_tool_payload,
-            skip_tool_message=effective_skip_tool_message_for_guardrail(self),
-            visit_json=self.redact_json_input,
-        ) + self._redact_prompt(data)
+        inspected: Final = await self._run_scan_off_loop(
+            partial(
+                self._redact_request,
+                data,
+                skip_tool_message=effective_skip_tool_message_for_guardrail(self),
+            )
+        )
 
         if inspected == 0:
             # Image-only, empty-text, and unsupported payloads inspected
