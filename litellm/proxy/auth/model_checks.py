@@ -914,7 +914,7 @@ def _known_models_from_wildcard(
             for wc_model in wildcard_models
             if wc_model.removeprefix(provider_id_prefix).startswith(model_prefix)
         ]
-        if filtered_wildcard_models:
+        if filtered_wildcard_models or _lists_served_model_ids(provider, litellm_params):
             wildcard_models = filtered_wildcard_models
         else:
             # add model prefix to wildcard models

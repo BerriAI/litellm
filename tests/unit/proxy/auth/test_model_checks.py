@@ -3415,6 +3415,29 @@ def test_a_deployment_that_turns_off_the_global_live_listing_keeps_its_static_ca
     )
 
 
+@pytest.mark.usefixtures("openai_compatible_server")
+@pytest.mark.parametrize("key_model", ["openai/gpt-*", "openai/zz-*"])
+def test_a_keys_wildcard_no_deployment_serves_lists_no_name_the_live_listing_lacks(
+    monkeypatch: pytest.MonkeyPatch, key_model: str
+) -> None:
+    import litellm
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    monkeypatch.setenv("OPENAI_API_BASE", _SERVER_API_BASE)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-listing")
+    key_listing: Final = get_complete_model_list(
+        key_models=[key_model],
+        team_models=[],
+        proxy_model_list=["bt/*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        llm_router=_wildcard_router("bt/*", "openai/*"),
+    )
+
+    assert set(key_listing) <= {f"openai/{served_id}" for served_id in (_SERVED_ORG_ID, _SERVED_HUB_ID)}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_model, token_aliases",

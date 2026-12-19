@@ -351,6 +351,29 @@ def test_potential_model_names_keeps_provider_prefixed_candidate():
     assert bare["provider_prefixed_model_name"] == bare["combined_model_name"] == "perplexity/glm-5.2"
 
 
+@pytest.mark.parametrize("mode", ["chat", "embedding"])
+def test_an_openai_compatible_servers_openai_prefixed_id_reads_the_openai_models_info_and_price(
+    local_model_cost_map: None, mode: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == mode
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"openai/openai/{openai_model}")
+    openai_model_info: Final = litellm.get_model_info(f"openai/{openai_model}")
+
+    assert served_id_info["key"] == openai_model_info["key"]
+    assert served_id_info["max_input_tokens"] == openai_model_info["max_input_tokens"]
+    assert litellm.cost_per_token(
+        model=f"openai/openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000
+    ) == litellm.cost_per_token(model=f"openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000)
+
+
 @pytest.mark.parametrize("capability", [True, False, None])
 def test_get_model_info_anthropic_compaction(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, capability: bool | None

@@ -7797,7 +7797,16 @@ def _model_cost_lookup_order(
         potential_model_names["combined_stripped_model_name"],
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
+        *_provider_catalog_name_of_a_served_id(potential_model_names),
     )
+
+
+def _provider_catalog_name_of_a_served_id(
+    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
+) -> tuple[str, ...]:
+    provider_id_prefix: Final = f"{potential_model_names['custom_llm_provider']}/"
+    split_model: Final = potential_model_names["split_model"]
+    return (split_model.removeprefix(provider_id_prefix),) if split_model.startswith(provider_id_prefix) else ()
 
 
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
@@ -8174,6 +8183,8 @@ def _look_up_model_info(
                litellm provider name. Checks "perplexity/perplexity/glm-5.2" if model="perplexity/glm-5.2" and
                custom_llm_provider="perplexity", where 1-6 all read the leading "perplexity/" as the litellm prefix
                and strip it. Tried last so no model that already resolves through 1-6 can change.
+            8. 'split_model' without its repeated provider prefix, for an OpenAI-compatible server's own id that
+               repeats it. Checks "gpt-5.4-nano" if model="openai/openai/gpt-5.4-nano". Tried after 7 for the same reason.
             """
 
             lookup: Final = (
