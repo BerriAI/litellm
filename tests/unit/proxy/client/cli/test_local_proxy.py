@@ -201,3 +201,26 @@ def test_local_model_launch_overrides_maps_each_harness() -> None:
     opencode_env, opencode_args = local_model_launch_overrides("opencode", "ollama/llama3.2")
     assert opencode_env == {}
     assert opencode_args == ("--model", "litellm/ollama/llama3.2")
+
+
+def test_resolve_launch_target_preserves_skip_verify_for_local_model_sync() -> None:
+    import click
+
+    from litellm.proxy.client.cli.commands.agents import _resolve_launch_target
+
+    ctx = click.Context(click.Command("opencode"), obj={"base_url": "http://127.0.0.1:4000"})
+    with patch(
+        "litellm.proxy.client.cli.commands.local_proxy.ensure_local_proxy",
+        return_value=("http://127.0.0.1:4000", None),
+    ):
+        target = _resolve_launch_target(
+            ctx,
+            "opencode",
+            (),
+            skip_verify=False,
+            started_interactive=False,
+            local=True,
+            local_port=4000,
+        )
+
+    assert target.skip_verify is False

@@ -1495,7 +1495,7 @@ def _resolve_launch_target(
         base_url=local_base_url,
         api_key=LOCAL_API_KEY,
         key_from_stored_login=False,
-        skip_verify=True,
+        skip_verify=skip_verify,
         spawned_proxy=local_proc,
         extra_env=model_env,
         launch_args=(*model_args, *args),
