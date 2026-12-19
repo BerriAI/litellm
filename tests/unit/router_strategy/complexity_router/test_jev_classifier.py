@@ -1381,3 +1381,60 @@ def test_jev_input_targets_still_takes_a_router_with_a_deprecation_warning() -> 
 
     assert old_way == jev_input_targets(router._core_ctx, config)
     assert [target.max_tokens for target in old_way] == [1234]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_cause"),
+    [
+        (200, "jev_classifier"),
+        (503, "default_model_fallback"),
+    ],
+)
+async def test_jev_classifier_records_classifier_latency_ms(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, expected_cause: str
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(
+        "litellm.router_strategy.complexity_router.complexity_router.time.perf_counter",
+        lambda: now,
+    )
+
+    async def _handle_request(_request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        now += 0.28345
+        return (
+            httpx.Response(200, json={"answers": {"tier": _answer().model_dump()}})
+            if status_code == 200
+            else httpx.Response(status_code, json={"detail": "unavailable"})
+        )
+
+    transport: Final = create_autospec(httpx.AsyncBaseTransport, instance=True)
+    transport.handle_async_request.side_effect = _handle_request
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=transport)
+    router: Final = ComplexityRouter(
+        "jev-latency",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {},
+            "classifier_fallback": "default_model",
+            "default_model": "fallback-model",
+            "tiers": {"SIMPLE": "cheap", "REASONING": "deep"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+    try:
+        result: Final = await router.async_pre_routing_hook(
+            model="jev-latency",
+            request_kwargs={},
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+        assert result is not None and result.routing_decision is not None
+        assert result.routing_decision["cause"] == expected_cause
+        assert result.routing_decision["classifier_latency_ms"] == pytest.approx(283.45)
+    finally:
+        await handler.client.aclose()
