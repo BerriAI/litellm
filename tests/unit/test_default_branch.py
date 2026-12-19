@@ -130,6 +130,38 @@ def test_format_check_reads_staged_renames(remote_and_clone: tuple[Path, Path]) 
     assert "before_move.py" not in checked.stdout
 
 
+def test_format_check_on_a_staged_merge_of_the_base_skips_the_bases_own_changes(
+    remote_and_clone: tuple[Path, Path],
+) -> None:
+    _, repo = remote_and_clone
+    _git(repo, "checkout", "-qb", "feature")
+    (repo / "litellm" / "feature.py").write_text("value = 3\n")
+    _commit(repo, "feature change")
+    _git(repo, "checkout", "-q", "release_branch")
+    (repo / "litellm" / "base_only.py").write_text("value = 4\n")
+    _commit(repo, "base moves on")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "merge", "--no-commit", "--no-ff", "-q", "release_branch")
+    checked: Final = _make(repo, "lint-format-check-changed", "BASE_REF=release_branch", "UV_RUN=echo")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert "litellm/feature.py" in checked.stdout
+    assert "base_only.py" not in checked.stdout
+
+
+def test_format_check_skips_the_folders_ci_does_not_format_check(remote_and_clone: tuple[Path, Path]) -> None:
+    _, repo = remote_and_clone
+    (repo / "litellm" / "kept.py").write_text("value = 5\n")
+    (repo / "litellm" / "scripts" / "tool.py").write_text("value = 6\n")
+    (repo / "litellm" / "proxy-extras" / "pkg").mkdir(parents=True)
+    (repo / "litellm" / "proxy-extras" / "pkg" / "module.py").write_text("value = 7\n")
+    _commit(repo, "changes inside and outside CI's format scope")
+    checked: Final = _make(repo, "lint-format-check-changed", "BASE_REF=origin/release_branch", "UV_RUN=echo")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert "litellm/kept.py" in checked.stdout
+    assert "tool.py" not in checked.stdout
+    assert "module.py" not in checked.stdout
+
+
 def _freshness(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
