@@ -511,6 +511,7 @@ def test_deleting_the_database_toolset_hands_its_id_back_to_the_config_toolset_t
         with gateway.scenario() as scenario:
             key: Final = scenario.key(object_permission={"mcp_toolsets": [pinned.toolset_id]})
             held: Final = _seen(_pinned_id_call(gateway, key, None))
+            name_taken: Final = gateway.request("POST", "/v1/mcp/toolset", {"toolset_name": PINNED, "tools": []})
             edited: Final = gateway.request(
                 "PUT", "/v1/mcp/toolset", {"toolset_id": pinned.toolset_id, "description": "edited"}
             )
@@ -524,6 +525,7 @@ def test_deleting_the_database_toolset_hands_its_id_back_to_the_config_toolset_t
             detail: Final = gateway.request("GET", path)
 
         assert held == (200, (f"{CONFIG_B}-multiply",)), held
+        assert name_taken.status_code == 409 and "config.yaml" in name_taken.text, name_taken.text
         assert edited.status_code == 200 and object_value(edited.json())["description"] == "edited", edited.text
         assert deleted.status_code == 202, deleted.text
         assert refused.status_code == 400 and "config.yaml" in refused.text, refused.text

@@ -3750,9 +3750,7 @@ if MCP_AVAILABLE:
         )
 
     def _config_toolset_name_taken(toolset_name: str | None) -> bool:
-        return any(
-            toolset.toolset_name == toolset_name for toolset in global_mcp_server_manager.config_mcp_toolsets.values()
-        )
+        return toolset_name in global_mcp_server_manager.loaded_config_toolset_names
 
     def _config_toolset_name_conflict(toolset_name: str | None) -> HTTPException:
         return HTTPException(

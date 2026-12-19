@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Final, List, Literal, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12307,13 +12307,15 @@ class TestConfigToolsetEndpoints:
     DATABASE_TOOLSET: Final = MCPToolset(toolset_id="db-id", toolset_name="database", tools=[])
 
     @pytest.fixture(autouse=True)
-    def _config_toolsets(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            mgmt_endpoints.global_mcp_server_manager,
-            "config_mcp_toolsets",
-            MappingProxyType({self.CONFIG_TOOLSET.toolset_id: self.CONFIG_TOOLSET}),
-        )
+    def config_manager(self, monkeypatch: pytest.MonkeyPatch) -> MCPServerManager:
+        manager: Final = MCPServerManager()
+        manager.config_mcp_servers = {
+            "docs-1": MCPServer(server_id="docs-1", name="docs", server_name="docs", transport=MCPTransport.http)
+        }
+        manager.load_toolsets_from_config({"triage": {"toolset_id": "cfg-id", "tools": {"docs": ["search"]}}})
+        monkeypatch.setattr(mgmt_endpoints, "global_mcp_server_manager", manager)
         monkeypatch.setattr(mgmt_endpoints, "get_prisma_client_or_throw", lambda *_args: MagicMock())
+        return manager
 
     @staticmethod
     def _admin(mcp_toolsets: list[str] | None = None) -> UserAPIKeyAuth:
@@ -12412,6 +12414,37 @@ class TestConfigToolsetEndpoints:
                 litellm_changed_by=None,
             )
 
+        assert (created.value.status_code, renamed.value.status_code) == (409, 409)
+        create.assert_not_awaited()
+        update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_config_name_stays_taken_while_a_database_toolset_holds_its_id(
+        self, monkeypatch: pytest.MonkeyPatch, config_manager: MCPServerManager
+    ):
+        holder: Final = MCPToolset(toolset_id="cfg-id", toolset_name="holder", tools=[])
+        with patch("litellm.proxy.mcp_server.toolset_db.list_mcp_toolsets", AsyncMock(return_value=[holder])):
+            await config_manager.reconcile_config_toolsets_with_database(MagicMock())
+        create: Final = AsyncMock()
+        update: Final = AsyncMock()
+        monkeypatch.setattr(mgmt_endpoints, "create_mcp_toolset", create)
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=self.DATABASE_TOOLSET))
+
+        with pytest.raises(HTTPException) as created:
+            await mgmt_endpoints.add_mcp_toolset(
+                payload=NewMCPToolsetRequest(toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+        with pytest.raises(HTTPException) as renamed:
+            await mgmt_endpoints.edit_mcp_toolset(
+                payload=UpdateMCPToolsetRequest(toolset_id="db-id", toolset_name="triage"),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+
+        assert "cfg-id" not in config_manager.config_mcp_toolsets, "the database row must hold the pinned id"
         assert (created.value.status_code, renamed.value.status_code) == (409, 409)
         create.assert_not_awaited()
         update.assert_not_awaited()
