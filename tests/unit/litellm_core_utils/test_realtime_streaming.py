@@ -5704,16 +5704,16 @@ async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(phrase
 
 
 async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_session_open(phrase_guardrail: None) -> None:
-    words: Final = tuple(f"word{index} " for index in range(14))
+    words: Final = tuple(f"word{index} " for index in range(30))
     upstream_frames, client = await _relay_dialogue(
         (
             '{"type":"session.update","session":{"voice":"one"}}',
             *(_dialogue_line(word) for word in words),
             '{"type":"response.create"}',
         ),
-        typing_pause_seconds=0.05,
-        keepalive_seconds=0.1,
-        max_idle_seconds=0.5,
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
     )
 
     spoken_until_flush: Final = upstream_frames[: upstream_frames.index('{"flush":true}')]
@@ -5744,13 +5744,13 @@ async def test_guarded_dialogue_text_held_past_ten_megabytes_is_refused_and_the_
 async def test_a_dialogue_client_sending_only_session_updates_keeps_the_session_open() -> None:
     upstream_frames, client = await _relay_dialogue(
         (
-            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(14)),
+            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(30)),
             _dialogue_line("Still here"),
             '{"type":"response.create"}',
         ),
-        typing_pause_seconds=0.05,
-        keepalive_seconds=0.1,
-        max_idle_seconds=0.5,
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
     )
 
     assert _spoken_texts(upstream_frames) == ["Still here"]
