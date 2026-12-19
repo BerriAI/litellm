@@ -1835,6 +1835,7 @@ async def test_scheduled_reload_retries_only_background_oauth_discovery(
     reads: Final = AsyncMock(return_value=())
     monkeypatch.setattr(db, "get_runtime_mcp_server_rows", reads)
     monkeypatch.setattr(db, "get_mcp_server_oauth_client_credentials_by_id", AsyncMock(return_value={}))
+    monkeypatch.setattr(db, "get_config_mcp_server_overrides", AsyncMock(return_value={}))
     monkeypatch.setattr(db, "get_mcp_catalog_revision", AsyncMock(side_effect=[1, 1, 2]))
     manager: Final = MCPServerManager()
     manager.config_mcp_servers["docs"] = MCPServer(

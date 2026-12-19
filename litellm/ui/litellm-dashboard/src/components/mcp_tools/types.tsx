@@ -338,6 +338,7 @@ export interface MCPServerCostInfo {
 // Define MCP provider info
 export interface MCPInfo {
   server_name: string;
+  disabled?: boolean;
   display_name?: string;
   is_public?: boolean;
   is_public_explicit?: boolean;
@@ -430,6 +431,7 @@ export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescripti
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  config_availability_editable?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;

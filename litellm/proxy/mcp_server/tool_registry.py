@@ -109,6 +109,11 @@ class MCPToolRegistry:
                 verbose_logger.debug("Unregistered MCP tool %s", name)
         return removed
 
+    def unregister_server_tools(self, server_id: str) -> None:
+        names: Final = tuple(name for name, tool in self.tools.items() if tool.server_id == server_id)
+        for name in names:
+            del self.tools[name]
+
     def convert_tools_to_mcp_sdk_tool_type(self, tools: list[MCPTool]) -> list["MCPToolSDKTool"]:
         if MCPToolSDKTool is None:
             raise ImportError("MCP SDK is not installed. Please install it with: pip install 'litellm[proxy]'")

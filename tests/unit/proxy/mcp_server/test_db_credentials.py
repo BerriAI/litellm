@@ -13,6 +13,7 @@ import base64
 import itertools
 import json
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
@@ -52,6 +53,7 @@ from litellm.proxy.mcp_server.db import (
     rotate_mcp_server_credentials_master_key,
     rotate_mcp_user_credentials_master_key,
     rotate_mcp_user_env_vars_master_key,
+    set_mcp_server_disabled,
     store_user_credential,
     store_user_oauth_credential,
     update_mcp_server,
@@ -532,6 +534,49 @@ class _MapTable:
 
     async def find_many(self, where: object = None) -> list[PrismaMCPServer]:
         return [_prisma_map_row(row, self.quoted) for row in self.rows.values()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("approval_status", "owns_availability"),
+    [
+        (None, True),
+        ("active", True),
+        ("approved", True),
+        ("draft", False),
+        ("pending_review", False),
+        ("rejected", False),
+    ],
+)
+async def test_mcp_availability_write_only_applies_to_runtime_rows(
+    approval_status: str | None, owns_availability: bool
+) -> None:
+    server_id: Final = "srv-availability"
+    metadata: Final = {"server_name": "demo", "description": "Keep this metadata"}
+    table: Final = _MapTable(
+        {
+            "server_id": server_id,
+            "approval_status": approval_status,
+            "mcp_info": json.dumps(metadata),
+            "allowed_tools": ["add"],
+        }
+    )
+    (initial,) = await table.find_many()
+    tx: Final = SimpleNamespace(
+        execute_raw=AsyncMock(return_value=1),
+        litellm_mcpservertable=SimpleNamespace(find_unique=AsyncMock(return_value=initial), update=table.update),
+    )
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(tx=lambda: nullcontext(tx)))
+
+    result: Final = await set_mcp_server_disabled(prisma, server_id, True, "test-admin")
+
+    (stored,) = await table.find_many()
+    expected_metadata: Final = {**metadata, "disabled": True} if owns_availability else metadata
+    assert (result is not None, stored.mcp_info, stored.allowed_tools) == (
+        owns_availability,
+        expected_metadata,
+        ["add"],
+    )
 
 
 @pytest.mark.asyncio

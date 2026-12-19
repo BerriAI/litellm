@@ -1,12 +1,15 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { mcpServersKeys } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { setMCPServerDisabled } from "@/components/networking";
+import { toast } from "@/lib/toast";
 
 import { MCPServer, TRANSPORT, handleTransport, handleAuth } from "@/components/mcp_tools/types";
 // TODO: Move Tools viewer from index file
@@ -69,7 +72,9 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
-  const canEdit = isProxyAdmin && !isViewOnly && !mcpServer.is_config;
+  const canChangeAvailability = isProxyAdmin && !isViewOnly;
+  const availabilityEditable = !mcpServer.is_config || mcpServer.config_availability_editable === true;
+  const canEdit = canChangeAvailability && !mcpServer.is_config;
   const [editing, setEditing] = useState(() => isEditing || isReturningFromEditOAuth(canEdit, mcpServer.server_id));
   const [showFullUrl, setShowFullUrl] = useState(false);
   const networkAccess = getMCPNetworkAccess(mcpServer, t);
@@ -83,6 +88,32 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const editFormShowsStdioBanner = serverTab === "settings" && editing && canEdit;
   const showStdioBanner = mcpServer.transport === TRANSPORT.STDIO && !stdioEnabled && !editFormShowsStdioBanner;
   const canRevokeUserCredentials = userRole !== null && isProxyAdminRole(userRole) && !isViewOnly;
+  const disabled = mcpServer.mcp_info?.disabled === true;
+  const availabilityMutation = useMutation({
+    mutationFn: ({ token, nextDisabled }: { token: string; nextDisabled: boolean }) =>
+      setMCPServerDisabled(token, mcpServer.server_id, nextDisabled),
+    onSuccess: async (_, { nextDisabled }) => {
+      queryClient.setQueriesData<MCPServer[]>({ queryKey: mcpServersKeys.lists() }, (servers) =>
+        servers?.map((server) =>
+          server.server_id === mcpServer.server_id
+            ? {
+                ...server,
+                mcp_info: {
+                  server_name: server.server_name ?? server.alias ?? server.server_id,
+                  ...server.mcp_info,
+                  disabled: nextDisabled,
+                },
+              }
+            : server,
+        ),
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: mcpServersKeys.all }),
+        queryClient.invalidateQueries({ queryKey: ["mcpTools", mcpServer.server_id] }),
+      ]);
+    },
+    onError: () => toast.error(t("mcpServers.serverView.availability.error")),
+  });
 
   const handleSuccess = (updated: MCPServer) => {
     void queryClient.invalidateQueries({ queryKey: mcpServersKeys.all });
@@ -138,6 +169,7 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
               {mcpServer.alias}
             </Badge>
           )}
+          {disabled && <Badge variant="destructive">{t("mcpServers.serverView.availability.disabled")}</Badge>}
         </div>
         <div className="mt-1 flex items-center gap-1.5">
           <p className="font-mono text-xs text-muted-foreground">{mcpServer.server_id}</p>
@@ -237,19 +269,23 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
         {/* Tool Panel */}
         {!controlPlane && (
           <TabsContent value="tools" keepMounted>
-            <MCPToolsViewer
-              serverId={mcpServer.server_id}
-              accessToken={accessToken}
-              auth_type={mcpServer.auth_type}
-              oauth2_flow={mcpServer.oauth2_flow}
-              delegate_auth_to_upstream={mcpServer.delegate_auth_to_upstream}
-              dcr_bridge={mcpServer.dcr_bridge}
-              tokenUrl={mcpServer.token_url}
-              userRole={userRole}
-              userID={userID}
-              serverAlias={mcpServer.alias}
-              extraHeaders={mcpServer.extra_headers}
-            />
+            {disabled ? (
+              <p className="text-sm text-muted-foreground">{t("mcpServers.serverView.availability.description")}</p>
+            ) : (
+              <MCPToolsViewer
+                serverId={mcpServer.server_id}
+                accessToken={accessToken}
+                auth_type={mcpServer.auth_type}
+                oauth2_flow={mcpServer.oauth2_flow}
+                delegate_auth_to_upstream={mcpServer.delegate_auth_to_upstream}
+                dcr_bridge={mcpServer.dcr_bridge}
+                tokenUrl={mcpServer.token_url}
+                userRole={userRole}
+                userID={userID}
+                serverAlias={mcpServer.alias}
+                extraHeaders={mcpServer.extra_headers}
+              />
+            )}
           </TabsContent>
         )}
 
@@ -268,6 +304,29 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
               <p className="mb-4 text-sm text-muted-foreground">
                 {t("mcpServers.serverView.settings.definedInConfig")}
               </p>
+            )}
+            {canChangeAvailability && (
+              <div className="mb-4 flex items-center justify-between gap-4 border-b pb-4">
+                <div>
+                  <label htmlFor="mcp-server-enabled" className="text-sm font-medium">
+                    {t("mcpServers.serverView.availability.enabled")}
+                  </label>
+                  <p id="mcp-server-availability-description" className="text-sm text-muted-foreground">
+                    {availabilityEditable
+                      ? t("mcpServers.serverView.availability.description")
+                      : t("mcpServers.serverView.availability.requiresMcpDatabase")}
+                  </p>
+                </div>
+                <Switch
+                  id="mcp-server-enabled"
+                  aria-describedby="mcp-server-availability-description"
+                  checked={!disabled}
+                  disabled={!availabilityEditable || !accessToken || availabilityMutation.isPending}
+                  onCheckedChange={(enabled) => {
+                    if (accessToken) availabilityMutation.mutate({ token: accessToken, nextDisabled: !enabled });
+                  }}
+                />
+              </div>
             )}
             {editing && canEdit ? (
               <MCPServerEdit

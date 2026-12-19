@@ -93,6 +93,7 @@ def _configuration_identity(server: MCPServer) -> str:
                 | (frozenset() if server.issuer_is_anchored else frozenset(("issuer",))),
             ),
             **_auth_profile_secrets_digest(server),
+            "disabled": server.disabled,
             "upstream_resource_metadata_url": server.upstream_resource_metadata_url,
             "use_litellm_resource_url": server.use_litellm_resource_url,
             "resource_metadata_cache_ttl_seconds": server.resource_metadata_cache_ttl_seconds,
@@ -144,6 +145,7 @@ class CatalogSnapshots:
         self._shared_snapshot: CatalogSnapshot | None = None
         self._applied_revision: int | None = None
         self._refresh_complete = False
+        self._pending_config_openapi: frozenset[str] = frozenset()
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
         self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
@@ -221,6 +223,8 @@ class CatalogSnapshots:
             or type(registered) is not type(expected)
             or registered.updated_at != expected.updated_at
             or server.updated_at != expected.updated_at
+            or registered.disabled != expected.disabled
+            or server.disabled != expected.disabled
         ):
             raise HTTPException(status_code=503, detail="MCP server configuration changed; retry the operation")
 
@@ -361,9 +365,7 @@ class CatalogSnapshots:
         config_identities: Final = MappingProxyType(
             {key: _configuration_identity(value) for key, value in previous_config.items()}
         )
-        staged_config: Final = MappingProxyType(
-            {key: value.model_copy(deep=True) for key, value in previous_config.items()}
-        )
+        staged_config: Final = await self._config_with_disabled_overrides(previous_config)
         hydrated: Final = await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values()))
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
         staged_routing: Final = dict(initial_routing)
@@ -372,10 +374,16 @@ class CatalogSnapshots:
         initial_tools: Final = MappingProxyType(dict(global_mcp_tool_registry.published_tools))
         try:
             with global_mcp_tool_registry.catalog_scope(initial_tools) as staged_tools:
-                registered_all: Final = await self._reload(reuse_unchanged=reuse_unchanged)
+                registered_all, unshadowed = await self._reload(reuse_unchanged=reuse_unchanged)
+                refreshed_config: Final = await self._publish_config_refresh(
+                    config_identities,
+                    staged_config,
+                    unshadowed=unshadowed,
+                    retry_openapi=not reuse_unchanged,
+                )
                 refreshed_openapi: Final = (
                     server
-                    for server in self.manager.registry.values()
+                    for server in (*self.manager.registry.values(), *refreshed_config)
                     if server.spec_path and server is not live_registry.get(server.server_id)
                 )
                 refreshed_openapi_owners: Final = frozenset(
@@ -403,8 +411,11 @@ class CatalogSnapshots:
                     ),
                 )
                 removed_routes: Final = initial_routing.keys() - self.manager.published_tool_routes.keys()
+                refreshed_config_by_id: Final = {server.server_id: server for server in refreshed_config}
                 retained_staged_routes: Final = self._unchanged_routing(
-                    self.manager.with_lens_fallback(dict(previous_config) | self.manager.registry),
+                    self.manager.with_lens_fallback(
+                        dict(previous_config) | refreshed_config_by_id | self.manager.registry
+                    ),
                     MappingProxyType(
                         {
                             name: owner
@@ -425,16 +436,6 @@ class CatalogSnapshots:
                         and initial_tools.get(name) is staged_tools.get(name)
                     }
                 )
-                self.manager.config_mcp_servers = {
-                    key: value.model_copy(
-                        update=staged_config[key].model_dump(
-                            include=frozenset(("client_id", "client_secret", "token_endpoint_auth_method"))
-                        )
-                    )
-                    if config_identities.get(key) == _configuration_identity(value)
-                    else value
-                    for key, value in self.manager.config_mcp_servers.items()
-                }
                 global_mcp_tool_registry.tools = (
                     MappingProxyType(
                         {
@@ -446,10 +447,85 @@ class CatalogSnapshots:
                     | concurrent_tools
                 )
                 self.manager.published_tool_routes = live_routes | retained_staged_routes | concurrent_routes
-                return hydrated and registered_all
+                return hydrated and registered_all and not self._pending_config_openapi
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
+
+    async def _config_with_disabled_overrides(self, servers: Mapping[str, MCPServer]) -> Mapping[str, MCPServer]:
+        from litellm.proxy.mcp_server.db import get_config_mcp_server_overrides
+        from litellm.proxy.proxy_server import prisma_client
+
+        overrides: Final[Mapping[str, bool]] = (
+            await get_config_mcp_server_overrides(prisma_client) if servers and prisma_client else {}
+        )
+        return {
+            key: server.model_copy(deep=True, update={"config_disabled_override": overrides.get(key)})
+            for key, server in servers.items()
+        }
+
+    async def _publish_config_refresh(
+        self,
+        identities: Mapping[str, str],
+        staged_config: Mapping[str, MCPServer],
+        *,
+        unshadowed: Container[str],
+        retry_openapi: bool,
+    ) -> tuple[MCPServer, ...]:
+        next_config: Final = {
+            key: self._apply_staged_config(value, staged_config[key])
+            if identities.get(key) == _configuration_identity(value)
+            else value
+            for key, value in self.manager.config_mcp_servers.items()
+        }
+        visible_config: Final = next_config.keys() - self.manager.registry.keys()
+        openapi_retries: Final[frozenset[str]] = self._pending_config_openapi if retry_openapi else frozenset()
+        refreshed: Final = tuple(
+            server
+            for key, server in next_config.items()
+            if key in visible_config
+            and (
+                server.disabled != self.manager.config_mcp_servers[key].disabled
+                or key in openapi_retries
+                or (key in unshadowed and server.spec_path)
+            )
+        )
+        self._pending_config_openapi = self._pending_config_openapi.intersection(visible_config)
+        for server in refreshed:
+            self.manager.remove_server_tool_routing(server)
+            await self.register_config_openapi_tools(server)
+        self.manager.config_mcp_servers = next_config
+        for server in refreshed:
+            self.manager.invalidate_server_definition_caches(server.server_id)
+            self.manager.invalidate_oauth_discovery_state(server.server_id)
+        self.manager.reconcile_oauth_discovery_slots_for_servers(refreshed)
+        self.manager.prime_oauth_metadata_discovery_for_servers(refreshed)
+        return refreshed
+
+    def schedule_config_openapi_restore(self, server_id: str) -> None:
+        if (fallback := self.manager.config_mcp_servers.get(server_id)) is not None and fallback.spec_path:
+            self._pending_config_openapi |= {server_id}
+
+    async def register_config_openapi_tools(self, server: MCPServer) -> None:
+        try:
+            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+        except Exception:  # noqa: BLE001  # a bad spec must not block other servers
+            verbose_logger.warning("Could not register OpenAPI tools for MCP server %s; will retry", server.server_id)
+            self.manager.remove_server_tool_routing(server)
+            self._pending_config_openapi |= {server.server_id}
+        else:
+            self._pending_config_openapi -= {server.server_id}
+
+    @staticmethod
+    def _apply_staged_config(live: MCPServer, staged: MCPServer) -> MCPServer:
+        return live.model_copy(
+            update={
+                "client_id": staged.client_id,
+                "client_secret": staged.client_secret,
+                "token_endpoint_auth_method": staged.token_endpoint_auth_method,
+                "config_disabled_override": staged.config_disabled_override,
+            }
+        )
 
     async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
@@ -516,7 +592,42 @@ class CatalogSnapshots:
 
         return new_registry
 
-    async def _reload(self, *, reuse_unchanged: bool) -> bool:
+    async def _register_db_candidate(
+        self,
+        server: MCPServer,
+        previous: MCPServer | None,
+        candidates: Mapping[str, MCPServer],
+    ) -> bool:
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+        if server is previous:
+            return True
+        config_fallback: Final = self.manager.config_mcp_servers.get(server.server_id) if previous is None else None
+        routes: Final = self.routing()
+        tools: Final = global_mcp_tool_registry.tools
+        fallback_routing: Final = (dict(routes), dict(tools)) if config_fallback is not None else None
+        try:
+            # The final short prefix must be assigned before generating OpenAPI tools.
+            self.manager.assign_unique_short_prefix(server, registry=candidates)
+            if replaced := previous or config_fallback:
+                self.manager.remove_server_tool_routing(replaced)
+            await self.manager.maybe_register_openapi_tools(server, initialize_mapping=False)
+        except Exception as exc:
+            if fallback_routing is None:
+                self.manager.remove_server_tool_routing(server)
+            else:
+                fallback_routes, fallback_tools = fallback_routing
+                routes.clear()
+                routes.update(fallback_routes)
+                tools.clear()
+                tools.update(fallback_tools)
+            verbose_logger.exception(
+                "Skipping MCP server %s (%s) during DB reload: %s", server.server_id, server.alias, exc
+            )
+            return False
+        return True
+
+    async def _reload(self, *, reuse_unchanged: bool) -> tuple[bool, frozenset[str]]:
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
             get_prisma_client_or_throw,
         )
@@ -547,25 +658,8 @@ class CatalogSnapshots:
         # publishing the staged registry to concurrent callers.
         registered_registry: Final[dict[str, MCPServer]] = {}
         for server_id, new_server in new_registry.items():
-            try:
-                if new_server is not previous_registry.get(server_id):
-                    self.manager.assign_unique_short_prefix(new_server, registry=new_registry)
-                # Register OpenAPI tools *after* the final short prefix is assigned
-                # so the tools are stored in the global registry under the same
-                # prefix that lookups will use.
-                if new_server is not previous_registry.get(server_id):
-                    if previous_server := previous_registry.get(server_id):
-                        self.manager.remove_server_tool_routing(previous_server)
-                    await self.manager.maybe_register_openapi_tools(new_server, initialize_mapping=False)
+            if await self._register_db_candidate(new_server, previous_registry.get(server_id), new_registry):
                 registered_registry[server_id] = new_server
-            except Exception as e:
-                self.manager.remove_server_tool_routing(new_server)
-                verbose_logger.exception(
-                    "Skipping MCP server %s (%s) during DB reload: %s",
-                    new_server.server_id,
-                    getattr(new_server, "alias", None),
-                    e,
-                )
 
         dropped_registry_keys: Final = previous_registry.keys() - registered_registry.keys()
         for registry_key in dropped_registry_keys:
@@ -619,7 +713,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        return len(registered_registry) == len(raw_rows), frozenset(dropped_registry_keys)
 
 
 def catalog_operation(
@@ -1105,6 +1199,7 @@ async def aggregate_gateway_tools(
     allowed: Sequence[MCPServer],
     prefetched: Mapping[str, OAuthCredentialPayload],
     *,
+    credential_scope: Sequence[MCPServer] | None = None,
     record_listing: bool = False,
     enforce_rate_limits: bool = True,
     use_tool_list_cache: bool = True,
@@ -1152,7 +1247,7 @@ async def aggregate_gateway_tools(
             result, outcome = await get_filtered_server_tools(
                 servers[server_id],
                 context=context,
-                allowed_mcp_servers=allowed,
+                allowed_mcp_servers=credential_scope if credential_scope is not None else allowed,
                 prefetched_oauth_creds=prefetched,
                 params=PaginatedRequestParams(cursor=cursor),
                 record_listing=record_listing,
@@ -1263,6 +1358,7 @@ async def list_gateway_catalog(
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
+        enabled_mcp_servers_from_scope,
         global_mcp_server_manager,
         raise_denied_scoped_mcp_access,
     )
@@ -1275,9 +1371,10 @@ async def list_gateway_catalog(
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip
     async with global_mcp_server_manager.catalog.operation() as snapshot:
-        all_allowed: Final = await _get_allowed_mcp_servers(
-            user_api_key_auth=caller, mcp_servers=scope, client_ip=client_ip
+        authorized_scope: Final = await _get_allowed_mcp_servers(
+            user_api_key_auth=caller, mcp_servers=scope, client_ip=client_ip, include_disabled=True
         )
+        all_allowed: Final = enabled_mcp_servers_from_scope(authorized_scope, scope)
         if scope and not all_allowed:
             await raise_denied_scoped_mcp_access(
                 requested_names=list(scope), user_api_key_auth=caller, client_ip=client_ip
@@ -1320,7 +1417,7 @@ async def list_gateway_catalog(
 
             try:
                 await verify_profile_token(server, caller)
-                page: Final = await fetch_optional_catalog_page(context, request, server, all_allowed, cursor)
+                page: Final = await fetch_optional_catalog_page(context, request, server, authorized_scope, cursor)
                 page_meta: Final[Mapping[str, object]] = page.meta or {}
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
