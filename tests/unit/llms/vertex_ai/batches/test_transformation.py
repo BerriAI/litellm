@@ -18,6 +18,7 @@ from typing import Final
 from unittest.mock import patch
 
 import pytest
+from openai.types.batch import BatchRequestCounts
 
 from litellm.llms.vertex_ai.batches.transformation import (  # noqa: E402
     VertexAIBatchTransformation,
@@ -160,6 +161,84 @@ def test_transform_vertex_response_error_file_id_always_none():
         }
     )
     assert batch.error_file_id is None
+
+
+def test_transform_vertex_response_maps_start_end_time_and_completion_stats() -> None:
+    response: Final = {
+        "name": "projects/123/locations/us-central1/batchPredictionJobs/456",
+        "state": "JOB_STATE_SUCCEEDED",
+        "createTime": "2026-12-16T11:59:10.123456Z",
+        "startTime": "2026-12-16T12:00:05.5Z",
+        "endTime": "2026-12-16T12:03:41.987654Z",
+        "completionStats": {"successfulCount": "2", "failedCount": "1"},
+    }
+
+    batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(response)
+
+    assert batch.in_progress_at == 1797422405
+    assert batch.completed_at == 1797422621
+    assert (batch.failed_at, batch.cancelled_at, batch.expired_at) == (None, None, None)
+    assert batch.request_counts == BatchRequestCounts(completed=2, failed=1, total=3)
+
+
+@pytest.mark.parametrize(
+    ("vertex_state", "end_time_field"),
+    [
+        ("JOB_STATE_SUCCEEDED", "completed_at"),
+        ("JOB_STATE_PARTIALLY_SUCCEEDED", "completed_at"),
+        ("JOB_STATE_FAILED", "failed_at"),
+        ("JOB_STATE_CANCELLED", "cancelled_at"),
+        ("JOB_STATE_EXPIRED", "expired_at"),
+    ],
+)
+def test_transform_vertex_response_places_end_time_on_field_matching_final_state(
+    vertex_state: str, end_time_field: str
+) -> None:
+    batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(
+        {
+            "name": "x/y/1",
+            "state": vertex_state,
+            "createTime": "2026-12-16T11:59:10Z",
+            "startTime": "2026-12-16T12:00:05Z",
+            "endTime": "2026-12-16T12:03:41Z",
+        }
+    )
+
+    end_times: Final = {
+        "completed_at": batch.completed_at,
+        "failed_at": batch.failed_at,
+        "cancelled_at": batch.cancelled_at,
+        "expired_at": batch.expired_at,
+    }
+    assert end_times == {field: 1797422621 if field == end_time_field else None for field in end_times}
+    assert batch.in_progress_at == 1797422405
+
+
+@pytest.mark.parametrize(
+    ("completion_stats", "expected_counts"),
+    [
+        pytest.param(
+            {"successfulCount": 5, "incompleteCount": "2"},
+            BatchRequestCounts(completed=5, failed=0, total=7),
+            id="int-and-string-with-zero-omitted",
+        ),
+        pytest.param({}, BatchRequestCounts(completed=0, failed=0, total=0), id="empty-stats"),
+        pytest.param(None, None, id="stats-missing"),
+    ],
+)
+def test_transform_vertex_response_counts_only_when_completion_stats_present(
+    completion_stats: Mapping[str, object] | None, expected_counts: BatchRequestCounts | None
+) -> None:
+    batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(
+        {
+            "name": "x/y/2",
+            "state": "JOB_STATE_RUNNING",
+            "createTime": "2026-12-16T11:59:10Z",
+            "completionStats": completion_stats,
+        }
+    )
+
+    assert batch.request_counts == expected_counts
 
 
 _CREATE_TIME: Final = "2024-12-04T21:53:12.120184Z"
