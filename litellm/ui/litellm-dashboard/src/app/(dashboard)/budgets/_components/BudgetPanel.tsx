@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import AppliedBudgetsTable from "./AppliedBudgetsTable";
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
@@ -106,6 +107,7 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
           >
             <PageTabsTrigger value="budgets">{t("budgets.panel.tabs.budgets")}</PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>
+            <PageTabsTrigger value="applied">{t("budgets.panel.tabs.applied")}</PageTabsTrigger>
           </PageTabsBar>
         </PageHeaderControls>
       </PageHeader>
@@ -172,6 +174,9 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             ))}
           </Tabs>
         </div>
+      </TabsContent>
+      <TabsContent value="applied" className="flex min-h-0 flex-1 flex-col">
+        <AppliedBudgetsTable />
       </TabsContent>
     </PageTabs>
   );

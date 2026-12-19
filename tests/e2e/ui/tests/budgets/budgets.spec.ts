@@ -54,7 +54,7 @@ test.describe("Budgets", () => {
     await navigateToPage(page, Page.Budgets);
     await dismissFeedbackPopup(page);
 
-    await page.getByRole("button", { name: "Create Budget" }).click();
+    await page.getByRole("button", { name: "Create Template" }).click();
 
     const modal = page.getByRole("dialog", { name: "Create Budget" });
     await expect(modal).toBeVisible({ timeout: 10_000 });
