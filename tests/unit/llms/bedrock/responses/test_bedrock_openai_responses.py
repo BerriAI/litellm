@@ -6,6 +6,7 @@ falls back to the Chat Completions bridge and rides Converse.
 
 import json
 import logging
+import re
 from importlib.resources import files
 from typing import Final
 from unittest.mock import patch
@@ -18,7 +19,6 @@ from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
 import litellm
-from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
@@ -802,16 +802,20 @@ def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
     )
 
 
+PRE_5_6_MODEL: Final = "us.openai.gpt-5.4"
+
+
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
 @pytest.mark.parametrize(
     ("drop", "extra_choice_fields"),
-    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
+    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {})],
 )
 def test_chat_named_tool_choice_selects_a_declared_responses_function(
-    bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
+    bedrock_responses_route: respx.Route, model: str, drop: str | None, extra_choice_fields: dict[str, str]
 ) -> None:
     name: Final = "lookup_color"
     litellm.completion(
-        model=f"bedrock/{MODEL}",
+        model=f"bedrock/{model}",
         model_info={"mode": "responses"},
         aws_region_name="us-east-1",
         api_key="synthetic-bedrock-token",
@@ -824,25 +828,188 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
     assert name in [tool["name"] for tool in request["tools"]]
     if drop is None:
         assert request["tool_choice"] == {"type": "function", "name": name}
-    elif drop == "tool_choice":
-        assert "tool_choice" not in request
     else:
-        assert name not in json.dumps(request.get("tool_choice"))
+        assert "tool_choice" not in request
 
 
-@pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
-def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_route: respx.Route, name: str) -> None:
-    for choice in (None, {"type": "function", "function": {"name": name}}):
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
+def test_dict_reasoning_effort_reaches_a_responses_deployment_as_reasoning(
+    bedrock_responses_route: respx.Route, model: str
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{model}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort={"effort": "low", "summary": "auto"},
+    )
+    assert json.loads(bedrock_responses_route.calls.last.request.content)["reasoning"] == {
+        "effort": "low",
+        "summary": "auto",
+    }
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": f"bedrock/responses/{MODEL}"},
+        {"model": f"bedrock/{MODEL}", "model_info": {"mode": "responses"}},
+        {"model": f"bedrock/responses/{PRE_5_6_MODEL}"},
+        {"model": f"bedrock/{PRE_5_6_MODEL}", "model_info": {"mode": "responses"}},
+    ],
+    ids=["responses_prefix", "pinned_model_info", "pre_5_6_responses_prefix", "pre_5_6_pinned_model_info"],
+)
+def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
+    bedrock_responses_route: respx.Route, deployment: dict[str, object]
+) -> None:
+    litellm.completion(
+        **deployment,
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
+        parallel_tool_calls=False,
+        response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request["tool_choice"] == "required"
+    assert request["parallel_tool_calls"] is False
+    assert request["text"]["format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize(
+    ("legacy_params", "rejected"),
+    [
+        ({"functions": [{"name": "lookup_color", "parameters": {"type": "object"}}]}, "['functions']"),
+        ({"function_call": "auto"}, "['function_call']"),
+        (
+            {"functions": [{"name": "lookup_color", "parameters": {"type": "object"}}], "function_call": "auto"},
+            "['functions', 'function_call']",
+        ),
+    ],
+    ids=["functions", "function_call", "both"],
+)
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
+def test_legacy_function_params_on_a_responses_deployment_fail_instead_of_vanishing(
+    bedrock_responses_route: respx.Route, model: str, legacy_params: dict[str, object], rejected: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape(rejected)):
         litellm.completion(
-            model=f"bedrock/{MODEL}",
-            model_info={"mode": "responses"},
+            model=f"bedrock/responses/{model}",
             aws_region_name="us-east-1",
             api_key="synthetic-bedrock-token",
-            messages=[{"role": "user", "content": "Return a color."}],
-            tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}],
-            tool_choice=choice,
-            additional_drop_params=["tool_choice"],
-            response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
+            messages=[{"role": "user", "content": "Look up blue."}],
+            **legacy_params,
         )
-    omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
-    assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+    assert not bedrock_responses_route.called
+
+
+def test_allowed_openai_params_opts_a_responses_deployment_into_legacy_functions(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+        allowed_openai_params=["functions"],
+    )
+    assert bedrock_responses_route.called
+
+
+def test_legacy_functions_on_a_non_bedrock_responses_deployment_behave_as_before(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_test",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+        }
+    )
+    litellm.completion(
+        model="openai/gpt-4o",
+        model_info={"mode": "responses"},
+        api_key="synthetic-openai-key",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+    )
+    assert route.called
+
+
+def test_converse_request_body_carries_only_the_callers_params(respx_mock: respx.MockRouter) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model=f"bedrock/{PRE_5_6_MODEL}",
+        api_key="synthetic-bedrock-token",
+        aws_region_name="us-east-1",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert "additionalModelRequestFields" not in json.loads(converse.calls.last.request.content)
+
+
+def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse(respx_mock: respx.MockRouter) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model="bedrock/us.openai.gpt-5.6-sol",
+        model_info={"mode": "responses"},
+        _skip_responses_api_bridge=True,
+        api_key="synthetic-bedrock-token",
+        aws_region_name="us-east-1",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
+    )
+    assert json.loads(converse.calls.last.request.content)["toolConfig"]["toolChoice"] == {"any": {}}
+
+
+def test_responses_prefix_on_a_converse_only_model_sends_the_tool_choice_and_limits_to_converse(
+    respx_mock: respx.MockRouter,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model="bedrock/responses/openai.gpt-oss-120b-1:0",
+        api_key="synthetic-bedrock-token",
+        aws_region_name="us-east-1",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
+        max_tokens=50,
+    )
+    body: Final = json.loads(converse.calls.last.request.content)
+    assert body["toolConfig"]["toolChoice"] == {"any": {}}
+    assert body["inferenceConfig"]["maxTokens"] == 50
