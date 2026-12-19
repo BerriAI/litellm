@@ -9,6 +9,7 @@ import httpx
 import pytest
 from aiohttp import ClientSession
 from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from opentelemetry.trace import Span
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
@@ -72,10 +73,12 @@ CONNECTION_NAMES: Final = (
     "provider_specific_header",
     "client",
     "shared_session",
+    "keepalive_timeout",
     "ssl_verify",
     "request_timeout",
     "force_timeout",
     "stream_timeout",
+    "stream_ttft_timeout",
     "timeout_by_service_tier",
     "stream_timeout_by_service_tier",
     "max_retries",
@@ -133,6 +136,11 @@ CONNECTION_NAMES: Final = (
     "openai_identity_provider_id",
     "openai_service_account_id",
     "openai_identity_token_file",
+    "oauth_client_credentials",
+    "oauth_token_url",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_scope",
 )
 
 OPTION_NAMES: Final = (
@@ -142,6 +150,7 @@ OPTION_NAMES: Final = (
     "use_chat_completions_api",
     "use_in_pass_through",
     "kubernetes_pod_discovery",
+    "check_provider_endpoint",
     "allowed_openai_params",
     "fallbacks",
     "context_window_fallback_dict",
@@ -162,6 +171,7 @@ OPTION_NAMES: Final = (
     "rpd",
     "tpd",
     "daily_reset_time",
+    "tpm_counts_cached_tokens",
     "itpm",
     "otpm",
     "default_api_key_rpm_limit",
@@ -188,6 +198,7 @@ OPTION_NAMES: Final = (
     "quality_router_default_model",
     "caching",
     "cache",
+    "allowed_response_cache_overrides",
     "ttl",
     "enable_prompt_caching",
     "caching_groups",
@@ -265,6 +276,7 @@ INTERNAL_STATE_NAMES: Final = (
     "preset_cache_key",
     "cache_key",
     "stream_response",
+    "parent_otel_span",
     "_context_compaction_state",
     "_litellm_prompt_management_applied",
     *AGENTIC_LOOP_STATE_NAMES,
@@ -285,6 +297,7 @@ INTERNAL_STATE_NAMES: Final = (
     "_litellm_strip_stream_usage",
     "_litellm_stream_usage_injected",
     "client_side_timeout",
+    "client_side_stream_ttft_timeout",
     "model_file_id_mapping",
     "acompletion",
     "aembedding",
@@ -547,6 +560,7 @@ TYPE_HINT_NAMESPACE: Final[Mapping[str, object]] = {
     "HeadroomRequestContext": HeadroomRequestContext,
     "RouterWeights": RouterWeights,
     "AttemptedFallbackTargets": AttemptedFallbackTargets,
+    "Span": Span,
 }
 
 LEAF_SAMPLES: Final[Mapping[type, Mapping[str, object]]] = {

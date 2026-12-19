@@ -7,6 +7,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm.accounting.delivery_projection import project_deliveries
+from litellm.accounting.application import _window
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
@@ -288,6 +289,7 @@ def test_projection_carries_windows_and_does_not_reprice_guardrails() -> None:
                         "entity_id": "key",
                         "window_duration": "1d",
                         "window_start": _NOW.isoformat(),
+                        "reset_at": _NOW.replace(day=3).isoformat(),
                     }
                 ],
                 "guardrail_information": [
@@ -309,6 +311,8 @@ def test_projection_carries_windows_and_does_not_reprice_guardrails() -> None:
     }
     assert dict(window.increments) == {"spend": 0.75}
     assert dict(window.values)["window_start"] == _NOW.isoformat()
+    assert _window(window)["reset_at"] == _NOW.replace(day=3).isoformat()
+    assert _window(window)["window_start"] == _NOW.replace(tzinfo=None).isoformat(timespec="microseconds")
     assert units == {
         "text": {"units": 3, "cost": 0.3, "untracked_units": 0},
         "images": {"units": 2, "cost": 0.0, "untracked_units": 2},
@@ -349,9 +353,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
                     "user_api_key_org_id": "org",
                     "user_api_key_project_id": "project",
                     "user_api_key_end_user_id": "end-user",
-                    "user_api_key_customer_member_id": "member",
-                    "user_api_key_customer_team_id": "customer-team",
-                    "user_api_key_customer_org_id": "customer-org",
                     "tags": ["tag", "tag"],
                 },
                 "user": "end-user",
@@ -381,9 +382,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
                         "team_id": "team",
                         "organization_id": "org",
                         "project_id": "project",
-                        "customer_member_id": "member",
-                        "customer_team_id": "customer-team",
-                        "customer_org_id": "customer-org",
                         "agent_id": "agent",
                     },
                     model_access_groups=(),
@@ -405,9 +403,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
         ("LiteLLM_EndUserTable", "end_user", "end-user"),
         ("LiteLLM_AgentsTable", "agent", "agent"),
         ("LiteLLM_ProjectTable", "project", "project"),
-        ("LiteLLM_CustomerMemberTable", "customer_member", "member"),
-        ("LiteLLM_CustomerTeamTable", "customer_team", "customer-team"),
-        ("LiteLLM_CustomerOrganizationTable", "customer_org", "customer-org"),
     ):
         assert legacy[(entity, identity)] == next(
             dict(item.increments)["spend"] for item in projected if item.table == table

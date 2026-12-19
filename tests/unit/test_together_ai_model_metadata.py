@@ -1,3 +1,4 @@
+import datetime
 import json
 from pathlib import Path
 from typing import Final
@@ -6,7 +7,7 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.cost_calculator import default_image_cost_calculator
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.types.utils import ModelInfo
 
 REPO_ROOT: Final = Path(__file__).parents[2]
@@ -155,11 +156,46 @@ def test_inkling_alias_preserves_registry_metadata_and_pricing(model: str, cost_
 
 
 def _together_rows(cost_map: CostMap, mode: str) -> tuple[tuple[str, dict[str, object]], ...]:
-    return tuple(
-        (model, info)
-        for model, info in cost_map.items()
-        if model in ABSORBED_MODELS and info.get("mode") == mode
-    )
+    absorbed: Final = tuple((model, cost_map[model]) for model in sorted(ABSORBED_MODELS))
+    return tuple((model, info) for model, info in absorbed if info.get("mode") == mode)
+
+
+# Published serverless removals or redirects by July 29, 2026:
+# https://docs.together.ai/docs/deprecations and https://docs.together.ai/docs/changelog
+@pytest.mark.parametrize(
+    "model",
+    (
+        "together_ai/BAAI/bge-base-en-v1.5",
+        "together_ai/zai-org/GLM-4.6",
+        "together_ai/deepseek-ai/DeepSeek-R1-0528",
+        "together_ai/mistralai/Ministral-3-14B-Instruct-2512",
+        "together_ai/mistralai/Mistral-7B-Instruct-v0.3",
+        "together_ai/meta-llama/Llama-3.2-1B-Instruct",
+        "together_ai/meta-llama/Llama-3.2-3B-Instruct",
+        "together_ai/Qwen/Qwen2-1.5B-Instruct",
+        "together_ai/Qwen/Qwen2.5-14B-Instruct",
+        "together_ai/Qwen/Qwen2.5-72B-Instruct",
+    ),
+)
+def test_together_retired_serverless_rows_keep_a_deprecation_date(model: str, cost_map: CostMap) -> None:
+    value: Final = cost_map[model].get("deprecation_date")
+    assert isinstance(value, str) and datetime.date.fromisoformat(value) <= datetime.date(2026, 7, 29)
+
+
+# Absent from https://docs.together.ai/docs/serverless/models, and serverless calls got a non-serverless 400 on 2026-11-23
+@pytest.mark.parametrize(
+    "model",
+    (
+        "together_ai/Qwen/Qwen2.5-7B-Instruct-Turbo",
+        "together_ai/arcee-ai/trinity-mini",
+        "together_ai/meta-llama/Llama-3.1-405B-Instruct",
+        "together_ai/meta-llama/Meta-Llama-3.1-8B",
+        "together_ai/moonshotai/Kimi-K2.5-fp4",
+    ),
+)
+def test_together_dedicated_only_models_leave_the_wildcard_and_keep_their_price(model: str) -> None:
+    assert model not in litellm.together_ai_models
+    assert litellm.get_model_info(model)["input_cost_per_token"] > 0
 
 
 def test_together_image_rows_price_through_the_cost_calculator(cost_map: CostMap):
