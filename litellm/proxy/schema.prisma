@@ -2095,14 +2095,17 @@ model LiteLLM_ArtifactCommentTable {
   comment_id  String   @default(uuid())
   user_id     String?
   parent_id   String?
-  body        String
-  passage     String?
+  body        String?
+  content_hash String?
+  quote_start Int?
+  quote_end   Int?
+  quote       String?
   resolved    Boolean  @default(false)
   created_at  DateTime @default(now())
 
   artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
   author   LiteLLM_UserTable? @relation(fields: [user_id], references: [user_id], onDelete: SetNull)
-  parent   LiteLLM_ArtifactCommentTable? @relation("Replies", fields: [artifact_id, parent_id], references: [artifact_id, comment_id], onDelete: Cascade, onUpdate: NoAction)
+  parent   LiteLLM_ArtifactCommentTable? @relation("Replies", fields: [artifact_id, parent_id], references: [artifact_id, comment_id], onDelete: NoAction, onUpdate: NoAction)
   replies  LiteLLM_ArtifactCommentTable[] @relation("Replies")
 
   @@id([artifact_id, comment_id])
